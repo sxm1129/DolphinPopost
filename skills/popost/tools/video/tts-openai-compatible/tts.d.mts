@@ -5,10 +5,13 @@ export interface TtsResult {
 
 export interface TtsDeps {
   fetchImpl?: typeof fetch;
+  sleepImpl?: (ms: number) => Promise<void>;
+  nowImpl?: () => number;
 }
 
 export function redactSecret(text: string, secret: string): string;
 export function normalizeBaseUrl(raw: string | undefined): string | null;
+export function toAudioDataUri(filePath: string): string;
 export function runTts(
   argv: readonly string[],
   env?: Readonly<Record<string, string | undefined>>,

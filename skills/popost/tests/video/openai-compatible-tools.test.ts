@@ -333,4 +333,43 @@ describe('tts-openai-compatible adapter', () => {
     expect(blankRes.exitCode).toBe(0);
     expect(capturedVoice).toBe('alloy');
   });
+
+  it('supports zero-shot voice cloning via ref_audio and async job polling', async () => {
+    const dir = makeTempDir();
+    const textFile = join(dir, 'line.txt');
+    const refAudio = join(dir, 'ref.wav');
+    const outWav = join(dir, 'cloned.wav');
+    writeFileSync(textFile, 'Cloned voice line');
+    writeFileSync(refAudio, Buffer.from([0x52, 0x49, 0x46, 0x46]));
+
+    let submitBody: Record<string, unknown> | null = null;
+    let pollCalls = 0;
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === 'https://maas.example/v1/audio/speech' && init?.method === 'POST') {
+        submitBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return jsonResponse({ id: 'tts-clone-9', object: 'task', status: 'processing' });
+      }
+      if (url === 'https://maas.example/v1/audio/jobs/tts-clone-9') {
+        pollCalls += 1;
+        return jsonResponse({ job_id: 'tts-clone-9', status: pollCalls === 1 ? 'processing' : 'succeeded' });
+      }
+      if (url === 'https://maas.example/v1/audio/jobs/tts-clone-9/result') {
+        return binaryResponse(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x01]), 'audio/wav');
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const res = await runTts(
+      [textFile, outWav],
+      { ...baseEnv, MAAS_TTS_REF_AUDIO: refAudio, MAAS_POLL_INTERVAL_MS: '1' },
+      { fetchImpl, sleepImpl: async () => undefined },
+    );
+    expect(res.exitCode).toBe(0);
+    expect(pollCalls).toBe(2);
+    expect(submitBody?.['voice']).toBeUndefined();
+    expect(submitBody?.['ref_audio']).toMatch(/^data:audio\/wav;base64,/);
+    expect(Buffer.from(readFileSync(outWav))).toEqual(Buffer.from([0x52, 0x49, 0x46, 0x46, 0x01]));
+  });
 });
