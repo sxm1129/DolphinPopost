@@ -1,15 +1,35 @@
 import { randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import {
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { extname, join, relative, resolve } from 'node:path';
-import type { AnchorStrategy, AssetRole, JobModels, JobPlan, VoiceMode } from '../shared/types.ts';
-import type { ConfigStore } from './config.ts';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type {
+  AnchorStrategy,
+  AssetRole,
+  JobModels,
+  JobPlan,
+  JobRecord,
+  JobResult,
+  PlannedShot,
+  ScriptBeat,
+  VoiceMode,
+} from '../shared/types.ts';
+import { ConfigValidationError, type ConfigStore, type ConfigUpdatePatch } from './config.ts';
 import type { UpdateJobPatch, WorkbenchDb } from './db.ts';
 import type { JobEventHub } from './event-hub.ts';
-import { listGroupedModels } from './maas-client.ts';
+import { estimateProductionCost, listGroupedModels } from './maas-client.ts';
 import { probeMediaDuration, type ReplicationPipeline } from './pipeline.ts';
 import type { JobQueue } from './queue.ts';
-import type { StudioProcessPool } from './studio-pool.ts';
+import { StudioPoolError, type StudioProcessPool } from './studio-pool.ts';
 
 export interface RouterDeps {
   db: WorkbenchDb;
@@ -19,6 +39,8 @@ export interface RouterDeps {
   pipeline: ReplicationPipeline;
   studioPool: StudioProcessPool;
   staticDir?: string;
+  fetchImpl?: typeof fetch;
+  maxUploadBytes?: number;
 }
 
 class HttpError extends Error {
@@ -29,7 +51,9 @@ class HttpError extends Error {
   }
 }
 
-const MIME_MAP: Record<string, string> = {
+type UploadRole = 'ref_video' | 'person_image' | 'ref_audio';
+
+const STATIC_MIME_MAP: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
   '.mjs': 'application/javascript; charset=utf-8',
@@ -43,17 +67,113 @@ const MIME_MAP: Record<string, string> = {
   '.mp4': 'video/mp4',
   '.mov': 'video/quicktime',
   '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.m4v': 'video/x-m4v',
   '.wav': 'audio/wav',
   '.mp3': 'audio/mpeg',
   '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+  '.flac': 'audio/flac',
+  '.aac': 'audio/aac',
 };
 
-const VALID_UPLOAD_ROLES = new Set<AssetRole>(['ref_video', 'person_image', 'ref_audio']);
+/**
+ * Safe MIME map for untrusted/user-supplied job files under /api/jobs/:id/files/*.
+ * Explicitly excludes active content types (.svg, .html, .htm, .js, .mjs, .css, .xml)
+ * so they are always downgraded to application/octet-stream + Content-Disposition: attachment.
+ */
+const SAFE_JOB_FILE_MIME_MAP: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.m4v': 'video/x-m4v',
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+  '.flac': 'audio/flac',
+  '.aac': 'audio/aac',
+  '.json': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/plain; charset=utf-8',
+};
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+const ALLOWED_UPLOAD_EXTS: Record<UploadRole, ReadonlySet<string>> = {
+  ref_video: new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']),
+  person_image: new Set(['.png', '.jpg', '.jpeg', '.webp']),
+  ref_audio: new Set(['.wav', '.mp3', '.m4a', '.ogg', '.flac', '.aac']),
+};
+
+const DEFAULT_UPLOAD_EXT: Record<UploadRole, string> = {
+  ref_video: '.mp4',
+  person_image: '.png',
+  ref_audio: '.wav',
+};
+
+const VALID_UPLOAD_ROLES = new Set<string>(['ref_video', 'person_image', 'ref_audio']);
+
+function isUploadRole(role: string | null): role is UploadRole {
+  return role !== null && VALID_UPLOAD_ROLES.has(role);
+}
+
+const VALID_ANCHOR_STRATEGIES = new Set<string>(['faithful_bg', 'creative', 'raw_original']);
+const DEFAULT_MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
+const MAX_PREVIEW_TEXT_LEN = 1000;
+const MAX_REF_AUDIO_TEXT_LEN = 1000;
+const MAX_MODEL_NAME_LEN = 200;
+const MAX_ANCHOR_PROMPT_LEN = 2000;
+
+function formatMaxBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 && bytes % (1024 * 1024) === 0) {
+    return `${bytes / (1024 * 1024)} MB`;
+  }
+  if (bytes >= 1024 && bytes % 1024 === 0) {
+    return `${bytes / 1024} KB`;
+  }
+  return `${bytes} bytes`;
+}
+
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+  onFinished?: () => void,
+): void {
   if (res.writableEnded || res.destroyed) return;
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-  res.end(JSON.stringify(body));
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    ...extraHeaders,
+  });
+  res.end(JSON.stringify(body), onFinished);
+}
+
+function sendPayloadTooLarge(req: IncomingMessage, res: ServerResponse, message: string): void {
+  req.pause();
+  sendJson(res, 413, { error: message }, { connection: 'close' }, () => {
+    if (!req.destroyed) req.destroy();
+  });
+}
+
+function parseContentLengthHeader(req: IncomingMessage): number | null {
+  const raw = req.headers['content-length'];
+  if (raw === undefined) return null;
+  const str = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof str !== 'string' || !/^\d+$/.test(str.trim())) return null;
+  const n = Number(str.trim());
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function isJsonContentType(req: IncomingMessage): boolean {
+  const raw = req.headers['content-type'];
+  if (typeof raw !== 'string') return false;
+  return /^application\/json(?:\s*;|$)/i.test(raw.trim());
 }
 
 function safeDecode(segment: string): string {
@@ -64,57 +184,111 @@ function safeDecode(segment: string): string {
   }
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 async function readJsonBody<T>(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<T> {
+  const contentLength = parseContentLengthHeader(req);
+  const hasTransferEncoding = req.headers['transfer-encoding'] !== undefined;
+  const jsonCt = isJsonContentType(req);
+
+  if (contentLength !== null && contentLength > maxBytes) {
+    throw new HttpError(413, `Request body exceeds ${formatMaxBytes(maxBytes)} limit`);
+  }
+  if (((contentLength !== null && contentLength > 0) || hasTransferEncoding) && !jsonCt) {
+    throw new HttpError(415, 'Content-Type must be application/json');
+  }
+
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > maxBytes) throw new HttpError(413, 'Request body too large');
+    if (total > maxBytes) throw new HttpError(413, `Request body exceeds ${formatMaxBytes(maxBytes)} limit`);
     chunks.push(buf);
+  }
+  if (total > 0 && !jsonCt) {
+    throw new HttpError(415, 'Content-Type must be application/json');
   }
   const text = Buffer.concat(chunks).toString('utf8').trim();
   if (!text) return {} as T;
+  let parsed: unknown;
   try {
-    return JSON.parse(text) as T;
+    parsed = JSON.parse(text);
   } catch {
     throw new HttpError(400, 'Invalid JSON request body');
   }
+  if (!isPlainObject(parsed)) {
+    throw new HttpError(400, 'Request body must be a JSON object');
+  }
+  return parsed as T;
 }
 
-async function streamUploadToFile(req: IncomingMessage, targetPath: string, maxBytes = 500 * 1024 * 1024): Promise<number> {
+async function streamUploadToFile(
+  req: IncomingMessage,
+  targetPath: string,
+  maxBytes = DEFAULT_MAX_UPLOAD_BYTES,
+  beforeCommit?: () => void,
+  signal?: AbortSignal,
+): Promise<number> {
   mkdirSync(resolve(targetPath, '..'), { recursive: true });
+  const tmpPath = `${targetPath}.upload-${randomUUID()}.tmp`;
   return await new Promise<number>((resolveDone, reject) => {
-    const ws = createWriteStream(targetPath);
+    const ws = createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 });
     let total = 0;
     let settled = false;
+    let finished = false;
+
+    const removeTmp = () => {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore
+      }
+    };
+
+    const onAbort = () => {
+      cleanupAndReject(new HttpError(404, 'Upload cancelled'));
+    };
+
+    const cleanupListeners = () => {
+      signal?.removeEventListener('abort', onAbort);
+    };
 
     const cleanupAndReject = (err: Error) => {
       if (settled) return;
       settled = true;
+      cleanupListeners();
       req.unpipe(ws);
-      req.resume();
-      const removeFile = () => {
-        try {
-          rmSync(targetPath, { force: true });
-        } catch {
-          // ignore
-        }
+      if (err instanceof HttpError && err.status === 413) {
+        req.pause();
+      } else {
+        req.resume();
+      }
+      const finishCleanup = () => {
+        removeTmp();
         reject(err);
       };
       if (ws.closed) {
-        removeFile();
+        finishCleanup();
       } else {
-        ws.once('close', removeFile);
+        ws.once('close', finishCleanup);
         ws.destroy();
       }
     };
+
+    if (signal?.aborted) {
+      cleanupAndReject(new HttpError(404, 'Upload cancelled'));
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     req.on('data', (chunk: Buffer) => {
       if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        cleanupAndReject(new HttpError(413, 'Uploaded file exceeds 500 MB limit'));
+        cleanupAndReject(new HttpError(413, `Uploaded file exceeds ${formatMaxBytes(maxBytes)} limit`));
       }
     });
     req.on('aborted', () => cleanupAndReject(new HttpError(499, 'Upload aborted by client')));
@@ -124,19 +298,66 @@ async function streamUploadToFile(req: IncomingMessage, targetPath: string, maxB
     req.on('error', (err) => cleanupAndReject(err));
     ws.on('error', (err) => cleanupAndReject(err));
     ws.on('finish', () => {
-      if (settled) return;
+      finished = true;
+    });
+    ws.on('close', () => {
+      if (settled || !finished) return;
       settled = true;
-      resolveDone(total);
+      cleanupListeners();
+      try {
+        beforeCommit?.();
+        renameSync(tmpPath, targetPath);
+        resolveDone(total);
+      } catch (err) {
+        removeTmp();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
     req.pipe(ws);
   });
 }
 
+function resolveCanonicalPath(targetPath: string): string | null {
+  const abs = resolve(targetPath);
+  const tail: string[] = [];
+  let cur = abs;
+  while (true) {
+    try {
+      lstatSync(cur);
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        return null;
+      }
+      const parent = dirname(cur);
+      if (parent === cur) return null;
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+  try {
+    const realBase = realpathSync(cur);
+    return tail.length > 0 ? join(realBase, ...tail.reverse()) : realBase;
+  } catch {
+    // Broken/dangling symlink or unreadable ancestor
+    return null;
+  }
+}
+
+function isRelInside(rel: string): boolean {
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.includes('..\\') && !isAbsolute(rel);
+}
+
 function resolveInside(rootDir: string, relPath: string): string | null {
+  if (!relPath || relPath.includes('\0') || isAbsolute(relPath)) return null;
   const absRoot = resolve(rootDir);
   const absTarget = resolve(absRoot, relPath);
-  const rel = relative(absRoot, absTarget);
-  if (!rel || rel.startsWith('..') || rel.includes('..\\')) return null;
+  if (!isRelInside(relative(absRoot, absTarget))) return null;
+
+  const rootReal = resolveCanonicalPath(absRoot);
+  const targetReal = resolveCanonicalPath(absTarget);
+  if (!rootReal || !targetReal) return null;
+  if (!isRelInside(relative(rootReal, targetReal))) return null;
   return absTarget;
 }
 
@@ -155,24 +376,44 @@ function pipeFileStream(res: ServerResponse, absPath: string, opts?: { start?: n
   stream.pipe(res);
 }
 
-function sendFileWithRange(req: IncomingMessage, res: ServerResponse, absPath: string, downloadName?: string): void {
-  if (!existsSync(absPath)) {
-    sendJson(res, 404, { error: 'File not found' });
-    return;
+function sendFileWithRange(
+  req: IncomingMessage,
+  res: ServerResponse,
+  absPath: string,
+  options: { downloadName?: string; sandboxed?: boolean; headOnly?: boolean } = {},
+): void {
+  let stat;
+  try {
+    stat = statSync(absPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT' || (err as NodeJS.ErrnoException)?.code === 'ENOTDIR') {
+      sendJson(res, 404, { error: 'File not found' });
+      return;
+    }
+    throw err;
   }
-  const stat = statSync(absPath);
   if (!stat.isFile()) {
     sendJson(res, 404, { error: 'Not a file' });
     return;
   }
-  const mime = MIME_MAP[extname(absPath).toLowerCase()] || 'application/octet-stream';
+  const headOnly = Boolean(options.headOnly);
+  const ext = extname(absPath).toLowerCase();
+  const sandboxed = Boolean(options.sandboxed);
+  const mappedMime = sandboxed ? SAFE_JOB_FILE_MIME_MAP[ext] : STATIC_MIME_MAP[ext];
+  const mime = mappedMime || 'application/octet-stream';
   const baseHeaders: Record<string, string | number> = {
     'content-type': mime,
     'accept-ranges': 'bytes',
     'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
   };
-  if (downloadName) {
-    baseHeaders['content-disposition'] = `attachment; filename="${downloadName.replace(/[^a-zA-Z0-9._-]/g, '_')}"`;
+  if (sandboxed) {
+    baseHeaders['content-security-policy'] = "default-src 'none'; sandbox";
+  }
+  const forcedAttachmentName = sandboxed && !mappedMime ? absPath.split(/[/\\]/).pop() || 'file.bin' : undefined;
+  const effectiveDownloadName = options.downloadName || forcedAttachmentName;
+  if (effectiveDownloadName) {
+    baseHeaders['content-disposition'] = `attachment; filename="${effectiveDownloadName.replace(/[^a-zA-Z0-9._-]/g, '_')}"`;
   }
 
   const range = req.headers.range;
@@ -203,12 +444,20 @@ function sendFileWithRange(req: IncomingMessage, res: ServerResponse, absPath: s
         'content-range': `bytes ${start}-${end}/${stat.size}`,
         'content-length': end - start + 1,
       });
+      if (headOnly) {
+        res.end();
+        return;
+      }
       pipeFileStream(res, absPath, { start, end });
       return;
     }
   }
 
   res.writeHead(200, { ...baseHeaders, 'content-length': stat.size });
+  if (headOnly) {
+    res.end();
+    return;
+  }
   pipeFileStream(res, absPath);
 }
 
@@ -217,19 +466,433 @@ function sanitizeFilename(name: string, fallback: string): string {
   return cleaned || fallback;
 }
 
+function resolveUploadExtension(role: UploadRole, rawFilenameParam: string | null): { safeName: string; ext: string } {
+  const defaultExt = DEFAULT_UPLOAD_EXT[role];
+  const trimmed = rawFilenameParam?.trim() ?? '';
+  if (!trimmed) {
+    return { safeName: `${role}${defaultExt}`, ext: defaultExt };
+  }
+  const safeName = sanitizeFilename(trimmed, `${role}${defaultExt}`);
+  let rawExt = extname(safeName).toLowerCase();
+  // Catch dotfile-style extension tricks like ".svg" or ".html" where path.extname returns ""
+  if (!rawExt && /^\.[a-z0-9]+$/i.test(safeName)) {
+    rawExt = safeName.toLowerCase();
+  }
+  if (!rawExt) {
+    return { safeName, ext: defaultExt };
+  }
+  if (!ALLOWED_UPLOAD_EXTS[role].has(rawExt)) {
+    throw new HttpError(
+      400,
+      `不支持的上传文件格式 "${rawExt}"（${role} 仅允许 ${[...ALLOWED_UPLOAD_EXTS[role]].join(', ')}）`,
+    );
+  }
+  return { safeName, ext: rawExt };
+}
+
+function safeRmPath(absPath: string | null): void {
+  if (!absPath) return;
+  try {
+    rmSync(absPath, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+export function invalidateJobArtifacts(job: JobRecord, role: UploadRole, db: WorkbenchDb): void {
+  if (role === 'ref_video') {
+    for (const rel of ['inputs/ref-clip.mp4', 'inputs/ref-clip.key', 'ref', 'template', 'generated', 'project']) {
+      safeRmPath(resolveInside(job.workDir, rel));
+    }
+    const anchorAsset = db.getAssetByRole(job.id, 'anchor_image');
+    const clonedPreviewAsset = db.getAssetByRole(job.id, 'cloned_preview');
+    const rolesToDelete: AssetRole[] = ['generated_clip', 'final_mp4'];
+    if (anchorAsset && anchorAsset.relPath.startsWith('project/')) {
+      rolesToDelete.push('anchor_image');
+    }
+    if (clonedPreviewAsset && clonedPreviewAsset.relPath.startsWith('project/')) {
+      rolesToDelete.push('cloned_preview');
+    }
+    db.deleteAssetsByRoles(job.id, rolesToDelete);
+    db.updateJob(job.id, {
+      plan: null,
+      estimate: null,
+      result: null,
+      errorMessage: null,
+      refVideoDurationSec: null,
+      status: 'draft',
+      stage: 'upload',
+    });
+    return;
+  }
+
+  if (role === 'person_image') {
+    const anchorAsset = db.getAssetByRole(job.id, 'anchor_image');
+    if (anchorAsset) {
+      safeRmPath(resolveInside(job.workDir, anchorAsset.relPath));
+    }
+    for (const rel of [
+      'inputs/host-anchor.png',
+      'inputs/host-anchor.key',
+      'project/assets/host-anchor.png',
+      'project/assets/host-anchor.key',
+    ]) {
+      safeRmPath(resolveInside(job.workDir, rel));
+    }
+    db.deleteAssetsByRoles(job.id, ['anchor_image']);
+    const latest = db.getJob(job.id);
+    if (latest?.result && latest.result.anchorImageUrl !== undefined) {
+      const nextResult: JobResult = { ...latest.result };
+      delete nextResult.anchorImageUrl;
+      db.updateJob(job.id, { result: Object.keys(nextResult).length > 0 ? nextResult : null });
+    }
+    return;
+  }
+
+  if (role === 'ref_audio') {
+    const previewAsset = db.getAssetByRole(job.id, 'cloned_preview');
+    if (previewAsset) {
+      safeRmPath(resolveInside(job.workDir, previewAsset.relPath));
+    }
+    for (const rel of ['inputs/cloned-preview.wav', 'inputs/cloned-preview.key', 'inputs/cloned-preview.txt']) {
+      safeRmPath(resolveInside(job.workDir, rel));
+    }
+    db.deleteAssetsByRoles(job.id, ['cloned_preview']);
+    const latest = db.getJob(job.id);
+    if (latest?.result && latest.result.clonedWavUrl !== undefined) {
+      const nextResult: JobResult = { ...latest.result };
+      delete nextResult.clonedWavUrl;
+      db.updateJob(job.id, { result: Object.keys(nextResult).length > 0 ? nextResult : null });
+    }
+  }
+}
+
+function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
+  if (!isPlainObject(raw)) {
+    throw new HttpError(400, 'plan must be a JSON object');
+  }
+  if (typeof raw.anchorPrompt !== 'string') {
+    throw new HttpError(400, 'plan.anchorPrompt must be a string');
+  }
+  if (!Array.isArray(raw.beats)) {
+    throw new HttpError(400, 'plan.beats must be an array');
+  }
+  if (!Array.isArray(raw.shots)) {
+    throw new HttpError(400, 'plan.shots must be an array');
+  }
+
+  const beats: ScriptBeat[] = raw.beats.map((item, idx) => {
+    if (!isPlainObject(item)) {
+      throw new HttpError(400, `plan.beats[${idx}] must be an object`);
+    }
+    if (typeof item.index !== 'number' || !Number.isFinite(item.index)) {
+      throw new HttpError(400, `plan.beats[${idx}].index must be a finite number`);
+    }
+    if (typeof item.startSec !== 'number' || !Number.isFinite(item.startSec) || item.startSec < 0) {
+      throw new HttpError(400, `plan.beats[${idx}].startSec must be a non-negative finite number`);
+    }
+    if (typeof item.endSec !== 'number' || !Number.isFinite(item.endSec) || item.endSec < item.startSec) {
+      throw new HttpError(400, `plan.beats[${idx}].endSec must be a finite number >= startSec`);
+    }
+    if (typeof item.originalText !== 'string') {
+      throw new HttpError(400, `plan.beats[${idx}].originalText must be a string`);
+    }
+    if (typeof item.newText !== 'string') {
+      throw new HttpError(400, `plan.beats[${idx}].newText must be a string`);
+    }
+    const beat: ScriptBeat & Record<string, unknown> = {
+      index: item.index,
+      startSec: item.startSec,
+      endSec: item.endSec,
+      originalText: item.originalText,
+      newText: item.newText,
+    };
+    if (item.maxChars !== undefined) {
+      if (typeof item.maxChars !== 'number' || !Number.isFinite(item.maxChars) || item.maxChars <= 0) {
+        throw new HttpError(400, `plan.beats[${idx}].maxChars must be a positive number`);
+      }
+      beat.maxChars = item.maxChars;
+    }
+    if (item.maxCjk !== undefined) {
+      if (typeof item.maxCjk !== 'number' || !Number.isFinite(item.maxCjk) || item.maxCjk <= 0) {
+        throw new HttpError(400, `plan.beats[${idx}].maxCjk must be a positive number`);
+      }
+      beat.maxCjk = item.maxCjk;
+    }
+    if (item.maxLatin !== undefined) {
+      if (typeof item.maxLatin !== 'number' || !Number.isFinite(item.maxLatin) || item.maxLatin <= 0) {
+        throw new HttpError(400, `plan.beats[${idx}].maxLatin must be a positive number`);
+      }
+      beat.maxLatin = item.maxLatin;
+    }
+    return beat;
+  });
+
+  const shots: PlannedShot[] = raw.shots.map((item, idx) => {
+    if (!isPlainObject(item)) {
+      throw new HttpError(400, `plan.shots[${idx}] must be an object`);
+    }
+    if (typeof item.id !== 'string' || !item.id.trim()) {
+      throw new HttpError(400, `plan.shots[${idx}].id must be a non-empty string`);
+    }
+    if (item.kind !== 'host_talk' && item.kind !== 'broll' && item.kind !== 'split_screen') {
+      throw new HttpError(400, `plan.shots[${idx}].kind must be host_talk, broll, or split_screen`);
+    }
+    if (typeof item.seconds !== 'number' || !Number.isFinite(item.seconds) || item.seconds <= 0) {
+      throw new HttpError(400, `plan.shots[${idx}].seconds must be a positive finite number`);
+    }
+    if (typeof item.aspect !== 'string' || !item.aspect.trim()) {
+      throw new HttpError(400, `plan.shots[${idx}].aspect must be a non-empty string`);
+    }
+    if (typeof item.prompt !== 'string') {
+      throw new HttpError(400, `plan.shots[${idx}].prompt must be a string`);
+    }
+    const shot: PlannedShot = {
+      id: item.id.trim(),
+      kind: item.kind,
+      seconds: item.seconds,
+      aspect: item.aspect.trim(),
+      prompt: item.prompt,
+    };
+    if (item.splitStartSec !== undefined) {
+      if (typeof item.splitStartSec !== 'number' || !Number.isFinite(item.splitStartSec) || item.splitStartSec < 0) {
+        throw new HttpError(400, `plan.shots[${idx}].splitStartSec must be a non-negative finite number`);
+      }
+      shot.splitStartSec = item.splitStartSec;
+    }
+    if (item.splitEndSec !== undefined) {
+      if (typeof item.splitEndSec !== 'number' || !Number.isFinite(item.splitEndSec) || item.splitEndSec <= 0) {
+        throw new HttpError(400, `plan.shots[${idx}].splitEndSec must be a positive finite number`);
+      }
+      shot.splitEndSec = item.splitEndSec;
+    }
+    if (
+      shot.splitStartSec !== undefined &&
+      shot.splitEndSec !== undefined &&
+      shot.splitEndSec <= shot.splitStartSec
+    ) {
+      throw new HttpError(400, `plan.shots[${idx}].splitEndSec must be > splitStartSec`);
+    }
+    return shot;
+  });
+
+  if (raw.referenceDurationSec !== undefined && (typeof raw.referenceDurationSec !== 'number' || !Number.isFinite(raw.referenceDurationSec) || raw.referenceDurationSec < 0)) {
+    throw new HttpError(400, 'plan.referenceDurationSec must be a non-negative finite number');
+  }
+  if (raw.shotCount !== undefined && (typeof raw.shotCount !== 'number' || !Number.isFinite(raw.shotCount) || raw.shotCount < 0)) {
+    throw new HttpError(400, 'plan.shotCount must be a non-negative finite number');
+  }
+  if (raw.hasSplitScreen !== undefined && typeof raw.hasSplitScreen !== 'boolean') {
+    throw new HttpError(400, 'plan.hasSplitScreen must be a boolean');
+  }
+  if (raw.splitStartSec !== undefined && (typeof raw.splitStartSec !== 'number' || !Number.isFinite(raw.splitStartSec) || raw.splitStartSec < 0)) {
+    throw new HttpError(400, 'plan.splitStartSec must be a non-negative finite number');
+  }
+  if (raw.splitEndSec !== undefined && (typeof raw.splitEndSec !== 'number' || !Number.isFinite(raw.splitEndSec) || raw.splitEndSec <= 0)) {
+    throw new HttpError(400, 'plan.splitEndSec must be a positive finite number');
+  }
+  if (
+    typeof raw.splitStartSec === 'number' &&
+    typeof raw.splitEndSec === 'number' &&
+    raw.splitEndSec <= raw.splitStartSec
+  ) {
+    throw new HttpError(400, 'plan.splitEndSec must be > splitStartSec');
+  }
+  for (const numKey of ['canvasWidth', 'canvasHeight', 'maxClipSec'] as const) {
+    if (
+      raw[numKey] !== undefined &&
+      (typeof raw[numKey] !== 'number' || !Number.isFinite(raw[numKey]) || (raw[numKey] as number) <= 0)
+    ) {
+      throw new HttpError(400, `plan.${numKey} must be a positive finite number`);
+    }
+  }
+
+  const plan: JobPlan & Record<string, unknown> = {
+    referenceDurationSec:
+      typeof raw.referenceDurationSec === 'number'
+        ? raw.referenceDurationSec
+        : fallbackPlan?.referenceDurationSec ?? 0,
+    shotCount: typeof raw.shotCount === 'number' ? raw.shotCount : fallbackPlan?.shotCount ?? shots.length,
+    hasSplitScreen:
+      typeof raw.hasSplitScreen === 'boolean' ? raw.hasSplitScreen : fallbackPlan?.hasSplitScreen ?? false,
+    anchorPrompt: raw.anchorPrompt,
+    beats,
+    shots,
+  };
+
+  if (typeof raw.splitStartSec === 'number') {
+    plan.splitStartSec = raw.splitStartSec;
+  }
+  if (typeof raw.splitEndSec === 'number') {
+    plan.splitEndSec = raw.splitEndSec;
+  }
+  // Preserve optional extended plan metadata fields (added by pipeline-eng)
+  for (const strKey of ['planVersion', 'aspect', 'rewriteWarning'] as const) {
+    if (typeof raw[strKey] === 'string') {
+      plan[strKey] = raw[strKey];
+    }
+  }
+  for (const numKey of ['canvasWidth', 'canvasHeight', 'maxClipSec'] as const) {
+    if (typeof raw[numKey] === 'number') {
+      plan[numKey] = raw[numKey];
+    }
+  }
+
+  return plan;
+}
+
+interface EstimateGuardState {
+  deletingJobs: ReadonlySet<string>;
+  signal?: AbortSignal;
+}
+
+async function recomputeJobEstimate(
+  deps: RouterDeps,
+  job: JobRecord,
+  options: { useTrimSpan?: boolean; guard?: EstimateGuardState } = {},
+): Promise<JobRecord | null> {
+  if (!job.plan) return job;
+  const resolved = deps.configStore.getResolved();
+  if (!resolved.baseUrl || !resolved.apiKey) return job;
+
+  const snapshot = {
+    updatedAt: job.updatedAt,
+    voiceMode: job.voiceMode,
+    trimStartSec: job.trimStartSec,
+    trimEndSec: job.trimEndSec,
+    modelsJson: JSON.stringify(job.models),
+    planVersion: job.plan?.planVersion ?? null,
+  };
+
+  const canApplySnapshot = (): JobRecord | null => {
+    if (options.guard?.signal?.aborted) return null;
+    if (options.guard?.deletingJobs.has(job.id)) return null;
+    if (deps.queue.isBusy(job.id)) return null;
+    const latest = deps.db.getJob(job.id);
+    if (!latest) return null;
+    const sameSnapshot =
+      latest.updatedAt === snapshot.updatedAt &&
+      latest.voiceMode === snapshot.voiceMode &&
+      latest.trimStartSec === snapshot.trimStartSec &&
+      latest.trimEndSec === snapshot.trimEndSec &&
+      JSON.stringify(latest.models) === snapshot.modelsJson &&
+      (latest.plan?.planVersion ?? null) === snapshot.planVersion;
+    return sameSnapshot ? latest : null;
+  };
+
+  const effectiveModels: JobModels = {
+    llm: job.models.llm || resolved.defaults.llm,
+    image: job.models.image || resolved.defaults.image,
+    video: job.models.video || resolved.defaults.video,
+    videoResolution: job.models.videoResolution || resolved.defaults.videoResolution,
+    tts: job.models.tts || resolved.defaults.tts,
+  };
+
+  const spanSec = Math.max(4, Math.ceil(Math.max(1, job.trimEndSec - job.trimStartSec)));
+  const shotsForEstimate = options.useTrimSpan
+    ? job.plan.shots.map((s) => (s.kind === 'host_talk' ? { ...s, seconds: spanSec } : s))
+    : job.plan.shots;
+  const totalChars = job.plan.beats.reduce((sum, b) => sum + b.newText.length, 0);
+
+  try {
+    const estimate = await estimateProductionCost(
+      resolved.baseUrl,
+      resolved.apiKey,
+      effectiveModels,
+      shotsForEstimate,
+      job.voiceMode,
+      totalChars,
+      deps.fetchImpl,
+    );
+    const current = canApplySnapshot();
+    if (!current) {
+      if (options.guard?.deletingJobs.has(job.id)) return null;
+      return deps.db.getJob(job.id);
+    }
+    return deps.db.updateJob(job.id, { estimate });
+  } catch {
+    const current = canApplySnapshot();
+    if (!current) {
+      if (options.guard?.deletingJobs.has(job.id)) return null;
+      return deps.db.getJob(job.id);
+    }
+    return deps.db.updateJob(job.id, { estimate: null });
+  }
+}
+
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-const ALLOWED_FETCH_SITES = new Set(['same-origin', 'same-site', 'none']);
+const ALLOWED_FETCH_SITES = new Set(['same-origin', 'none']);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
+function normalizeLoopbackHostHeader(rawHost: string): string | null {
+  const host = rawHost.trim().toLowerCase();
+  if (!host) return null;
+  if (host === '::1') return '[::1]';
+  if (host.startsWith('[')) {
+    const match = /^\[::1\](?::(\d+))?$/.exec(host);
+    if (!match) return null;
+    if (match[1] !== undefined) {
+      const port = Number(match[1]);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+      return `[::1]:${port}`;
+    }
+    return '[::1]';
+  }
+  const match = /^([^:\s/@?#]+)(?::(\d+))?$/.exec(host);
+  if (!match) return null;
+  const hostname = match[1] ?? '';
+  if (hostname !== '127.0.0.1' && hostname !== 'localhost') return null;
+  if (match[2] !== undefined) {
+    const port = Number(match[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return `${hostname}:${port}`;
+  }
+  return hostname;
+}
+
+function checkHeaderOriginMatchesHost(
+  headerName: 'Origin' | 'Referer',
+  headerValue: string,
+  normalizedHost: string | null,
+): { ok: true } | { ok: false; reason: string } {
+  try {
+    const parsed = new URL(headerValue);
+    const protoOk = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    const hostOk = LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+    if (!protoOk || !hostOk) {
+      return { ok: false, reason: `Cross-origin request blocked (${headerName}: ${headerValue})` };
+    }
+    if (normalizedHost !== null) {
+      const expectedHost = new URL(`${parsed.protocol}//${normalizedHost}`).host.toLowerCase();
+      if (parsed.host.toLowerCase() !== expectedHost) {
+        return { ok: false, reason: `Cross-origin request blocked (${headerName}: ${headerValue} != Host: ${normalizedHost})` };
+      }
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, reason: `Cross-origin request blocked (invalid ${headerName} header)` };
+  }
+}
+
 /**
- * Defense-in-depth CSRF guard for the local loopback workbench API:
- * blocks cross-site browser requests carrying foreign Origin or Sec-Fetch-Site headers
- * while permitting same-origin/loopback UI requests and headerless local CLI/curl calls.
+ * Defense-in-depth DNS rebinding + strict same-origin CSRF guard for the local loopback workbench API:
+ * - Validates `Host` against the loopback allowlist on ALL HTTP methods (including GET/HEAD)
+ *   to defeat DNS rebinding.
+ * - Blocks cross-site / cross-port browser mutations carrying foreign Sec-Fetch-Site, Origin, or Referer headers
+ *   while permitting same-origin UI requests (including Vite dev proxy with changeOrigin: false) and headerless local CLI/curl calls.
  */
 export function checkLoopbackCsrf(
   method: string,
   headers: IncomingMessage['headers'],
 ): { ok: true } | { ok: false; reason: string } {
+  let normalizedHost: string | null = null;
+  if (headers.host !== undefined) {
+    normalizedHost = typeof headers.host === 'string' ? normalizeLoopbackHostHeader(headers.host) : null;
+    if (!normalizedHost) {
+      return { ok: false, reason: `Non-loopback Host header blocked (Host: ${String(headers.host)})` };
+    }
+  }
+
   if (!MUTATING_METHODS.has(method.toUpperCase())) return { ok: true };
 
   const fetchSite = typeof headers['sec-fetch-site'] === 'string' ? headers['sec-fetch-site'].trim().toLowerCase() : '';
@@ -239,28 +902,110 @@ export function checkLoopbackCsrf(
 
   const origin = typeof headers.origin === 'string' ? headers.origin.trim() : '';
   if (origin) {
-    try {
-      const parsed = new URL(origin);
-      const protoOk = parsed.protocol === 'http:' || parsed.protocol === 'https:';
-      const hostOk = LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
-      if (!protoOk || !hostOk) {
-        return { ok: false, reason: `Cross-origin request blocked (Origin: ${origin})` };
-      }
-    } catch {
-      return { ok: false, reason: 'Cross-origin request blocked (invalid Origin header)' };
-    }
+    return checkHeaderOriginMatchesHost('Origin', origin, normalizedHost);
+  }
+  const referer = typeof headers.referer === 'string' ? headers.referer.trim() : '';
+  if (referer) {
+    return checkHeaderOriginMatchesHost('Referer', referer, normalizedHost);
   }
 
   return { ok: true };
 }
 
+function waitWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  return new Promise<void>((resolveWait) => {
+    const timer = setTimeout(resolveWait, timeoutMs);
+    timer.unref();
+    void promise.finally(() => {
+      clearTimeout(timer);
+      resolveWait();
+    });
+  });
+}
+
+function validateOptionalBoundedString(value: unknown, field: string, maxLen: number): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw new HttpError(400, `${field} must be a string`);
+  }
+  if (value.length > maxLen) {
+    throw new HttpError(400, `${field} exceeds maximum length of ${maxLen} characters`);
+  }
+  return value;
+}
+
 export function createRequestHandler(deps: RouterDeps) {
+  const activeOps = new Map<string, AbortController>();
+  const activeOpPromises = new Map<string, Promise<void>>();
+  const deletingJobs = new Set<string>();
+  const maxUploadBytes = deps.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
+
+  const assertJobNotDeleting = (jobId: string): void => {
+    if (deletingJobs.has(jobId)) {
+      throw new HttpError(404, 'Job not found');
+    }
+  };
+
+  const assertJobEditableNow = (jobId: string, ownController?: AbortController): void => {
+    assertJobNotDeleting(jobId);
+    if (ownController?.signal.aborted) {
+      throw new HttpError(409, '任务操作已取消');
+    }
+    if (deps.queue.isBusy(jobId)) {
+      throw new HttpError(409, '任务正在执行中，请先取消或等待当前阶段完成后再修改');
+    }
+    const existing = activeOps.get(jobId);
+    if (existing && existing !== ownController) {
+      throw new HttpError(409, '任务正在执行中，请先取消或等待当前阶段完成后再修改');
+    }
+  };
+
+  const withJobOp = async <T>(jobId: string, fn: (controller: AbortController) => Promise<T>): Promise<T> => {
+    assertJobEditableNow(jobId);
+    const controller = new AbortController();
+    let resolveDone!: () => void;
+    const done = new Promise<void>((r) => {
+      resolveDone = r;
+    });
+    activeOps.set(jobId, controller);
+    activeOpPromises.set(jobId, done);
+    try {
+      return await fn(controller);
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        if (deletingJobs.has(jobId)) {
+          throw new HttpError(404, 'Job not found');
+        }
+        throw new HttpError(409, '任务操作已取消');
+      }
+      throw err;
+    } finally {
+      if (activeOps.get(jobId) === controller) activeOps.delete(jobId);
+      if (activeOpPromises.get(jobId) === done) activeOpPromises.delete(jobId);
+      resolveDone();
+    }
+  };
+
+  const requireLiveEditableJob = (jobId: string, ownController: AbortController): JobRecord => {
+    assertJobEditableNow(jobId, ownController);
+    const latest = deps.db.getJob(jobId);
+    if (!latest) throw new HttpError(404, 'Job not found');
+    return latest;
+  };
+
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const url = new URL(req.url || '/', 'http://127.0.0.1');
-    const pathname = url.pathname;
     const method = (req.method || 'GET').toUpperCase();
+    let url: URL;
+    let pathname: string;
 
     try {
+      try {
+        url = new URL(req.url || '/', 'http://127.0.0.1');
+      } catch {
+        throw new HttpError(400, 'Malformed request URL');
+      }
+      pathname = url.pathname;
+
       const csrf = checkLoopbackCsrf(method, req.headers);
       if (!csrf.ok) {
         sendJson(res, 403, { error: csrf.reason });
@@ -278,11 +1023,7 @@ export function createRequestHandler(deps: RouterDeps) {
       }
 
       if (method === 'PUT' && pathname === '/api/config') {
-        const body = await readJsonBody<{
-          baseUrl?: string;
-          apiKey?: string;
-          defaults?: Partial<JobModels>;
-        }>(req);
+        const body = await readJsonBody<ConfigUpdatePatch>(req);
         const updated = deps.configStore.update(body);
         sendJson(res, 200, updated);
         return;
@@ -294,7 +1035,7 @@ export function createRequestHandler(deps: RouterDeps) {
           sendJson(res, 200, { llm: [], image: [], video: [], tts: [], all: [], unconfigured: true });
           return;
         }
-        const grouped = await listGroupedModels(resolved.baseUrl, resolved.apiKey);
+        const grouped = await listGroupedModels(resolved.baseUrl, resolved.apiKey, deps.fetchImpl);
         sendJson(res, 200, grouped);
         return;
       }
@@ -306,36 +1047,67 @@ export function createRequestHandler(deps: RouterDeps) {
       }
 
       if (method === 'POST' && pathname === '/api/jobs') {
-        const body = await readJsonBody<{
-          title?: string;
-          topic?: string;
-          voiceMode?: VoiceMode;
-          autoRun?: boolean;
-          trimStartSec?: number;
-          trimEndSec?: number;
-          anchorStrategy?: AnchorStrategy;
-          refAudioText?: string;
-          models?: Partial<JobModels>;
-        }>(req);
+        const body = await readJsonBody<Record<string, unknown>>(req);
+        if (
+          body.trimStartSec !== undefined &&
+          (typeof body.trimStartSec !== 'number' || !Number.isFinite(body.trimStartSec) || body.trimStartSec < 0)
+        ) {
+          throw new HttpError(400, 'trimStartSec must be a non-negative finite number');
+        }
+        if (
+          body.trimEndSec !== undefined &&
+          (typeof body.trimEndSec !== 'number' || !Number.isFinite(body.trimEndSec) || body.trimEndSec <= 0)
+        ) {
+          throw new HttpError(400, 'trimEndSec must be a positive finite number');
+        }
+        const trimStartSec = typeof body.trimStartSec === 'number' ? body.trimStartSec : 0;
+        const trimEndSec = typeof body.trimEndSec === 'number' ? body.trimEndSec : 10.7;
+        if (trimEndSec <= trimStartSec) {
+          throw new HttpError(400, '裁切结束时间必须大于开始时间 (trimEndSec > trimStartSec)');
+        }
+
         const resolved = deps.configStore.getResolved();
+        let mergedModels: JobModels = { ...resolved.defaults };
+        if (body.models !== undefined) {
+          if (!isPlainObject(body.models)) {
+            throw new HttpError(400, 'models must be an object');
+          }
+          const m = body.models;
+          const nextRes =
+            m.videoResolution === '480P' || m.videoResolution === '720P' || m.videoResolution === '1080P'
+              ? m.videoResolution
+              : resolved.defaults.videoResolution;
+          mergedModels = {
+            llm: typeof m.llm === 'string' ? m.llm.trim() : resolved.defaults.llm,
+            image: typeof m.image === 'string' ? m.image.trim() : resolved.defaults.image,
+            video: typeof m.video === 'string' ? m.video.trim() : resolved.defaults.video,
+            videoResolution: nextRes,
+            tts: typeof m.tts === 'string' ? m.tts.trim() : resolved.defaults.tts,
+          };
+        }
+
         const id = `job-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`;
         const workDir = join(resolved.jobsDir, id);
         mkdirSync(join(workDir, 'inputs'), { recursive: true });
 
+        const titleStr = typeof body.title === 'string' ? body.title.trim() : '';
+        const topicStr = typeof body.topic === 'string' ? body.topic.trim() : '';
+        const refAudioTextStr = typeof body.refAudioText === 'string' ? body.refAudioText.trim() : '';
+
         const job = deps.db.createJob({
           id,
-          title: body.title?.trim() || body.topic?.trim() || `复刻任务 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`,
-          topic: body.topic?.trim() || '',
+          title: titleStr || topicStr || `复刻任务 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`,
+          topic: topicStr,
           voiceMode: body.voiceMode === 'clone_narration' ? 'clone_narration' : 'native_host',
           autoRun: Boolean(body.autoRun),
-          trimStartSec: Number.isFinite(body.trimStartSec) ? Math.max(0, Number(body.trimStartSec)) : 0,
-          trimEndSec: Number.isFinite(body.trimEndSec) ? Math.max(3, Number(body.trimEndSec)) : 10.7,
+          trimStartSec,
+          trimEndSec,
           anchorStrategy:
             body.anchorStrategy === 'creative' || body.anchorStrategy === 'raw_original'
               ? body.anchorStrategy
               : 'faithful_bg',
-          refAudioText: body.refAudioText?.trim() || '',
-          models: { ...resolved.defaults, ...body.models },
+          refAudioText: refAudioTextStr,
+          models: mergedModels,
           workDir,
         });
         sendJson(res, 201, { job });
@@ -347,6 +1119,10 @@ export function createRequestHandler(deps: RouterDeps) {
       if (jobMatch) {
         const jobId = safeDecode(jobMatch[1] ?? '');
         const sub = jobMatch[2] ?? '';
+        if (deletingJobs.has(jobId)) {
+          sendJson(res, 404, { error: 'Job not found' });
+          return;
+        }
         const job = deps.db.getJob(jobId);
         if (!job) {
           sendJson(res, 404, { error: 'Job not found' });
@@ -359,132 +1135,340 @@ export function createRequestHandler(deps: RouterDeps) {
         }
 
         if (method === 'PATCH' && !sub) {
-          const raw = await readJsonBody<Record<string, unknown>>(req);
-          const safePatch: UpdateJobPatch = {};
-          if (typeof raw.title === 'string') safePatch.title = raw.title.trim().slice(0, 120) || job.title;
-          if (typeof raw.topic === 'string') safePatch.topic = raw.topic.slice(0, 500);
-          if (raw.voiceMode === 'native_host' || raw.voiceMode === 'clone_narration') safePatch.voiceMode = raw.voiceMode;
-          if (typeof raw.autoRun === 'boolean') safePatch.autoRun = raw.autoRun;
-          if (typeof raw.trimStartSec === 'number' && Number.isFinite(raw.trimStartSec) && raw.trimStartSec >= 0) {
-            safePatch.trimStartSec = raw.trimStartSec;
-          }
-          if (typeof raw.trimEndSec === 'number' && Number.isFinite(raw.trimEndSec) && raw.trimEndSec > 0) {
-            safePatch.trimEndSec = raw.trimEndSec;
-          }
-          if (raw.anchorStrategy === 'faithful_bg' || raw.anchorStrategy === 'creative' || raw.anchorStrategy === 'raw_original') {
-            safePatch.anchorStrategy = raw.anchorStrategy;
-          }
-          if (typeof raw.refAudioText === 'string') safePatch.refAudioText = raw.refAudioText.slice(0, 1000);
-          if (raw.models && typeof raw.models === 'object' && !Array.isArray(raw.models)) {
-            const m = raw.models as Partial<JobModels>;
-            const nextRes = m.videoResolution === '480P' || m.videoResolution === '720P' || m.videoResolution === '1080P'
-              ? m.videoResolution
-              : job.models.videoResolution;
-            safePatch.models = {
-              llm: typeof m.llm === 'string' ? m.llm.trim() : job.models.llm,
-              image: typeof m.image === 'string' ? m.image.trim() : job.models.image,
-              video: typeof m.video === 'string' ? m.video.trim() : job.models.video,
-              videoResolution: nextRes,
-              tts: typeof m.tts === 'string' ? m.tts.trim() : job.models.tts,
-            };
-          }
-          const updated = deps.db.updateJob(jobId, safePatch);
-          if (updated) deps.hub.emit(jobId, 'job', updated);
-          sendJson(res, 200, { job: updated });
+          await withJobOp(jobId, async (op) => {
+            const raw = await readJsonBody<Record<string, unknown>>(req);
+            const currentJob = requireLiveEditableJob(jobId, op);
+            const safePatch: UpdateJobPatch = {};
+            if (typeof raw.title === 'string') safePatch.title = raw.title.trim().slice(0, 120) || currentJob.title;
+            if (typeof raw.topic === 'string') safePatch.topic = raw.topic.slice(0, 500);
+            if (raw.voiceMode !== undefined) {
+              if (raw.voiceMode !== 'native_host' && raw.voiceMode !== 'clone_narration') {
+                throw new HttpError(400, 'Invalid voiceMode (native_host | clone_narration)');
+              }
+              safePatch.voiceMode = raw.voiceMode;
+            }
+            if (typeof raw.autoRun === 'boolean') safePatch.autoRun = raw.autoRun;
+            if (raw.trimStartSec !== undefined) {
+              if (typeof raw.trimStartSec !== 'number' || !Number.isFinite(raw.trimStartSec) || raw.trimStartSec < 0) {
+                throw new HttpError(400, 'trimStartSec must be a non-negative finite number');
+              }
+              safePatch.trimStartSec = raw.trimStartSec;
+            }
+            if (raw.trimEndSec !== undefined) {
+              if (typeof raw.trimEndSec !== 'number' || !Number.isFinite(raw.trimEndSec) || raw.trimEndSec <= 0) {
+                throw new HttpError(400, 'trimEndSec must be a positive finite number');
+              }
+              safePatch.trimEndSec = raw.trimEndSec;
+            }
+            let trimReallyChanged = false;
+            if (safePatch.trimStartSec !== undefined || safePatch.trimEndSec !== undefined) {
+              const effectiveStart = safePatch.trimStartSec ?? currentJob.trimStartSec;
+              const effectiveEnd = safePatch.trimEndSec ?? currentJob.trimEndSec;
+              if (effectiveEnd <= effectiveStart) {
+                throw new HttpError(400, '裁切结束时间必须大于开始时间 (trimEndSec > trimStartSec)');
+              }
+              if (
+                typeof currentJob.refVideoDurationSec === 'number' &&
+                currentJob.refVideoDurationSec > 0 &&
+                effectiveEnd > currentJob.refVideoDurationSec + 0.1
+              ) {
+                throw new HttpError(
+                  400,
+                  `裁切结束时间 (${effectiveEnd.toFixed(1)}s) 不能超过参考视频总时长 (${currentJob.refVideoDurationSec.toFixed(1)}s)`,
+                );
+              }
+              trimReallyChanged =
+                (safePatch.trimStartSec !== undefined &&
+                  Math.abs(safePatch.trimStartSec - currentJob.trimStartSec) > 0.01) ||
+                (safePatch.trimEndSec !== undefined &&
+                  Math.abs(safePatch.trimEndSec - currentJob.trimEndSec) > 0.01);
+              if (trimReallyChanged) {
+                safePatch.plan = null;
+                safePatch.estimate = null;
+              }
+            }
+            if (
+              raw.anchorStrategy === 'faithful_bg' ||
+              raw.anchorStrategy === 'creative' ||
+              raw.anchorStrategy === 'raw_original'
+            ) {
+              safePatch.anchorStrategy = raw.anchorStrategy;
+            }
+            if (typeof raw.refAudioText === 'string') safePatch.refAudioText = raw.refAudioText.slice(0, 1000);
+            if (raw.models !== undefined) {
+              if (!isPlainObject(raw.models)) {
+                throw new HttpError(400, 'models must be an object');
+              }
+              const m = raw.models as Partial<JobModels>;
+              const nextRes =
+                m.videoResolution === '480P' || m.videoResolution === '720P' || m.videoResolution === '1080P'
+                  ? m.videoResolution
+                  : currentJob.models.videoResolution;
+              safePatch.models = {
+                llm: typeof m.llm === 'string' ? m.llm.trim() : currentJob.models.llm,
+                image: typeof m.image === 'string' ? m.image.trim() : currentJob.models.image,
+                video: typeof m.video === 'string' ? m.video.trim() : currentJob.models.video,
+                videoResolution: nextRes,
+                tts: typeof m.tts === 'string' ? m.tts.trim() : currentJob.models.tts,
+              };
+            }
+
+            let updated: JobRecord | null = deps.db.updateJob(jobId, safePatch);
+            if (!updated) {
+              sendJson(res, 404, { error: 'Job not found' });
+              return;
+            }
+            const affectsEstimate =
+              !trimReallyChanged && (safePatch.models !== undefined || safePatch.voiceMode !== undefined);
+            if (affectsEstimate && updated.plan) {
+              updated = await recomputeJobEstimate(deps, updated, {
+                guard: { deletingJobs, signal: op.signal },
+              });
+              if (!updated) {
+                sendJson(res, 404, { error: 'Job not found' });
+                return;
+              }
+            }
+            if (deletingJobs.has(jobId)) {
+              sendJson(res, 404, { error: 'Job not found' });
+              return;
+            }
+            deps.hub.emit(jobId, 'job', updated);
+            sendJson(res, 200, { job: updated });
+          });
           return;
         }
 
         if (method === 'DELETE' && !sub) {
-          deps.queue.cancel(jobId);
-          deps.studioPool.closeJob(jobId);
-          deps.db.deleteJob(jobId);
-          rmSync(job.workDir, { recursive: true, force: true });
-          sendJson(res, 200, { ok: true });
+          deletingJobs.add(jobId);
+          try {
+            const activeOp = activeOps.get(jobId);
+            const activeOpDone = activeOpPromises.get(jobId);
+            if (activeOp && !activeOp.signal.aborted) {
+              activeOp.abort();
+            }
+            await Promise.all([
+              activeOpDone ? waitWithTimeout(activeOpDone, 6000) : Promise.resolve(),
+              deps.queue.cancelAndWait(jobId),
+              deps.studioPool.closeJobAndWait(jobId),
+            ]);
+            deps.hub.closeJob(jobId);
+            deps.db.deleteJob(jobId);
+            try {
+              rmSync(job.workDir, { recursive: true, force: true });
+            } catch {
+              await new Promise((r) => setTimeout(r, 100));
+              try {
+                rmSync(job.workDir, { recursive: true, force: true });
+              } catch {
+                // ignore residual OS lock after DB row is deleted
+              }
+            }
+            sendJson(res, 200, { ok: true });
+          } finally {
+            deletingJobs.delete(jobId);
+          }
           return;
         }
 
         if (method === 'GET' && sub === 'events') {
-          deps.hub.subscribe(jobId, res);
-          const recent = deps.db.listEvents(jobId, 50);
-          deps.hub.emit(jobId, 'snapshot', { job, events: recent });
+          if (deletingJobs.has(jobId)) {
+            sendJson(res, 404, { error: 'Job not found' });
+            return;
+          }
+          if (!deps.hub.subscribe(jobId, res)) return;
+          const recent = deps.db.listEvents(jobId, 100);
+          deps.hub.send(jobId, res, 'snapshot', { job, events: recent });
           return;
         }
 
         if (method === 'POST' && sub === 'upload') {
-          const role = url.searchParams.get('role') as AssetRole | null;
-          if (!role || !VALID_UPLOAD_ROLES.has(role)) {
-            sendJson(res, 400, { error: 'Invalid upload role (ref_video | person_image | ref_audio)' });
-            return;
-          }
-          const rawName = url.searchParams.get('filename') || `${role}.bin`;
-          const safeName = sanitizeFilename(rawName, `${role}.bin`);
-          const ext = extname(safeName) || (role === 'ref_video' ? '.mp4' : role === 'person_image' ? '.png' : '.wav');
-          const relPath = `inputs/${role}${ext}`;
-          const absPath = join(job.workDir, relPath);
-          const sizeBytes = await streamUploadToFile(req, absPath);
-          const mime = MIME_MAP[ext.toLowerCase()] || 'application/octet-stream';
-
-          const asset = deps.db.upsertAsset({
-            id: randomUUID(),
-            jobId,
-            role,
-            filename: safeName,
-            relPath,
-            mime,
-            sizeBytes,
-          });
-
-          let durationSec: number | null = null;
-          if (role === 'ref_video') {
-            const resolved = deps.configStore.getResolved();
-            durationSec = await probeMediaDuration(absPath, undefined, resolved.tools.ffmpegBin);
-            if (durationSec !== null) {
-              const defaultEnd = Math.min(durationSec, 10.7);
-              deps.db.updateJob(jobId, {
-                refVideoDurationSec: durationSec,
-                trimStartSec: 0,
-                trimEndSec: Number(defaultEnd.toFixed(1)),
-              });
+          await withJobOp(jobId, async (op) => {
+            const roleParam = url.searchParams.get('role');
+            if (!isUploadRole(roleParam)) {
+              sendJson(res, 400, { error: 'Invalid upload role (ref_video | person_image | ref_audio)' });
+              return;
             }
-          }
+            const role: UploadRole = roleParam;
+            const { safeName, ext } = resolveUploadExtension(role, url.searchParams.get('filename'));
+            const contentLength = parseContentLengthHeader(req);
+            if (contentLength !== null && contentLength > maxUploadBytes) {
+              sendPayloadTooLarge(req, res, `Uploaded file exceeds ${formatMaxBytes(maxUploadBytes)} limit`);
+              return;
+            }
 
-          const latest = deps.db.getJob(jobId);
-          if (latest) deps.hub.emit(jobId, 'job', latest);
-          sendJson(res, 200, { asset, durationSec, job: latest });
+            const relPath = `inputs/${role}${ext}`;
+            const absPath = resolveInside(job.workDir, relPath);
+            if (!absPath) {
+              throw new HttpError(403, 'Invalid upload path');
+            }
+            const prevAsset = deps.db.getAssetByRole(jobId, role);
+
+            const sizeBytes = await streamUploadToFile(
+              req,
+              absPath,
+              maxUploadBytes,
+              () => {
+                requireLiveEditableJob(jobId, op);
+              },
+              op.signal,
+            );
+
+            // Guard against concurrent job deletion during upload
+            if (deletingJobs.has(jobId)) {
+              safeRmPath(absPath);
+              sendJson(res, 404, { error: 'Job not found' });
+              return;
+            }
+            const currentJob = deps.db.getJob(jobId);
+            if (!currentJob) {
+              safeRmPath(absPath);
+              sendJson(res, 404, { error: 'Job not found' });
+              return;
+            }
+
+            const mime = SAFE_JOB_FILE_MIME_MAP[ext] || 'application/octet-stream';
+            let asset;
+            try {
+              asset = deps.db.upsertAsset({
+                id: randomUUID(),
+                jobId,
+                role,
+                filename: safeName,
+                relPath,
+                mime,
+                sizeBytes,
+              });
+            } catch (dbErr) {
+              safeRmPath(absPath);
+              if (deletingJobs.has(jobId) || !deps.db.getJob(jobId)) {
+                sendJson(res, 404, { error: 'Job not found' });
+                return;
+              }
+              throw dbErr;
+            }
+
+            // Close Studio session BEFORE removing project/ artifacts on ref_video replacement
+            let jobForInvalidation = currentJob;
+            if (role === 'ref_video') {
+              await deps.studioPool.closeJobAndWait(jobId);
+              if (deletingJobs.has(jobId)) {
+                safeRmPath(absPath);
+                sendJson(res, 404, { error: 'Job not found' });
+                return;
+              }
+              const refreshed = deps.db.getJob(jobId);
+              if (!refreshed) {
+                safeRmPath(absPath);
+                sendJson(res, 404, { error: 'Job not found' });
+                return;
+              }
+              jobForInvalidation = refreshed;
+            }
+
+            // Remove any orphaned old file with a different extension for the same role
+            if (prevAsset && prevAsset.relPath !== relPath) {
+              const prevAbs = resolveInside(jobForInvalidation.workDir, prevAsset.relPath);
+              if (prevAbs && prevAbs !== absPath) {
+                safeRmPath(prevAbs);
+              }
+            }
+            for (const otherExt of ALLOWED_UPLOAD_EXTS[role]) {
+              if (otherExt !== ext) {
+                const otherAbs = resolveInside(jobForInvalidation.workDir, `inputs/${role}${otherExt}`);
+                if (otherAbs && otherAbs !== absPath) {
+                  safeRmPath(otherAbs);
+                }
+              }
+            }
+
+            invalidateJobArtifacts(jobForInvalidation, role, deps.db);
+
+            let durationSec: number | null = null;
+            if (role === 'ref_video') {
+              const resolved = deps.configStore.getResolved();
+              durationSec = await probeMediaDuration(absPath, undefined, resolved.tools.ffmpegBin);
+              if (deletingJobs.has(jobId)) {
+                sendJson(res, 404, { error: 'Job not found' });
+                return;
+              }
+              const activeRefAsset = deps.db.getAssetByRole(jobId, 'ref_video');
+              if (activeRefAsset?.id === asset.id && durationSec !== null && durationSec > 0) {
+                const defaultEnd = Math.max(0.1, Number(Math.min(durationSec, 10.7).toFixed(1)));
+                deps.db.updateJob(jobId, {
+                  refVideoDurationSec: durationSec,
+                  trimStartSec: 0,
+                  trimEndSec: defaultEnd,
+                });
+              }
+            }
+
+            const latest = deps.db.getJob(jobId);
+            if (!latest || deletingJobs.has(jobId)) {
+              sendJson(res, 404, { error: 'Job not found' });
+              return;
+            }
+            deps.hub.emit(jobId, 'job', latest);
+            sendJson(res, 200, { asset, durationSec, job: latest });
+          });
           return;
         }
 
         if (method === 'POST' && sub === 'voice/preview') {
-          const body = await readJsonBody<{ previewText?: string; refAudioText?: string; ttsModel?: string }>(req);
-          const refAudio = deps.db.getAssetByRole(jobId, 'ref_audio');
-          if (!refAudio) {
-            sendJson(res, 400, { error: '请先上传参考声音文件' });
-            return;
-          }
-          if (body.refAudioText !== undefined) {
-            deps.db.updateJob(jobId, { refAudioText: body.refAudioText.trim() });
-          }
-          const out = await deps.pipeline.runVoiceClonePreview({
-            jobId,
-            refAudioPath: join(job.workDir, refAudio.relPath),
-            refAudioText: body.refAudioText ?? job.refAudioText,
-            previewText: body.previewText || '最近大家发现了吗，咱身边换新能源家庭SUV的，好像是越来越多了！',
-            ttsModel: body.ttsModel,
+          await withJobOp(jobId, async (op) => {
+            const body = await readJsonBody<Record<string, unknown>>(req);
+            const currentJob = requireLiveEditableJob(jobId, op);
+            const previewTextRaw = validateOptionalBoundedString(body.previewText, 'previewText', MAX_PREVIEW_TEXT_LEN);
+            const refAudioTextRaw = validateOptionalBoundedString(body.refAudioText, 'refAudioText', MAX_REF_AUDIO_TEXT_LEN);
+            const ttsModelRaw = validateOptionalBoundedString(body.ttsModel, 'ttsModel', MAX_MODEL_NAME_LEN);
+
+            const refAudio = deps.db.getAssetByRole(jobId, 'ref_audio');
+            if (!refAudio) {
+              sendJson(res, 400, { error: '请先上传参考声音文件' });
+              return;
+            }
+            const refAudioPath = resolveInside(currentJob.workDir, refAudio.relPath);
+            if (!refAudioPath) {
+              throw new HttpError(403, 'Invalid reference audio path');
+            }
+            if (refAudioTextRaw !== undefined) {
+              deps.db.updateJob(jobId, { refAudioText: refAudioTextRaw.trim() });
+            }
+            const previewInput = {
+              jobId,
+              refAudioPath,
+              refAudioText: refAudioTextRaw !== undefined ? refAudioTextRaw : currentJob.refAudioText,
+              previewText:
+                previewTextRaw !== undefined && previewTextRaw.trim()
+                  ? previewTextRaw
+                  : '最近大家发现了吗，咱身边换新能源家庭SUV的，好像是越来越多了！',
+              ttsModel: ttsModelRaw !== undefined ? ttsModelRaw : undefined,
+              signal: op.signal,
+            };
+            const out = await deps.pipeline.runVoiceClonePreview(previewInput);
+            if (deletingJobs.has(jobId) || !deps.db.getJob(jobId)) {
+              sendJson(res, 404, { error: 'Job not found' });
+              return;
+            }
+            if (op.signal.aborted) {
+              throw new HttpError(409, '任务操作已取消');
+            }
+            sendJson(res, 200, { ...out, url: `${out.url}?v=${Date.now()}` });
           });
-          sendJson(res, 200, { ...out, url: `${out.url}?v=${Date.now()}` });
           return;
         }
 
         if (method === 'POST' && sub === 'analyze') {
-          if (deps.queue.isBusy(jobId)) {
-            sendJson(res, 409, { error: '该任务已在执行队列中' });
-            return;
-          }
+          assertJobEditableNow(jobId);
           if (!deps.db.getAssetByRole(jobId, 'ref_video')) {
             sendJson(res, 400, { error: '请先上传参考视频' });
             return;
           }
-          deps.db.updateJob(jobId, { status: 'queued', errorMessage: null });
+          if (job.voiceMode === 'clone_narration' && !deps.db.getAssetByRole(jobId, 'ref_audio')) {
+            sendJson(res, 400, { error: '克隆旁白模式请先上传参考声音文件' });
+            return;
+          }
+          deps.db.updateJob(jobId, { status: 'queued', stage: 'trim', errorMessage: null });
           const queued = deps.queue.enqueue({
             jobId,
             run: (signal) => deps.pipeline.runAnalyzeStage(jobId, signal),
@@ -496,30 +1480,84 @@ export function createRequestHandler(deps: RouterDeps) {
         }
 
         if (method === 'PATCH' && sub === 'plan') {
-          const body = await readJsonBody<{ plan: JobPlan; voiceMode?: VoiceMode }>(req);
-          const updated = deps.db.updateJob(jobId, {
-            plan: body.plan,
-            ...(body.voiceMode === 'native_host' || body.voiceMode === 'clone_narration'
-              ? { voiceMode: body.voiceMode }
-              : {}),
+          await withJobOp(jobId, async (op) => {
+            const body = await readJsonBody<Record<string, unknown>>(req);
+            const currentJob = requireLiveEditableJob(jobId, op);
+            const validatedPlan = validateJobPlan(body.plan, currentJob.plan);
+            let nextVoiceMode: VoiceMode | undefined;
+            if (body.voiceMode !== undefined) {
+              if (body.voiceMode !== 'native_host' && body.voiceMode !== 'clone_narration') {
+                throw new HttpError(400, 'Invalid voiceMode (native_host | clone_narration)');
+              }
+              nextVoiceMode = body.voiceMode;
+            }
+
+            let updated: JobRecord | null = deps.db.updateJob(jobId, {
+              plan: validatedPlan,
+              ...(nextVoiceMode ? { voiceMode: nextVoiceMode } : {}),
+            });
+            if (!updated) {
+              sendJson(res, 404, { error: 'Job not found' });
+              return;
+            }
+            if (updated.plan) {
+              updated = await recomputeJobEstimate(deps, updated, {
+                guard: { deletingJobs, signal: op.signal },
+              });
+              if (!updated) {
+                sendJson(res, 404, { error: 'Job not found' });
+                return;
+              }
+            }
+            if (deletingJobs.has(jobId)) {
+              sendJson(res, 404, { error: 'Job not found' });
+              return;
+            }
+            deps.hub.emit(jobId, 'job', updated);
+            sendJson(res, 200, { job: updated });
           });
-          if (updated) deps.hub.emit(jobId, 'job', updated);
-          sendJson(res, 200, { job: updated });
           return;
         }
 
         if (method === 'POST' && sub === 'anchor/regenerate') {
-          const body = await readJsonBody<{ prompt?: string; strategy?: AnchorStrategy; imageModel?: string }>(req);
-          const out = await deps.pipeline.generateAnchorImage(jobId, body);
-          sendJson(res, 200, { ...out, job: deps.db.getJob(jobId) });
+          await withJobOp(jobId, async (op) => {
+            const body = await readJsonBody<Record<string, unknown>>(req);
+            requireLiveEditableJob(jobId, op);
+            const prompt = validateOptionalBoundedString(body.prompt, 'prompt', MAX_ANCHOR_PROMPT_LEN);
+            const imageModel = validateOptionalBoundedString(body.imageModel, 'imageModel', MAX_MODEL_NAME_LEN);
+            let strategy: AnchorStrategy | undefined;
+            if (body.strategy !== undefined) {
+              if (typeof body.strategy !== 'string' || !VALID_ANCHOR_STRATEGIES.has(body.strategy)) {
+                throw new HttpError(400, 'Invalid strategy (faithful_bg | creative | raw_original)');
+              }
+              strategy = body.strategy as AnchorStrategy;
+            }
+
+            const out = await deps.pipeline.generateAnchorImage(jobId, {
+              ...(prompt !== undefined ? { prompt } : {}),
+              ...(strategy !== undefined ? { strategy } : {}),
+              ...(imageModel !== undefined ? { imageModel } : {}),
+              signal: op.signal,
+            });
+            if (deletingJobs.has(jobId)) {
+              sendJson(res, 404, { error: 'Job not found' });
+              return;
+            }
+            const latest = deps.db.getJob(jobId);
+            if (!latest) {
+              sendJson(res, 404, { error: 'Job not found' });
+              return;
+            }
+            if (op.signal.aborted) {
+              throw new HttpError(409, '任务操作已取消');
+            }
+            sendJson(res, 200, { ...out, job: latest });
+          });
           return;
         }
 
         if (method === 'POST' && sub === 'produce') {
-          if (deps.queue.isBusy(jobId)) {
-            sendJson(res, 409, { error: '该任务已在执行队列中' });
-            return;
-          }
+          assertJobEditableNow(jobId);
           if (!job.plan) {
             sendJson(res, 400, { error: '请先完成拆解与脚本规划' });
             return;
@@ -531,11 +1569,15 @@ export function createRequestHandler(deps: RouterDeps) {
             sendJson(res, 400, { error: '请先在设置或任务中配置 MaaS 地址、API Key 与视频生成模型' });
             return;
           }
+          if (job.voiceMode === 'clone_narration' && !deps.db.getAssetByRole(jobId, 'ref_audio')) {
+            sendJson(res, 400, { error: '克隆旁白模式请先上传参考声音文件' });
+            return;
+          }
           if (job.voiceMode === 'clone_narration' && !ttsModel) {
             sendJson(res, 400, { error: '克隆旁白模式需要先配置声音克隆模型' });
             return;
           }
-          deps.db.updateJob(jobId, { status: 'queued', errorMessage: null });
+          deps.db.updateJob(jobId, { status: 'queued', stage: 'video_gen', errorMessage: null });
           const queued = deps.queue.enqueue({
             jobId,
             run: (signal) => deps.pipeline.runProduceStage(jobId, signal),
@@ -547,8 +1589,15 @@ export function createRequestHandler(deps: RouterDeps) {
         }
 
         if (method === 'POST' && sub === 'cancel') {
-          const cancelled = deps.queue.cancel(jobId);
-          if (cancelled) {
+          const queueCancelled = deps.queue.cancel(jobId);
+          const activeOp = activeOps.get(jobId);
+          let opCancelled = false;
+          if (activeOp && !activeOp.signal.aborted) {
+            activeOp.abort();
+            opCancelled = true;
+          }
+          const cancelled = queueCancelled || opCancelled;
+          if (queueCancelled) {
             const updated = deps.db.updateJob(jobId, { status: 'cancelled', errorMessage: '任务已取消' });
             if (updated) deps.hub.emit(jobId, 'job', updated);
           }
@@ -557,58 +1606,109 @@ export function createRequestHandler(deps: RouterDeps) {
         }
 
         if (method === 'POST' && sub === 'studio') {
+          if (activeOps.has(jobId) || deps.queue.isBusy(jobId)) {
+            throw new HttpError(409, '任务正在执行中，请先取消或等待当前阶段完成后再打开 Studio');
+          }
           const resolved = deps.configStore.getResolved();
-          const projectDir = join(job.workDir, 'project');
-          if (!existsSync(join(projectDir, 'video.json'))) {
+          const projectDir = resolveInside(job.workDir, 'project');
+          if (!projectDir || !existsSync(join(projectDir, 'video.json'))) {
             sendJson(res, 400, { error: '该任务尚未生成 video.json，请先完成渲染后再打开 Studio' });
             return;
           }
-          const refClip = join(job.workDir, 'inputs/ref-clip.mp4');
+          const refClip = resolveInside(job.workDir, 'inputs/ref-clip.mp4');
           const session = await deps.studioPool.open({
             jobId,
             cliPath: resolved.tools.cliPath,
             projectDir,
-            referencePath: existsSync(refClip) ? refClip : undefined,
+            referencePath: refClip && existsSync(refClip) ? refClip : undefined,
           });
+          if (deletingJobs.has(jobId) || !deps.db.getJob(jobId)) {
+            await deps.studioPool.closeJobAndWait(jobId);
+            sendJson(res, 404, { error: 'Job not found' });
+            return;
+          }
+          if (activeOps.has(jobId) || deps.queue.isBusy(jobId) || !existsSync(join(projectDir, 'video.json'))) {
+            await deps.studioPool.closeJobAndWait(jobId);
+            throw new HttpError(409, '任务状态已变更，请重试打开 Studio');
+          }
           sendJson(res, 200, session);
           return;
         }
 
-        if (method === 'GET' && sub.startsWith('files/')) {
-          const relPath = sub
-            .slice('files/'.length)
-            .split('/')
-            .map(safeDecode)
-            .join('/');
+        if ((method === 'GET' || method === 'HEAD') && sub.startsWith('files/')) {
+          const segments = sub.slice('files/'.length).split('/').map(safeDecode);
+          if (segments.some((seg) => !seg || seg.startsWith('.') || seg.includes('/') || seg.includes('\\'))) {
+            sendJson(res, 403, { error: 'Invalid file path' });
+            return;
+          }
+          const relPath = segments.join('/');
           const absPath = resolveInside(job.workDir, relPath);
           if (!absPath) {
             sendJson(res, 403, { error: 'Invalid file path' });
             return;
           }
-          const downloadName = url.searchParams.get('download') === '1' ? relPath.split('/').pop() : undefined;
-          sendFileWithRange(req, res, absPath, downloadName);
+          const rootReal = resolveCanonicalPath(resolve(job.workDir));
+          const targetReal = resolveCanonicalPath(absPath);
+          if (!rootReal || !targetReal || relative(rootReal, targetReal).split(sep).some((s) => s.startsWith('.'))) {
+            sendJson(res, 403, { error: 'Invalid file path' });
+            return;
+          }
+          const downloadName = url.searchParams.get('download') === '1' ? segments[segments.length - 1] : undefined;
+          sendFileWithRange(req, res, absPath, { downloadName, sandboxed: true, headOnly: method === 'HEAD' });
           return;
         }
       }
 
+      // Unknown /api/* routes always return JSON 404 instead of SPA index.html
+      if (pathname === '/api' || pathname.startsWith('/api/')) {
+        sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
+        return;
+      }
+
       // --- Static frontend files (production build) ---
-      if (method === 'GET' && deps.staticDir && existsSync(deps.staticDir)) {
-        const cleanRel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+      if ((method === 'GET' || method === 'HEAD') && deps.staticDir && existsSync(deps.staticDir)) {
+        const cleanRel =
+          pathname === '/'
+            ? 'index.html'
+            : pathname
+                .replace(/^\/+/, '')
+                .split('/')
+                .map(safeDecode)
+                .join('/');
         const candidate = resolveInside(deps.staticDir, cleanRel);
-        if (candidate && existsSync(candidate) && statSync(candidate).isFile()) {
-          sendFileWithRange(req, res, candidate);
-          return;
+        if (candidate) {
+          let isFile = false;
+          try {
+            isFile = statSync(candidate).isFile();
+          } catch {
+            isFile = false;
+          }
+          if (isFile) {
+            sendFileWithRange(req, res, candidate, { sandboxed: false, headOnly: method === 'HEAD' });
+            return;
+          }
         }
-        const indexHtml = join(deps.staticDir, 'index.html');
-        if (existsSync(indexHtml)) {
-          sendFileWithRange(req, res, indexHtml);
+        const indexHtml = resolveInside(deps.staticDir, 'index.html');
+        if (indexHtml) {
+          sendFileWithRange(req, res, indexHtml, { sandboxed: false, headOnly: method === 'HEAD' });
           return;
         }
       }
 
       sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
     } catch (err) {
-      const status = err instanceof HttpError ? err.status : 500;
+      if (err instanceof HttpError && err.status === 413) {
+        sendPayloadTooLarge(req, res, err.message);
+        return;
+      }
+      const status =
+        err instanceof HttpError
+          ? err.status
+          : err instanceof ConfigValidationError
+            ? err.status
+            : err instanceof StudioPoolError
+              ? err.status
+              : 500;
       const message = err instanceof Error ? err.message : String(err);
       sendJson(res, status, { error: message });
     }

@@ -12,13 +12,34 @@ interface PendingTask extends QueuedTask {
   controller: AbortController;
 }
 
+function waitWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  const bounded = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 6000;
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(false);
+    }, bounded);
+    timer.unref();
+    void promise.finally(() => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      resolve(true);
+    });
+  });
+}
+
 export class JobQueue {
   private readonly maxConcurrency: number;
   private readonly active = new Map<string, ActiveTask>();
+  private readonly activePromises = new Map<string, Promise<void>>();
   private readonly pending: PendingTask[] = [];
 
   constructor(maxConcurrency = 2) {
-    this.maxConcurrency = Math.max(1, maxConcurrency);
+    const parsed = Number.isFinite(maxConcurrency) ? Math.floor(maxConcurrency) : 2;
+    this.maxConcurrency = Math.max(1, parsed);
   }
 
   enqueue(task: QueuedTask): { accepted: boolean; position: number } {
@@ -47,6 +68,24 @@ export class JobQueue {
     return false;
   }
 
+  async cancelAndWait(jobId: string, timeoutMs = 6000): Promise<boolean> {
+    const pendingIdx = this.pending.findIndex((p) => p.jobId === jobId);
+    if (pendingIdx >= 0) {
+      const [removed] = this.pending.splice(pendingIdx, 1);
+      removed?.controller.abort();
+      return true;
+    }
+    const running = this.active.get(jobId);
+    const promise = this.activePromises.get(jobId) ?? running?.promise;
+    if (!running && !promise) return false;
+    running?.controller.abort();
+    if (promise) {
+      const settled = await waitWithTimeout(promise, timeoutMs);
+      return settled || !this.active.has(jobId);
+    }
+    return !this.active.has(jobId);
+  }
+
   cancelAll(): void {
     while (this.pending.length > 0) {
       const removed = this.pending.shift();
@@ -54,6 +93,14 @@ export class JobQueue {
     }
     for (const running of this.active.values()) {
       running.controller.abort();
+    }
+  }
+
+  async cancelAllAndWait(timeoutMs = 6000): Promise<void> {
+    const promises = [...this.activePromises.values()];
+    this.cancelAll();
+    if (promises.length > 0) {
+      await waitWithTimeout(Promise.allSettled(promises), timeoutMs);
     }
   }
 
@@ -69,14 +116,27 @@ export class JobQueue {
     while (this.active.size < this.maxConcurrency && this.pending.length > 0) {
       const next = this.pending.shift();
       if (!next) break;
-      const promise = next
-        .run(next.controller.signal)
+      let resolveDone!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        resolveDone = resolve;
+      });
+      this.active.set(next.jobId, { controller: next.controller, promise });
+      this.activePromises.set(next.jobId, promise);
+
+      let runPromise: Promise<void>;
+      try {
+        runPromise = Promise.resolve(next.run(next.controller.signal));
+      } catch {
+        runPromise = Promise.resolve();
+      }
+      void runPromise
         .catch(() => undefined)
         .finally(() => {
           this.active.delete(next.jobId);
+          this.activePromises.delete(next.jobId);
+          resolveDone();
           this.drain();
         });
-      this.active.set(next.jobId, { controller: next.controller, promise });
     }
   }
 }

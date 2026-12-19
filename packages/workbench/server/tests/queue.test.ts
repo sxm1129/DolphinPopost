@@ -40,4 +40,51 @@ describe('JobQueue', () => {
     await new Promise((r) => setTimeout(r, 10));
     expect(queue.stats().active).toBe(0);
   });
+
+  it('guards non-finite maxConcurrency against NaN deadlock and supports cancelAndWait', async () => {
+    const queue = new JobQueue(Number('not-a-number'));
+    expect(queue.stats().maxConcurrency).toBe(2);
+
+    let cleanupFinished = false;
+    queue.enqueue({
+      jobId: 'slow-job',
+      run: (signal) =>
+        new Promise<void>((resolve) => {
+          signal.addEventListener('abort', () => {
+            setTimeout(() => {
+              cleanupFinished = true;
+              resolve();
+            }, 40);
+          });
+        }),
+    });
+
+    const cancelled = await queue.cancelAndWait('slow-job', 2000);
+    expect(cancelled).toBe(true);
+    expect(cleanupFinished).toBe(true);
+    expect(queue.stats().active).toBe(0);
+
+    // Bounded wait when a task refuses to resolve after abort returns false on timeout
+    queue.enqueue({
+      jobId: 'stuck-job',
+      run: () => new Promise<void>(() => {}),
+    });
+    const t0 = Date.now();
+    const cancelledStuck = await queue.cancelAndWait('stuck-job', 80);
+    expect(cancelledStuck).toBe(false);
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(await queue.cancelAndWait('nonexistent')).toBe(false);
+
+    // active entry is already registered when task runs synchronously
+    let busyInsideRun = false;
+    queue.enqueue({
+      jobId: 'sync-check',
+      run: () => {
+        busyInsideRun = queue.isBusy('sync-check');
+        return Promise.resolve();
+      },
+    });
+    expect(busyInsideRun).toBe(true);
+    await new Promise((r) => setTimeout(r, 10));
+  });
 });

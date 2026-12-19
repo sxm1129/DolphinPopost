@@ -15,23 +15,54 @@
  *   MAAS_REQUEST_TIMEOUT_MS      Per-HTTP-call timeout in ms (default: 120000)
  *   MAAS_POLL_INTERVAL_MS        Video poll interval in ms (default: 5000)
  *   MAAS_POLL_TIMEOUT_MS         Total video poll budget in ms (default: 900000)
+ *   MAAS_RETRY_MAX_ATTEMPTS      Max attempts for transient poll/download retries (default: 4)
+ *   MAAS_RETRY_BASE_DELAY_MS     Base backoff delay in ms for transient retries (default: min(500, pollIntervalMs))
  *   POPOST_GEN_NO_WAIT           When "1", submit/poll once and exit 4 with {"pending": ...}
  */
-import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, extname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import {
+  DEFAULT_MAX_DOWNLOAD_BYTES,
+  DEFAULT_MAX_UPLOAD_BYTES,
+  MIME_BY_EXT,
+  createHttpError,
+  fingerprintMediaRef,
+  isMainModule,
+  isSameOrigin,
+  isTransientHttpStatus,
+  isTransientNetworkError,
+  nonNegativeInt,
+  normalizeBaseUrl,
+  parseRetryAfterMs,
+  positiveInt,
+  readResponseBytesLimited,
+  redactSecret,
+  removeIfExists,
+  safeSnippet,
+  sha256File,
+  stripDataUriBase64,
+  toDataUri,
+  validateMediaResponse,
+  withTransientRetry,
+  writeFileAtomic,
+} from '../openai-compat-shared.mjs';
 
-const MIME_BY_EXT = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-  '.mp4': 'video/mp4',
-  '.mov': 'video/quicktime',
-  '.wav': 'audio/wav',
-  '.mp3': 'audio/mpeg',
+export {
+  MIME_BY_EXT,
+  isMainModule,
+  isSameOrigin,
+  isTransientHttpStatus,
+  isTransientNetworkError,
+  normalizeBaseUrl,
+  parseRetryAfterMs,
+  readResponseBytesLimited,
+  redactSecret,
+  sha256File,
+  stripDataUriBase64,
+  toDataUri,
+  validateMediaResponse,
+  withTransientRetry,
+  writeFileAtomic,
 };
 
 const SIZE_MAP = {
@@ -46,59 +77,6 @@ const SIZE_MAP = {
 
 const TERMINAL_FAIL_STATES = new Set(['failed', 'error', 'cancelled', 'canceled']);
 const TERMINAL_SUCCESS_STATES = new Set(['succeeded', 'completed', 'done', 'success']);
-
-export function redactSecret(text, secret) {
-  if (!secret || secret.length < 4) return String(text);
-  return String(text).split(secret).join('[REDACTED]');
-}
-
-function safeSnippet(text, maxLen, secret) {
-  return redactSecret(text, secret).slice(0, maxLen);
-}
-
-export function normalizeBaseUrl(raw) {
-  const trimmed = String(raw || '').trim().replace(/\/+$/, '');
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    return trimmed;
-  } catch {
-    return null;
-  }
-}
-
-export function toDataUri(filePath) {
-  const value = String(filePath);
-  if (/^https?:\/\//i.test(value) || value.startsWith('data:')) return value;
-  const mime = MIME_BY_EXT[extname(value).toLowerCase()] || 'application/octet-stream';
-  return `data:${mime};base64,${readFileSync(value).toString('base64')}`;
-}
-
-function positiveInt(raw, fallback) {
-  const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
-}
-
-function writeAtomic(target, buf) {
-  mkdirSync(dirname(target), { recursive: true });
-  const tmp = `${target}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
-  try {
-    writeFileSync(tmp, buf);
-    renameSync(tmp, target);
-  } catch (err) {
-    removeIfExists(tmp);
-    throw err;
-  }
-}
-
-function removeIfExists(filePath) {
-  try {
-    if (existsSync(filePath)) unlinkSync(filePath);
-  } catch {
-    // best-effort cleanup
-  }
-}
 
 function errorResult(code, reason, retryable, secret) {
   const safeReason = redactSecret(reason, secret);
@@ -136,6 +114,10 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
   const reqTimeoutMs = positiveInt(env.MAAS_REQUEST_TIMEOUT_MS, 120_000);
   const pollIntervalMs = positiveInt(env.MAAS_POLL_INTERVAL_MS, 5_000);
   const pollTimeoutMs = positiveInt(env.MAAS_POLL_TIMEOUT_MS, 900_000);
+  const retryMaxAttempts = positiveInt(env.MAAS_RETRY_MAX_ATTEMPTS, 4);
+  const retryBaseDelayMs = nonNegativeInt(env.MAAS_RETRY_BASE_DELAY_MS, Math.min(500, pollIntervalMs));
+  const uploadMaxBytes = positiveInt(env.POPOST_MEDIA_MAX_UPLOAD_BYTES, DEFAULT_MAX_UPLOAD_BYTES);
+  const downloadMaxBytes = positiveInt(env.POPOST_MEDIA_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_DOWNLOAD_BYTES);
   const noWait = env.POPOST_GEN_NO_WAIT === '1';
 
   let req;
@@ -159,12 +141,36 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
     return fetchImpl(url, { ...init, signal });
   };
 
-  const downloadTo = async (url, target) => {
-    const res = await fetchWithTimeout(url, { method: 'GET' });
-    if (!res.ok) throw new Error(`Download failed with HTTP ${res.status}`);
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length === 0) throw new Error('Downloaded media file is empty');
-    writeAtomic(target, buf);
+  const downloadTo = async (url, target, mediaKind, deadline) => {
+    const headers = isSameOrigin(url, baseUrl) ? { Authorization: `Bearer ${apiKey}` } : {};
+    const effectiveDeadline =
+      typeof deadline === 'number' && Number.isFinite(deadline)
+        ? deadline
+        : nowImpl() + reqTimeoutMs;
+    await withTransientRetry(
+      async () => {
+        const res = await fetchWithTimeout(url, { method: 'GET', headers });
+        if (!res.ok) {
+          const snippet = safeSnippet(await res.text().catch(() => ''), 200, apiKey);
+          const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), nowImpl());
+          throw createHttpError(
+            res.status,
+            `Download failed with HTTP ${res.status}${snippet ? `: ${snippet}` : ''}`,
+            retryAfterMs,
+          );
+        }
+        const buf = await readResponseBytesLimited(res, downloadMaxBytes);
+        validateMediaResponse(res, buf, mediaKind, apiKey);
+        writeFileAtomic(target, buf);
+      },
+      {
+        maxAttempts: retryMaxAttempts,
+        baseDelayMs: retryBaseDelayMs,
+        sleepImpl,
+        nowImpl,
+        deadline: effectiveDeadline,
+      },
+    );
   };
 
   try {
@@ -180,7 +186,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         size: SIZE_MAP[req.aspect || '1:1'] || '2048x2048',
       };
       if (Array.isArray(req.images) && req.images.length > 0) {
-        body.image = req.images.map(toDataUri);
+        body.image = req.images.map((p) => toDataUri(p, 'application/octet-stream', { maxBytes: uploadMaxBytes }));
       }
 
       const res = await fetchWithTimeout(`${baseUrl}/v1/images/generations`, {
@@ -190,7 +196,12 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       });
       const text = await res.text();
       if (!res.ok) {
-        return errorResult(`HTTP_${res.status}`, `Image generation failed (${res.status}): ${safeSnippet(text, 300, apiKey)}`, res.status >= 500 || res.status === 429, apiKey);
+        return errorResult(
+          `HTTP_${res.status}`,
+          `Image generation failed (${res.status}): ${safeSnippet(text, 300, apiKey)}`,
+          isTransientHttpStatus(res.status),
+          apiKey,
+        );
       }
 
       let data;
@@ -202,13 +213,18 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
 
       const item = Array.isArray(data.data) ? data.data[0] : null;
       if (item && typeof item.url === 'string' && item.url) {
-        await downloadTo(item.url, outFile);
+        await downloadTo(item.url, outFile, 'image', nowImpl() + reqTimeoutMs);
       } else if (item && typeof item.b64_json === 'string' && item.b64_json) {
-        const buf = Buffer.from(item.b64_json, 'base64');
+        const compactB64 = item.b64_json.replace(/\s+/g, '');
+        if (!compactB64 || /^=+$/.test(compactB64)) {
+          return errorResult('NO_RESULT', 'Image response decoded to an empty buffer', false, apiKey);
+        }
+        const buf = Buffer.from(stripDataUriBase64(item.b64_json), 'base64');
         if (buf.length === 0) {
           return errorResult('NO_RESULT', 'Image response decoded to an empty buffer', false, apiKey);
         }
-        writeAtomic(outFile, buf);
+        validateMediaResponse(null, buf, 'image', apiKey);
+        writeFileAtomic(outFile, buf);
       } else {
         return errorResult('NO_RESULT', `Image response contained neither url nor b64_json: ${safeSnippet(text, 200, apiKey)}`, false, apiKey);
       }
@@ -231,8 +247,10 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
     const refVideosField = String(env.MAAS_VIDEO_REF_VIDEOS_FIELD || 'reference_videos').trim();
     const refAudiosField = String(env.MAAS_VIDEO_REF_AUDIOS_FIELD || 'reference_audios').trim();
 
-    const hasFirstFrame = typeof req.firstFrame === 'string' && req.firstFrame.length > 0;
-    const hasLastFrame = typeof req.lastFrame === 'string' && req.lastFrame.length > 0;
+    const trimmedFirstFrame = typeof req.firstFrame === 'string' ? req.firstFrame.trim() : '';
+    const trimmedLastFrame = typeof req.lastFrame === 'string' ? req.lastFrame.trim() : '';
+    const hasFirstFrame = trimmedFirstFrame.length > 0;
+    const hasLastFrame = trimmedLastFrame.length > 0;
     const hasRefs =
       (Array.isArray(req.images) && req.images.length > 0) ||
       (Array.isArray(req.videos) && req.videos.length > 0) ||
@@ -248,9 +266,31 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       return errorResult('VIDEO_REQUEST_REJECTED', 'Exact frame locking is disabled (POPOST_GEN_FRAMES=false)', false, apiKey);
     }
 
+    const rawSeconds = Number(req.seconds);
+    const duration = Number.isFinite(rawSeconds) && rawSeconds > 0 ? Math.max(1, Math.round(rawSeconds)) : 5;
+    const generateAudio = req.audio === false ? false : true;
+    const ratio = typeof req.aspect === 'string' && req.aspect && req.aspect !== 'adaptive' ? req.aspect : null;
+
     const jobFile = `${outFile}.maas-job.json`;
+    const fingerprintPayload = {
+      baseUrl,
+      model: videoModel,
+      prompt: req.prompt,
+      duration,
+      resolution,
+      generateAudio,
+      ratio,
+      refImagesField,
+      refVideosField,
+      refAudiosField,
+      firstFrame: hasFirstFrame ? fingerprintMediaRef(trimmedFirstFrame) : null,
+      lastFrame: hasLastFrame ? fingerprintMediaRef(trimmedLastFrame) : null,
+      images: Array.isArray(req.images) && req.images.length > 0 ? req.images.map(fingerprintMediaRef) : null,
+      videos: Array.isArray(req.videos) && req.videos.length > 0 ? req.videos.map(fingerprintMediaRef) : null,
+      audios: Array.isArray(req.audios) && req.audios.length > 0 ? req.audios.map(fingerprintMediaRef) : null,
+    };
     const reqHash = createHash('sha256')
-      .update(JSON.stringify({ baseUrl, model: videoModel, resolution, req }))
+      .update(JSON.stringify(fingerprintPayload))
       .digest('hex')
       .slice(0, 16);
 
@@ -266,36 +306,43 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       }
     }
 
+    let freshSubmit = false;
+    let initialState = null;
     if (!jobId) {
-      const seconds = Number(req.seconds);
       const body = {
         model: videoModel,
         prompt: req.prompt,
-        duration: Number.isFinite(seconds) && seconds > 0 ? Math.max(1, Math.round(seconds)) : 5,
+        duration,
         resolution,
-        generate_audio: req.audio === false ? false : true,
+        generate_audio: generateAudio,
       };
-      if (typeof req.aspect === 'string' && req.aspect && req.aspect !== 'adaptive') {
-        body.ratio = req.aspect;
+      if (ratio) {
+        body.ratio = ratio;
       }
-      if (typeof req.firstFrame === 'string' && req.firstFrame) {
-        body.first_frame_image = toDataUri(req.firstFrame);
+      if (hasFirstFrame) {
+        body.first_frame_image = toDataUri(trimmedFirstFrame, 'application/octet-stream', { maxBytes: uploadMaxBytes });
       }
-      if (typeof req.lastFrame === 'string' && req.lastFrame) {
-        body.last_frame_image = toDataUri(req.lastFrame);
+      if (hasLastFrame) {
+        body.last_frame_image = toDataUri(trimmedLastFrame, 'application/octet-stream', { maxBytes: uploadMaxBytes });
       }
-      if (Array.isArray(req.images) && req.images.length > 0 && !req.firstFrame) {
+      if (Array.isArray(req.images) && req.images.length > 0 && !hasFirstFrame) {
         if (req.images.length === 1 && refImagesField === 'first_frame_image') {
-          body.first_frame_image = toDataUri(req.images[0]);
+          body.first_frame_image = toDataUri(req.images[0], 'application/octet-stream', { maxBytes: uploadMaxBytes });
         } else {
-          body[refImagesField] = req.images.map(toDataUri);
+          body[refImagesField] = req.images.map((p) =>
+            toDataUri(p, 'application/octet-stream', { maxBytes: uploadMaxBytes }),
+          );
         }
       }
       if (Array.isArray(req.videos) && req.videos.length > 0) {
-        body[refVideosField] = req.videos.map(toDataUri);
+        body[refVideosField] = req.videos.map((p) =>
+          toDataUri(p, 'application/octet-stream', { maxBytes: uploadMaxBytes }),
+        );
       }
       if (Array.isArray(req.audios) && req.audios.length > 0) {
-        body[refAudiosField] = req.audios.map(toDataUri);
+        body[refAudiosField] = req.audios.map((p) =>
+          toDataUri(p, 'application/octet-stream', { maxBytes: uploadMaxBytes }),
+        );
       }
 
       const res = await fetchWithTimeout(`${baseUrl}/v1/videos/generations`, {
@@ -305,7 +352,12 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       });
       const text = await res.text();
       if (!res.ok) {
-        return errorResult(`HTTP_${res.status}`, `Video submit failed (${res.status}): ${safeSnippet(text, 300, apiKey)}`, res.status >= 500 || res.status === 429, apiKey);
+        return errorResult(
+          `HTTP_${res.status}`,
+          `Video submit failed (${res.status}): ${safeSnippet(text, 300, apiKey)}`,
+          isTransientHttpStatus(res.status),
+          apiKey,
+        );
       }
 
       let created;
@@ -319,68 +371,125 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         return errorResult('NO_JOB_ID', `Missing job_id in video submit response: ${safeSnippet(text, 200, apiKey)}`, false, apiKey);
       }
 
-      writeAtomic(
+      writeFileAtomic(
         jobFile,
         Buffer.from(JSON.stringify({ jobId, reqHash, model: videoModel, createdAt: new Date(nowImpl()).toISOString() }, null, 2)),
       );
+      freshSubmit = true;
+      initialState = created;
     }
 
-    const pollOnce = async () => {
-      const res = await fetchWithTimeout(`${baseUrl}/v1/videos/generations/${encodeURIComponent(jobId)}`, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
-      });
-      const text = await res.text();
-      if (res.status === 404 || res.status === 410) {
-        removeIfExists(jobFile);
-        return {
-          fatal: errorResult('JOB_NOT_FOUND', `Video job ${jobId} is no longer available (HTTP ${res.status}): ${safeSnippet(text, 200, apiKey)}`, false, apiKey),
-        };
-      }
-      if (!res.ok) {
-        throw new Error(`Poll HTTP ${res.status}: ${safeSnippet(text, 200, apiKey)}`);
-      }
-      try {
-        return { state: JSON.parse(text) };
-      } catch {
-        return {
-          fatal: errorResult('BAD_RESPONSE', `Video poll response is not valid JSON: ${safeSnippet(text, 200, apiKey)}`, false, apiKey),
-        };
-      }
-    };
+    let allowFresh404Retry = freshSubmit;
 
-    const handleState = async (state) => {
-      const videoUrl = state?.video_url || state?.content?.video_url;
-      if (typeof videoUrl === 'string' && videoUrl) {
-        await downloadTo(videoUrl, outFile);
-        removeIfExists(jobFile);
-        return {
-          done: true,
-          result: { exitCode: 0, stdout: JSON.stringify({ credits: 0, task: jobId }), stderr: '' },
-        };
-      }
-      const status = String(state?.status || 'processing').toLowerCase();
-      if (TERMINAL_FAIL_STATES.has(status)) {
+    const pollOnce = async (deadline) =>
+      withTransientRetry(
+        async () => {
+          const res = await fetchWithTimeout(`${baseUrl}/v1/videos/generations/${encodeURIComponent(jobId)}`, {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+          });
+          const text = await res.text();
+          if (res.status === 404 && allowFresh404Retry) {
+            allowFresh404Retry = false;
+            const snippet = safeSnippet(text, 200, apiKey);
+            const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), nowImpl());
+            const err = createHttpError(
+              404,
+              `Video job ${jobId} not yet visible after submit (HTTP 404)${snippet ? `: ${snippet}` : ''}`,
+              retryAfterMs,
+            );
+            err.retryable = true;
+            throw err;
+          }
+          allowFresh404Retry = false;
+          if (res.status === 404 || res.status === 410) {
+            removeIfExists(jobFile);
+            return {
+              fatal: errorResult(
+                'JOB_NOT_FOUND',
+                `Video job ${jobId} is no longer available (HTTP ${res.status}): ${safeSnippet(text, 200, apiKey)}`,
+                false,
+                apiKey,
+              ),
+            };
+          }
+          if (!res.ok) {
+            const snippet = safeSnippet(text, 200, apiKey);
+            if (!isTransientHttpStatus(res.status)) {
+              return {
+                fatal: errorResult(`HTTP_${res.status}`, `Video poll failed (${res.status}): ${snippet}`, false, apiKey),
+              };
+            }
+            const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), nowImpl());
+            throw createHttpError(res.status, `Poll HTTP ${res.status}: ${snippet}`, retryAfterMs);
+          }
+          try {
+            return { state: JSON.parse(text) };
+          } catch {
+            return {
+              fatal: errorResult('BAD_RESPONSE', `Video poll response is not valid JSON: ${safeSnippet(text, 200, apiKey)}`, false, apiKey),
+            };
+          }
+        },
+        {
+          maxAttempts: retryMaxAttempts,
+          baseDelayMs: retryBaseDelayMs,
+          sleepImpl,
+          nowImpl,
+          deadline,
+          shouldRetry: (err) => {
+            if (!err || typeof err !== 'object') return false;
+            if (err.retryable === false) return false;
+            if (err.retryable === true) return true;
+            if (typeof err.status === 'number') return isTransientHttpStatus(err.status);
+            return isTransientNetworkError(err);
+          },
+        },
+      );
+
+    const handleState = async (state, deadline) => {
+      const rawStatus = typeof state?.status === 'string' ? state.status.trim().toLowerCase() : '';
+      if (TERMINAL_FAIL_STATES.has(rawStatus)) {
         removeIfExists(jobFile);
         return {
           done: true,
           result: errorResult('VIDEO_FAILED', `Video job ${jobId} failed: ${safeSnippet(JSON.stringify(state?.error || state), 300, apiKey)}`, false, apiKey),
         };
       }
-      if (TERMINAL_SUCCESS_STATES.has(status)) {
+      const rawVideoUrl = state?.video_url || state?.content?.video_url;
+      const videoUrl = typeof rawVideoUrl === 'string' ? rawVideoUrl.trim() : '';
+      if (videoUrl && (TERMINAL_SUCCESS_STATES.has(rawStatus) || rawStatus === '')) {
+        await downloadTo(videoUrl, outFile, 'video', deadline);
         removeIfExists(jobFile);
         return {
           done: true,
-          result: errorResult('NO_RESULT', `Video job ${jobId} finished (${status}) without a video_url`, false, apiKey),
+          result: { exitCode: 0, stdout: JSON.stringify({ credits: 0, task: jobId }), stderr: '' },
         };
       }
-      return { done: false, status };
+      if (TERMINAL_SUCCESS_STATES.has(rawStatus)) {
+        removeIfExists(jobFile);
+        return {
+          done: true,
+          result: errorResult('NO_RESULT', `Video job ${jobId} finished (${rawStatus}) without a video_url`, false, apiKey),
+        };
+      }
+      return { done: false, status: rawStatus || 'processing' };
     };
 
     if (noWait) {
-      const polled = await pollOnce();
+      const noWaitDeadline = nowImpl() + reqTimeoutMs;
+      if (freshSubmit) {
+        const outcome = await handleState(initialState, noWaitDeadline);
+        if (outcome.done) return outcome.result;
+        return {
+          exitCode: 4,
+          stdout: JSON.stringify({ pending: { task: jobId, state: outcome.status } }),
+          stderr: '',
+        };
+      }
+      const polled = await pollOnce(noWaitDeadline);
       if (polled.fatal) return polled.fatal;
-      const outcome = await handleState(polled.state);
+      const outcome = await handleState(polled.state, noWaitDeadline);
       if (outcome.done) return outcome.result;
       return {
         exitCode: 4,
@@ -391,9 +500,9 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
 
     const deadline = nowImpl() + pollTimeoutMs;
     while (nowImpl() <= deadline) {
-      const polled = await pollOnce();
+      const polled = await pollOnce(deadline);
       if (polled.fatal) return polled.fatal;
-      const outcome = await handleState(polled.state);
+      const outcome = await handleState(polled.state, deadline);
       if (outcome.done) return outcome.result;
       if (nowImpl() >= deadline) break;
       await sleepImpl(pollIntervalMs);
@@ -401,12 +510,19 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
 
     return errorResult('TIMEOUT', `Video job ${jobId} timed out after ${Math.round(pollTimeoutMs / 1000)}s`, true, apiKey);
   } catch (err) {
-    return errorResult('ADAPTER_ERROR', err instanceof Error ? err.message : String(err), true, apiKey);
+    const retryable =
+      err && typeof err === 'object' && typeof err.retryable === 'boolean'
+        ? err.retryable
+        : isTransientNetworkError(err);
+    const code =
+      err && typeof err === 'object' && typeof err.code === 'string'
+        ? err.code
+        : 'ADAPTER_ERROR';
+    return errorResult(code, err instanceof Error ? err.message : String(err), retryable, apiKey);
   }
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+if (isMainModule(import.meta.url, process.argv[1])) {
   runGenerator(process.argv.slice(2), process.env).then((res) => {
     if (res.stderr) process.stderr.write(`${res.stderr}\n`);
     if (res.stdout) process.stdout.write(`${res.stdout}\n`);

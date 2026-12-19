@@ -17,7 +17,7 @@
     "build:workbench": "npm run build -w @popost/workbench",
     "publish:editor": "node scripts/publish-editor.mjs",
     "typecheck": "tsc -p packages/canvas-editor/tsconfig.json && npm run typecheck -w popost && npm run typecheck -w @popost/workbench",
-    "lint": "eslint packages/canvas-editor packages/workbench skills/popost/src skills/popost/tests",
+    "lint": "eslint packages/canvas-editor packages/workbench skills/popost/src skills/popost/tests skills/popost/tools/video/openai-compat-shared.mjs skills/popost/tools/video/gen-openai-compatible/gen.mjs skills/popost/tools/video/tts-openai-compatible/tts.mjs",
     "test": "vitest run --config packages/canvas-editor/vitest.config.ts && npm test -w popost && npm test -w @popost/workbench",
     "test:skill": "npm test -w popost",
     "test:workbench": "npm test -w @popost/workbench",

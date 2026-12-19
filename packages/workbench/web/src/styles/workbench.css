@@ -44,6 +44,16 @@ button, input, select, textarea {
   color: inherit;
 }
 
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[role='button']:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .wb-shell {
   display: flex;
   flex-direction: column;
@@ -52,11 +62,13 @@ button, input, select, textarea {
 }
 
 .wb-topbar {
-  height: 52px;
-  padding: 0 18px;
+  min-height: 52px;
+  padding: 6px 18px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
   background: var(--bg-1);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
@@ -112,6 +124,7 @@ button, input, select, textarea {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
 }
 
 .wb-body {
@@ -151,8 +164,28 @@ button, input, select, textarea {
   border-radius: 8px;
   border: 1px solid transparent;
   background: var(--bg-2);
-  cursor: pointer;
   transition: border-color 0.15s, background 0.15s;
+}
+
+.wb-job-item-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wb-job-select-btn {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.wb-job-delete-btn {
+  flex-shrink: 0;
 }
 
 .wb-job-item:hover {
@@ -181,12 +214,32 @@ button, input, select, textarea {
   color: var(--text-2);
 }
 
+.wb-confirm-box {
+  margin-top: 8px;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--err-soft);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  cursor: default;
+}
+
+.wb-confirm-text {
+  font-size: 11px;
+  color: var(--err);
+  line-height: 1.4;
+  word-break: break-word;
+}
+
 .wb-main {
   overflow-y: auto;
   padding: 20px 24px 40px;
   display: flex;
   flex-direction: column;
   gap: 16px;
+  min-width: 0;
 }
 
 .wb-right {
@@ -244,6 +297,8 @@ button, input, select, textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .wb-grid-2 {
@@ -256,6 +311,7 @@ button, input, select, textarea {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
 }
 
 .wb-label {
@@ -270,11 +326,19 @@ button, input, select, textarea {
   border-radius: 7px;
   padding: 8px 10px;
   color: var(--text-0);
-  outline: none;
 }
 
 .wb-input:focus, .wb-select:focus, .wb-textarea:focus {
   border-color: var(--accent);
+}
+
+.wb-input:disabled, .wb-select:disabled, .wb-textarea:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.wb-input-err {
+  border-color: var(--err);
 }
 
 .wb-textarea {
@@ -282,7 +346,26 @@ button, input, select, textarea {
   min-height: 70px;
 }
 
+.wb-beat-textarea {
+  min-height: 48px;
+  padding: 6px 8px;
+  line-height: 1.4;
+}
+
+.wb-char-meta {
+  display: flex;
+  justify-content: flex-end;
+  font-size: 11px;
+}
+
+.wb-char-over {
+  color: var(--err);
+  font-weight: 500;
+}
+
 .wb-upload-box {
+  width: 100%;
+  text-align: left;
   border: 1px dashed var(--border-strong);
   border-radius: 8px;
   padding: 14px;
@@ -294,8 +377,48 @@ button, input, select, textarea {
   transition: border-color 0.15s;
 }
 
-.wb-upload-box:hover {
+.wb-upload-box:hover:not(.disabled):not(:disabled) {
   border-color: var(--accent);
+}
+
+.wb-upload-box.disabled,
+.wb-upload-box:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.wb-thumb-preview {
+  max-height: 140px;
+  max-width: 100%;
+  border-radius: 7px;
+  background: #000;
+  border: 1px solid var(--border);
+  object-fit: contain;
+}
+
+.wb-radio-group {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.wb-radio-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-1);
+}
+
+.wb-radio-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text-0);
 }
 
 .wb-btn {
@@ -324,7 +447,7 @@ button, input, select, textarea {
 .wb-btn-primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: #0c0d10;
 }
 
 .wb-btn-primary:hover:not(:disabled) {
@@ -379,11 +502,16 @@ button, input, select, textarea {
   display: grid;
   grid-template-columns: 82px 1fr 1.2fr;
   gap: 8px;
-  align-items: center;
-  padding: 6px 8px;
+  align-items: start;
+  padding: 8px;
   background: var(--bg-0);
   border: 1px solid var(--border);
   border-radius: 6px;
+}
+
+.wb-beat-row > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .wb-preview-stage {
@@ -427,14 +555,18 @@ button, input, select, textarea {
 }
 
 .wb-logs-head {
-  padding: 8px 12px;
+  width: 100%;
+  background: transparent;
+  border: none;
   border-bottom: 1px solid var(--border);
+  padding: 8px 12px;
   display: flex;
   justify-content: space-between;
   align-items: center;
   font-size: 12px;
   color: var(--text-1);
   cursor: pointer;
+  text-align: left;
 }
 
 .wb-logs-body {
@@ -445,6 +577,8 @@ button, input, select, textarea {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .wb-drawer-backdrop {
@@ -484,4 +618,118 @@ button, input, select, textarea {
   border: 1px solid rgba(248, 113, 113, 0.35);
   color: var(--err);
   font-size: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.wb-alert-warn {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--warn-soft);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  color: var(--warn);
+  font-size: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.wb-alert-dismissible {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.wb-alert-close {
+  background: transparent;
+  border: none;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  opacity: 0.8;
+  flex-shrink: 0;
+}
+
+.wb-alert-close:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+@media (max-width: 1280px) {
+  html, body, #root {
+    height: auto;
+    min-height: 100%;
+  }
+
+  .wb-shell {
+    height: auto;
+    min-height: 100vh;
+    overflow: visible;
+  }
+
+  .wb-body {
+    grid-template-columns: 224px minmax(0, 1fr);
+    min-height: auto;
+  }
+
+  .wb-sidebar {
+    min-height: auto;
+  }
+
+  .wb-main {
+    overflow-y: visible;
+    padding: 16px 18px 28px;
+  }
+
+  .wb-right {
+    grid-column: 1 / -1;
+    border-left: none;
+    border-top: 1px solid var(--border);
+    min-height: auto;
+  }
+
+  .wb-preview-stage {
+    overflow-y: visible;
+  }
+
+  .wb-logs {
+    max-height: 280px;
+  }
+}
+
+@media (max-width: 960px) {
+  .wb-topbar {
+    padding: 8px 12px;
+  }
+
+  .wb-body {
+    grid-template-columns: 1fr;
+  }
+
+  .wb-sidebar {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    max-height: 240px;
+  }
+
+  .wb-stepper {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  .wb-grid-2,
+  .wb-compare-grid,
+  .wb-radio-group {
+    grid-template-columns: 1fr;
+  }
+
+  .wb-beat-row {
+    grid-template-columns: 1fr;
+  }
+
+  .wb-studio-iframe {
+    height: 460px;
+  }
 }

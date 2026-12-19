@@ -66,4 +66,15 @@ export default tseslint.config(globalIgnores(['**/dist']), {
     }],
     'no-restricted-globals': ['error', { name: 'process', message: 'Command code uses the Runtime (env, cwd, stdout), not process.' }],
   },
+}, {
+  files: [
+    'skills/popost/tools/video/*.mjs',
+    'skills/popost/tools/video/gen-openai-compatible/*.mjs',
+    'skills/popost/tools/video/tts-openai-compatible/*.mjs',
+  ],
+  extends: [js.configs.recommended],
+  languageOptions: { ecmaVersion: 2023, globals: globals.node },
+  rules: {
+    'no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
+  },
 });

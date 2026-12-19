@@ -12,9 +12,23 @@ import { StudioProcessPool } from './studio-pool.ts';
 
 assertSupportedNodeVersion();
 
-const PORT = Number(process.env.WORKBENCH_PORT || 4320);
-const HOST = process.env.WORKBENCH_HOST || '127.0.0.1';
-const MAX_CONCURRENCY = Number(process.env.WORKBENCH_MAX_CONCURRENCY || 2);
+function parsePort(raw: string | undefined, fallback = 4320): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0 || n > 65535) return fallback;
+  return n;
+}
+
+function parseMaxConcurrency(raw: string | undefined, fallback = 2): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.floor(n);
+}
+
+const PORT = parsePort(process.env.WORKBENCH_PORT, 4320);
+const HOST = process.env.WORKBENCH_HOST?.trim() || '127.0.0.1';
+const MAX_CONCURRENCY = parseMaxConcurrency(process.env.WORKBENCH_MAX_CONCURRENCY, 2);
 
 const configStore = new ConfigStore();
 const db = new WorkbenchDb(configStore.dbPath);
@@ -39,11 +53,33 @@ const server = createServer(
   }),
 );
 
+let dbClosed = false;
+const closeDbOnce = () => {
+  if (dbClosed) return;
+  dbClosed = true;
+  try {
+    db.close();
+  } catch {
+    // ignore
+  }
+};
+
+server.on('error', (err) => {
+  console.error(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+  hub.close();
+  studioPool.closeAll();
+  closeDbOnce();
+  process.exit(1);
+});
+
 server.listen(PORT, HOST, () => {
+  const addr = server.address();
+  const actualPort = addr && typeof addr === 'object' ? addr.port : PORT;
+  const displayHost = HOST.includes(':') && !HOST.startsWith('[') ? `[${HOST}]` : HOST;
   console.log(
     JSON.stringify({
       ok: true,
-      url: `http://${HOST}:${PORT}/`,
+      url: `http://${displayHost}:${actualPort}/`,
       db: configStore.dbPath,
       recoveredInterruptedJobs: recovered,
       staticFrontend: existsSync(staticDir),
@@ -51,14 +87,29 @@ server.listen(PORT, HOST, () => {
   );
 });
 
+let shuttingDown = false;
 const shutdown = () => {
-  queue.cancelAll();
-  studioPool.closeAll();
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const serverClosePromise = new Promise<void>((resolveClose) => {
+    server.close(() => resolveClose());
+  });
   hub.close();
   server.closeAllConnections?.();
-  server.close(() => {
-    db.close();
+  const forceExit = setTimeout(() => {
+    closeDbOnce();
     process.exit(0);
+  }, 6500);
+  forceExit.unref();
+  void Promise.all([
+    queue.cancelAllAndWait(5000),
+    studioPool.closeAllAndWait(5000),
+  ]).finally(() => {
+    void serverClosePromise.finally(() => {
+      clearTimeout(forceExit);
+      closeDbOnce();
+      process.exit(0);
+    });
   });
 };
 

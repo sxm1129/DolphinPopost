@@ -4,6 +4,7 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
 const rootDir = fileURLToPath(new URL('.', import.meta.url));
+const backendPort = process.env.WORKBENCH_PORT || '4320';
 
 export default defineConfig({
   root: resolve(rootDir, 'web'),
@@ -13,7 +14,7 @@ export default defineConfig({
     port: 5178,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:4320',
+        target: `http://127.0.0.1:${backendPort}`,
         changeOrigin: false,
       },
     },

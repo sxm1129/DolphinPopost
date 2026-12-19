@@ -1,12 +1,31 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ConfigStore, ensureSpaceSafeCommand, maskSecret } from '../config.ts';
+import {
+  clearDetectToolsCache,
+  ConfigStore,
+  ConfigValidationError,
+  detectTools,
+  ensureSpaceSafeCommand,
+  formatWindowsCmdWrapper,
+  maskSecret,
+  normalizeHttpUrl,
+} from '../config.ts';
 
 const dirs: string[] = [];
 afterEach(() => {
+  clearDetectToolsCache();
   while (dirs.length) {
     const d = dirs.pop();
     if (d) rmSync(d, { recursive: true, force: true });
@@ -45,9 +64,86 @@ describe('ConfigStore', () => {
     expect(store.getResolved().apiKey).toBe('sk-new-secret-abcdef');
   });
 
-  it('creates deterministic space-free wrapper scripts that preserve ESM isMain for paths with spaces', () => {
+  it('supports clearApiKey, clears key when baseUrl origin changes without new key, and preserves key on same-origin path change', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-cfg-origin-'));
+    dirs.push(dir);
+
+    const store = new ConfigStore({
+      workbenchHome: dir,
+      env: {
+        HOME: dir,
+        MAAS_BASE_URL: 'https://gateway-a.example',
+        MAAS_API_KEY: 'sk-env-secret-111111',
+      },
+    });
+
+    // Same-origin path change preserves key
+    const sameOrigin = store.update({ baseUrl: 'https://gateway-a.example/proxy' });
+    expect(sameOrigin.hasApiKey).toBe(true);
+    expect(sameOrigin.apiKeyCleared).toBeUndefined();
+    expect(store.getResolved().apiKey).toBe('sk-env-secret-111111');
+
+    // Different-origin change without new apiKey clears key (even if env had MAAS_API_KEY!)
+    const diffOrigin = store.update({ baseUrl: 'https://gateway-b.example' });
+    expect(diffOrigin.baseUrl).toBe('https://gateway-b.example');
+    expect(diffOrigin.hasApiKey).toBe(false);
+    expect(diffOrigin.maskedApiKey).toBe('');
+    expect(diffOrigin.apiKeyCleared).toBe(true);
+    expect(store.getResolved().apiKey).toBe('');
+
+    // Set a new key, then explicitly clear via clearApiKey: true
+    store.update({ apiKey: 'sk-gateway-b-secret-999999' });
+    expect(store.getPublic().hasApiKey).toBe(true);
+
+    const cleared = store.update({ clearApiKey: true });
+    expect(cleared.hasApiKey).toBe(false);
+    expect(cleared.maskedApiKey).toBe('');
+    expect(cleared.apiKeyCleared).toBe(true);
+    expect(store.getResolved().apiKey).toBe('');
+  });
+
+  it('validates update payload strictly with ConfigValidationError (400) and tolerates malformed config.json on disk', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-cfg-val-'));
+    dirs.push(dir);
+
+    const store = new ConfigStore({ workbenchHome: dir, env: { HOME: dir } });
+
+    expect(() => store.update({ baseUrl: 'not-a-url' })).toThrow(ConfigValidationError);
+    expect(() => store.update({ baseUrl: 'ftp://maas.example' })).toThrow(ConfigValidationError);
+    expect(() => store.update({ baseUrl: 123 as unknown as string })).toThrow(ConfigValidationError);
+    expect(() => store.update({ clearApiKey: 'yes' as unknown as boolean })).toThrow(ConfigValidationError);
+    expect(() => store.update({ defaults: 'bad' as unknown as Record<string, string> })).toThrow(ConfigValidationError);
+    expect(() => store.update({ defaults: { llm: 42 as unknown as string } })).toThrow(ConfigValidationError);
+    expect(() =>
+      store.update({ defaults: { videoResolution: '4K' as unknown as '1080P' } }),
+    ).toThrow(ConfigValidationError);
+
+    // Hand-edited corrupted config.json must never brick getResolved() or getPublic()
+    writeFileSync(
+      store.configPath,
+      JSON.stringify({
+        baseUrl: 12345,
+        apiKey: { nested: true },
+        defaults: { llm: 999, image: ['bad'], video: '  demo-vid  ', videoResolution: 720, tts: null },
+      }),
+      'utf8',
+    );
+    const resolved = store.getResolved();
+    expect(resolved.baseUrl).toBe('');
+    expect(resolved.apiKey).toBe('');
+    expect(resolved.defaults).toEqual({
+      llm: '',
+      image: '',
+      video: 'demo-vid',
+      videoResolution: '480P',
+      tts: '',
+    });
+    expect(store.getPublic().hasApiKey).toBe(false);
+  });
+
+  it('creates deterministic space-free POSIX wrappers with UID isolation, 0o700 perms, and symlink rejection', () => {
     const base = realpathSync(mkdtempSync(join(tmpdir(), 'wb-space-')));
-    const linkRoot = mkdtempSync(join('/tmp', 'wb-links-'));
+    const linkRoot = mkdtempSync(join(tmpdir(), 'wb-links-'));
     dirs.push(base, linkRoot);
 
     const spacedDir = join(base, "dir with 'spaces'");
@@ -70,6 +166,128 @@ describe('ConfigStore', () => {
     expect(cmd1).toBe(cmd2);
     expect(execFileSync(cmd1, ['hello'], { encoding: 'utf8' })).toBe('MAIN_OK:hello');
 
+    // Verify 0o700 permissions on dir and wrapper
+    expect(lstatSync(linkRoot).mode & 0o777).toBe(0o700);
+    expect(lstatSync(cmd1).mode & 0o777).toBe(0o700);
+
+    // Default POSIX root includes UID (never world-shared /tmp/popost-wb-links)
+    const defaultCmd = ensureSpaceSafeCommand([process.execPath, scriptPath]);
+    const uidPart = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
+    expect(dirname(defaultCmd)).toContain(`popost-wb-links-${uidPart}`);
+    expect(dirname(defaultCmd)).not.toBe('/tmp/popost-wb-links');
+
+    // Symlink as linkRoot MUST be rejected
+    const symlinkRoot = join(base, 'evil-link-root');
+    symlinkSync(linkRoot, symlinkRoot);
+    expect(() => ensureSpaceSafeCommand([process.execPath, scriptPath], symlinkRoot)).toThrow(/symlink/i);
+
     expect(ensureSpaceSafeCommand(['node', '/tmp/plain.mjs'], linkRoot)).toBe('node /tmp/plain.mjs');
+  });
+
+  it('formats Windows .cmd wrappers cleanly with DisableDelayedExpansion and rejects metacharacters', () => {
+    const linkRoot = mkdtempSync(join(tmpdir(), 'wb-win-links-'));
+    dirs.push(linkRoot);
+
+    const formatted = formatWindowsCmdWrapper([
+      'C:\\Program Files\\nodejs\\node.exe',
+      'C:\\Users\\Alice Smith\\gen.mjs',
+      '100%safe!bang',
+    ]);
+    expect(formatted).toBe(
+      '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\Alice Smith\\gen.mjs" "100%%safe!bang" %*\r\n',
+    );
+    expect(() => formatWindowsCmdWrapper(['node', 'bad\ninjection'])).toThrow(/CR\/LF/);
+    expect(() => formatWindowsCmdWrapper(['node', 'bad\0nul'])).toThrow(/CR\/LF\/NUL/);
+    expect(() => formatWindowsCmdWrapper(['node', 'bad"quote'])).toThrow(/double-quote/);
+
+    // Reject cmd metacharacters in linkRoot
+    for (const bad of ['&', '|', '<', '>', '^', '(', ')', '%', '!', '"']) {
+      expect(() =>
+        ensureSpaceSafeCommand(['C:\\Program Files\\node.exe', 'a b.mjs'], join(linkRoot, `bad${bad}dir`), 'win32'),
+      ).toThrow(/metacharacters/);
+    }
+
+    const winCmd = ensureSpaceSafeCommand(
+      ['C:\\Program Files\\nodejs\\node.exe', 'C:\\My Scripts\\gen.mjs'],
+      linkRoot,
+      'win32',
+    );
+    expect(winCmd.startsWith('cmd.exe /d /c ')).toBe(true);
+    const wrapperPath = winCmd.slice('cmd.exe /d /c '.length);
+    expect(wrapperPath.endsWith('.cmd')).toBe(true);
+    expect(readFileSync(wrapperPath, 'utf8')).toContain(
+      '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"C:\\Program Files\\nodejs\\node.exe"',
+    );
+  });
+
+  it('normalizes MAAS Base URL (strips trailing /v1, rejects userinfo/query/hash) and protects corrupt config.json', () => {
+    expect(normalizeHttpUrl('https://maas.example/')).toBe('https://maas.example');
+    expect(normalizeHttpUrl('https://maas.example/v1')).toBe('https://maas.example');
+    expect(normalizeHttpUrl('https://maas.example/v1/')).toBe('https://maas.example');
+    expect(normalizeHttpUrl('https://maas.example/proxy/v1/')).toBe('https://maas.example/proxy');
+    expect(normalizeHttpUrl('https://maas.example/v1/v1')).toBe('https://maas.example/v1');
+    expect(() => normalizeHttpUrl('https://user:pass@maas.example')).toThrow(ConfigValidationError);
+    expect(() => normalizeHttpUrl('https://maas.example?key=1')).toThrow(ConfigValidationError);
+    expect(() => normalizeHttpUrl('https://maas.example#frag')).toThrow(ConfigValidationError);
+
+    const dir = mkdtempSync(join(tmpdir(), 'wb-cfg-corrupt-'));
+    dirs.push(dir);
+    const store = new ConfigStore({
+      workbenchHome: dir,
+      env: {
+        HOME: dir,
+        MAAS_BASE_URL: 'https://env-gateway.example/v1/',
+        MAAS_API_KEY: 'sk-env-must-not-leak',
+      },
+    });
+    expect(lstatSync(store.workbenchHome).mode & 0o777).toBe(0o700);
+    expect(lstatSync(store.jobsDir).mode & 0o777).toBe(0o700);
+    expect(store.getResolved().baseUrl).toBe('https://env-gateway.example');
+
+    // Corrupted JSON must warn and NOT resurrect env MAAS_API_KEY / MAAS_BASE_URL
+    writeFileSync(store.configPath, '{ invalid json', 'utf8');
+    const resolved = store.getResolved();
+    expect(resolved.baseUrl).toBe('');
+    expect(resolved.apiKey).toBe('');
+    expect(() => store.update({ baseUrl: 'https://other.example' })).toThrow(ConfigValidationError);
+  });
+
+  it('caches detectTools() results across repeated calls and supports bypassCache', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-tools-cache-'));
+    dirs.push(dir);
+    const env = { HOME: dir, POPOST_FFMPEG: 'nonexistent-ffmpeg-binary-xyz' };
+
+    const first = detectTools(dir, env);
+    expect(first.ffmpegAvailable).toBe(false);
+    const second = detectTools(dir, env);
+    expect(second).toEqual(first);
+    const fresh = detectTools(dir, env, { bypassCache: true });
+    expect(fresh).toEqual(first);
+  });
+
+  it('clears stored API key on 2-step baseUrl clear-then-switch (A -> "" -> B) to prevent key leak', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-cfg-2step-'));
+    dirs.push(dir);
+    const store = new ConfigStore({
+      workbenchHome: dir,
+      env: {
+        HOME: dir,
+        MAAS_BASE_URL: 'https://gateway-a.example',
+        MAAS_API_KEY: 'sk-gateway-a-secret',
+      },
+    });
+    expect(store.getPublic().hasApiKey).toBe(true);
+
+    // Step 1: clearing baseUrl must immediately clear the key bound to gateway-a
+    const cleared = store.update({ baseUrl: '' });
+    expect(cleared.baseUrl).toBe('');
+    expect(cleared.hasApiKey).toBe(false);
+    expect(cleared.apiKeyCleared).toBe(true);
+
+    // Step 2: setting a different gateway without a new key must NOT resurrect gateway-a's key
+    const switched = store.update({ baseUrl: 'https://gateway-b.example' });
+    expect(switched.baseUrl).toBe('https://gateway-b.example');
+    expect(switched.hasApiKey).toBe(false);
+    expect(store.getResolved().apiKey).toBe('');
   });
 });

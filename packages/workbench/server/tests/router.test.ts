@@ -1,0 +1,1240 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer, request as httpRequest, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { clearDetectToolsCache, ConfigStore } from '../config.ts';
+import { WorkbenchDb } from '../db.ts';
+import { JobEventHub } from '../event-hub.ts';
+import { ReplicationPipeline } from '../pipeline.ts';
+import { JobQueue } from '../queue.ts';
+import * as maasClient from '../maas-client.ts';
+import { checkLoopbackCsrf, createRequestHandler } from '../router.ts';
+import { StudioProcessPool } from '../studio-pool.ts';
+
+interface TestHarness {
+  dir: string;
+  server: Server;
+  baseUrl: string;
+  port: number;
+  db: WorkbenchDb;
+  configStore: ConfigStore;
+  hub: JobEventHub;
+  queue: JobQueue;
+  studioPool: StudioProcessPool;
+}
+
+const harnesses: TestHarness[] = [];
+
+async function startHarness(opts: {
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+  maxUploadBytes?: number;
+  staticDir?: string;
+  hub?: JobEventHub;
+  pipelineOverrides?: Partial<Pick<ReplicationPipeline, 'runVoiceClonePreview' | 'generateAnchorImage'>>;
+} = {}): Promise<TestHarness> {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-router-'));
+  const configStore = new ConfigStore({
+    workbenchHome: dir,
+    env: { HOME: dir, POPOST_FFMPEG: 'nonexistent-ffmpeg-test', ...opts.env },
+  });
+  const db = new WorkbenchDb(':memory:');
+  const hub = opts.hub ?? new JobEventHub();
+  const queue = new JobQueue(2);
+  const studioPool = new StudioProcessPool(60_000, 5_000);
+  const pipeline = new ReplicationPipeline({
+    db,
+    configStore,
+    hub,
+    fetchImpl: opts.fetchImpl,
+  });
+  if (opts.pipelineOverrides?.runVoiceClonePreview) {
+    pipeline.runVoiceClonePreview = opts.pipelineOverrides.runVoiceClonePreview;
+  }
+  if (opts.pipelineOverrides?.generateAnchorImage) {
+    pipeline.generateAnchorImage = opts.pipelineOverrides.generateAnchorImage;
+  }
+
+  const server = createServer(
+    createRequestHandler({
+      db,
+      configStore,
+      hub,
+      queue,
+      pipeline,
+      studioPool,
+      staticDir: opts.staticDir,
+      fetchImpl: opts.fetchImpl,
+      maxUploadBytes: opts.maxUploadBytes,
+    }),
+  );
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  const harness: TestHarness = {
+    dir,
+    server,
+    baseUrl: `http://127.0.0.1:${port}`,
+    port,
+    db,
+    configStore,
+    hub,
+    queue,
+    studioPool,
+  };
+  harnesses.push(harness);
+  return harness;
+}
+
+afterEach(async () => {
+  clearDetectToolsCache();
+  while (harnesses.length) {
+    const h = harnesses.pop()!;
+    h.queue.cancelAll();
+    await h.studioPool.closeAllAndWait(2000);
+    h.hub.close();
+    h.server.closeAllConnections?.();
+    await new Promise<void>((resolve) => h.server.close(() => resolve()));
+    h.db.close();
+    rmSync(h.dir, { recursive: true, force: true });
+  }
+});
+
+function rawHttp(
+  port: number,
+  method: string,
+  path: string,
+  headers: Record<string, string> = {},
+  body?: Buffer | string,
+): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        host: '127.0.0.1',
+        port,
+        method,
+        path,
+        headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
+
+describe('Workbench HTTP Router security & API invariants', () => {
+  it('enforces loopback Host header check on ALL methods (including GET/HEAD) to block DNS rebinding', async () => {
+    expect(checkLoopbackCsrf('GET', { host: 'evil.example:4320' }).ok).toBe(false);
+    expect(checkLoopbackCsrf('HEAD', { host: '127.0.0.1.evil.example:4320' }).ok).toBe(false);
+    expect(checkLoopbackCsrf('GET', { host: '127.0.0.1:4320' }).ok).toBe(true);
+    expect(checkLoopbackCsrf('GET', { host: 'localhost:5178' }).ok).toBe(true);
+    expect(checkLoopbackCsrf('GET', { host: '[::1]:4320' }).ok).toBe(true);
+    expect(checkLoopbackCsrf('GET', { host: '::1' }).ok).toBe(true);
+    expect(checkLoopbackCsrf('POST', { host: '127.0.0.1:4320', referer: 'https://evil.example/page' }).ok).toBe(false);
+
+    const h = await startHarness();
+    const blocked = await rawHttp(h.port, 'GET', '/api/health', { host: 'rebind.attacker.example:4320' });
+    expect(blocked.status).toBe(403);
+    expect(blocked.body).toContain('Non-loopback Host');
+
+    const allowed = await rawHttp(h.port, 'GET', '/api/health', { host: `localhost:${h.port}` });
+    expect(allowed.status).toBe(200);
+  });
+
+  it('enforces upload extension allowlist, atomic writes, old-ext cleanup, artifact invalidation, and safe /files/* headers', async () => {
+    const h = await startHarness({ maxUploadBytes: 64 });
+    const createdRes = await fetch(`${h.baseUrl}/api/jobs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Upload Sec Test' }),
+    });
+    expect(createdRes.status).toBe(201);
+    const { job } = (await createdRes.json()) as { job: { id: string; workDir: string } };
+
+    // Reject .svg and .html immediately for person_image
+    const svgRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=person_image&filename=xss.svg`, {
+      method: 'POST',
+      body: '<svg onload="alert(1)"/>',
+    });
+    expect(svgRes.status).toBe(400);
+    expect(existsSync(join(job.workDir, 'inputs/person_image.svg'))).toBe(false);
+
+    const htmlRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=person_image&filename=evil.html`, {
+      method: 'POST',
+      body: '<html><script>alert(1)</script></html>',
+    });
+    expect(htmlRes.status).toBe(400);
+
+    // Upload valid .jpg first
+    const jpgRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=person_image&filename=face.jpg`, {
+      method: 'POST',
+      body: Buffer.from('JPG_BYTES_V1'),
+    });
+    expect(jpgRes.status).toBe(200);
+    expect(existsSync(join(job.workDir, 'inputs/person_image.jpg'))).toBe(true);
+
+    // Seed derived anchor artifacts to verify invalidation on replacement
+    mkdirSync(join(job.workDir, 'project/assets'), { recursive: true });
+    writeFileSync(join(job.workDir, 'inputs/host-anchor.png'), 'OLD_ANCHOR_1');
+    writeFileSync(join(job.workDir, 'project/assets/host-anchor.png'), 'OLD_ANCHOR_2');
+    h.db.upsertAsset({
+      id: 'anchor-1',
+      jobId: job.id,
+      role: 'anchor_image',
+      filename: 'host-anchor.png',
+      relPath: 'project/assets/host-anchor.png',
+      mime: 'image/png',
+      sizeBytes: 12,
+    });
+    h.db.updateJob(job.id, { result: { anchorImageUrl: '/old-anchor', refClipMp4Url: '/keep-ref' } });
+
+    // Replace with .png -> old .jpg deleted + anchor invalidated + refClipMp4Url preserved
+    const pngRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=person_image&filename=face.png`, {
+      method: 'POST',
+      body: Buffer.from('PNG_BYTES_V2'),
+    });
+    expect(pngRes.status).toBe(200);
+    const pngJson = (await pngRes.json()) as { job: { result: { anchorImageUrl?: string; refClipMp4Url?: string } | null } };
+    expect(existsSync(join(job.workDir, 'inputs/person_image.png'))).toBe(true);
+    expect(existsSync(join(job.workDir, 'inputs/person_image.jpg'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'inputs/host-anchor.png'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'project/assets/host-anchor.png'))).toBe(false);
+    expect(h.db.getAssetByRole(job.id, 'anchor_image')).toBeNull();
+    expect(pngJson.job.result?.anchorImageUrl).toBeUndefined();
+    expect(pngJson.job.result?.refClipMp4Url).toBe('/keep-ref');
+
+    // Oversized replacement (413) MUST NOT destroy existing valid person_image.png
+    const tooBig = await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=person_image&filename=big.png`, {
+      method: 'POST',
+      body: Buffer.alloc(128, 0x41),
+    });
+    expect(tooBig.status).toBe(413);
+    expect(readFileSync(join(job.workDir, 'inputs/person_image.png'), 'utf8')).toBe('PNG_BYTES_V2');
+
+    // /files/* headers: nosniff + CSP sandbox, and unsafe extensions downgraded to octet-stream + attachment
+    const fileRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/files/inputs/person_image.png`);
+    expect(fileRes.status).toBe(200);
+    expect(fileRes.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(fileRes.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+    expect(fileRes.headers.get('content-type')).toBe('image/png');
+
+    // Even if an .svg or .html somehow exists on disk inside workDir, /files/* must NEVER serve active content
+    writeFileSync(join(job.workDir, 'inputs/sneaky.svg'), '<svg/>');
+    const sneakyRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/files/inputs/sneaky.svg`);
+    expect(sneakyRes.status).toBe(200);
+    expect(sneakyRes.headers.get('content-type')).toBe('application/octet-stream');
+    expect(sneakyRes.headers.get('content-disposition')).toContain('attachment');
+    expect(sneakyRes.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(sneakyRes.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+
+    writeFileSync(join(job.workDir, 'inputs/sneaky.html'), '<html></html>');
+    const sneakyHtmlRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/files/inputs/sneaky.html`);
+    expect(sneakyHtmlRes.status).toBe(200);
+    expect(sneakyHtmlRes.headers.get('content-type')).toBe('application/octet-stream');
+    expect(sneakyHtmlRes.headers.get('content-disposition')).toContain('attachment');
+
+    // Extensionless filename uses safe default extension (.wav for ref_audio) and invalidates cloned preview
+    writeFileSync(join(job.workDir, 'inputs/cloned-preview.wav'), 'OLD_WAV');
+    h.db.upsertAsset({
+      id: 'preview-1',
+      jobId: job.id,
+      role: 'cloned_preview',
+      filename: 'cloned-preview.wav',
+      relPath: 'inputs/cloned-preview.wav',
+      mime: 'audio/wav',
+      sizeBytes: 7,
+    });
+    h.db.updateJob(job.id, { result: { clonedWavUrl: '/old-wav', refClipMp4Url: '/keep-ref' } });
+    const audioNoExtRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_audio&filename=voice_clip`, {
+      method: 'POST',
+      body: Buffer.from('WAV_BYTES'),
+    });
+    expect(audioNoExtRes.status).toBe(200);
+    expect(existsSync(join(job.workDir, 'inputs/ref_audio.wav'))).toBe(true);
+    expect(existsSync(join(job.workDir, 'inputs/cloned-preview.wav'))).toBe(false);
+    expect(h.db.getAssetByRole(job.id, 'cloned_preview')).toBeNull();
+    expect(h.db.getJob(job.id)?.result?.clonedWavUrl).toBeUndefined();
+
+    // Replacing ref_video resets plan/estimate/result/status/stage and deletes derived directories & assets
+    mkdirSync(join(job.workDir, 'ref'), { recursive: true });
+    mkdirSync(join(job.workDir, 'template'), { recursive: true });
+    mkdirSync(join(job.workDir, 'generated'), { recursive: true });
+    writeFileSync(join(job.workDir, 'inputs/ref-clip.mp4'), 'CLIP');
+    writeFileSync(join(job.workDir, 'inputs/ref-clip.key'), 'KEY');
+    writeFileSync(join(job.workDir, 'ref/timeline.md'), 'TL');
+    h.db.upsertAsset({
+      id: 'clip-1',
+      jobId: job.id,
+      role: 'generated_clip',
+      filename: 'ref-clip.mp4',
+      relPath: 'inputs/ref-clip.mp4',
+      mime: 'video/mp4',
+      sizeBytes: 4,
+    });
+    h.db.updateJob(job.id, { status: 'awaiting_confirm', stage: 'anchor', errorMessage: 'old err' });
+    const refVidRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_video&filename=new_ref.mp4`, {
+      method: 'POST',
+      body: Buffer.from('NEW_MP4'),
+    });
+    expect(refVidRes.status).toBe(200);
+    expect(existsSync(join(job.workDir, 'inputs/ref-clip.mp4'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'ref'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'template'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'generated'))).toBe(false);
+    expect(h.db.getAssetByRole(job.id, 'generated_clip')).toBeNull();
+    const afterRefVid = h.db.getJob(job.id);
+    expect(afterRefVid?.status).toBe('draft');
+    expect(afterRefVid?.stage).toBe('upload');
+    expect(afterRefVid?.plan).toBeNull();
+    expect(afterRefVid?.estimate).toBeNull();
+    expect(afterRefVid?.result).toBeNull();
+    expect(afterRefVid?.errorMessage).toBeNull();
+
+    // Path traversal / absolute path rejected with 403
+    const absRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/files/%2Fetc%2Fpasswd`);
+    expect(absRes.status).toBe(403);
+    const nullByteRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/files/inputs%2Fperson_image.png%00.txt`);
+    expect(nullByteRes.status).toBe(403);
+  });
+
+  it('handles PUT /api/config safely (clearApiKey, cross-origin clear, 400 validation without bricking)', async () => {
+    const h = await startHarness({
+      env: { MAAS_BASE_URL: 'https://maas-a.example', MAAS_API_KEY: 'sk-old-secret-123456' },
+    });
+
+    // Invalid URL & invalid defaults -> 400, never 500
+    const badUrl = await fetch(`${h.baseUrl}/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ baseUrl: 'not-a-valid-url' }),
+    });
+    expect(badUrl.status).toBe(400);
+
+    const badDefaults = await fetch(`${h.baseUrl}/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ defaults: { llm: 123 } }),
+    });
+    expect(badDefaults.status).toBe(400);
+
+    // Health and config stay 200
+    expect((await fetch(`${h.baseUrl}/api/health`)).status).toBe(200);
+    expect((await fetch(`${h.baseUrl}/api/config`)).status).toBe(200);
+
+    // Changing origin without new apiKey clears key
+    const switchOrigin = await fetch(`${h.baseUrl}/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ baseUrl: 'https://maas-b.example' }),
+    });
+    expect(switchOrigin.status).toBe(200);
+    const swJson = (await switchOrigin.json()) as { hasApiKey: boolean; maskedApiKey: string; apiKeyCleared?: boolean };
+    expect(swJson.hasApiKey).toBe(false);
+    expect(swJson.maskedApiKey).toBe('');
+    expect(swJson.apiKeyCleared).toBe(true);
+
+    // Set key then clearApiKey: true
+    await fetch(`${h.baseUrl}/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ apiKey: 'sk-new-secret-abcdef' }),
+    });
+    const clearRes = await fetch(`${h.baseUrl}/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ clearApiKey: true }),
+    });
+    expect(clearRes.status).toBe(200);
+    const clJson = (await clearRes.json()) as { hasApiKey: boolean; maskedApiKey: string; apiKeyCleared?: boolean };
+    expect(clJson.hasApiKey).toBe(false);
+    expect(clJson.maskedApiKey).toBe('');
+    expect(clJson.apiKeyCleared).toBe(true);
+  });
+
+  it('enforces isBusy 409 lock, trim/plan/JSON validation (400), and recomputes estimate on PATCH', async () => {
+    const mockFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ data: { pricing_unit: 'video_second', unit_price: '0.5', output_price_per_m: '10' } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    const h = await startHarness({
+      env: { MAAS_BASE_URL: 'https://maas.example', MAAS_API_KEY: 'sk-test-key-123456', MAAS_VIDEO_MODEL: 'demo-video' },
+      fetchImpl: mockFetch,
+    });
+
+    // Reject non-object JSON body
+    const arrBody = await fetch(`${h.baseUrl}/api/jobs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify([1, 2, 3]),
+    });
+    expect(arrBody.status).toBe(400);
+
+    // Reject inverted trim on POST /api/jobs
+    const invCreate = await fetch(`${h.baseUrl}/api/jobs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ trimStartSec: 8, trimEndSec: 5 }),
+    });
+    expect(invCreate.status).toBe(400);
+
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Val & Estimate' }),
+      })
+    ).json()) as { job: { id: string } };
+
+    // Reject inverted trim on PATCH /api/jobs/:id
+    const invPatch = await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ trimStartSec: 9, trimEndSec: 9 }),
+    });
+    expect(invPatch.status).toBe(400);
+
+    // Reject malformed plan on PATCH /plan
+    const badPlan = await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ plan: { anchorPrompt: 'ok', beats: 'not-array', shots: [] } }),
+    });
+    expect(badPlan.status).toBe(400);
+
+    // Valid PATCH /plan recomputes estimate
+    const validPlan = {
+      referenceDurationSec: 8,
+      shotCount: 1,
+      hasSplitScreen: false,
+      anchorPrompt: 'warm room',
+      beats: [{ index: 0, startSec: 0, endSec: 4, originalText: '原文', newText: '新文案' }],
+      shots: [{ id: 'host-talk', kind: 'host_talk', seconds: 8, aspect: '9:16', prompt: 'host' }],
+    };
+    const planRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ plan: validPlan }),
+    });
+    expect(planRes.status).toBe(200);
+    const planJson = (await planRes.json()) as { job: { estimate: { totalCny: number | null } | null } };
+    expect(planJson.job.estimate?.totalCny).toBe(4); // 8s * 0.5 CNY/s
+
+    // PATCH changing models/voiceMode recomputes estimate
+    const modeRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ voiceMode: 'clone_narration', models: { videoResolution: '1080P', tts: 'demo-tts' } }),
+    });
+    expect(modeRes.status).toBe(200);
+    const modeJson = (await modeRes.json()) as { job: { estimate: { items: unknown[] } | null } };
+    expect(modeJson.job.estimate?.items).toHaveLength(2); // host_talk + clone_narration TTS
+
+    // Busy lock returns 409 across all mutation routes
+    let releaseTask!: () => void;
+    h.queue.enqueue({
+      jobId: job.id,
+      run: () =>
+        new Promise<void>((resolve) => {
+          releaseTask = resolve;
+        }),
+    });
+
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ topic: 'blocked' }),
+        })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ plan: validPlan }),
+        })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=person_image&filename=a.png`, {
+          method: 'POST',
+          body: 'PNG',
+        })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/anchor/regenerate`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+        })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/voice/preview`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+        })
+      ).status,
+    ).toBe(409);
+
+    releaseTask();
+  });
+
+  it('sends unicast SSE snapshot only to newly connected client and does not broadcast to existing subscriber', async () => {
+    const h = await startHarness();
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'SSE Unicast' }),
+      })
+    ).json()) as { job: { id: string } };
+
+    const openSse = () =>
+      new Promise<{ chunks: string[]; close: () => void }>((resolve, reject) => {
+        const chunks: string[] = [];
+        const req = httpRequest({ host: '127.0.0.1', port: h.port, path: `/api/jobs/${job.id}/events` }, (res) => {
+          res.setEncoding('utf8');
+          res.on('data', (chunk: string) => {
+            chunks.push(chunk);
+            if (chunks.join('').includes('event: snapshot')) {
+              resolve({ chunks, close: () => req.destroy() });
+            }
+          });
+        });
+        req.on('error', reject);
+        req.end();
+      });
+
+    const sub1 = await openSse();
+    const countSnapshots = (chunks: string[]) => (chunks.join('').match(/event: snapshot/g) ?? []).length;
+    expect(countSnapshots(sub1.chunks)).toBe(1);
+
+    const sub2 = await openSse();
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(countSnapshots(sub2.chunks)).toBe(1);
+    expect(countSnapshots(sub1.chunks)).toBe(1); // MUST remain 1 (no broadcast!)
+
+    sub1.close();
+    sub2.close();
+  });
+
+  it('rejects clone_narration on POST /analyze and POST /produce when ref_audio is missing (400)', async () => {
+    const h = await startHarness({
+      env: {
+        MAAS_BASE_URL: 'https://maas.example',
+        MAAS_API_KEY: 'sk-test-key-123456',
+        MAAS_VIDEO_MODEL: 'demo-video',
+        MAAS_TTS_MODEL: 'demo-tts',
+      },
+    });
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Clone Guard', voiceMode: 'clone_narration' }),
+      })
+    ).json()) as { job: { id: string } };
+
+    // Upload ref_video only (no ref_audio)
+    await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_video&filename=ref.mp4`, {
+      method: 'POST',
+      body: Buffer.from('FAKE_MP4'),
+    });
+
+    const analyzeRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/analyze`, { method: 'POST' });
+    expect(analyzeRes.status).toBe(400);
+    expect((await analyzeRes.json()) as { error: string }).toEqual({ error: '克隆旁白模式请先上传参考声音文件' });
+
+    // Even if a plan exists, POST /produce must still require ref_audio
+    h.db.updateJob(job.id, {
+      plan: {
+        referenceDurationSec: 5,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: 'p',
+        beats: [{ index: 0, startSec: 0, endSec: 5, originalText: 'a', newText: 'b' }],
+        shots: [{ id: 'host-talk', kind: 'host_talk', seconds: 5, aspect: '9:16', prompt: 'p' }],
+      },
+    });
+    const produceRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/produce`, { method: 'POST' });
+    expect(produceRes.status).toBe(400);
+    expect((await produceRes.json()) as { error: string }).toEqual({ error: '克隆旁白模式请先上传参考声音文件' });
+  });
+
+  it('DELETE /api/jobs/:id awaits queue cancellation and Studio close before removing workDir', async () => {
+    const h = await startHarness();
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Delete Race' }),
+      })
+    ).json()) as { job: { id: string; workDir: string } };
+
+    let runnerExitedWhileDirStillExisted = false;
+    h.queue.enqueue({
+      jobId: job.id,
+      run: (signal) =>
+        new Promise<void>((resolve) => {
+          signal.addEventListener('abort', () => {
+            setTimeout(() => {
+              // Because DELETE must await cancelAndWait BEFORE rmSync(workDir),
+              // the directory MUST still exist while the runner is winding down!
+              runnerExitedWhileDirStillExisted = existsSync(job.workDir);
+              resolve();
+            }, 60);
+          });
+        }),
+    });
+
+    const delRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}`, { method: 'DELETE' });
+    expect(delRes.status).toBe(200);
+    expect(runnerExitedWhileDirStillExisted).toBe(true);
+    expect(existsSync(job.workDir)).toBe(false);
+    expect(h.db.getJob(job.id)).toBeNull();
+  });
+
+  it('sets stage on /analyze and /produce enqueue, cleans project/ cloned_preview on ref_video replace, and handles concurrent delete during upload stream with 404', async () => {
+    const h = await startHarness({
+      env: {
+        MAAS_BASE_URL: 'https://maas.example',
+        MAAS_API_KEY: 'sk-test-key',
+        MAAS_VIDEO_MODEL: 'demo-video',
+      },
+    });
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Stage & Invalidate' }),
+      })
+    ).json()) as { job: { id: string; workDir: string } };
+
+    // Upload ref_video and simulate a completed clone_narration project/assets/voice.m4a asset
+    await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_video&filename=ref.mp4`, {
+      method: 'POST',
+      body: Buffer.from('FAKE_MP4'),
+    });
+    mkdirSync(join(job.workDir, 'project/assets'), { recursive: true });
+    writeFileSync(join(job.workDir, 'project/assets/voice.m4a'), 'M4A');
+    h.db.upsertAsset({
+      id: 'cloned-m4a',
+      jobId: job.id,
+      role: 'cloned_preview',
+      filename: 'voice.m4a',
+      relPath: 'project/assets/voice.m4a',
+      mime: 'audio/mp4',
+      sizeBytes: 3,
+    });
+    h.db.updateJob(job.id, {
+      status: 'completed',
+      stage: 'done',
+      plan: {
+        referenceDurationSec: 5,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: 'p',
+        beats: [{ index: 0, startSec: 0, endSec: 5, originalText: 'a', newText: 'b' }],
+        shots: [{ id: 'host-talk', kind: 'host_talk', seconds: 5, aspect: '9:16', prompt: 'p' }],
+      },
+    });
+
+    // POST /produce on a completed job (stage='done') immediately moves stage to 'video_gen'
+    const prodRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/produce`, { method: 'POST' });
+    expect(prodRes.status).toBe(202);
+    const prodBody = (await prodRes.json()) as { job: { status: string; stage: string } };
+    expect(prodBody.job.stage).toBe('video_gen');
+    await h.queue.cancelAndWait(job.id);
+
+    // POST /analyze immediately moves stage to 'trim'
+    const anaRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/analyze`, { method: 'POST' });
+    expect(anaRes.status).toBe(202);
+    const anaBody = (await anaRes.json()) as { job: { status: string; stage: string } };
+    expect(anaBody.job.stage).toBe('trim');
+    await h.queue.cancelAndWait(job.id);
+
+    // Replacing ref_video removes dangling cloned_preview pointing into project/
+    const replaceRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_video&filename=ref2.mp4`, {
+      method: 'POST',
+      body: Buffer.from('FAKE_MP4_2'),
+    });
+    expect(replaceRes.status).toBe(200);
+    expect(h.db.getAssetByRole(job.id, 'cloned_preview')).toBeNull();
+
+    // Concurrent DELETE while an upload stream is in flight must return 404 (not ENOENT 500)
+    const uploadDone = new Promise<number>((resolveStatus, rejectErr) => {
+      const req = httpRequest(
+        `${h.baseUrl}/api/jobs/${job.id}/upload?role=person_image&filename=face.png`,
+        { method: 'POST' },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolveStatus(res.statusCode ?? 0));
+        },
+      );
+      req.on('error', rejectErr);
+      req.write(Buffer.from('PNG_PART1'));
+      setTimeout(() => {
+        void fetch(`${h.baseUrl}/api/jobs/${job.id}`, { method: 'DELETE' }).then(() => {
+          req.end(Buffer.from('PNG_PART2'));
+        });
+      }, 30);
+    });
+    expect(await uploadDone).toBe(404);
+  });
+
+  it('enforces strict same-origin CSRF (blocks same-site & cross-port Origin/Referer, requires JSON Content-Type)', async () => {
+    // Reject same-site and mismatched ports/hosts
+    expect(checkLoopbackCsrf('POST', { host: '127.0.0.1:4320', 'sec-fetch-site': 'same-site' }).ok).toBe(false);
+    expect(checkLoopbackCsrf('POST', { host: '127.0.0.1:4320', origin: 'http://127.0.0.1:5178' }).ok).toBe(false);
+    expect(checkLoopbackCsrf('POST', { host: '127.0.0.1:4320', referer: 'http://localhost:4320/app' }).ok).toBe(false);
+    // Allow Vite dev proxy (changeOrigin: false preserves Host: 127.0.0.1:5178)
+    expect(
+      checkLoopbackCsrf('POST', {
+        host: '127.0.0.1:5178',
+        'sec-fetch-site': 'same-origin',
+        origin: 'http://127.0.0.1:5178',
+      }).ok,
+    ).toBe(true);
+    expect(checkLoopbackCsrf('POST', { host: '[::1]:4320', origin: 'http://[::1]:4320' }).ok).toBe(true);
+
+    const h = await startHarness();
+    const nonJson = await rawHttp(
+      h.port,
+      'POST',
+      '/api/jobs',
+      { host: `127.0.0.1:${h.port}`, 'content-type': 'text/plain', 'content-length': '2' },
+      '{}',
+    );
+    expect(nonJson.status).toBe(415);
+
+    const crossPort = await rawHttp(
+      h.port,
+      'POST',
+      '/api/jobs',
+      {
+        host: `127.0.0.1:${h.port}`,
+        origin: 'http://127.0.0.1:9999',
+        'content-type': 'application/json',
+      },
+      JSON.stringify({ title: 'csrf' }),
+    );
+    expect(crossPort.status).toBe(403);
+
+    // Bodyless POST still works without Content-Type
+    const created = await fetch(`${h.baseUrl}/api/jobs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'ok' }),
+    });
+    const { job } = (await created.json()) as { job: { id: string } };
+    const cancelNoBody = await rawHttp(h.port, 'POST', `/api/jobs/${job.id}/cancel`, { host: `127.0.0.1:${h.port}` });
+    expect(cancelNoBody.status).toBe(200);
+  });
+
+  it('blocks escaping symlinks, dot-dirs under /files/*, unknown /api/* SPA fallback, and malformed URLs; handles HEAD', async () => {
+    const staticDir = mkdtempSync(join(tmpdir(), 'wb-static-'));
+    const outsideDir = mkdtempSync(join(tmpdir(), 'wb-outside-'));
+    try {
+      writeFileSync(join(staticDir, 'index.html'), '<html>SPA</html>', 'utf8');
+      writeFileSync(join(outsideDir, 'secret.txt'), 'TOP_SECRET', 'utf8');
+      symlinkSync(join(outsideDir, 'secret.txt'), join(staticDir, 'escape.txt'));
+
+      const h = await startHarness({ staticDir });
+      const { job } = (await (
+        await fetch(`${h.baseUrl}/api/jobs`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ title: 'Path Sec' }),
+        })
+      ).json()) as { job: { id: string; workDir: string } };
+
+      // Symlink escaping workDir
+      mkdirSync(join(job.workDir, 'inputs'), { recursive: true });
+      symlinkSync(join(outsideDir, 'secret.txt'), join(job.workDir, 'inputs/link.txt'));
+      expect((await fetch(`${h.baseUrl}/api/jobs/${job.id}/files/inputs/link.txt`)).status).toBe(403);
+
+      // Dangling symlink escaping workDir
+      symlinkSync(join(outsideDir, 'missing.txt'), join(job.workDir, 'inputs/dangling.txt'));
+      expect((await fetch(`${h.baseUrl}/api/jobs/${job.id}/files/inputs/dangling.txt`)).status).toBe(403);
+
+      // Symlink escaping staticDir must NOT serve secret.txt (falls back to SPA index.html)
+      const staticEsc = await fetch(`${h.baseUrl}/escape.txt`);
+      expect(await staticEsc.text()).toBe('<html>SPA</html>');
+
+      // Dot-prefixed directories blocked under /files/*
+      mkdirSync(join(job.workDir, '.popost-home'), { recursive: true });
+      writeFileSync(join(job.workDir, '.popost-home/credentials.json'), '{"key":"nope"}', 'utf8');
+      expect((await fetch(`${h.baseUrl}/api/jobs/${job.id}/files/.popost-home/credentials.json`)).status).toBe(403);
+
+      // Unknown /api/* returns JSON 404 instead of SPA index.html
+      const unknownApi = await fetch(`${h.baseUrl}/api/does-not-exist`);
+      expect(unknownApi.status).toBe(404);
+      expect(unknownApi.headers.get('content-type')).toContain('application/json');
+
+      // Malformed req.url returns 400 (not unhandled rejection)
+      const badUrl = await rawHttp(h.port, 'GET', 'http://[::1:bad', { host: `127.0.0.1:${h.port}` });
+      expect(badUrl.status).toBe(400);
+
+      // HEAD returns headers without body
+      writeFileSync(join(job.workDir, 'inputs/hello.txt'), 'HELLO', 'utf8');
+      const headRes = await rawHttp(h.port, 'HEAD', `/api/jobs/${job.id}/files/inputs/hello.txt`, {
+        host: `127.0.0.1:${h.port}`,
+      });
+      expect(headRes.status).toBe(200);
+      expect(headRes.headers['content-length']).toBe('5');
+      expect(headRes.body).toBe('');
+    } finally {
+      rmSync(staticDir, { recursive: true, force: true });
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it('serializes activeOps (409 busy), aborts via POST /cancel, validates preview/anchor bodies, and enforces DELETE tombstone', async () => {
+    let previewStarted!: () => void;
+    const previewReady = new Promise<void>((r) => {
+      previewStarted = r;
+    });
+    let sawAbort = false;
+    const h = await startHarness({
+      pipelineOverrides: {
+        runVoiceClonePreview: ({ signal }: { signal?: AbortSignal }) =>
+          new Promise((resolve, reject) => {
+            previewStarted();
+            const onAbort = () => {
+              sawAbort = true;
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            };
+            signal?.addEventListener('abort', onAbort, { once: true });
+            setTimeout(() => resolve({ url: '/x', relPath: 'inputs/cloned-preview.wav', sizeBytes: 1 }), 2000);
+          }),
+      },
+    });
+
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'OpGuard Test' }),
+      })
+    ).json()) as { job: { id: string; workDir: string } };
+
+    // Upload ref_audio so voice/preview proceeds into pipeline
+    await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_audio&filename=ref.wav`, {
+      method: 'POST',
+      body: Buffer.from('WAV'),
+    });
+
+    // Body validation on voice/preview & anchor/regenerate
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/voice/preview`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ previewText: 12345 }),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/anchor/regenerate`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ strategy: 'evil_strategy' }),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/anchor/regenerate`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ prompt: 'a'.repeat(2001) }),
+        })
+      ).status,
+    ).toBe(400);
+
+    // Start slow voice/preview; concurrent mutations get 409; cancel aborts signal
+    const previewReq = fetch(`${h.baseUrl}/api/jobs/${job.id}/voice/preview`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ previewText: 'hello' }),
+    });
+    await previewReady;
+
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/anchor/regenerate`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+        })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ title: 'blocked' }),
+        })
+      ).status,
+    ).toBe(409);
+
+    const cancelRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/cancel`, { method: 'POST' });
+    expect((await cancelRes.json()) as { cancelled: boolean }).toEqual({ ok: true, cancelled: true });
+    const cancelledPreviewRes = await previewReq;
+    expect(cancelledPreviewRes.status).toBe(409);
+    expect(sawAbort).toBe(true);
+
+    // DELETE tombstone rejects concurrent upload/produce/studio with 404
+    let releaseQueue!: () => void;
+    h.queue.enqueue({
+      jobId: job.id,
+      run: () =>
+        new Promise<void>((resolve) => {
+          releaseQueue = resolve;
+        }),
+    });
+    const delPromise = fetch(`${h.baseUrl}/api/jobs/${job.id}`, { method: 'DELETE' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=person_image&filename=a.png`, {
+          method: 'POST',
+          body: Buffer.from('PNG'),
+        })
+      ).status,
+    ).toBe(404);
+    expect((await fetch(`${h.baseUrl}/api/jobs/${job.id}/produce`, { method: 'POST' })).status).toBe(404);
+    expect((await fetch(`${h.baseUrl}/api/jobs/${job.id}/studio`, { method: 'POST' })).status).toBe(404);
+    releaseQueue();
+    expect((await delPromise).status).toBe(200);
+  });
+
+  it('closes Studio session before removing project/ on ref_video replacement and resets refVideoDurationSec', async () => {
+    const h = await startHarness();
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'RefVideo Studio Close' }),
+      })
+    ).json()) as { job: { id: string; workDir: string } };
+
+    mkdirSync(join(job.workDir, 'project'), { recursive: true });
+    writeFileSync(join(job.workDir, 'project/video.json'), '{}', 'utf8');
+    h.db.updateJob(job.id, { refVideoDurationSec: 25.0 });
+
+    let projectExistedDuringStudioClose = false;
+    const spy = vi.spyOn(h.studioPool, 'closeJobAndWait').mockImplementation(async () => {
+      projectExistedDuringStudioClose = existsSync(join(job.workDir, 'project'));
+    });
+
+    const res = await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_video&filename=new.mp4`, {
+      method: 'POST',
+      body: Buffer.from('MP4'),
+    });
+    expect(res.status).toBe(200);
+    expect(spy).toHaveBeenCalledWith(job.id);
+    expect(projectExistedDuringStudioClose).toBe(true);
+    expect(existsSync(join(job.workDir, 'project'))).toBe(false);
+    // Probe fails in harness -> refVideoDurationSec reset to null
+    expect(h.db.getJob(job.id)?.refVideoDurationSec).toBeNull();
+  });
+
+  it('validates trim bounds & plan split/canvas dims, clears plan on real trim change, and protects stale estimate / error', async () => {
+    const mockFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ data: { pricing_unit: 'video_second', unit_price: '1.0' } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    const h = await startHarness({
+      env: { MAAS_BASE_URL: 'https://maas.example', MAAS_API_KEY: 'sk-test-123456', MAAS_VIDEO_MODEL: 'demo-v' },
+      fetchImpl: mockFetch,
+    });
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Trim & Estimate' }),
+      })
+    ).json()) as { job: { id: string } };
+
+    h.db.updateJob(job.id, { refVideoDurationSec: 12.0 });
+
+    // Reject trimEndSec > refVideoDurationSec + 0.1
+    const overTrim = await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ trimEndSec: 12.5 }),
+    });
+    expect(overTrim.status).toBe(400);
+
+    // Reject invalid splitStartSec/splitEndSec and non-positive canvas dimensions in PATCH /plan
+    const basePlan = {
+      referenceDurationSec: 8,
+      shotCount: 1,
+      hasSplitScreen: false,
+      anchorPrompt: 'ok',
+      beats: [{ index: 0, startSec: 0, endSec: 4, originalText: 'a', newText: 'b' }],
+      shots: [{ id: 's1', kind: 'host_talk', seconds: 8, aspect: '9:16', prompt: 'p' }],
+    };
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ plan: { ...basePlan, splitStartSec: 5, splitEndSec: 3 } }),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ plan: { ...basePlan, canvasWidth: 0 } }),
+        })
+      ).status,
+    ).toBe(400);
+
+    // Valid plan sets estimate
+    const okPlan = await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ plan: { ...basePlan, canvasWidth: 720, canvasHeight: 1280, maxClipSec: 15 } }),
+    });
+    expect(okPlan.status).toBe(200);
+    expect(((await okPlan.json()) as { job: { estimate: { totalCny: number | null } | null } }).job.estimate?.totalCny).toBe(8);
+
+    // Failed estimate recompute clears stale estimate rather than retaining old value
+    const estSpy = vi.spyOn(maasClient, 'estimateProductionCost').mockRejectedValueOnce(new Error('estimate boom'));
+    const failedEst = await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ voiceMode: 'clone_narration' }),
+    });
+    expect(failedEst.status).toBe(200);
+    expect(estSpy).toHaveBeenCalledTimes(1);
+    expect(((await failedEst.json()) as { job: { estimate: unknown } }).job.estimate).toBeNull();
+
+    // Stale estimate must NOT overwrite a newer snapshot update
+    let releaseEstimate!: (v: Awaited<ReturnType<typeof maasClient.estimateProductionCost>>) => void;
+    let estimateStarted!: () => void;
+    const estReady = new Promise<void>((r) => {
+      estimateStarted = r;
+    });
+    estSpy.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          estimateStarted();
+          releaseEstimate = resolve;
+        }),
+    );
+    const stalePatchReq = fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ voiceMode: 'native_host' }),
+    });
+    await estReady;
+    // Simulate a concurrent snapshot update winning while estimateProductionCost is in flight
+    h.db.updateJob(job.id, {
+      voiceMode: 'clone_narration',
+      estimate: { currency: 'CNY', items: [], totalCny: 99 },
+    });
+    releaseEstimate({ currency: 'CNY', items: [], totalCny: 1 });
+    const staleRes = await stalePatchReq;
+    expect(staleRes.status).toBe(200);
+    expect(h.db.getJob(job.id)?.estimate?.totalCny).toBe(99);
+    estSpy.mockRestore();
+
+    // Actual trim change > 0.01s clears plan & estimate
+    const trimRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ trimEndSec: 6.0 }),
+    });
+    expect(trimRes.status).toBe(200);
+    const trimmedJob = ((await trimRes.json()) as { job: { plan: unknown; estimate: unknown } }).job;
+    expect(trimmedJob.plan).toBeNull();
+    expect(trimmedJob.estimate).toBeNull();
+  });
+
+  it('enforces upload Content-Length preflight 413 with connection: close and formatted limit message', async () => {
+    const h = await startHarness({ maxUploadBytes: 32 });
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: '413 Preflight' }),
+      })
+    ).json()) as { job: { id: string } };
+
+    const res = await rawHttp(
+      h.port,
+      'POST',
+      `/api/jobs/${job.id}/upload?role=person_image&filename=big.png`,
+      { host: `127.0.0.1:${h.port}`, 'content-length': '1024' },
+      Buffer.alloc(64, 0x41),
+    );
+    expect(res.status).toBe(413);
+    expect(res.headers.connection).toBe('close');
+    expect(res.body).toContain('32 bytes');
+  });
+
+  it('caps SSE connections, drops slow consumers, rejects closed hub subscribe, and emits up to 100 snapshot events', async () => {
+    const h = await startHarness();
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'SSE Cap' }),
+      })
+    ).json()) as { job: { id: string } };
+
+    for (let i = 0; i < 105; i++) {
+      h.db.appendEvent(job.id, 'info', 'describe', `ev-${i}`);
+    }
+
+    // Verify snapshot returns 100 events
+    const snapText = await new Promise<string>((resolve, reject) => {
+      let settled = false;
+      const req = httpRequest({ host: '127.0.0.1', port: h.port, path: `/api/jobs/${job.id}/events` }, (res) => {
+        let buf = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => {
+          buf += chunk;
+          const afterSnap = buf.split('event: snapshot')[1];
+          if (!settled && afterSnap && afterSnap.includes('\n\n')) {
+            settled = true;
+            resolve(buf);
+            req.destroy();
+          }
+        });
+      });
+      req.on('error', (err) => {
+        if (!settled) reject(err);
+      });
+      req.end();
+    });
+    const dataLine = snapText.split('\n').find((l) => l.startsWith('data: '));
+    const snapPayload = JSON.parse((dataLine ?? 'data: {}').slice(6)) as { events: Array<{ message: string }> };
+    expect(snapPayload.events).toHaveLength(100);
+    expect(snapPayload.events[0]?.message).toBe('ev-5');
+    expect(snapPayload.events[99]?.message).toBe('ev-104');
+
+    // Unit-check per-job cap (2), global cap (3), and slow-consumer destroy using mock ServerResponse
+    const cappedHub = new JobEventHub({ maxClientsPerJob: 2, maxTotalClients: 3, maxBufferedBytes: 16 });
+    const makeFakeRes = (writableLength = 0) => {
+      const listeners = new Map<string, Array<() => void>>();
+      return {
+        headersSent: false,
+        writableEnded: false,
+        destroyed: false,
+        writableLength,
+        statusCode: 0,
+        body: '',
+        writeHead(status: number) {
+          this.statusCode = status;
+          this.headersSent = true;
+          return this;
+        },
+        write(chunk: string) {
+          this.body += chunk;
+          return true;
+        },
+        end(chunk?: string) {
+          if (chunk) this.body += chunk;
+          this.writableEnded = true;
+          return this;
+        },
+        destroy() {
+          this.destroyed = true;
+          listeners.get('close')?.forEach((fn) => fn());
+          return this;
+        },
+        on(ev: string, fn: () => void) {
+          listeners.set(ev, [...(listeners.get(ev) ?? []), fn]);
+          return this;
+        },
+      };
+    };
+
+    const r1 = makeFakeRes();
+    const r2 = makeFakeRes();
+    const r3 = makeFakeRes();
+    const r4 = makeFakeRes();
+    const r5 = makeFakeRes();
+    expect(cappedHub.subscribe('j-cap', r1 as never)).toBe(true);
+    expect(cappedHub.subscribe('j-cap', r2 as never)).toBe(true);
+    expect(cappedHub.subscribe('j-cap', r3 as never)).toBe(false);
+    expect(r3.statusCode).toBe(429);
+
+    // Global cap (3 total across jobs)
+    expect(cappedHub.subscribe('j-other', r4 as never)).toBe(true);
+    expect(cappedHub.subscribe('j-third', r5 as never)).toBe(false);
+    expect(r5.statusCode).toBe(429);
+
+    // Slow consumer with writableLength > maxBufferedBytes is destroyed on emit
+    r1.writableLength = 100;
+    cappedHub.emit('j-cap', 'log', { msg: 'overflow' });
+    expect(r1.destroyed).toBe(true);
+
+    // Closed hub rejects new subscribe with 503
+    cappedHub.close();
+    const rAfterClose = makeFakeRes();
+    expect(cappedHub.subscribe('j-cap', rAfterClose as never)).toBe(false);
+    expect(rAfterClose.statusCode).toBe(503);
+  });
+
+  it('blocks URL-encoded %2F / %5C dot-dir traversal under /api/jobs/:id/files/*', async () => {
+    const h = await startHarness();
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'DotDir Bypass' }),
+      })
+    ).json()) as { job: { id: string; workDir: string } };
+
+    mkdirSync(join(job.workDir, '.popost-home'), { recursive: true });
+    writeFileSync(join(job.workDir, '.popost-home/credentials.json'), '{"secret":"no"}');
+
+    const encodedSlash = await fetch(`${h.baseUrl}/api/jobs/${job.id}/files/inputs%2F..%2F.popost-home%2Fcredentials.json`);
+    expect(encodedSlash.status).toBe(403);
+    const encodedBackslash = await fetch(
+      `${h.baseUrl}/api/jobs/${job.id}/files/inputs%5C..%5C.popost-home%5Ccredentials.json`,
+    );
+    expect(encodedBackslash.status).toBe(403);
+    const directDot = await fetch(`${h.baseUrl}/api/jobs/${job.id}/files/.popost-home/credentials.json`);
+    expect(directDot.status).toBe(403);
+  });
+});

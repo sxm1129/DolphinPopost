@@ -1,4 +1,5 @@
-import type { JobRecord, JobStage } from '../../../shared/types.ts';
+import { useState } from 'react';
+import type { JobRecord, JobStage, JobStatus } from '../../../shared/types.ts';
 import { api } from '../api.ts';
 
 const STAGES: Array<{ id: JobStage; label: string }> = [
@@ -12,63 +13,230 @@ const STAGES: Array<{ id: JobStage; label: string }> = [
   { id: 'render', label: '渲染最终 MP4' },
 ];
 
+const STAGE2_STAGES: ReadonlySet<JobStage> = new Set(['video_gen', 'speech_check', 'fill', 'render']);
+
+const STATUS_BADGE: Record<JobStatus, { label: string; cls: string }> = {
+  draft: { label: '草稿', cls: 'wb-badge-muted' },
+  queued: { label: '排队中', cls: 'wb-badge-accent' },
+  analyzing: { label: '拆解规划中', cls: 'wb-badge-accent' },
+  awaiting_confirm: { label: '等待确认', cls: 'wb-badge-warn' },
+  generating: { label: '生成视频中', cls: 'wb-badge-accent' },
+  rendering: { label: '渲染中', cls: 'wb-badge-accent' },
+  completed: { label: '已完成', cls: 'wb-badge-ok' },
+  failed: { label: '执行失败', cls: 'wb-badge-err' },
+  cancelled: { label: '已取消', cls: 'wb-badge-warn' },
+};
+
 interface Props {
   job: JobRecord;
   onJobUpdated: (job: JobRecord) => void;
   onError: (msg: string) => void;
+  onGoStep?: (step: 1 | 2 | 3 | 4) => void;
 }
 
-export function Step3Progress({ job, onJobUpdated, onError }: Props) {
+export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
+  const [cancelling, setCancelling] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [reanalyzing, setReanalyzing] = useState(false);
+
   const activeIdx = STAGES.findIndex((s) => s.id === job.stage);
   const isRunning = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
+  const isFailed = job.status === 'failed';
+  const isCancelled = job.status === 'cancelled';
+  const canRetry = isFailed || isCancelled;
+  const shouldRetryProduce = STAGE2_STAGES.has(job.stage) && Boolean(job.plan);
+  const hasRefVideo = Boolean(job.assets?.some((a) => a.role === 'ref_video'));
+  const hasRefAudio = Boolean(job.assets?.some((a) => a.role === 'ref_audio'));
+  const missingCloneAudio = job.voiceMode === 'clone_narration' && !hasRefAudio;
+  const actionBusy = cancelling || retrying || reanalyzing;
+  const statusBadge = STATUS_BADGE[job.status] ?? STATUS_BADGE.draft;
 
   const handleCancel = async () => {
+    setCancelling(true);
+    onError('');
     try {
       await api.cancelJob(job.id);
       const res = await api.getJob(job.id);
       onJobUpdated(res.job);
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCancelling(false);
     }
   };
 
   const handleRetry = async () => {
+    setRetrying(true);
+    onError('');
     try {
-      const inStage2 = ['video_gen', 'speech_check', 'fill', 'render'].includes(job.stage);
-      const hasPerson = Boolean(job.assets?.some((a) => a.role === 'person_image'));
-      const hasAnchor = Boolean(job.assets?.some((a) => a.role === 'anchor_image'));
-      const readyForProduce = inStage2 || (Boolean(job.plan) && (!hasPerson || hasAnchor));
-      const res = readyForProduce ? await api.startProduce(job.id) : await api.startAnalyze(job.id);
+      const res = shouldRetryProduce ? await api.startProduce(job.id) : await api.startAnalyze(job.id);
       if (res.job) onJobUpdated(res.job);
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  const handleReanalyze = async () => {
+    setReanalyzing(true);
+    onError('');
+    try {
+      const res = await api.startAnalyze(job.id);
+      if (res.job) onJobUpdated(res.job);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setReanalyzing(false);
     }
   };
 
   return (
     <div className="wb-card">
       <div className="wb-card-title">
-        <span>流水线执行进度（状态：{job.status}）</span>
+        <div className="wb-row">
+          <span>流水线执行进度</span>
+          <span className={`wb-badge ${statusBadge.cls}`}>{statusBadge.label}</span>
+          {job.voiceMode === 'clone_narration' && (
+            <span className="wb-badge wb-badge-muted">克隆旁白配音</span>
+          )}
+        </div>
         <div className="wb-row">
           {isRunning && (
-            <button className="wb-btn wb-btn-danger wb-btn-sm" onClick={handleCancel}>
-              取消任务
+            <button
+              type="button"
+              className="wb-btn wb-btn-danger wb-btn-sm"
+              disabled={actionBusy}
+              onClick={() => void handleCancel()}
+            >
+              {cancelling ? '取消中...' : '取消当前任务'}
             </button>
           )}
-          {(job.status === 'failed' || job.status === 'cancelled') && (
-            <button className="wb-btn wb-btn-primary wb-btn-sm" onClick={handleRetry}>
-              断点续跑（不重复扣费）
+          {canRetry && (
+            <>
+              {shouldRetryProduce && (
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-sm"
+                  disabled={actionBusy || !hasRefVideo || missingCloneAudio}
+                  onClick={() => void handleReanalyze()}
+                  title={
+                    !hasRefVideo
+                      ? '请先上传参考视频'
+                      : missingCloneAudio
+                        ? '克隆旁白模式需要先上传参考人声'
+                        : '从阶段一重新拆解参考视频、改编脚本与定妆照'
+                  }
+                >
+                  {reanalyzing ? '重新拆解中...' : '重新拆解规划'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="wb-btn wb-btn-primary wb-btn-sm"
+                disabled={actionBusy || (!shouldRetryProduce && !hasRefVideo) || missingCloneAudio}
+                onClick={() => void handleRetry()}
+                title={
+                  missingCloneAudio
+                    ? '克隆旁白模式需要先上传参考人声'
+                    : !shouldRetryProduce && !hasRefVideo
+                      ? '请先上传参考视频'
+                      : shouldRetryProduce
+                        ? '从阶段二断点续跑生视频与渲染'
+                        : '从阶段一重试拆解与规划'
+                }
+              >
+                {retrying ? '启动中...' : '断点续跑 / 重试'}
+              </button>
+            </>
+          )}
+          {job.status === 'awaiting_confirm' && onGoStep && (
+            <button
+              type="button"
+              className="wb-btn wb-btn-primary wb-btn-sm"
+              onClick={() => onGoStep(2)}
+            >
+              前往②核对脚本与定妆照
             </button>
           )}
         </div>
       </div>
 
-      {job.errorMessage && <div className="wb-alert-err">{job.errorMessage}</div>}
+      {job.errorMessage && (
+        <div
+          className={isCancelled ? 'wb-alert-warn' : 'wb-alert-err'}
+          role={isCancelled ? 'status' : 'alert'}
+        >
+          {job.errorMessage}
+        </div>
+      )}
+
+      {job.status === 'queued' && (
+        <div className="wb-muted" role="status">
+          任务排队中，等待当前执行任务完成后自动启动。
+        </div>
+      )}
+
+      {canRetry && missingCloneAudio && (
+        <div className="wb-alert-warn" role="status">
+          当前任务为「克隆旁白模式」，但未检测到参考人声文件，请返回「① 素材与克隆试听」上传参考干声后再重试或重新拆解。
+        </div>
+      )}
+
+      {job.stage === 'upload' && canRetry && (
+        <div className="wb-muted">
+          任务在「素材准备」阶段终止（{isFailed ? '失败' : '已取消'}），检查素材与配置后可点击「断点续跑 / 重试」。
+        </div>
+      )}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         {STAGES.map((st, idx) => {
-          const done = job.stage === 'done' || (activeIdx >= 0 && idx < activeIdx);
-          const current = st.id === job.stage && isRunning;
+          const isCurrent = st.id === job.stage;
+          const isDone = (job.stage === 'done' && job.status === 'completed') || (activeIdx >= 0 && idx < activeIdx);
+          const isStageRunning = isCurrent && isRunning;
+          const isStageFailed = isCurrent && isFailed;
+          const isStageCancelled = isCurrent && isCancelled;
+          const isStageAwaiting = isCurrent && job.status === 'awaiting_confirm';
+
+          let icon = '○';
+          let badgeCls = 'wb-badge-muted';
+          let badgeText = '等待';
+          let borderColor = 'var(--border)';
+          let bgColor = 'var(--bg-0)';
+
+          if (isDone) {
+            icon = '✓';
+            badgeCls = 'wb-badge-ok';
+            badgeText = '已完成';
+          } else if (isStageFailed) {
+            icon = '✕';
+            badgeCls = 'wb-badge-err';
+            badgeText = '失败';
+            borderColor = 'var(--err)';
+            bgColor = 'var(--err-soft)';
+          } else if (isStageCancelled) {
+            icon = '■';
+            badgeCls = 'wb-badge-warn';
+            badgeText = '已取消';
+            borderColor = 'var(--warn)';
+            bgColor = 'var(--warn-soft)';
+          } else if (isStageRunning) {
+            icon = job.status === 'queued' ? '◌' : '●';
+            badgeCls = 'wb-badge-accent';
+            badgeText = job.status === 'queued' ? '排队中' : '执行中';
+            borderColor = 'var(--accent)';
+          } else if (isStageAwaiting) {
+            icon = '◐';
+            badgeCls = 'wb-badge-warn';
+            badgeText = '待确认';
+            borderColor = 'var(--warn)';
+          }
+
+          const stageLabel =
+            st.id === 'speech_check' && job.voiceMode === 'clone_narration'
+              ? '分屏合成 & 克隆配音质检'
+              : st.label;
+
           return (
             <div
               key={st.id}
@@ -77,16 +245,14 @@ export function Step3Progress({ job, onJobUpdated, onError }: Props) {
                 justifyContent: 'space-between',
                 padding: '8px 10px',
                 borderRadius: 7,
-                background: 'var(--bg-0)',
-                border: `1px solid ${current ? 'var(--accent)' : 'var(--border)'}`,
+                background: bgColor,
+                border: `1px solid ${borderColor}`,
               }}
             >
               <span>
-                {done ? '✓' : current ? '●' : '○'} {st.label}
+                {icon} {stageLabel}
               </span>
-              <span className={`wb-badge ${done ? 'wb-badge-ok' : current ? 'wb-badge-accent' : 'wb-badge-muted'}`}>
-                {done ? '已完成' : current ? '执行中' : '等待'}
-              </span>
+              <span className={`wb-badge ${badgeCls}`}>{badgeText}</span>
             </div>
           );
         })}

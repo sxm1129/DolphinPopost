@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { JobEvent, JobRecord } from '../../../shared/types.ts';
+import { withCacheBuster } from '../api.ts';
 
 interface Props {
   job: JobRecord | null;
@@ -8,6 +9,53 @@ interface Props {
 
 export function RightPreviewPanel({ job, events }: Props) {
   const [logsOpen, setLogsOpen] = useState(true);
+  const [failedUrls, setFailedUrls] = useState<Record<string, true>>({});
+  const logsBodyRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const prevJobIdRef = useRef<string | null>(job?.id ?? null);
+
+  const lastEventId = events[events.length - 1]?.id ?? null;
+
+  useEffect(() => {
+    const currentId = job?.id ?? null;
+    if (currentId !== prevJobIdRef.current) {
+      prevJobIdRef.current = currentId;
+      stickToBottomRef.current = true;
+      setFailedUrls({});
+    }
+    if (logsOpen && stickToBottomRef.current && logsBodyRef.current) {
+      logsBodyRef.current.scrollTop = logsBodyRef.current.scrollHeight;
+    }
+  }, [lastEventId, logsOpen, job?.id]);
+
+  const markMediaFailed = (url: string) => {
+    setFailedUrls((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  };
+
+  const retryMedia = (url: string) => {
+    setFailedUrls((prev) => {
+      if (!prev[url]) return prev;
+      const next = { ...prev };
+      delete next[url];
+      return next;
+    });
+  };
+
+  const renderMediaError = (url: string, label: string) => (
+    <div className="wb-alert-warn wb-alert-dismissible" role="status">
+      <span>{label}加载失败，请确认文件可用或重试。</span>
+      <button type="button" className="wb-btn wb-btn-sm" onClick={() => retryMedia(url)}>
+        重试
+      </button>
+    </div>
+  );
+
+  const handleLogsScroll = () => {
+    const el = logsBodyRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = distFromBottom <= 36;
+  };
 
   if (!job) {
     return (
@@ -20,9 +68,16 @@ export function RightPreviewPanel({ job, events }: Props) {
   }
 
   const refVideo = job.assets?.find((a) => a.role === 'ref_video');
-  const anchorUrl = job.result?.anchorImageUrl;
-  const outputUrl = job.result?.outputMp4Url;
-  const reviewSheetUrl = job.result?.reviewSheetUrl;
+  const anchorAsset = job.assets?.find((a) => a.role === 'anchor_image');
+  const finalAsset = job.assets?.find((a) => a.role === 'final_mp4');
+
+  const outputUrl = withCacheBuster(job.result?.outputMp4Url, finalAsset?.createdAt ?? job.updatedAt);
+  const anchorUrl = withCacheBuster(
+    job.result?.anchorImageUrl ?? anchorAsset?.url,
+    anchorAsset?.createdAt ?? job.updatedAt,
+  );
+  const reviewSheetUrl = withCacheBuster(job.result?.reviewSheetUrl, job.updatedAt);
+  const refVideoUrl = refVideo ? withCacheBuster(refVideo.url, refVideo.createdAt) : undefined;
 
   return (
     <aside className="wb-right">
@@ -35,39 +90,81 @@ export function RightPreviewPanel({ job, events }: Props) {
         {outputUrl && (
           <div className="wb-field">
             <span className="wb-label">最新成片 MP4</span>
-            <video className="wb-media-frame" controls src={outputUrl} />
+            {failedUrls[outputUrl] ? (
+              renderMediaError(outputUrl, '成片预览')
+            ) : (
+              <video
+                className="wb-media-frame"
+                controls
+                src={outputUrl}
+                onError={() => markMediaFailed(outputUrl)}
+              />
+            )}
           </div>
         )}
 
         {anchorUrl && (
           <div className="wb-field">
             <span className="wb-label">当前人物定妆首帧</span>
-            <img className="wb-media-frame" src={anchorUrl} alt="人物定妆照" />
+            {failedUrls[anchorUrl] ? (
+              renderMediaError(anchorUrl, '定妆首帧')
+            ) : (
+              <img
+                className="wb-media-frame"
+                src={anchorUrl}
+                alt="人物定妆照"
+                onError={() => markMediaFailed(anchorUrl)}
+              />
+            )}
           </div>
         )}
 
         {reviewSheetUrl && (
           <div className="wb-field">
             <span className="wb-label">成片抽帧质检图</span>
-            <img className="wb-media-frame" src={reviewSheetUrl} alt="成片抽帧质检" />
+            {failedUrls[reviewSheetUrl] ? (
+              renderMediaError(reviewSheetUrl, '质检图')
+            ) : (
+              <img
+                className="wb-media-frame"
+                src={reviewSheetUrl}
+                alt="成片抽帧质检"
+                onError={() => markMediaFailed(reviewSheetUrl)}
+              />
+            )}
           </div>
         )}
 
-        {!outputUrl && !anchorUrl && refVideo && (
+        {!outputUrl && !anchorUrl && refVideoUrl && (
           <div className="wb-field">
             <span className="wb-label">已上传参考视频</span>
-            <video className="wb-media-frame" controls src={refVideo.url} />
+            {failedUrls[refVideoUrl] ? (
+              renderMediaError(refVideoUrl, '参考视频')
+            ) : (
+              <video
+                className="wb-media-frame"
+                controls
+                src={refVideoUrl}
+                onError={() => markMediaFailed(refVideoUrl)}
+              />
+            )}
           </div>
         )}
       </div>
 
       <div className="wb-logs">
-        <div className="wb-logs-head" onClick={() => setLogsOpen(!logsOpen)}>
+        <button
+          type="button"
+          className="wb-logs-head"
+          aria-expanded={logsOpen}
+          aria-controls="wb-logs-body"
+          onClick={() => setLogsOpen(!logsOpen)}
+        >
           <span>实时执行日志 ({events.length})</span>
           <span>{logsOpen ? '▼ 收起' : '▲ 展开'}</span>
-        </div>
+        </button>
         {logsOpen && (
-          <div className="wb-logs-body">
+          <div id="wb-logs-body" className="wb-logs-body" ref={logsBodyRef} onScroll={handleLogsScroll}>
             {events.length === 0 && <span className="wb-muted">暂无日志</span>}
             {events.map((ev) => (
               <div

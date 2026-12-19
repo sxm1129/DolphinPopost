@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
@@ -93,10 +93,20 @@ export interface UpdateJobPatch {
   errorMessage?: string | null;
 }
 
-const parseJson = <T>(raw: string | null): T | null => {
+function safeChmod(targetPath: string, mode: number): void {
+  try {
+    chmodSync(targetPath, mode);
+  } catch {
+    // ignore chmod failures on non-POSIX filesystems
+  }
+}
+
+const parseJsonObject = <T>(raw: string | null): T | null => {
   if (!raw) return null;
   try {
-    return JSON.parse(raw) as T;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed as T;
   } catch {
     return null;
   }
@@ -130,16 +140,16 @@ const rowToJob = (row: RawJobRow, assets?: JobAsset[]): JobRecord => ({
   refVideoDurationSec: row.ref_video_duration_sec,
   anchorStrategy: row.anchor_strategy as AnchorStrategy,
   refAudioText: row.ref_audio_text,
-  models: parseJson<JobModels>(row.models_json) ?? {
+  models: parseJsonObject<JobModels>(row.models_json) ?? {
     llm: '',
     image: '',
     video: '',
     videoResolution: '480P',
     tts: '',
   },
-  plan: parseJson<JobPlan>(row.plan_json),
-  estimate: parseJson<CostEstimate>(row.estimate_json),
-  result: parseJson<JobResult>(row.result_json),
+  plan: parseJsonObject<JobPlan>(row.plan_json),
+  estimate: parseJsonObject<CostEstimate>(row.estimate_json),
+  result: parseJsonObject<JobResult>(row.result_json),
   errorMessage: row.error_message,
   workDir: row.work_dir,
   createdAt: row.created_at,
@@ -151,8 +161,10 @@ export function assertSupportedNodeVersion(version = process.versions.node): voi
   const match = /^(\d+)\.(\d+)/.exec(version);
   const major = Number(match?.[1] ?? 0);
   const minor = Number(match?.[2] ?? 0);
-  if (major < 22 || (major === 22 && minor < 5)) {
-    throw new Error(`@popost/workbench requires Node.js >= 22.5.0 for built-in node:sqlite (current: v${version})`);
+  if (major < 22 || (major === 22 && minor < 13)) {
+    throw new Error(
+      `@popost/workbench requires Node.js >= 22.13.0 for unflagged built-in node:sqlite and --experimental-strip-types (current: v${version})`,
+    );
   }
 }
 
@@ -162,14 +174,21 @@ export class WorkbenchDb {
   constructor(dbPath: string) {
     assertSupportedNodeVersion();
     if (dbPath !== ':memory:') {
-      mkdirSync(dirname(dbPath), { recursive: true });
+      mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+      safeChmod(dirname(dbPath), 0o700);
     }
     const req = createRequire(import.meta.url);
     const { DatabaseSync } = req('node:sqlite') as typeof import('node:sqlite');
     this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.migrate();
+    if (dbPath !== ':memory:') {
+      safeChmod(dbPath, 0o600);
+      safeChmod(`${dbPath}-wal`, 0o600);
+      safeChmod(`${dbPath}-shm`, 0o600);
+    }
   }
 
   private migrate(): void {
@@ -330,16 +349,27 @@ export class WorkbenchDb {
     sizeBytes: number;
   }): JobAsset {
     const now = new Date().toISOString();
-    // Replace prior single-slot roles cleanly
-    if (['ref_video', 'person_image', 'ref_audio', 'cloned_preview', 'anchor_image', 'final_mp4'].includes(input.role)) {
-      this.db.prepare('DELETE FROM job_assets WHERE job_id = ? AND role = ?').run(input.jobId, input.role);
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      // Replace prior single-slot roles cleanly inside an atomic transaction
+      if (['ref_video', 'person_image', 'ref_audio', 'cloned_preview', 'anchor_image', 'final_mp4'].includes(input.role)) {
+        this.db.prepare('DELETE FROM job_assets WHERE job_id = ? AND role = ?').run(input.jobId, input.role);
+      }
+      this.db
+        .prepare(`
+          INSERT INTO job_assets (id, job_id, role, filename, rel_path, mime, size_bytes, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(input.id, input.jobId, input.role, input.filename, input.relPath, input.mime, input.sizeBytes, now);
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore if already rolled back
+      }
+      throw err;
     }
-    this.db
-      .prepare(`
-        INSERT INTO job_assets (id, job_id, role, filename, rel_path, mime, size_bytes, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-      .run(input.id, input.jobId, input.role, input.filename, input.relPath, input.mime, input.sizeBytes, now);
 
     return {
       id: input.id,
@@ -352,6 +382,15 @@ export class WorkbenchDb {
       url: assetUrl(input.jobId, input.relPath),
       createdAt: now,
     };
+  }
+
+  deleteAssetsByRoles(jobId: string, roles: readonly AssetRole[]): number {
+    if (roles.length === 0) return 0;
+    const placeholders = roles.map(() => '?').join(', ');
+    const info = this.db
+      .prepare(`DELETE FROM job_assets WHERE job_id = ? AND role IN (${placeholders})`)
+      .run(jobId, ...roles);
+    return Number(info.changes ?? 0);
   }
 
   listAssets(jobId: string): JobAsset[] {

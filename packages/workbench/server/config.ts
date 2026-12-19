@@ -1,15 +1,31 @@
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { JobModels, WorkbenchPublicConfig } from '../shared/types.ts';
 
+export class ConfigValidationError extends Error {
+  readonly status = 400;
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConfigValidationError';
+  }
+}
+
 export interface StoredWorkbenchConfig {
   baseUrl?: string;
   apiKey?: string;
   defaults?: Partial<JobModels>;
+}
+
+export interface ConfigUpdatePatch extends StoredWorkbenchConfig {
+  clearApiKey?: boolean;
+}
+
+export interface ConfigUpdateResult extends WorkbenchPublicConfig {
+  apiKeyCleared?: boolean;
 }
 
 export interface ResolvedToolPaths {
@@ -34,6 +50,19 @@ export interface ResolvedWorkbenchConfig {
   tools: ResolvedToolPaths;
 }
 
+function asTrimmedString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value.trim() : undefined;
+}
+
+function tryGetOrigin(rawUrl: string): string | null {
+  if (!rawUrl.trim()) return null;
+  try {
+    return new URL(rawUrl).origin;
+  } catch {
+    return null;
+  }
+}
+
 export function maskSecret(secret: string): string {
   const trimmed = secret.trim();
   if (!trimmed) return '';
@@ -41,19 +70,58 @@ export function maskSecret(secret: string): string {
   return `${trimmed.slice(0, 6)}****${trimmed.slice(-4)}`;
 }
 
-export function normalizeHttpUrl(raw: string): string {
-  const trimmed = raw.trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
-  const parsed = new URL(trimmed);
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('MAAS Base URL must start with http:// or https://');
+function safeChmod(targetPath: string, mode: number): void {
+  try {
+    chmodSync(targetPath, mode);
+  } catch {
+    // ignore chmod failures on non-POSIX filesystems
   }
-  return trimmed;
+}
+
+function stripTrailingV1(pathname: string): string {
+  const noTrailing = pathname.replace(/\/+$/, '');
+  const stripped = noTrailing.replace(/\/v1$/i, '');
+  return stripped === '/' ? '' : stripped;
+}
+
+export function normalizeHttpUrl(raw: string): string {
+  if (typeof raw !== 'string') {
+    throw new ConfigValidationError('MAAS Base URL must be a string');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new ConfigValidationError('MAAS Base URL must be a valid http:// or https:// URL');
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+    throw new ConfigValidationError('MAAS Base URL must start with http:// or https://');
+  }
+  if (parsed.username || parsed.password) {
+    throw new ConfigValidationError('MAAS Base URL must not contain credentials');
+  }
+  if (parsed.search || parsed.hash) {
+    throw new ConfigValidationError('MAAS Base URL must not contain query string or hash fragment');
+  }
+  const cleanPath = stripTrailingV1(parsed.pathname);
+  return `${parsed.origin}${cleanPath}`;
+}
+
+function normalizeEnvBaseUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    return normalizeHttpUrl(trimmed);
+  } catch {
+    return trimmed.replace(/\/+$/, '').replace(/\/v1$/i, '');
+  }
 }
 
 function detectCommand(cmd: string, args: string[]): boolean {
   try {
-    execFileSync(cmd, args, { stdio: 'ignore' });
+    execFileSync(cmd, args, { stdio: 'ignore', timeout: 5_000 });
     return true;
   } catch {
     return false;
@@ -67,39 +135,197 @@ export function resolveRepoRoot(): string {
 
 const posixQuote = (arg: string): string => `'${arg.replace(/'/g, `'\\''`)}'`;
 
+const WIN_UNSAFE_PATH_RE = /[\s&|<>^()%!"\r\n\0]/;
+
+const winCmdQuote = (arg: string): string => {
+  if (/[\r\n\0]/.test(arg)) {
+    throw new Error('Windows wrapper arguments must not contain CR/LF/NUL characters');
+  }
+  if (arg.includes('"')) {
+    throw new Error('Windows wrapper arguments must not contain double-quote characters');
+  }
+  return `"${arg.replace(/%/g, '%%')}"`;
+};
+
+export function formatWindowsCmdWrapper(argv: readonly string[]): string {
+  return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n${argv.map(winCmdQuote).join(' ')} %*\r\n`;
+}
+
+function ensurePrivatePosixDir(dirPath: string): void {
+  const expectedUid = typeof process.getuid === 'function' ? process.getuid() : null;
+
+  const verify = () => {
+    const st = lstatSync(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Refusing to use symlink or non-directory as wrapper root: "${dirPath}"`);
+    }
+    if (expectedUid !== null && st.uid !== expectedUid) {
+      throw new Error(`Refusing to use wrapper directory owned by uid ${st.uid} (expected ${expectedUid}): "${dirPath}"`);
+    }
+  };
+
+  let existed = false;
+  try {
+    verify();
+    existed = true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+
+  if (!existed) {
+    mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    verify();
+  }
+  chmodSync(dirPath, 0o700);
+}
+
 /**
  * Popost's `toolCommand()` splits `POPOST_*_CMD` on whitespace (`/\s+/`).
  * When any token in `argv` contains whitespace, generate a deterministic space-free wrapper
  * that `exec`s the real binary and real script path directly — preserving ESM `isMain`,
  * Python `abspath(__file__)/..`, and PEP 405 `pyvenv.cfg` discovery.
  */
-export function ensureSpaceSafeCommand(argv: readonly string[], linkRoot?: string): string {
+export function ensureSpaceSafeCommand(
+  argv: readonly string[],
+  linkRoot?: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
   if (argv.every((part) => !/\s/.test(part))) return argv.join(' ');
-  const candidateRoot = linkRoot || (process.platform === 'win32' ? join(tmpdir(), 'popost-wb-links') : '/tmp/popost-wb-links');
+  const hash = createHash('sha256').update(JSON.stringify(argv)).digest('hex').slice(0, 16);
+
+  if (platform === 'win32') {
+    const localAppData = asTrimmedString(process.env.LOCALAPPDATA);
+    const winUser = (asTrimmedString(process.env.USERNAME) || 'user').replace(/[^a-zA-Z0-9._-]/g, '_');
+    const candidateRoot =
+      linkRoot ||
+      (localAppData ? join(localAppData, 'popost-wb-links') : join(tmpdir(), `popost-wb-links-${winUser}`));
+    if (WIN_UNSAFE_PATH_RE.test(candidateRoot)) {
+      throw new Error(
+        `Cannot create space-free wrapper directory for POPOST_*_CMD: "${candidateRoot}" contains whitespace or cmd metacharacters`,
+      );
+    }
+    mkdirSync(candidateRoot, { recursive: true, mode: 0o700 });
+    const rootStat = lstatSync(candidateRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new Error(`Refusing to use symlink or non-directory as wrapper root: "${candidateRoot}"`);
+    }
+    safeChmod(candidateRoot, 0o700);
+    const wrapperPath = join(candidateRoot, `cmd-${hash}.cmd`);
+    if (WIN_UNSAFE_PATH_RE.test(wrapperPath)) {
+      throw new Error(
+        `Cannot create space-free wrapper path for POPOST_*_CMD: "${wrapperPath}" contains whitespace or cmd metacharacters`,
+      );
+    }
+    const script = formatWindowsCmdWrapper(argv);
+    let reuseExisting = false;
+    try {
+      const st = lstatSync(wrapperPath);
+      if (!st.isSymbolicLink() && st.isFile() && readFileSync(wrapperPath, 'utf8') === script) {
+        reuseExisting = true;
+      }
+    } catch {
+      // Missing or unreadable — write fresh atomically
+    }
+    if (!reuseExisting) {
+      const tmpPath = join(candidateRoot, `.cmd-${hash}-${process.pid}-${randomUUID().slice(0, 8)}.tmp`);
+      try {
+        writeFileSync(tmpPath, script, { encoding: 'utf8', mode: 0o700 });
+        safeChmod(tmpPath, 0o700);
+        renameSync(tmpPath, wrapperPath);
+      } catch (err) {
+        try {
+          rmSync(tmpPath, { force: true });
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    }
+    return `cmd.exe /d /c ${wrapperPath}`;
+  }
+
+  const uidPart = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
+  const candidateRoot = linkRoot || join(tmpdir(), `popost-wb-links-${uidPart}`);
   if (/\s/.test(candidateRoot)) {
     throw new Error(`Cannot create space-free wrapper directory for POPOST_*_CMD: "${candidateRoot}" contains whitespace`);
   }
-  mkdirSync(candidateRoot, { recursive: true });
-  const hash = createHash('sha256').update(JSON.stringify(argv)).digest('hex').slice(0, 16);
+  ensurePrivatePosixDir(candidateRoot);
+
   const wrapperPath = join(candidateRoot, `cmd-${hash}.sh`);
   const script = `#!/bin/sh\nexec ${argv.map(posixQuote).join(' ')} "$@"\n`;
-  if (!existsSync(wrapperPath) || readFileSync(wrapperPath, 'utf8') !== script) {
-    writeFileSync(wrapperPath, script, 'utf8');
-    chmodSync(wrapperPath, 0o755);
+
+  let reuseExisting = false;
+  try {
+    const st = lstatSync(wrapperPath);
+    const expectedUid = typeof process.getuid === 'function' ? process.getuid() : null;
+    if (!st.isSymbolicLink() && st.isFile() && (expectedUid === null || st.uid === expectedUid)) {
+      if (readFileSync(wrapperPath, 'utf8') === script) {
+        chmodSync(wrapperPath, 0o700);
+        reuseExisting = true;
+      }
+    }
+  } catch {
+    // Missing or unreadable — write fresh atomically
+  }
+
+  if (!reuseExisting) {
+    const tmpPath = join(candidateRoot, `.cmd-${hash}-${process.pid}-${randomUUID().slice(0, 8)}.tmp`);
+    try {
+      writeFileSync(tmpPath, script, { encoding: 'utf8', mode: 0o700 });
+      chmodSync(tmpPath, 0o700);
+      renameSync(tmpPath, wrapperPath);
+    } catch (err) {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
   }
   return wrapperPath;
 }
 
-export function detectTools(repoRoot: string, env: NodeJS.ProcessEnv = process.env): ResolvedToolPaths {
+const TOOLS_CACHE_TTL_MS = 10_000;
+const TOOLS_CACHE_MAX_ENTRIES = 32;
+const toolsCache = new Map<string, { expiresAt: number; value: ResolvedToolPaths }>();
+
+export function clearDetectToolsCache(): void {
+  toolsCache.clear();
+}
+
+export function detectTools(
+  repoRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { bypassCache?: boolean; ttlMs?: number },
+): ResolvedToolPaths {
+  const cacheKey = JSON.stringify([
+    repoRoot,
+    env.HOME ?? '',
+    env.POPOST_ASR_CMD ?? '',
+    env.POPOST_OCR_CMD ?? '',
+    env.POPOST_FFMPEG ?? '',
+    env.PATH ?? '',
+  ]);
+  const now = Date.now();
+  if (!options?.bypassCache) {
+    const cached = toolsCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return { ...cached.value };
+    }
+  }
+
   const cliPath = join(repoRoot, 'skills/popost/dist/cli.js');
   const genAdapterPath = join(repoRoot, 'skills/popost/tools/video/gen-openai-compatible/gen.mjs');
   const ttsAdapterPath = join(repoRoot, 'skills/popost/tools/video/tts-openai-compatible/tts.mjs');
 
-  const home = env.HOME || homedir();
+  const home = asTrimmedString(env.HOME) || homedir();
   const defaultAsrPy = join(home, '.local/share/popost-asr/venv/bin/python');
   const defaultAsrScript = join(repoRoot, 'skills/popost/tools/video/asr-faster-whisper/asr.py');
   const asrCmd =
-    env.POPOST_ASR_CMD?.trim() ||
+    asTrimmedString(env.POPOST_ASR_CMD) ||
     (existsSync(defaultAsrPy) && existsSync(defaultAsrScript)
       ? ensureSpaceSafeCommand([defaultAsrPy, '-I', defaultAsrScript])
       : null);
@@ -107,15 +333,15 @@ export function detectTools(repoRoot: string, env: NodeJS.ProcessEnv = process.e
   const defaultOcrPy = join(home, '.local/share/popost-ocr/venv/bin/python');
   const defaultOcrScript = join(repoRoot, 'skills/popost/tools/video/ocr-rapidocr/ocr.py');
   const ocrCmd =
-    env.POPOST_OCR_CMD?.trim() ||
+    asTrimmedString(env.POPOST_OCR_CMD) ||
     (existsSync(defaultOcrPy) && existsSync(defaultOcrScript)
       ? ensureSpaceSafeCommand([defaultOcrPy, '-I', defaultOcrScript])
       : null);
 
-  const ffmpegBin = env.POPOST_FFMPEG?.trim() || 'ffmpeg';
+  const ffmpegBin = asTrimmedString(env.POPOST_FFMPEG) || 'ffmpeg';
   const ffmpegAvailable = detectCommand(ffmpegBin, ['-version']);
 
-  return {
+  const value: ResolvedToolPaths = {
     repoRoot,
     cliPath,
     genAdapterPath,
@@ -125,6 +351,81 @@ export function detectTools(repoRoot: string, env: NodeJS.ProcessEnv = process.e
     ffmpegBin,
     ffmpegAvailable,
   };
+
+  if (toolsCache.size >= TOOLS_CACHE_MAX_ENTRIES) {
+    for (const [k, entry] of toolsCache.entries()) {
+      if (entry.expiresAt <= now) toolsCache.delete(k);
+    }
+    if (toolsCache.size >= TOOLS_CACHE_MAX_ENTRIES) {
+      const oldestKey = toolsCache.keys().next().value;
+      if (oldestKey !== undefined) toolsCache.delete(oldestKey);
+    }
+  }
+  const ttlMs = options?.ttlMs ?? TOOLS_CACHE_TTL_MS;
+  if (ttlMs > 0) {
+    toolsCache.set(cacheKey, { expiresAt: now + ttlMs, value });
+  }
+  return { ...value };
+}
+
+function validateDefaultsPatch(raw: unknown): Partial<JobModels> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new ConfigValidationError('defaults must be a plain object');
+  }
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<JobModels> = {};
+
+  for (const field of ['llm', 'image', 'video', 'tts'] as const) {
+    if (obj[field] !== undefined) {
+      if (typeof obj[field] !== 'string') {
+        throw new ConfigValidationError(`defaults.${field} must be a string`);
+      }
+      out[field] = obj[field].trim();
+    }
+  }
+
+  if (obj.videoResolution !== undefined) {
+    if (obj.videoResolution !== '480P' && obj.videoResolution !== '720P' && obj.videoResolution !== '1080P') {
+      throw new ConfigValidationError('defaults.videoResolution must be one of 480P, 720P, 1080P');
+    }
+    out.videoResolution = obj.videoResolution;
+  }
+
+  return out;
+}
+
+function sanitizeStoredConfig(raw: unknown): StoredWorkbenchConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const obj = raw as Record<string, unknown>;
+  const out: StoredWorkbenchConfig = {};
+
+  if (typeof obj.baseUrl === 'string') {
+    out.baseUrl = obj.baseUrl.trim();
+  } else if (obj.baseUrl !== undefined) {
+    out.baseUrl = '';
+  }
+  if (typeof obj.apiKey === 'string') {
+    out.apiKey = obj.apiKey.trim();
+  } else if (obj.apiKey !== undefined) {
+    out.apiKey = '';
+  }
+  if (obj.defaults && typeof obj.defaults === 'object' && !Array.isArray(obj.defaults)) {
+    const rawDefaults = obj.defaults as Record<string, unknown>;
+    const defaults: Partial<JobModels> = {};
+    for (const field of ['llm', 'image', 'video', 'tts'] as const) {
+      if (typeof rawDefaults[field] === 'string') {
+        defaults[field] = rawDefaults[field].trim();
+      }
+    }
+    const res = asTrimmedString(rawDefaults.videoResolution);
+    if (res === '480P' || res === '720P' || res === '1080P') {
+      defaults.videoResolution = res;
+    }
+    if (Object.keys(defaults).length > 0) {
+      out.defaults = defaults;
+    }
+  }
+  return out;
 }
 
 export class ConfigStore {
@@ -137,39 +438,58 @@ export class ConfigStore {
 
   constructor(options: { workbenchHome?: string; repoRoot?: string; env?: NodeJS.ProcessEnv } = {}) {
     this.env = options.env ?? process.env;
-    const home = this.env.HOME || homedir();
-    this.workbenchHome = options.workbenchHome || this.env.POPOST_WORKBENCH_HOME || join(home, '.popost/workbench');
+    const home = asTrimmedString(this.env.HOME) || homedir();
+    this.workbenchHome = options.workbenchHome || asTrimmedString(this.env.POPOST_WORKBENCH_HOME) || join(home, '.popost/workbench');
     this.configPath = join(this.workbenchHome, 'config.json');
     this.dbPath = join(this.workbenchHome, 'workbench.db');
     this.jobsDir = join(this.workbenchHome, 'jobs');
     this.repoRoot = options.repoRoot || resolveRepoRoot();
-    mkdirSync(this.jobsDir, { recursive: true });
+    mkdirSync(this.workbenchHome, { recursive: true, mode: 0o700 });
+    mkdirSync(this.jobsDir, { recursive: true, mode: 0o700 });
+    safeChmod(this.workbenchHome, 0o700);
+    safeChmod(this.jobsDir, 0o700);
   }
 
-  private readStored(): StoredWorkbenchConfig {
-    if (!existsSync(this.configPath)) return {};
+  private readStoredState(): { config: StoredWorkbenchConfig; corrupt: boolean } {
+    if (!existsSync(this.configPath)) return { config: {}, corrupt: false };
     try {
-      const parsed = JSON.parse(readFileSync(this.configPath, 'utf8')) as StoredWorkbenchConfig;
-      return parsed && typeof parsed === 'object' ? parsed : {};
-    } catch {
-      return {};
+      const parsed: unknown = JSON.parse(readFileSync(this.configPath, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        console.warn(`[workbench] Config file "${this.configPath}" is not a JSON object; ignoring env credentials fallback.`);
+        return { config: { baseUrl: '', apiKey: '' }, corrupt: true };
+      }
+      return { config: sanitizeStoredConfig(parsed), corrupt: false };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[workbench] Failed to parse config file "${this.configPath}" (${msg}); ignoring env credentials fallback.`);
+      return { config: { baseUrl: '', apiKey: '' }, corrupt: true };
     }
   }
 
   getResolved(): ResolvedWorkbenchConfig {
-    const stored = this.readStored();
-    const baseUrl = (stored.baseUrl || this.env.MAAS_BASE_URL || '').trim().replace(/\/+$/, '');
-    const apiKey = (stored.apiKey || this.env.MAAS_API_KEY || '').trim();
-    const resRaw = (stored.defaults?.videoResolution || this.env.MAAS_VIDEO_RESOLUTION || '480P').trim();
+    const { config: stored } = this.readStoredState();
+    const rawDefaults = stored.defaults ?? {};
+    const storedBaseUrl = asTrimmedString(stored.baseUrl);
+    const envBaseUrl = asTrimmedString(this.env.MAAS_BASE_URL) ?? '';
+    const baseUrl = normalizeEnvBaseUrl(storedBaseUrl !== undefined ? storedBaseUrl : envBaseUrl);
+
+    const storedApiKey = asTrimmedString(stored.apiKey);
+    const envApiKey = asTrimmedString(this.env.MAAS_API_KEY) ?? '';
+    const apiKey = storedApiKey !== undefined ? storedApiKey : envApiKey;
+
+    const resRaw =
+      asTrimmedString(rawDefaults.videoResolution) ||
+      asTrimmedString(this.env.MAAS_VIDEO_RESOLUTION) ||
+      '480P';
     const videoResolution: JobModels['videoResolution'] =
       resRaw === '720P' || resRaw === '1080P' ? resRaw : '480P';
 
     const defaults: JobModels = {
-      llm: (stored.defaults?.llm || this.env.POPOST_LLM_MODEL || '').trim(),
-      image: (stored.defaults?.image || this.env.MAAS_IMAGE_MODEL || '').trim(),
-      video: (stored.defaults?.video || this.env.MAAS_VIDEO_MODEL || '').trim(),
+      llm: asTrimmedString(rawDefaults.llm) || asTrimmedString(this.env.POPOST_LLM_MODEL) || '',
+      image: asTrimmedString(rawDefaults.image) || asTrimmedString(this.env.MAAS_IMAGE_MODEL) || '',
+      video: asTrimmedString(rawDefaults.video) || asTrimmedString(this.env.MAAS_VIDEO_MODEL) || '',
       videoResolution,
-      tts: (stored.defaults?.tts || this.env.MAAS_TTS_MODEL || '').trim(),
+      tts: asTrimmedString(rawDefaults.tts) || asTrimmedString(this.env.MAAS_TTS_MODEL) || '',
     };
 
     return {
@@ -202,25 +522,74 @@ export class ConfigStore {
     };
   }
 
-  update(patch: StoredWorkbenchConfig): WorkbenchPublicConfig {
-    const current = this.readStored();
+  update(patch: ConfigUpdatePatch): ConfigUpdateResult {
+    if (typeof patch !== 'object' || patch === null || Array.isArray(patch)) {
+      throw new ConfigValidationError('Config payload must be a JSON object');
+    }
+    const raw = patch as Record<string, unknown>;
+    if (raw.baseUrl !== undefined && typeof raw.baseUrl !== 'string') {
+      throw new ConfigValidationError('baseUrl must be a string');
+    }
+    if (raw.apiKey !== undefined && typeof raw.apiKey !== 'string') {
+      throw new ConfigValidationError('apiKey must be a string');
+    }
+    if (raw.clearApiKey !== undefined && typeof raw.clearApiKey !== 'boolean') {
+      throw new ConfigValidationError('clearApiKey must be a boolean');
+    }
+    const validatedDefaults = raw.defaults !== undefined ? validateDefaultsPatch(raw.defaults) : undefined;
+
+    const state = this.readStoredState();
+    if (state.corrupt) {
+      throw new ConfigValidationError(
+        `Existing config file "${this.configPath}" is corrupted or unreadable; fix or remove it before updating.`,
+      );
+    }
+    const prevResolved = this.getResolved();
+    const current = state.config;
     const next: StoredWorkbenchConfig = {
       ...current,
-      defaults: { ...current.defaults, ...patch.defaults },
+      defaults: { ...current.defaults, ...validatedDefaults },
     };
-    if (patch.baseUrl !== undefined) {
-      next.baseUrl = patch.baseUrl.trim() ? normalizeHttpUrl(patch.baseUrl) : '';
+
+    let nextBaseUrl = prevResolved.baseUrl;
+    if (raw.baseUrl !== undefined) {
+      nextBaseUrl = raw.baseUrl.trim() ? normalizeHttpUrl(raw.baseUrl) : '';
+      next.baseUrl = nextBaseUrl;
     }
-    if (patch.apiKey !== undefined && patch.apiKey.trim()) {
-      next.apiKey = patch.apiKey.trim();
+
+    const prevOrigin = tryGetOrigin(prevResolved.baseUrl);
+    const nextOrigin = tryGetOrigin(nextBaseUrl);
+    const originChanged = Boolean(prevOrigin && prevOrigin !== nextOrigin);
+    const trimmedNewKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '';
+
+    let apiKeyCleared = false;
+    if (raw.clearApiKey === true) {
+      next.apiKey = '';
+      apiKeyCleared = true;
+    } else if (trimmedNewKey) {
+      next.apiKey = trimmedNewKey;
+    } else if (originChanged) {
+      next.apiKey = '';
+      apiKeyCleared = prevResolved.apiKey.length > 0;
     }
-    mkdirSync(dirname(this.configPath), { recursive: true });
-    writeFileSync(this.configPath, JSON.stringify(next, null, 2), 'utf8');
+
+    mkdirSync(dirname(this.configPath), { recursive: true, mode: 0o700 });
+    safeChmod(dirname(this.configPath), 0o700);
+    const tmpPath = `${this.configPath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
     try {
-      chmodSync(this.configPath, 0o600);
-    } catch {
-      // ignore chmod failures on non-POSIX filesystems
+      writeFileSync(tmpPath, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
+      safeChmod(tmpPath, 0o600);
+      renameSync(tmpPath, this.configPath);
+    } catch (err) {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore
+      }
+      throw err;
     }
-    return this.getPublic();
+
+    const pub = this.getPublic();
+    return apiKeyCleared ? { ...pub, apiKeyCleared: true } : pub;
   }
 }

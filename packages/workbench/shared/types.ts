@@ -48,6 +48,9 @@ export interface ScriptBeat {
   endSec: number;
   originalText: string;
   newText: string;
+  maxChars?: number;
+  maxCjk?: number;
+  maxLatin?: number;
 }
 
 export interface PlannedShot {
@@ -61,12 +64,18 @@ export interface PlannedShot {
 }
 
 export interface JobPlan {
+  planVersion?: string;
   referenceDurationSec: number;
+  canvasWidth?: number;
+  canvasHeight?: number;
+  aspect?: string;
+  maxClipSec?: number;
   shotCount: number;
   hasSplitScreen: boolean;
   splitStartSec?: number;
   splitEndSec?: number;
   anchorPrompt: string;
+  rewriteWarning?: string;
   beats: ScriptBeat[];
   shots: PlannedShot[];
 }
