@@ -14,21 +14,54 @@ export interface RetryOptions {
   maxAttempts?: number;
   baseDelayMs?: number;
   maxDelayMs?: number;
+  jitterRatio?: number;
+  randomImpl?: () => number;
   sleepImpl?: (ms: number) => Promise<void>;
   nowImpl?: () => number;
   deadline?: number;
   shouldRetry?: (err: unknown, attempt: number) => boolean;
 }
 
+export interface JobLockOptions {
+  staleAgeMs?: number;
+  nowImpl?: () => number;
+}
+
+export interface SafeRedirectOptions {
+  baseUrl?: string;
+  apiKey?: string;
+  timeoutMs?: number;
+  deadline?: number;
+  nowImpl?: () => number;
+  maxRedirects?: number;
+  isDownload?: boolean;
+}
+
 export const MIME_BY_EXT: Readonly<Record<string, string>>;
 export function redactSecret(text: string, secret: string): string;
+export function safeSnippetFromBuffer(buf: Buffer, maxLen: number, secret?: string): string;
 export function normalizeBaseUrl(raw: string | undefined): string | null;
+export function resolveDownloadUrl(rawUrl: string, baseUrl?: string): string;
+export function isPrivateOrMetadataHost(rawHost: string): boolean;
+export function fetchWithSafeRedirects(
+  fetchImpl: typeof fetch,
+  rawUrl: string,
+  init?: RequestInit,
+  opts?: SafeRedirectOptions,
+): Promise<Response>;
+export function acquireJobLock(lockPath: string, opts?: JobLockOptions): () => void;
+export function registerSignalCleanup(): void;
+export function extractJobId(obj: unknown): string;
+export function extractMediaUrl(obj: unknown, primaryKey: string): string;
+export function extractCredits(obj: unknown): number | undefined;
+export function decodeBase64MediaLimited(rawB64: string, maxBytes?: number): Buffer;
 export function isMainModule(importMetaUrl: string, argv1?: string): boolean;
 export function isSameOrigin(targetUrl: string, baseUrl: string): boolean;
 export function isTransientHttpStatus(status: number): boolean;
 export function isTransientNetworkError(err: unknown): boolean;
 export function parseRetryAfterMs(headerValue: string | number | null | undefined, nowMs?: number): number | null;
 export function readResponseBytesLimited(res: Response, maxBytes?: number): Promise<Buffer>;
+export function readResponseTextLimited(res: Response, maxBytes?: number): Promise<string>;
 export function withTransientRetry<T>(fn: (attempt: number) => Promise<T>, opts?: RetryOptions): Promise<T>;
 export function toDataUri(
   filePath: string,

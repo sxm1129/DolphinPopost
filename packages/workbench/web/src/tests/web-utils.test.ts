@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { buildModelOptions, withCacheBuster, type BeatWithMeta } from '../api.ts';
+import {
+  buildModelOptions,
+  formatEstimatePrice,
+  isSafeHttpUrl,
+  normalizeModelPickerState,
+  withCacheBuster,
+  type BeatWithMeta,
+} from '../api.ts';
 import { getBeatCapacityStatus } from '../components/Step2ReviewPlan.tsx';
 
 function makeBeat(overrides: Partial<BeatWithMeta>): BeatWithMeta {
@@ -105,5 +112,14 @@ describe('getBeatCapacityStatus', () => {
     const empty = getBeatCapacityStatus(makeBeat({ newText: '   ', maxCjk: 4, maxLatin: 8 }));
     expect(empty.charCount).toBe(0);
     expect(empty.isOver).toBe(false);
+  });
+});
+
+describe('formatEstimatePrice / isSafeHttpUrl / normalizeModelPickerState edge cases', () => {
+  it('handles whitespace in URLs, currencies, and option matching', () => {
+    expect(isSafeHttpUrl('  HTTPS://example.com/a  ')).toBe(true);
+    expect(formatEstimatePrice(0, ' CNY ')).toBe('¥0.00');
+    expect(formatEstimatePrice(1.2, '   ')).toBe('1.20 (币种未知)');
+    expect(normalizeModelPickerState(['model-a'], ' model-a ').hasCurrentInOptions).toBe(true);
   });
 });

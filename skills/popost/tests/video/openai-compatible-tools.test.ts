@@ -1,18 +1,37 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  acquireJobLock,
+  decodeBase64MediaLimited,
+  extractJobId,
+  fetchWithSafeRedirects,
   isMainModule,
+  isPrivateOrMetadataHost,
   isSameOrigin,
   isTransientHttpStatus,
   isTransientNetworkError,
   normalizeBaseUrl,
   parseRetryAfterMs,
   readResponseBytesLimited,
+  readResponseTextLimited,
   redactSecret,
+  resolveDownloadUrl,
   runGenerator,
   sha256File,
   stripDataUriBase64,
@@ -22,6 +41,30 @@ import {
   writeFileAtomic,
 } from '../../tools/video/gen-openai-compatible/gen.mjs';
 import { runTts, toAudioDataUri } from '../../tools/video/tts-openai-compatible/tts.mjs';
+
+const VALID_PNG = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+  0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+]);
+const VALID_MP4 = Buffer.from([
+  0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+  0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00,
+]);
+const VALID_WAV = Buffer.concat([
+  Buffer.from('RIFF', 'ascii'),
+  Buffer.from([0x24, 0x00, 0x00, 0x00]),
+  Buffer.from('WAVEfmt ', 'ascii'),
+  Buffer.from([0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00]),
+  Buffer.from([0x40, 0x1f, 0x00, 0x00, 0x80, 0x3e, 0x00, 0x00]),
+  Buffer.from([0x02, 0x00, 0x10, 0x00]),
+  Buffer.from('data', 'ascii'),
+  Buffer.from([0x00, 0x00, 0x00, 0x00]),
+]);
+const makeWav = (tag: number): Buffer => Buffer.concat([VALID_WAV, Buffer.from([tag])]);
+const VALID_M4A = Buffer.from([
+  0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+  0x4d, 0x34, 0x41, 0x20, 0x00, 0x00, 0x00, 0x00,
+]);
 
 const tempDirs: string[] = [];
 const makeTempDir = (): string => {
@@ -64,7 +107,7 @@ describe('gen-openai-compatible adapter', () => {
     const refFile = join(dir, 'ref.png');
     const reqFile = join(dir, 'req.json');
     const outFile = join(dir, 'out.png');
-    writeFileSync(refFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(refFile, VALID_PNG);
     writeFileSync(reqFile, JSON.stringify({ prompt: 'minimalist mug', aspect: '9:16', images: [refFile] }));
 
     const calls: RecordedCall[] = [];
@@ -78,15 +121,15 @@ describe('gen-openai-compatible adapter', () => {
         return jsonResponse({ id: 'img-1', data: [{ url: 'https://cdn.example/img-1.png' }] });
       }
       if (url === 'https://cdn.example/img-1.png') {
-        return binaryResponse(new Uint8Array([1, 2, 3, 4]), 'image/png');
+        return binaryResponse(VALID_PNG, 'image/png');
       }
       return new Response('not found', { status: 404 });
     };
 
     const res = await runGenerator(['image', reqFile, outFile], baseEnv, { fetchImpl });
     expect(res.exitCode).toBe(0);
-    expect(JSON.parse(res.stdout)).toEqual({ credits: 0, task: 'img-1' });
-    expect(Buffer.from(readFileSync(outFile))).toEqual(Buffer.from([1, 2, 3, 4]));
+    expect(JSON.parse(res.stdout)).toEqual({ task: 'img-1' });
+    expect(Buffer.from(readFileSync(outFile))).toEqual(VALID_PNG);
     expect(calls[0]?.url).toBe('https://maas.example/v1/images/generations');
     expect(calls[0]?.body?.size).toBe('1440x2560');
     const sentImages = calls[0]?.body?.image as string[];
@@ -125,27 +168,56 @@ describe('gen-openai-compatible adapter', () => {
     expect(JSON.parse(emptyB64.stdout).error.code).toBe('NO_RESULT');
   });
 
-  it('cleans up stale job file on poll 404, non-JSON poll, and succeeded-without-video_url', async () => {
+  it('keeps sidecar on NO_WAIT=1 resume 404 inside grace window, cleans up after grace, and handles succeeded-without-video_url / non-JSON poll', async () => {
     const dir = makeTempDir();
     const reqFile = join(dir, 'req.json');
     const outFile = join(dir, 'clip.mp4');
     writeFileSync(reqFile, JSON.stringify({ prompt: 'test clip', seconds: 4 }));
 
-    // 1. POPOST_GEN_NO_WAIT=1 returns exit 4 without polling; resumed poll 404 removes stale job file
+    // 1. POPOST_GEN_NO_WAIT=1 returns exit 4 without polling; resumed poll 404 inside grace window KEEPS sidecar
+    let now = 1_000_000;
     let r404PollCount = 0;
     const fetch404: typeof fetch = async (_input, init) => {
       if (init?.method === 'POST') return jsonResponse({ job_id: 'vid-expired', status: 'processing' }, 201);
       r404PollCount += 1;
       return new Response('job not found', { status: 404 });
     };
-    const r404Submit = await runGenerator(['video', reqFile, outFile], { ...baseEnv, POPOST_GEN_NO_WAIT: '1' }, { fetchImpl: fetch404 });
+    const r404Submit = await runGenerator(
+      ['video', reqFile, outFile],
+      { ...baseEnv, POPOST_GEN_NO_WAIT: '1', MAAS_RETRY_MAX_ATTEMPTS: '1' },
+      { fetchImpl: fetch404, nowImpl: () => now },
+    );
     expect(r404Submit.exitCode).toBe(4);
     expect(r404PollCount).toBe(0);
     expect(existsSync(`${outFile}.maas-job.json`)).toBe(true);
-    const r404 = await runGenerator(['video', reqFile, outFile], { ...baseEnv, POPOST_GEN_NO_WAIT: '1' }, { fetchImpl: fetch404 });
-    expect(r404.exitCode).toBe(1);
+    now += 1_000;
+    const r404Keep = await runGenerator(
+      ['video', reqFile, outFile],
+      { ...baseEnv, POPOST_GEN_NO_WAIT: '1', MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
+      { fetchImpl: fetch404, nowImpl: () => now },
+    );
+    expect(r404Keep.exitCode).toBe(1);
     expect(r404PollCount).toBe(1);
-    expect(JSON.parse(r404.stdout).error.code).toBe('JOB_NOT_FOUND');
+    expect(JSON.parse(r404Keep.stdout).error.code).toBe('JOB_NOT_FOUND');
+    expect(JSON.parse(r404Keep.stdout).error.retryable).toBe(true);
+    expect(existsSync(`${outFile}.maas-job.json`)).toBe(true);
+    const savedAfterMiss = JSON.parse(readFileSync(`${outFile}.maas-job.json`, 'utf8')) as {
+      hasSeenJob: boolean;
+      pollMisses: number;
+    };
+    expect(savedAfterMiss.hasSeenJob).toBe(false);
+    expect(savedAfterMiss.pollMisses).toBe(1);
+
+    // After grace window expires, 404 deletes sidecar
+    now += 35_000;
+    const r404Expired = await runGenerator(
+      ['video', reqFile, outFile],
+      { ...baseEnv, POPOST_GEN_NO_WAIT: '1', MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
+      { fetchImpl: fetch404, nowImpl: () => now },
+    );
+    expect(r404Expired.exitCode).toBe(1);
+    expect(JSON.parse(r404Expired.stdout).error.code).toBe('JOB_NOT_FOUND');
+    expect(JSON.parse(r404Expired.stdout).error.retryable).toBe(false);
     expect(existsSync(`${outFile}.maas-job.json`)).toBe(false);
 
     // 2. Terminal succeeded without video_url fails immediately and cleans up job file
@@ -232,7 +304,7 @@ describe('gen-openai-compatible adapter', () => {
         return jsonResponse({ job_id: 'vid-job-42', status: 'succeeded', video_url: 'https://cdn.example/clip.mp4' });
       }
       if (url === 'https://cdn.example/clip.mp4') {
-        return binaryResponse(new Uint8Array([0x00, 0x00, 0x00, 0x18]), 'video/mp4');
+        return binaryResponse(VALID_MP4, 'video/mp4');
       }
       return new Response('not found', { status: 404 });
     };
@@ -260,16 +332,16 @@ describe('gen-openai-compatible adapter', () => {
     expect(submitCount).toBe(1);
     expect(pollCount).toBe(2);
     expect(existsSync(`${outFile}.maas-job.json`)).toBe(false);
-    expect(Buffer.from(readFileSync(outFile))).toEqual(Buffer.from([0x00, 0x00, 0x00, 0x18]));
+    expect(Buffer.from(readFileSync(outFile))).toEqual(VALID_MP4);
   });
 
-  it('cleans up persisted job state when upstream video generation fails', async () => {
+  it('cleans up persisted job state when upstream video generation fails and maps moderation errors to CONTENT_REJECTED', async () => {
     const dir = makeTempDir();
     const reqFile = join(dir, 'req.json');
     const outFile = join(dir, 'clip.mp4');
     writeFileSync(reqFile, JSON.stringify({ prompt: 'test clip', seconds: 4 }));
 
-    const fetchImpl: typeof fetch = async (input, init) => {
+    const fetchRejected: typeof fetch = async (input, init) => {
       const url = String(input);
       if (url === 'https://maas.example/v1/videos/generations' && init?.method === 'POST') {
         return jsonResponse({ id: 'vid-fail-1', status: 'processing' }, 201);
@@ -278,11 +350,23 @@ describe('gen-openai-compatible adapter', () => {
     };
 
     const res = await runGenerator(['video', reqFile, outFile], baseEnv, {
-      fetchImpl,
+      fetchImpl: fetchRejected,
       sleepImpl: async () => undefined,
     });
     expect(res.exitCode).toBe(1);
-    expect(JSON.parse(res.stdout).error.code).toBe('VIDEO_FAILED');
+    expect(JSON.parse(res.stdout).error.code).toBe('CONTENT_REJECTED');
+    expect(existsSync(`${outFile}.maas-job.json`)).toBe(false);
+
+    const fetchCrash: typeof fetch = async (_input, init) => {
+      if (init?.method === 'POST') return jsonResponse({ id: 'vid-fail-2', status: 'processing' }, 201);
+      return jsonResponse({ id: 'vid-fail-2', status: 'failed', error: { message: 'internal render crash' } });
+    };
+    const resCrash = await runGenerator(['video', reqFile, outFile], baseEnv, {
+      fetchImpl: fetchCrash,
+      sleepImpl: async () => undefined,
+    });
+    expect(resCrash.exitCode).toBe(1);
+    expect(JSON.parse(resCrash.stdout).error.code).toBe('VIDEO_FAILED');
     expect(existsSync(`${outFile}.maas-job.json`)).toBe(false);
   });
 
@@ -327,7 +411,7 @@ describe('tts-openai-compatible adapter', () => {
     let sentBody: Record<string, unknown> | null = null;
     const fetchImpl: typeof fetch = async (_input, init) => {
       sentBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
-      return binaryResponse(new Uint8Array([0x52, 0x49, 0x46, 0x46]), 'audio/wav');
+      return binaryResponse(VALID_WAV, 'audio/wav');
     };
 
     const res = await runTts([textFile, outWav, 'popost:default-female', '1.15'], baseEnv, { fetchImpl });
@@ -339,7 +423,7 @@ describe('tts-openai-compatible adapter', () => {
       response_format: 'wav',
       speed: 1.15,
     });
-    expect(Buffer.from(readFileSync(outWav))).toEqual(Buffer.from([0x52, 0x49, 0x46, 0x46]));
+    expect(Buffer.from(readFileSync(outWav))).toEqual(VALID_WAV);
   });
 
   it('rejects empty text and redacts api key on HTTP failures', async () => {
@@ -364,7 +448,7 @@ describe('tts-openai-compatible adapter', () => {
     let capturedVoice = '';
     const blankVoiceFetch: typeof fetch = async (_input, init) => {
       capturedVoice = String((JSON.parse(String(init?.body)) as Record<string, unknown>).voice ?? '');
-      return binaryResponse(new Uint8Array([0x52, 0x49, 0x46, 0x46]), 'audio/wav');
+      return binaryResponse(VALID_WAV, 'audio/wav');
     };
     const blankRes = await runTts([textFile, outWav], { ...baseEnv, MAAS_TTS_VOICE: '   ' }, { fetchImpl: blankVoiceFetch });
     expect(blankRes.exitCode).toBe(0);
@@ -377,11 +461,12 @@ describe('tts-openai-compatible adapter', () => {
     const refAudio = join(dir, 'ref.wav');
     const outWav = join(dir, 'cloned.wav');
     writeFileSync(textFile, 'Cloned voice line');
-    writeFileSync(refAudio, Buffer.from([0x52, 0x49, 0x46, 0x46]));
+    writeFileSync(refAudio, VALID_WAV);
 
     let submitBody: Record<string, unknown> | null = null;
     let pollCalls = 0;
 
+    const clonedWav = makeWav(0x01);
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = String(input);
       if (url === 'https://maas.example/v1/audio/speech' && init?.method === 'POST') {
@@ -393,7 +478,7 @@ describe('tts-openai-compatible adapter', () => {
         return jsonResponse({ job_id: 'tts-clone-9', status: pollCalls === 1 ? 'processing' : 'succeeded' });
       }
       if (url === 'https://maas.example/v1/audio/jobs/tts-clone-9/result') {
-        return binaryResponse(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x01]), 'audio/wav');
+        return binaryResponse(clonedWav, 'audio/wav');
       }
       return new Response('not found', { status: 404 });
     };
@@ -407,7 +492,7 @@ describe('tts-openai-compatible adapter', () => {
     expect(pollCalls).toBe(2);
     expect(submitBody?.['voice']).toBeUndefined();
     expect(submitBody?.['ref_audio']).toMatch(/^data:audio\/wav;base64,/);
-    expect(Buffer.from(readFileSync(outWav))).toEqual(Buffer.from([0x52, 0x49, 0x46, 0x46, 0x01]));
+    expect(Buffer.from(readFileSync(outWav))).toEqual(clonedWav);
     expect(existsSync(`${outWav}.maas-job.json`)).toBe(false);
   });
 
@@ -452,7 +537,7 @@ describe('tts-openai-compatible adapter', () => {
         }
         if (url === s.audioUrl) {
           capturedDownloadAuth = headers.get('authorization');
-          return binaryResponse(new Uint8Array([0x52, 0x49, 0x46, 0x46]), 'audio/wav');
+          return binaryResponse(VALID_WAV, 'audio/wav');
         }
         return new Response('not found', { status: 404 });
       };
@@ -491,7 +576,7 @@ describe('tts-openai-compatible adapter', () => {
       if (url === 'https://maas.example/v1/audio/jobs/tts-retry-1/result') {
         downloadAttempts += 1;
         if (downloadAttempts === 1) return new Response('temporary outage', { status: 503 });
-        return binaryResponse(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x09]), 'audio/wav');
+        return binaryResponse(makeWav(0x09), 'audio/wav');
       }
       return new Response('not found', { status: 404 });
     };
@@ -527,8 +612,9 @@ describe('tts-openai-compatible adapter', () => {
     expect(poll401Count).toBe(1);
     expect(r401.stderr).toContain('401');
 
-    // Fresh submit 404 retries once for eventual consistency, then cleans up persisted sidecar on 2nd 404
+    // Fresh submit 404 keeps sidecar within grace window, deletes once grace expires
     const out404 = join(dir, 'fail404.wav');
+    let now404 = 500_000;
     let poll404Count = 0;
     const fetch404: typeof fetch = async (input) => {
       const url = String(input);
@@ -538,13 +624,24 @@ describe('tts-openai-compatible adapter', () => {
       poll404Count += 1;
       return new Response('gone', { status: 404 });
     };
-    const r404 = await runTts(
+    const r404Grace = await runTts(
       [textFile, out404],
-      { ...baseEnv, MAAS_RETRY_BASE_DELAY_MS: '1' },
-      { fetchImpl: fetch404, sleepImpl: async () => undefined },
+      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '2', MAAS_RETRY_BASE_DELAY_MS: '1', MAAS_404_GRACE_MS: '30000' },
+      { fetchImpl: fetch404, nowImpl: () => now404, sleepImpl: async () => undefined },
     );
-    expect(r404.exitCode).toBe(1);
-    expect(poll404Count).toBe(2);
+    expect(r404Grace.exitCode).toBe(1);
+    expect(poll404Count).toBeGreaterThan(2);
+    expect(existsSync(`${out404}.maas-job.json`)).toBe(true);
+    const pollsBeforeExpire = poll404Count;
+
+    now404 += 31_000;
+    const r404AfterGrace = await runTts(
+      [textFile, out404],
+      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_RETRY_BASE_DELAY_MS: '1', MAAS_404_GRACE_MS: '30000' },
+      { fetchImpl: fetch404, nowImpl: () => now404, sleepImpl: async () => undefined },
+    );
+    expect(r404AfterGrace.exitCode).toBe(1);
+    expect(poll404Count).toBe(pollsBeforeExpire + 1);
     expect(existsSync(`${out404}.maas-job.json`)).toBe(false);
   });
 
@@ -554,11 +651,13 @@ describe('tts-openai-compatible adapter', () => {
     const refAudio = join(dir, 'speaker.m4a');
     const outWav = join(dir, 'resumed.wav');
     writeFileSync(textFile, 'Resume this voice clone job');
-    writeFileSync(refAudio, Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]));
+    writeFileSync(refAudio, VALID_M4A);
 
     let postCount = 0;
     let pollCount = 0;
     let failPollWith503 = true;
+    const wav1 = makeWav(0x22);
+    const wav2 = makeWav(0x33);
 
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = String(input);
@@ -572,13 +671,13 @@ describe('tts-openai-compatible adapter', () => {
         return jsonResponse({ id: 'tts-resume-1', status: 'succeeded' });
       }
       if (url === 'https://maas.example/v1/audio/jobs/tts-resume-1/result') {
-        return binaryResponse(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x22]), 'audio/wav');
+        return binaryResponse(wav1, 'audio/wav');
       }
       if (url === 'https://maas.example/v1/audio/jobs/tts-resume-2') {
         return jsonResponse({ id: 'tts-resume-2', status: 'succeeded' });
       }
       if (url === 'https://maas.example/v1/audio/jobs/tts-resume-2/result') {
-        return binaryResponse(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x33]), 'audio/wav');
+        return binaryResponse(wav2, 'audio/wav');
       }
       return new Response('not found', { status: 404 });
     };
@@ -592,11 +691,12 @@ describe('tts-openai-compatible adapter', () => {
       MAAS_RETRY_BASE_DELAY_MS: '0',
     };
 
-    // First attempt submits job and fails after exhausting transient retries, keeping sidecar
+    // First attempt submits job and fails after exhausting outage/poll retries, keeping sidecar
     const first = await runTts([textFile, outWav], env, { fetchImpl, sleepImpl: async () => undefined });
     expect(first.exitCode).toBe(1);
     expect(postCount).toBe(1);
-    expect(pollCount).toBe(2);
+    expect(pollCount).toBeGreaterThan(2);
+    const pollsAfterFirst = pollCount;
     expect(existsSync(`${outWav}.maas-job.json`)).toBe(true);
     const savedSidecarRaw = readFileSync(`${outWav}.maas-job.json`, 'utf8');
     expect(existsSync(outWav)).toBe(false);
@@ -606,17 +706,17 @@ describe('tts-openai-compatible adapter', () => {
     const second = await runTts([textFile, outWav], env, { fetchImpl, sleepImpl: async () => undefined });
     expect(second.exitCode).toBe(0);
     expect(postCount).toBe(1);
-    expect(pollCount).toBe(3);
+    expect(pollCount).toBe(pollsAfterFirst + 1);
     expect(existsSync(`${outWav}.maas-job.json`)).toBe(false);
-    expect(Buffer.from(readFileSync(outWav))).toEqual(Buffer.from([0x52, 0x49, 0x46, 0x46, 0x22]));
+    expect(Buffer.from(readFileSync(outWav))).toEqual(wav1);
 
     // Restore exact sidecar from Run 1, then replace refAudio bytes at the SAME path -> reqHash must invalidate
     writeFileSync(`${outWav}.maas-job.json`, savedSidecarRaw);
-    writeFileSync(refAudio, Buffer.from([0x00, 0x00, 0x00, 0x18, 0x99, 0x88, 0x77, 0x66]));
+    writeFileSync(refAudio, Buffer.concat([VALID_M4A, Buffer.from([0x99, 0x88])]));
     const third = await runTts([textFile, outWav], env, { fetchImpl, sleepImpl: async () => undefined });
     expect(third.exitCode).toBe(0);
     expect(postCount).toBe(2);
-    expect(Buffer.from(readFileSync(outWav))).toEqual(Buffer.from([0x52, 0x49, 0x46, 0x46, 0x33]));
+    expect(Buffer.from(readFileSync(outWav))).toEqual(wav2);
   });
 
   it('rejects 200 HTML/JSON audio responses and decodes b64_json with data URI prefix', async () => {
@@ -664,7 +764,7 @@ describe('tts-openai-compatible adapter', () => {
 
     // b64_json with data:audio/wav;base64, prefix decodes cleanly
     const b64Out = join(dir, 'b64.wav');
-    const rawWav = Buffer.from([0x52, 0x49, 0x46, 0x46, 0x10, 0x20]);
+    const rawWav = makeWav(0x10);
     const b64Fetch: typeof fetch = async () =>
       jsonResponse({ b64_json: `data:audio/wav;base64,${rawWav.toString('base64')}` });
     const b64Res = await runTts([textFile, b64Out], baseEnv, { fetchImpl: b64Fetch });
@@ -699,7 +799,7 @@ describe('gen-openai-compatible security, retry, content hashing, and media vali
       }
       if (url === resultUrl) {
         downloadAuthByUrl.set(url, headers.get('authorization'));
-        return binaryResponse(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), 'image/png');
+        return binaryResponse(VALID_PNG, 'image/png');
       }
       return new Response('not found', { status: 404 });
     };
@@ -724,7 +824,7 @@ describe('gen-openai-compatible security, retry, content hashing, and media vali
       }
       if (url === videoUrl) {
         downloadAuthByUrl.set(url, headers.get('authorization'));
-        return binaryResponse(new Uint8Array([0x00, 0x00, 0x00, 0x18]), 'video/mp4');
+        return binaryResponse(VALID_MP4, 'video/mp4');
       }
       return new Response('not found', { status: 404 });
     };
@@ -764,7 +864,7 @@ describe('gen-openai-compatible security, retry, content hashing, and media vali
       if (url === 'https://cdn.example/ok.mp4') {
         dlCount += 1;
         if (dlCount === 1) return new Response('bad gateway', { status: 502 });
-        return binaryResponse(new Uint8Array([0x00, 0x00, 0x00, 0x18]), 'video/mp4');
+        return binaryResponse(VALID_MP4, 'video/mp4');
       }
       return new Response('not found', { status: 404 });
     };
@@ -800,8 +900,9 @@ describe('gen-openai-compatible security, retry, content hashing, and media vali
     expect(JSON.parse(r401.stdout).error.code).toBe('HTTP_401');
     expect(JSON.parse(r401.stdout).error.retryable).toBe(false);
 
-    // Fresh submit 404 retries once for eventual consistency, then deletes sidecar on 2nd 404
+    // Fresh submit 404 keeps sidecar within grace window, deletes once grace expires
     const out404 = join(dir, 'clip404.mp4');
+    let now404 = 2_000_000;
     let poll404Calls = 0;
     const fetch404: typeof fetch = async (input, init) => {
       const url = String(input);
@@ -811,13 +912,26 @@ describe('gen-openai-compatible security, retry, content hashing, and media vali
       poll404Calls += 1;
       return new Response('missing job', { status: 404 });
     };
-    const r404 = await runGenerator(['video', reqFile, out404], baseEnv, {
-      fetchImpl: fetch404,
-      sleepImpl: async () => undefined,
-    });
+    const r404 = await runGenerator(
+      ['video', reqFile, out404],
+      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
+      { fetchImpl: fetch404, nowImpl: () => now404, sleepImpl: async () => undefined },
+    );
     expect(r404.exitCode).toBe(1);
-    expect(poll404Calls).toBe(2);
+    expect(poll404Calls).toBe(1);
     expect(JSON.parse(r404.stdout).error.code).toBe('JOB_NOT_FOUND');
+    expect(JSON.parse(r404.stdout).error.retryable).toBe(true);
+    expect(existsSync(`${out404}.maas-job.json`)).toBe(true);
+
+    now404 += 31_000;
+    const r404Expired = await runGenerator(
+      ['video', reqFile, out404],
+      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
+      { fetchImpl: fetch404, nowImpl: () => now404, sleepImpl: async () => undefined },
+    );
+    expect(r404Expired.exitCode).toBe(1);
+    expect(poll404Calls).toBe(2);
+    expect(JSON.parse(r404Expired.stdout).error.retryable).toBe(false);
     expect(existsSync(`${out404}.maas-job.json`)).toBe(false);
   });
 
@@ -1195,15 +1309,23 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
       ),
     ).toThrow(/RIFF subtype/i);
 
-    // Non-JSON binary audio starting with `{` must be accepted with audio/mpeg
+    // Non-JSON binary payload starting with `{` must not be misclassified by JSON sniffer
     const binaryBraceAudio = Buffer.concat([Buffer.from('{"a":'), Buffer.from([0xff, 0xfb, 0x90, 0x64])]);
+    expect(() =>
+      validateMediaResponse(
+        new Response(binaryBraceAudio, { headers: { 'content-type': 'audio/mpeg' } }),
+        binaryBraceAudio,
+        'media',
+      ),
+    ).not.toThrow();
+    // Known audio kind strictly enforces magic bytes even when payload contains non-ASCII bytes
     expect(() =>
       validateMediaResponse(
         new Response(binaryBraceAudio, { headers: { 'content-type': 'audio/mpeg' } }),
         binaryBraceAudio,
         'audio',
       ),
-    ).not.toThrow();
+    ).toThrow(/invalid magic bytes/i);
 
     // Valid JSON object error payload must still be rejected even with audio/mpeg
     expect(() =>
@@ -1417,7 +1539,7 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
           seenFmt = String((JSON.parse(String(init?.body)) as Record<string, unknown>).response_format ?? '');
           return jsonResponse({ data: [{ url: 'https://cdn.example/a' }] });
         }
-        return binaryResponse(new Uint8Array([0x52, 0x49, 0x46, 0x46]), 'audio/wav');
+        return binaryResponse(VALID_WAV, 'audio/wav');
       };
       const res = await runTts([textFile, join(dir, filename)], baseEnv, { fetchImpl: f });
       expect(res.exitCode).toBe(0);
@@ -1432,12 +1554,12 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
       if (url.includes('/jobs/tts-c-url')) {
         return jsonResponse({ id: 'tts-c-url', status: 'succeeded', content: { audio_url: 'https://cdn.example/c.wav' } });
       }
-      return binaryResponse(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x05]), 'audio/wav');
+      return binaryResponse(makeWav(0x05), 'audio/wav');
     };
     expect((await runTts([textFile, asyncUrlOut], baseEnv, { fetchImpl: asyncUrlFetch })).exitCode).toBe(0);
 
     const asyncB64Out = join(dir, 'async-b64.wav');
-    const wavBytes = Buffer.from([0x52, 0x49, 0x46, 0x46, 0x07, 0x08]);
+    const wavBytes = makeWav(0x07);
     const asyncB64Fetch: typeof fetch = async (input) => {
       const url = String(input);
       if (url.includes('/audio/speech')) return jsonResponse({ id: 'tts-d-b64', status: 'processing' });
@@ -1530,5 +1652,480 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
     );
     expect(rTts.exitCode).toBe(1);
     expect(ttsDlCalls).toBe(1);
+  });
+
+  it('[R1/R2] enforces hasSeenJob 3-miss 404 delete, lock rejection/recovery, Idempotency-Key, and jobId recovery on sidecar write failure', async () => {
+    const dir = makeTempDir();
+    const reqFile = join(dir, 'req.json');
+    const outSeen = join(dir, 'seen.mp4');
+    writeFileSync(reqFile, JSON.stringify({ prompt: 'replica flap', seconds: 4 }));
+
+    // 1. After seeing HTTP 200 (hasSeenJob=true), sidecar survives 1st & 2nd 404 and deletes on 3rd 404
+    let seenMode: 'processing' | '404' = 'processing';
+    let seenPolls = 0;
+    const seenFetch: typeof fetch = async (_input, init) => {
+      if (init?.method === 'POST') return jsonResponse({ job_id: 'vid-seen-1', status: 'processing' }, 201);
+      seenPolls += 1;
+      if (seenMode === 'processing') return jsonResponse({ job_id: 'vid-seen-1', status: 'processing' });
+      return new Response('replica lag', { status: 404 });
+    };
+    const envNoWait1 = { ...baseEnv, POPOST_GEN_NO_WAIT: '1', MAAS_RETRY_MAX_ATTEMPTS: '1' };
+    expect((await runGenerator(['video', reqFile, outSeen], envNoWait1, { fetchImpl: seenFetch })).exitCode).toBe(4);
+    expect((await runGenerator(['video', reqFile, outSeen], envNoWait1, { fetchImpl: seenFetch })).exitCode).toBe(4);
+    expect(JSON.parse(readFileSync(`${outSeen}.maas-job.json`, 'utf8')).hasSeenJob).toBe(true);
+
+    seenMode = '404';
+    const m1 = await runGenerator(['video', reqFile, outSeen], envNoWait1, { fetchImpl: seenFetch });
+    expect(JSON.parse(m1.stdout).error.retryable).toBe(true);
+    expect(existsSync(`${outSeen}.maas-job.json`)).toBe(true);
+    const m2 = await runGenerator(['video', reqFile, outSeen], envNoWait1, { fetchImpl: seenFetch });
+    expect(JSON.parse(m2.stdout).error.retryable).toBe(true);
+    expect(existsSync(`${outSeen}.maas-job.json`)).toBe(true);
+    const m3 = await runGenerator(['video', reqFile, outSeen], envNoWait1, { fetchImpl: seenFetch });
+    expect(JSON.parse(m3.stdout).error.retryable).toBe(false);
+    expect(existsSync(`${outSeen}.maas-job.json`)).toBe(false);
+    expect(seenPolls).toBe(4);
+
+    // 2. Concurrent lock rejects active PID, recovers stale lock and dead PID on POSIX
+    const lockPath = join(dir, 'test.maas-job.json.lock');
+    const release = acquireJobLock(lockPath);
+    expect(() => acquireJobLock(lockPath)).toThrow(/locked by another process/i);
+    release();
+    expect(existsSync(lockPath)).toBe(false);
+
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'old', createdAt: 1_000 }));
+    const past = new Date(1_000);
+    utimesSync(lockPath, past, past);
+    const releaseStale = acquireJobLock(lockPath, { staleAgeMs: 60_000 });
+    releaseStale();
+
+    if (process.platform !== 'win32') {
+      writeFileSync(lockPath, JSON.stringify({ pid: 999_999, token: 'dead', createdAt: Date.now() }));
+      const releaseDead = acquireJobLock(lockPath);
+      releaseDead();
+    }
+
+    // 3. Opt-in MAAS_SEND_IDEMPOTENCY_KEY=1 sends Idempotency-Key matching sidecar reqHash
+    const outIdem = join(dir, 'idem.mp4');
+    let capturedIdemKey: string | null = null;
+    const idemFetch: typeof fetch = async (_input, init) => {
+      capturedIdemKey = new Headers(init?.headers).get('idempotency-key');
+      return jsonResponse({ job_id: 'vid-idem-1', status: 'processing' }, 201);
+    };
+    const rIdem = await runGenerator(
+      ['video', reqFile, outIdem],
+      { ...baseEnv, POPOST_GEN_NO_WAIT: '1', MAAS_SEND_IDEMPOTENCY_KEY: '1' },
+      { fetchImpl: idemFetch },
+    );
+    expect(rIdem.exitCode).toBe(4);
+    const idemSidecar = JSON.parse(readFileSync(`${outIdem}.maas-job.json`, 'utf8')) as { reqHash: string };
+    expect(capturedIdemKey).toBe(idemSidecar.reqHash);
+
+    // 4. Sidecar write failure AFTER POST still surfaces raw jobId
+    const outDirCollision = join(dir, 'persist-fail.mp4');
+    mkdirSync(`${outDirCollision}.maas-job.json`, { recursive: true });
+    const persistFetch: typeof fetch = async () =>
+      jsonResponse({ job_id: 'vid-recover-98765', status: 'processing' }, 201);
+    const rPersist = await runGenerator(
+      ['video', reqFile, outDirCollision],
+      { ...baseEnv, POPOST_GEN_NO_WAIT: '1' },
+      { fetchImpl: persistFetch },
+    );
+    expect(rPersist.exitCode).toBe(1);
+    expect(JSON.parse(rPersist.stdout).error.code).toBe('JOB_PERSIST_FAILED');
+    expect(JSON.parse(rPersist.stdout).error.reason).toContain('vid-recover-98765');
+  });
+
+  it('[R1/R2] bounds readResponseTextLimited, b64_json decoding, and combined multi-ref upload payloads', async () => {
+    const dir = makeTempDir();
+    const bigTextRes = new Response('a'.repeat(128), { status: 200 });
+    await expect(readResponseTextLimited(bigTextRes, 32)).rejects.toMatchObject({
+      code: 'MEDIA_TOO_LARGE',
+      retryable: false,
+    });
+
+    // Unpadded base64 length > ceil(maxBytes * 4 / 3) rejected before Buffer.from
+    expect(() => decodeBase64MediaLimited('A'.repeat(24), 16)).toThrow(/exceeds maximum allowed size/i);
+    const exact16 = Buffer.alloc(16, 0x42);
+    expect(decodeBase64MediaLimited(exact16.toString('base64'), 16)).toEqual(exact16);
+
+    // Combined multi-ref upload cap triggers before JSON.stringify
+    const refA = join(dir, 'a.png');
+    const refB = join(dir, 'b.png');
+    writeFileSync(refA, Buffer.concat([VALID_PNG, Buffer.alloc(32)]));
+    writeFileSync(refB, Buffer.concat([VALID_PNG, Buffer.alloc(32)]));
+    const reqFile = join(dir, 'multi.json');
+    writeFileSync(reqFile, JSON.stringify({ prompt: 'two refs', images: [refA, refB] }));
+    let posted = false;
+    const rMulti = await runGenerator(
+      ['video', reqFile, join(dir, 'out.mp4')],
+      {
+        ...baseEnv,
+        POPOST_MEDIA_MAX_UPLOAD_BYTES: '100',
+        POPOST_MEDIA_MAX_TOTAL_UPLOAD_BYTES: '120',
+      },
+      {
+        fetchImpl: async () => {
+          posted = true;
+          return jsonResponse({ job_id: 'nope', status: 'processing' });
+        },
+      },
+    );
+    expect(rMulti.exitCode).toBe(1);
+    expect(JSON.parse(rMulti.stdout).error.code).toBe('MEDIA_TOO_LARGE');
+    expect(posted).toBe(false);
+  });
+
+  it('[R1/R2] rejects Gateway Timeout, Gone, UTF-8 errors, gzip, >64KB JSON errors, SVG, short headers, and wrong ftyp', () => {
+    const cases: Array<[string, Buffer, string, RegExp]> = [
+      ['Gateway Timeout', Buffer.from('Gateway Timeout'), 'video', /invalid magic bytes/i],
+      ['Gone', Buffer.from('Gone'), 'video', /invalid magic bytes/i],
+      ['UTF-8 error', Buffer.from('Error: 失败了'), 'video', /invalid magic bytes/i],
+      ['gzip payload', Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00]), 'image', /gzip/i],
+      [
+        '>64KB UTF-8 JSON error',
+        Buffer.concat([Buffer.from('{"error":"'), Buffer.from('中'.repeat(25_000)), Buffer.from('"}')]),
+        'video',
+        /sniffed JSON/i,
+      ],
+      ['JSON error array', Buffer.from('[{"error":"bad request"}]'), 'audio', /sniffed JSON/i],
+      ['SVG error', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>'), 'image', /sniffed SVG/i],
+      ['4-byte PNG', Buffer.from([0x89, 0x50, 0x4e, 0x47]), 'image', /invalid magic bytes/i],
+      ['4-byte RIFF', Buffer.from('RIFF', 'ascii'), 'audio', /invalid magic bytes/i],
+      ['MP4 ftyp as image', VALID_MP4, 'image', /invalid magic bytes/i],
+    ];
+    for (const [label, payload, kind, re] of cases) {
+      expect(
+        () => validateMediaResponse(new Response(new Uint8Array(payload), { headers: { 'content-type': 'application/octet-stream' } }), payload, kind),
+        label,
+      ).toThrow(re);
+    }
+    expect(() => validateMediaResponse(null, VALID_PNG, 'image')).not.toThrow();
+    expect(() => validateMediaResponse(null, VALID_MP4, 'video')).not.toThrow();
+    expect(() => validateMediaResponse(null, VALID_WAV, 'audio')).not.toThrow();
+  });
+
+  it('[R1/R2] redacts secrets before slicing multibyte UTF-8, lowercase percent-encoding, and JSON escapes', () => {
+    const secret = 'sk-a/b+c=d"e\\f';
+    const lowerPct = encodeURIComponent(secret).toLowerCase();
+    const jsonEscaped = JSON.stringify(secret).slice(1, -1);
+    expect(redactSecret(`q=${lowerPct} j=${jsonEscaped}`, secret)).toBe('q=[REDACTED] j=[REDACTED]');
+
+    const multibyteBuf = Buffer.concat([Buffer.from('中'.repeat(96), 'utf8'), Buffer.from(baseEnv.MAAS_API_KEY)]);
+    let caught = '';
+    try {
+      validateMediaResponse(
+        new Response(multibyteBuf, { headers: { 'content-type': 'text/plain' } }),
+        multibyteBuf,
+        'video',
+        baseEnv.MAAS_API_KEY,
+      );
+    } catch (err) {
+      caught = err instanceof Error ? err.message : String(err);
+    }
+    expect(caught).toContain('[REDACTED]');
+    expect(caught).not.toContain('sk-audit-secret');
+  });
+
+  it('[R1/R2] handles TTS poll missing status, strict jobId validation, alternate fields, expanded fail states, and first_frame_image conflict', async () => {
+    const dir = makeTempDir();
+    const txtFile = join(dir, 't.txt');
+    writeFileSync(txtFile, 'Contract check');
+
+    // 1. TTS poll omitting status with audio_url completes on poll #1
+    let ttsPolls = 0;
+    const rNoStatus = await runTts([txtFile, join(dir, 'no-status.wav')], baseEnv, {
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes('/audio/speech')) return jsonResponse({ task_id: 'tts-ns-1', status: 'processing' });
+        if (url.includes('/jobs/tts-ns-1')) {
+          ttsPolls += 1;
+          return jsonResponse({ data: [{ url: 'https://cdn.example/ns.wav' }] });
+        }
+        return binaryResponse(VALID_WAV, 'audio/wav');
+      },
+    });
+    expect(rNoStatus.exitCode).toBe(0);
+    expect(ttsPolls).toBe(1);
+
+    // 2. Non-string/object jobId rejected; safe integer accepted; task_id/data.id accepted
+    expect(extractJobId({ id: {} })).toBe('');
+    expect(extractJobId({ id: true })).toBe('');
+    expect(extractJobId({ id: -5 })).toBe('');
+    expect(extractJobId({ task_id: 't-1' })).toBe('t-1');
+    expect(extractJobId({ data: { id: 12345 } })).toBe('12345');
+
+    const reqFile = join(dir, 'vid.json');
+    writeFileSync(reqFile, JSON.stringify({ prompt: 'alt fields', seconds: 4 }));
+    const rObjId = await runGenerator(['video', reqFile, join(dir, 'obj.mp4')], baseEnv, {
+      fetchImpl: async () => jsonResponse({ id: { nested: true } }, 201),
+    });
+    expect(rObjId.exitCode).toBe(1);
+    expect(JSON.parse(rObjId.stdout).error.code).toBe('NO_JOB_ID');
+
+    // 3. Alternate poll field output.video_url + explicit credits preserved
+    const rAlt = await runGenerator(['video', reqFile, join(dir, 'alt.mp4')], baseEnv, {
+      fetchImpl: async (input, init) => {
+        if (init?.method === 'POST') return jsonResponse({ data: { id: 'vid-alt-7' }, status: 'queued' }, 201);
+        if (String(input).includes('/vid-alt-7')) {
+          return jsonResponse({ task_id: 'vid-alt-7', status: 'completed', credits: 12, output: { video_url: 'https://cdn.example/alt.mp4' } });
+        }
+        return binaryResponse(VALID_MP4, 'video/mp4');
+      },
+    });
+    expect(rAlt.exitCode).toBe(0);
+    expect(JSON.parse(rAlt.stdout)).toEqual({ credits: 12, task: 'vid-alt-7' });
+
+    // 4. Expanded terminal failure states stop polling immediately
+    for (const st of ['expired', 'timeout', 'timed_out', 'rejected', 'aborted', 'content_filtered', 'blocked']) {
+      const rFail = await runGenerator(['video', reqFile, join(dir, `${st}.mp4`)], baseEnv, {
+        fetchImpl: async (_input, init) => {
+          if (init?.method === 'POST') return jsonResponse({ task_id: `vid-${st}`, status: 'queued' }, 201);
+          return jsonResponse({ task_id: `vid-${st}`, status: st });
+        },
+        sleepImpl: async () => undefined,
+      });
+      expect(rFail.exitCode).toBe(1);
+      const expectedCode = st === 'content_filtered' || st === 'blocked' ? 'CONTENT_REJECTED' : 'VIDEO_FAILED';
+      expect(JSON.parse(rFail.stdout).error.code).toBe(expectedCode);
+    }
+
+    // 5. first_frame_image + audios rejected; blank ref strings trimmed
+    const refPng = join(dir, 'ref.png');
+    const refWav = join(dir, 'ref.wav');
+    writeFileSync(refPng, VALID_PNG);
+    writeFileSync(refWav, VALID_WAV);
+    const conflictReq = join(dir, 'conflict.json');
+    writeFileSync(conflictReq, JSON.stringify({ prompt: 'talk', images: [refPng], audios: [refWav] }));
+    const rConflict = await runGenerator(
+      ['video', conflictReq, join(dir, 'conflict.mp4')],
+      { ...baseEnv, MAAS_VIDEO_REF_IMAGES_FIELD: 'first_frame_image' },
+    );
+    expect(rConflict.exitCode).toBe(1);
+    expect(JSON.parse(rConflict.stdout).error.code).toBe('VIDEO_REQUEST_REJECTED');
+
+    const blankReq = join(dir, 'blank.json');
+    writeFileSync(blankReq, JSON.stringify({ prompt: 'clean refs', images: ['   ', refPng], audios: ['  '] }));
+    const rBlank = await runGenerator(
+      ['video', blankReq, join(dir, 'blank.mp4')],
+      { ...baseEnv, MAAS_VIDEO_REF_IMAGES_FIELD: 'first_frame_image', POPOST_GEN_NO_WAIT: '1' },
+      { fetchImpl: async () => jsonResponse({ task_id: 'vid-blank', status: 'queued' }, 201) },
+    );
+    expect(rBlank.exitCode).toBe(4);
+  });
+
+  it('[R1/R2] survives >4 transient poll errors in gen.mjs, honors Retry-After with baseDelayMs=0, strips /V1, and resolves relative URLs', async () => {
+    expect(normalizeBaseUrl('https://maas.example/V1/')).toBe('https://maas.example');
+    expect(resolveDownloadUrl('/v1/files/a.mp4', 'https://maas.example')).toBe('https://maas.example/v1/files/a.mp4');
+    expect(resolveDownloadUrl('//cdn.example/a.mp4', 'https://maas.example')).toBe('https://cdn.example/a.mp4');
+    expect(() => resolveDownloadUrl('data:image/png;base64,AAAA', 'https://maas.example')).toThrow(/scheme/i);
+
+    const retryDelays: number[] = [];
+    let raAttempts = 0;
+    await withTransientRetry(
+      async () => {
+        raAttempts += 1;
+        if (raAttempts === 1) throw Object.assign(new Error('429'), { status: 429, retryAfterMs: 250 });
+        return 'ok';
+      },
+      { baseDelayMs: 0, maxAttempts: 2, sleepImpl: async (ms) => { retryDelays.push(ms); } },
+    );
+    expect(retryDelays).toEqual([250]);
+
+    const dir = makeTempDir();
+    const reqFile = join(dir, 'outage.json');
+    writeFileSync(reqFile, JSON.stringify({ prompt: 'survive 503 burst', seconds: 4 }));
+    let polls = 0;
+    let dlAuth: string | null = null;
+    const rOutage = await runGenerator(
+      ['video', reqFile, join(dir, 'outage.mp4')],
+      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '4', MAAS_POLL_TIMEOUT_MS: '60000' },
+      {
+        sleepImpl: async () => undefined,
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (init?.method === 'POST') return jsonResponse({ job_id: 'vid-outage', status: 'processing' }, 201);
+          if (url.includes('/generations/vid-outage')) {
+            polls += 1;
+            if (polls <= 5) return new Response('bad gateway', { status: 503 });
+            return jsonResponse({ job_id: 'vid-outage', status: 'succeeded', video_url: '/v1/files/outage.mp4' });
+          }
+          if (url === 'https://maas.example/v1/files/outage.mp4') {
+            dlAuth = new Headers(init?.headers).get('authorization');
+            return binaryResponse(VALID_MP4, 'video/mp4');
+          }
+          return new Response('not found', { status: 404 });
+        },
+      },
+    );
+    expect(rOutage.exitCode).toBe(0);
+    expect(polls).toBe(6);
+    expect(dlAuth).toBe(`Bearer ${baseEnv.MAAS_API_KEY}`);
+  });
+
+  it('[R1/R2] enforces real HTTP server 302 redirect Authorization handling, cross-origin private-IP SSRF blocking, and POST redirect guards', async () => {
+    for (const host of ['127.0.0.1', '10.0.0.1', '172.16.0.5', '192.168.1.1', '169.254.169.254', '100.100.100.200', '::1', '::ffff:127.0.0.1', 'fc00::1', 'fe80::1', 'localhost']) {
+      expect(isPrivateOrMetadataHost(host), host).toBe(true);
+    }
+    for (const host of ['93.184.216.34', '172.32.0.1', 'cdn.example']) {
+      expect(isPrivateOrMetadataHost(host), host).toBe(false);
+    }
+
+    let secondaryHits = 0;
+    const secondary = createServer((_req, res) => {
+      secondaryHits += 1;
+      res.writeHead(200, { 'content-type': 'audio/wav' });
+      res.end(VALID_WAV);
+    });
+    await new Promise<void>((r) => secondary.listen(0, '127.0.0.1', r));
+    const secondaryPort = (secondary.address() as AddressInfo).port;
+
+    let sameOriginRedirectAuth: string | undefined;
+    const primary = createServer((req, res) => {
+      const url = req.url || '/';
+      if (url === '/v1/audio/speech' && req.method === 'POST') {
+        req.resume();
+        req.on('end', () => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ audio_url: '/redirect-same' }));
+        });
+        return;
+      }
+      if (url === '/redirect-same') {
+        res.writeHead(302, { Location: '/final-audio.wav' });
+        res.end();
+        return;
+      }
+      if (url === '/final-audio.wav') {
+        sameOriginRedirectAuth = req.headers.authorization;
+        res.writeHead(200, { 'content-type': 'audio/wav' });
+        res.end(VALID_WAV);
+        return;
+      }
+      if (url === '/redirect-cross-private') {
+        res.writeHead(302, { Location: `http://127.0.0.1:${secondaryPort}/secret.wav` });
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => primary.listen(0, '127.0.0.1', r));
+    const primaryPort = (primary.address() as AddressInfo).port;
+    const primaryBase = `http://127.0.0.1:${primaryPort}`;
+
+    try {
+      const dir = makeTempDir();
+      const txtFile = join(dir, 'line.txt');
+      writeFileSync(txtFile, 'Real HTTP redirect check');
+
+      // 1. Same-origin 302 follows redirect and preserves Authorization on loopback MAAS_BASE_URL
+      const ok = await runTts([txtFile, join(dir, 'same.wav')], {
+        ...baseEnv,
+        MAAS_BASE_URL: primaryBase,
+      });
+      expect(ok.exitCode).toBe(0);
+      expect(sameOriginRedirectAuth).toBe(`Bearer ${baseEnv.MAAS_API_KEY}`);
+
+      // 2. Cross-origin 302 to another loopback port is blocked before hitting secondary server
+      await expect(
+        fetchWithSafeRedirects(globalThis.fetch, `${primaryBase}/redirect-cross-private`, { method: 'GET' }, {
+          baseUrl: primaryBase,
+          apiKey: baseEnv.MAAS_API_KEY,
+          isDownload: true,
+        }),
+      ).rejects.toMatchObject({ code: 'UNSAFE_MEDIA_URL', retryable: false });
+      expect(secondaryHits).toBe(0);
+
+      // 3. Cross-origin 302 to public domain strips Authorization header
+      let publicTargetAuth: string | null = 'UNSET';
+      const mockRedirectFetch: typeof fetch = async (input, init) => {
+        if (String(input) === 'https://maas.example/v1/file') {
+          return new Response('', { status: 302, headers: { Location: 'https://cdn.example/public.wav' } });
+        }
+        publicTargetAuth = new Headers(init?.headers).get('authorization');
+        return binaryResponse(VALID_WAV, 'audio/wav');
+      };
+      const pubRes = await fetchWithSafeRedirects(mockRedirectFetch, 'https://maas.example/v1/file', { method: 'GET' }, {
+        baseUrl: 'https://maas.example',
+        apiKey: baseEnv.MAAS_API_KEY,
+        isDownload: true,
+      });
+      expect(pubRes.status).toBe(200);
+      expect(publicTargetAuth).toBeNull();
+
+      // 4. POST 307 cross-origin and POST 302 redirects are rejected
+      await expect(
+        fetchWithSafeRedirects(
+          async () => new Response('', { status: 307, headers: { Location: 'https://other.example/v1/videos' } }),
+          'https://maas.example/v1/videos',
+          { method: 'POST', body: '{}' },
+          { baseUrl: 'https://maas.example', apiKey: baseEnv.MAAS_API_KEY },
+        ),
+      ).rejects.toMatchObject({ code: 'UNSAFE_REDIRECT', retryable: false });
+
+      await expect(
+        fetchWithSafeRedirects(
+          async () => new Response('', { status: 302, headers: { Location: 'https://maas.example/v2/videos' } }),
+          'https://maas.example/v1/videos',
+          { method: 'POST', body: '{}' },
+          { baseUrl: 'https://maas.example', apiKey: baseEnv.MAAS_API_KEY },
+        ),
+      ).rejects.toMatchObject({ code: 'UNSUPPORTED_REDIRECT', retryable: false });
+
+      // 5. Relative Location redirect resolves against currentUrl without forced trailing slash (RFC 9110)
+      const relSeen: string[] = [];
+      const relFetch: typeof fetch = async (input) => {
+        const u = String(input);
+        relSeen.push(u);
+        if (u === 'https://cdn.example/files/out.mp4') {
+          return new Response('', { status: 302, headers: { Location: 'signed.mp4?tok=1' } });
+        }
+        return binaryResponse(VALID_MP4, 'video/mp4');
+      };
+      await fetchWithSafeRedirects(relFetch, 'https://cdn.example/files/out.mp4', { method: 'GET' }, {
+        baseUrl: 'https://maas.example',
+        apiKey: baseEnv.MAAS_API_KEY,
+        isDownload: true,
+      });
+      expect(relSeen).toEqual(['https://cdn.example/files/out.mp4', 'https://cdn.example/files/signed.mp4?tok=1']);
+
+      // 6. tts.mjs outer poll retry loop survives >4 transient 503 responses within deadline
+      const ttsDir = makeTempDir();
+      const ttsTxt = join(ttsDir, 'outage.txt');
+      const ttsOut = join(ttsDir, 'outage.wav');
+      writeFileSync(ttsTxt, 'Retry outage test');
+      let ttsPollCount = 0;
+      const outageFetch: typeof fetch = async (input) => {
+        const u = String(input);
+        if (u.endsWith('/v1/audio/speech')) {
+          return jsonResponse({ id: 'tts-outage-1', status: 'processing' });
+        }
+        if (u.endsWith('/v1/audio/jobs/tts-outage-1')) {
+          ttsPollCount += 1;
+          if (ttsPollCount <= 6) {
+            return new Response('temp down', { status: 503 });
+          }
+          return jsonResponse({ id: 'tts-outage-1', status: 'succeeded', audio_url: 'https://cdn.example/outage.wav' });
+        }
+        return binaryResponse(VALID_WAV, 'audio/wav');
+      };
+      const outageRes = await runTts(
+        [ttsTxt, ttsOut],
+        {
+          ...baseEnv,
+          MAAS_POLL_INTERVAL_MS: '5',
+          MAAS_POLL_TIMEOUT_MS: '2000',
+          MAAS_RETRY_MAX_ATTEMPTS: '2',
+          MAAS_RETRY_BASE_DELAY_MS: '1',
+        },
+        { fetchImpl: outageFetch, sleepImpl: async () => {} },
+      );
+      expect(outageRes.exitCode).toBe(0);
+      expect(ttsPollCount).toBe(7);
+    } finally {
+      primary.close();
+      secondary.close();
+    }
   });
 });

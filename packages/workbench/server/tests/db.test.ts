@@ -169,4 +169,131 @@ describe('WorkbenchDb (node:sqlite)', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('migrates legacy schema with user_version/language, deduplicates single-slot & clip roles, and guards conditional cancel', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-db-mig-'));
+    const dbPath = join(dir, 'legacy.db');
+    try {
+      const req = createRequire(import.meta.url);
+      const { DatabaseSync } = req('node:sqlite') as typeof import('node:sqlite');
+      const legacy = new DatabaseSync(dbPath);
+      legacy.exec(`
+        CREATE TABLE jobs (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          status TEXT NOT NULL,
+          stage TEXT NOT NULL,
+          auto_run INTEGER NOT NULL DEFAULT 0,
+          voice_mode TEXT NOT NULL DEFAULT 'native_host',
+          topic TEXT NOT NULL DEFAULT '',
+          trim_start_sec REAL NOT NULL DEFAULT 0,
+          trim_end_sec REAL NOT NULL DEFAULT 10.7,
+          ref_video_duration_sec REAL,
+          anchor_strategy TEXT NOT NULL DEFAULT 'faithful_bg',
+          ref_audio_text TEXT NOT NULL DEFAULT '',
+          models_json TEXT NOT NULL,
+          plan_json TEXT,
+          estimate_json TEXT,
+          result_json TEXT,
+          error_message TEXT,
+          work_dir TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+      legacy.close();
+
+      const db = new WorkbenchDb(dbPath);
+      try {
+        const j1 = db.createJob({
+          id: 'job-mig',
+          title: 'Migrated',
+          topic: 't',
+          voiceMode: 'native_host',
+          autoRun: false,
+          trimStartSec: 0,
+          trimEndSec: 5,
+          anchorStrategy: 'faithful_bg',
+          refAudioText: '',
+          language: 'en-US',
+          models: defaultModels,
+          workDir: dir,
+        });
+        expect(j1.language).toBe('en-US');
+
+        // ref_clip & voice_track are single-slot, and ref_clip deduplicates legacy generated_clip on same relPath
+        db.upsertAsset({
+          id: 'g1',
+          jobId: 'job-mig',
+          role: 'generated_clip',
+          filename: 'ref-clip.mp4',
+          relPath: 'inputs/ref-clip.mp4',
+          mime: 'video/mp4',
+          sizeBytes: 10,
+        });
+        db.upsertAsset({
+          id: 'rc1',
+          jobId: 'job-mig',
+          role: 'ref_clip',
+          filename: 'ref-clip.mp4',
+          relPath: 'inputs/ref-clip.mp4',
+          mime: 'video/mp4',
+          sizeBytes: 12,
+        });
+        db.upsertAsset({
+          id: 'vt1',
+          jobId: 'job-mig',
+          role: 'voice_track',
+          filename: 'voice1.m4a',
+          relPath: 'project/assets/voice1.m4a',
+          mime: 'audio/mp4',
+          sizeBytes: 20,
+        });
+        db.upsertAsset({
+          id: 'vt2',
+          jobId: 'job-mig',
+          role: 'voice_track',
+          filename: 'voice2.m4a',
+          relPath: 'project/assets/voice2.m4a',
+          mime: 'audio/mp4',
+          sizeBytes: 25,
+        });
+        const assets = db.listAssets('job-mig');
+        expect(assets.filter((a) => a.role === 'generated_clip')).toHaveLength(0);
+        expect(assets.filter((a) => a.role === 'ref_clip')).toHaveLength(1);
+        expect(assets.filter((a) => a.role === 'voice_track').map((a) => a.id)).toEqual(['vt2']);
+
+        // Conditional cancel refuses terminal statuses and cancels active statuses
+        db.updateJob('job-mig', { status: 'completed' });
+        expect(db.cancelJobIfActive('job-mig')).toBeNull();
+        expect(db.getJob('job-mig')?.status).toBe('completed');
+
+        db.updateJob('job-mig', { status: 'analyzing' });
+        expect(db.cancelJobIfActive('job-mig')?.status).toBe('cancelled');
+
+        // Pagination helpers
+        db.createJob({
+          id: 'job-mig-2',
+          title: 'Second',
+          topic: '',
+          voiceMode: 'native_host',
+          autoRun: false,
+          trimStartSec: 0,
+          trimEndSec: 5,
+          anchorStrategy: 'faithful_bg',
+          refAudioText: '',
+          models: defaultModels,
+          workDir: dir,
+        });
+        expect(db.countJobs()).toBe(2);
+        expect(db.listJobs(1, 0)).toHaveLength(1);
+        expect(db.listJobs(1, 1)).toHaveLength(1);
+        expect(db.listJobs(1, 2)).toHaveLength(0);
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -44,6 +44,8 @@ jobs:
       - run: npm run build
       - name: Committed editor build is up to date
         run: git diff --exit-code -- skills/popost/assets/canvas
+      # verifies the local Workbench frontend production build
+      - run: npm run build:workbench
 
   skill:
     runs-on: ubuntu-latest

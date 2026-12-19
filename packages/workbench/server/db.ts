@@ -30,6 +30,7 @@ interface RawJobRow {
   ref_video_duration_sec: number | null;
   anchor_strategy: string;
   ref_audio_text: string;
+  language?: string;
   models_json: string;
   plan_json: string | null;
   estimate_json: string | null;
@@ -70,6 +71,7 @@ export interface CreateJobInput {
   trimEndSec: number;
   anchorStrategy: AnchorStrategy;
   refAudioText: string;
+  language?: string;
   models: JobModels;
   workDir: string;
 }
@@ -86,12 +88,26 @@ export interface UpdateJobPatch {
   refVideoDurationSec?: number | null;
   anchorStrategy?: AnchorStrategy;
   refAudioText?: string;
+  language?: string;
   models?: JobModels;
   plan?: JobPlan | null;
   estimate?: CostEstimate | null;
   result?: JobResult | null;
   errorMessage?: string | null;
 }
+
+const SINGLE_SLOT_ROLES = new Set<AssetRole>([
+  'ref_video',
+  'ref_clip',
+  'person_image',
+  'ref_audio',
+  'cloned_preview',
+  'voice_track',
+  'anchor_image',
+  'final_mp4',
+]);
+
+const MAX_EVENTS_PER_JOB = 2000;
 
 function safeChmod(targetPath: string, mode: number): void {
   try {
@@ -101,13 +117,18 @@ function safeChmod(targetPath: string, mode: number): void {
   }
 }
 
-const parseJsonObject = <T>(raw: string | null): T | null => {
+const parseJsonObject = <T>(raw: string | null, context: string): T | null => {
   if (!raw) return null;
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      console.warn(`[workbench] Ignoring non-object JSON in ${context}`);
+      return null;
+    }
     return parsed as T;
-  } catch {
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[workbench] Failed to parse JSON in ${context}: ${msg}`);
     return null;
   }
 };
@@ -140,16 +161,17 @@ const rowToJob = (row: RawJobRow, assets?: JobAsset[]): JobRecord => ({
   refVideoDurationSec: row.ref_video_duration_sec,
   anchorStrategy: row.anchor_strategy as AnchorStrategy,
   refAudioText: row.ref_audio_text,
-  models: parseJsonObject<JobModels>(row.models_json) ?? {
+  ...(row.language ? { language: row.language } : {}),
+  models: parseJsonObject<JobModels>(row.models_json, `jobs(${row.id}).models_json`) ?? {
     llm: '',
     image: '',
     video: '',
     videoResolution: '480P',
     tts: '',
   },
-  plan: parseJsonObject<JobPlan>(row.plan_json),
-  estimate: parseJsonObject<CostEstimate>(row.estimate_json),
-  result: parseJsonObject<JobResult>(row.result_json),
+  plan: parseJsonObject<JobPlan>(row.plan_json, `jobs(${row.id}).plan_json`),
+  estimate: parseJsonObject<CostEstimate>(row.estimate_json, `jobs(${row.id}).estimate_json`),
+  result: parseJsonObject<JobResult>(row.result_json, `jobs(${row.id}).result_json`),
   errorMessage: row.error_message,
   workDir: row.work_dir,
   createdAt: row.created_at,
@@ -206,6 +228,7 @@ export class WorkbenchDb {
         ref_video_duration_sec REAL,
         anchor_strategy TEXT NOT NULL DEFAULT 'faithful_bg',
         ref_audio_text TEXT NOT NULL DEFAULT '',
+        language TEXT NOT NULL DEFAULT '',
         models_json TEXT NOT NULL,
         plan_json TEXT,
         estimate_json TEXT,
@@ -240,6 +263,16 @@ export class WorkbenchDb {
       CREATE INDEX IF NOT EXISTS idx_assets_job ON job_assets(job_id, role);
       CREATE INDEX IF NOT EXISTS idx_events_job ON job_events(job_id, id);
     `);
+
+    const verRow = this.db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+    const version = Number(verRow?.user_version ?? 0);
+    if (version < 1) {
+      const cols = this.db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name?: string }>;
+      if (!cols.some((c) => c.name === 'language')) {
+        this.db.exec("ALTER TABLE jobs ADD COLUMN language TEXT NOT NULL DEFAULT '';");
+      }
+      this.db.exec('PRAGMA user_version = 1;');
+    }
   }
 
   /** Marks jobs that were mid-flight during a previous server shutdown as failed so users can resume safely. */
@@ -263,8 +296,8 @@ export class WorkbenchDb {
         INSERT INTO jobs (
           id, title, status, stage, auto_run, voice_mode, topic,
           trim_start_sec, trim_end_sec, ref_video_duration_sec,
-          anchor_strategy, ref_audio_text, models_json, work_dir, created_at, updated_at
-        ) VALUES (?, ?, 'draft', 'upload', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
+          anchor_strategy, ref_audio_text, language, models_json, work_dir, created_at, updated_at
+        ) VALUES (?, ?, 'draft', 'upload', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         input.id,
@@ -276,6 +309,7 @@ export class WorkbenchDb {
         input.trimEndSec,
         input.anchorStrategy,
         input.refAudioText,
+        input.language ?? '',
         JSON.stringify(input.models),
         input.workDir,
         now,
@@ -286,11 +320,18 @@ export class WorkbenchDb {
     return created;
   }
 
-  listJobs(limit = 50): JobRecord[] {
+  listJobs(limit = 50, offset = 0): JobRecord[] {
+    const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(200, Math.floor(limit))) : 50;
+    const safeOffset = Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : 0;
     const rows = this.db
-      .prepare('SELECT * FROM jobs ORDER BY updated_at DESC LIMIT ?')
-      .all(limit) as unknown as RawJobRow[];
+      .prepare('SELECT * FROM jobs ORDER BY updated_at DESC LIMIT ? OFFSET ?')
+      .all(safeLimit, safeOffset) as unknown as RawJobRow[];
     return rows.map((row) => rowToJob(row));
+  }
+
+  countJobs(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM jobs').get() as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
   }
 
   getJob(id: string): JobRecord | null {
@@ -319,6 +360,7 @@ export class WorkbenchDb {
     if (patch.refVideoDurationSec !== undefined) add('ref_video_duration_sec', patch.refVideoDurationSec);
     if (patch.anchorStrategy !== undefined) add('anchor_strategy', patch.anchorStrategy);
     if (patch.refAudioText !== undefined) add('ref_audio_text', patch.refAudioText);
+    if (patch.language !== undefined) add('language', patch.language);
     if (patch.models !== undefined) add('models_json', JSON.stringify(patch.models));
     if (patch.plan !== undefined) add('plan_json', patch.plan ? JSON.stringify(patch.plan) : null);
     if (patch.estimate !== undefined) add('estimate_json', patch.estimate ? JSON.stringify(patch.estimate) : null);
@@ -331,6 +373,21 @@ export class WorkbenchDb {
     values.push(id);
 
     this.db.prepare(`UPDATE jobs SET ${sets.join(', ')} WHERE id = ?`).run(...values);
+    return this.getJob(id);
+  }
+
+  cancelJobIfActive(id: string, errorMessage = '任务已取消'): JobRecord | null {
+    const now = new Date().toISOString();
+    const info = this.db
+      .prepare(`
+        UPDATE jobs
+        SET status = 'cancelled',
+            error_message = ?,
+            updated_at = ?
+        WHERE id = ? AND status IN ('queued', 'analyzing', 'generating', 'rendering')
+      `)
+      .run(errorMessage, now, id);
+    if (Number(info.changes ?? 0) === 0) return null;
     return this.getJob(id);
   }
 
@@ -352,8 +409,14 @@ export class WorkbenchDb {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       // Replace prior single-slot roles cleanly inside an atomic transaction
-      if (['ref_video', 'person_image', 'ref_audio', 'cloned_preview', 'anchor_image', 'final_mp4'].includes(input.role)) {
+      if (SINGLE_SLOT_ROLES.has(input.role)) {
         this.db.prepare('DELETE FROM job_assets WHERE job_id = ? AND role = ?').run(input.jobId, input.role);
+      }
+      // Deduplicate legacy/repeated clip rows pointing at the same relative path
+      if (input.role === 'ref_clip' || input.role === 'generated_clip') {
+        this.db
+          .prepare("DELETE FROM job_assets WHERE job_id = ? AND role = 'generated_clip' AND rel_path = ?")
+          .run(input.jobId, input.relPath);
       }
       this.db
         .prepare(`
@@ -412,8 +475,16 @@ export class WorkbenchDb {
     const info = this.db
       .prepare('INSERT INTO job_events (job_id, level, stage, message, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(jobId, level, stage, message, now);
+    const rowId = Number(info.lastInsertRowid);
+    if (rowId % 50 === 0) {
+      this.db
+        .prepare(
+          'DELETE FROM job_events WHERE job_id = ? AND id NOT IN (SELECT id FROM job_events WHERE job_id = ? ORDER BY id DESC LIMIT ?)',
+        )
+        .run(jobId, jobId, MAX_EVENTS_PER_JOB);
+    }
     return {
-      id: Number(info.lastInsertRowid),
+      id: rowId,
       jobId,
       level,
       stage,

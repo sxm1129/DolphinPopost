@@ -2,12 +2,15 @@
   "name": "@popost/workbench",
   "version": "0.1.0",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
+  "author": "CLIPCAT AI LTD",
   "type": "module",
   "engines": {
     "node": ">=22.13.0"
   },
   "scripts": {
     "dev": "node --experimental-strip-types server/index.ts",
+    "start": "node --experimental-strip-types server/index.ts",
     "dev:web": "vite --config vite.config.ts",
     "build:web": "vite build --config vite.config.ts",
     "build": "npm run build:web",

@@ -5,6 +5,9 @@
   "license": "SEE LICENSE IN LICENSE",
   "author": "CLIPCAT AI LTD",
   "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
   "workspaces": [
     "skills/popost",
     "packages/workbench"
@@ -12,6 +15,7 @@
   "scripts": {
     "dev": "vite --config packages/canvas-editor/vite.config.ts",
     "dev:workbench": "npm run dev -w @popost/workbench",
+    "start:workbench": "npm run start -w @popost/workbench",
     "build": "npm run build:editor && npm run publish:editor",
     "build:editor": "vite build --config packages/canvas-editor/vite.config.ts",
     "build:workbench": "npm run build -w @popost/workbench",

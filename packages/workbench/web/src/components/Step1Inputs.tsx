@@ -1,33 +1,57 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { AnchorStrategy, GroupedModels, JobRecord, VoiceMode } from '../../../shared/types.ts';
-import { api, buildModelOptions, type PlanWithMeta, withCacheBuster } from '../api.ts';
-import { useJobDraft } from '../hooks/useJobDraft.ts';
+import { useEffect, useRef, useState } from 'react';
+import type {
+  AnchorStrategy,
+  GroupedModels,
+  JobRecord,
+  VoiceMode,
+  WorkbenchPublicConfig,
+} from '../../../shared/types.ts';
+import { api, isAbortError, type PlanWithMeta, withCacheBuster } from '../api.ts';
+import {
+  computeUploadPreflight,
+  getTrimInvalidationWarning,
+  useJobDraft,
+} from '../hooks/useJobDraft.ts';
+import { ModelPicker } from './SettingsDrawer.tsx';
 
 interface Props {
   job: JobRecord;
+  config?: WorkbenchPublicConfig | null;
   models: GroupedModels;
   onJobUpdated: (job: JobRecord) => void;
   onError: (msg: string) => void;
   registerBeforeLeave?: (fn: (() => Promise<boolean>) | null) => void;
+  registerDiscardChanges?: (fn: (() => void) | null) => void;
 }
 
 const VIDEO_ACCEPT =
   '.mp4,.mov,.webm,.mkv,.m4v,video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-m4v';
 const AUDIO_ACCEPT =
   '.wav,.mp3,.m4a,.ogg,.flac,.aac,audio/wav,audio/mpeg,audio/mp4,audio/ogg,audio/flac,audio/aac';
+const DEFAULT_PREVIEW_TEXT = '你好，这是一段声音克隆效果试听文本，用于确认音色和语速是否自然。';
 
-export function Step1Inputs({ job, models, onJobUpdated, onError, registerBeforeLeave }: Props) {
+export function Step1Inputs({
+  job,
+  config = null,
+  models,
+  onJobUpdated,
+  onError,
+  registerBeforeLeave,
+  registerDiscardChanges,
+}: Props) {
   const videoRef = useRef<HTMLInputElement>(null);
   const personRef = useRef<HTMLInputElement>(null);
   const audioRef = useRef<HTMLInputElement>(null);
   const previewSeqRef = useRef(0);
   const jobIdRef = useRef(job.id);
   const refAudioIdRef = useRef<string | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
 
   const [uploading, setUploading] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<number>(0);
   const [cloning, setCloning] = useState(false);
   const [starting, setStarting] = useState(false);
-  const [previewText, setPreviewText] = useState('最近大家发现了吗，咱身边换新能源家庭SUV的，好像是越来越多了！');
+  const [previewText, setPreviewText] = useState(DEFAULT_PREVIEW_TEXT);
   const [previewResultUrl, setPreviewResultUrl] = useState<string | null>(null);
 
   const refVideo = job.assets?.find((a) => a.role === 'ref_video');
@@ -40,12 +64,17 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
   refAudioIdRef.current = refAudioId;
 
   const isLocked = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
+  const hasExistingPlanOrResult = Boolean(
+    job.plan || job.status === 'completed' || job.result?.outputMp4Url,
+  );
 
   const {
     draft,
     isDirty,
+    trimDirty,
     savingDraft,
     setTextField,
+    setLanguage,
     setModelField,
     setVideoResolution,
     setTrimRange,
@@ -54,6 +83,7 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
     onFieldFocus,
     onFieldBlur,
     commitImmediate,
+    discardDraft,
     prepareForVideoReplace,
     resetTrimFromJob,
     resetTrimFromCurrentJob,
@@ -61,19 +91,54 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
   } = useJobDraft({
     job,
     isLocked,
+    deferTrimCommit: hasExistingPlanOrResult,
     onJobUpdated,
     onError,
   });
 
   useEffect(() => {
+    return () => {
+      uploadAbortRef.current?.abort();
+      uploadAbortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!registerBeforeLeave) return;
-    registerBeforeLeave(() => flushDraft());
+    registerBeforeLeave(async () => {
+      if (trimDirty && hasExistingPlanOrResult) {
+        const warning = getTrimInvalidationWarning(job, draft.trimStartSec, draft.trimEndSec);
+        if (warning) {
+          const confirmed = window.confirm(warning);
+          if (!confirmed) {
+            resetTrimFromCurrentJob();
+            return flushDraft(0, { includeTrim: false });
+          }
+        }
+      }
+      return flushDraft();
+    });
     return () => registerBeforeLeave(null);
-  }, [registerBeforeLeave, flushDraft]);
+  }, [
+    registerBeforeLeave,
+    flushDraft,
+    trimDirty,
+    hasExistingPlanOrResult,
+    job,
+    draft.trimStartSec,
+    draft.trimEndSec,
+    resetTrimFromCurrentJob,
+  ]);
+
+  useEffect(() => {
+    if (!registerDiscardChanges) return;
+    registerDiscardChanges(discardDraft);
+    return () => registerDiscardChanges(null);
+  }, [registerDiscardChanges, discardDraft]);
 
   const serverClonedAudioUrl = clonedPreviewAsset
     ? withCacheBuster(clonedPreviewAsset.url, clonedPreviewAsset.createdAt)
-    : withCacheBuster(job.result?.clonedWavUrl, job.updatedAt);
+    : withCacheBuster(job.result?.previewWavUrl ?? job.result?.clonedWavUrl, job.updatedAt);
 
   useEffect(() => {
     previewSeqRef.current += 1;
@@ -87,15 +152,46 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
 
   const effectiveClonedAudioUrl = previewResultUrl ?? serverClonedAudioUrl ?? null;
 
-  const llmOptions = useMemo(() => buildModelOptions(models.llm, models.all), [models.llm, models.all]);
-  const imageOptions = useMemo(() => buildModelOptions(models.image, models.all), [models.image, models.all]);
-  const videoOptions = useMemo(() => buildModelOptions(models.video, models.all), [models.video, models.all]);
-  const ttsOptions = useMemo(() => buildModelOptions(models.tts, models.all), [models.tts, models.all]);
+  const getReplaceConfirmMessage = (role: 'ref_video' | 'person_image' | 'ref_audio'): string | null => {
+    const hasAnchor = Boolean(job.assets?.some((a) => a.role === 'anchor_image'));
+    const hasAudioDeriv = Boolean(
+      job.assets?.some((a) => a.role === 'cloned_preview' || a.role === 'voice_track') ||
+        job.result?.previewWavUrl ||
+        job.result?.clonedWavUrl,
+    );
+    if (role === 'ref_video' && refVideo && hasExistingPlanOrResult) {
+      return '替换参考视频将清空当前的拆解结果、脚本方案、预估费用、定妆照及已有成片，需重新执行拆解。确定继续替换吗？';
+    }
+    if (role === 'person_image' && personImage && (hasExistingPlanOrResult || hasAnchor)) {
+      return '替换人物参考图将清除已生成的旧定妆照；若要继续生成视频，需在步骤②重新生成定妆照或切换为「原图直出」。确定继续替换吗？';
+    }
+    if (role === 'ref_audio' && refAudio && (hasExistingPlanOrResult || hasAudioDeriv)) {
+      return '替换参考干声将清除旧的克隆试听音频或克隆音轨，建议重新试听后再生成成片。确定继续替换吗？';
+    }
+    return null;
+  };
 
   const handleUpload = async (role: 'ref_video' | 'person_image' | 'ref_audio', file: File | undefined) => {
     if (!file || isLocked || uploading || cloning || starting) return;
+
+    const preflight = computeUploadPreflight(role, file);
+    if (!preflight.ok) {
+      onError(preflight.error || '文件校验未通过');
+      return;
+    }
+
+    const replaceWarning = getReplaceConfirmMessage(role);
+    if (replaceWarning && !window.confirm(replaceWarning)) {
+      return;
+    }
+
+    const jobIdAtStart = job.id;
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
     setUploading(role);
+    setUploadProgress(0);
     onError('');
+
     try {
       if (role === 'ref_video') {
         await prepareForVideoReplace();
@@ -103,7 +199,17 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
         previewSeqRef.current += 1;
         setPreviewResultUrl(null);
       }
-      const res = await api.uploadAsset(job.id, role, file);
+      if (controller.signal.aborted || jobIdRef.current !== jobIdAtStart) return;
+
+      const res = await api.uploadAsset(jobIdAtStart, role, file, {
+        onProgress: (pct) => {
+          if (jobIdRef.current === jobIdAtStart) {
+            setUploadProgress(pct);
+          }
+        },
+        signal: controller.signal,
+      });
+      if (jobIdRef.current !== jobIdAtStart) return;
       if (res.job) {
         if (role === 'ref_video') {
           resetTrimFromJob(res.job);
@@ -111,30 +217,54 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
         onJobUpdated(res.job);
       }
     } catch (e) {
-      if (role === 'ref_video') {
-        resetTrimFromCurrentJob();
+      if (jobIdRef.current !== jobIdAtStart) return;
+      if (isAbortError(e)) {
+        onError('');
+      } else {
+        // Do NOT wipe unsaved local trim edits when upload fails
+        onError(e instanceof Error ? e.message : String(e));
       }
-      onError(e instanceof Error ? e.message : String(e));
     } finally {
-      setUploading(null);
+      if (uploadAbortRef.current === controller) {
+        uploadAbortRef.current = null;
+      }
+      if (jobIdRef.current === jobIdAtStart) {
+        setUploading(null);
+        setUploadProgress(0);
+      }
     }
+  };
+
+  const handleCancelUpload = () => {
+    uploadAbortRef.current?.abort();
+  };
+
+  const handleConfirmApplyTrim = async () => {
+    const warning = getTrimInvalidationWarning(job, draft.trimStartSec, draft.trimEndSec);
+    if (warning && !window.confirm(warning)) return;
+    await flushDraft(0, { includeTrim: true });
   };
 
   const handleClonePreview = async () => {
     if (isLocked || cloning || uploading || starting || !refAudioId) return;
+    const trimmedPreview = previewText.trim();
+    if (!trimmedPreview) {
+      onError('请输入自定义试听文本后再发起克隆试听。');
+      return;
+    }
     const seq = ++previewSeqRef.current;
     const audioIdAtStart = refAudioId;
     const jobIdAtStart = job.id;
     setCloning(true);
     onError('');
     try {
-      const flushed = await flushDraft();
+      const flushed = await flushDraft(0, { includeTrim: !hasExistingPlanOrResult });
       if (seq !== previewSeqRef.current || refAudioIdRef.current !== audioIdAtStart || jobIdRef.current !== jobIdAtStart) {
         return;
       }
       if (!flushed) return;
       const res = await api.previewVoiceClone(jobIdAtStart, {
-        previewText,
+        previewText: trimmedPreview,
         refAudioText: draft.refAudioText,
         ttsModel: draft.models.tts,
       });
@@ -155,21 +285,48 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
 
   const handleStartAnalyze = async () => {
     if (isLocked || starting || uploading || cloning) return;
+    const jobIdAtStart = job.id;
+    if (trimDirty && hasExistingPlanOrResult) {
+      const warning = getTrimInvalidationWarning(job, draft.trimStartSec, draft.trimEndSec);
+      if (warning && !window.confirm(warning)) {
+        return;
+      }
+    }
     setStarting(true);
     onError('');
     try {
-      const flushed = await flushDraft();
+      const flushed = await flushDraft(0, { includeTrim: true });
+      if (jobIdRef.current !== jobIdAtStart) return;
       if (!flushed) return;
-      const res = await api.startAnalyze(job.id);
+      const res = await api.startAnalyze(jobIdAtStart);
+      if (jobIdRef.current !== jobIdAtStart) return;
       if (res.job) onJobUpdated(res.job);
     } catch (e) {
-      onError(e instanceof Error ? e.message : String(e));
+      if (jobIdRef.current === jobIdAtStart) {
+        onError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setStarting(false);
+      if (jobIdRef.current === jobIdAtStart) {
+        setStarting(false);
+      }
     }
   };
 
+  const preflightErrors: string[] = [];
+  if (config) {
+    if (!config.tools.cliBuilt) {
+      preflightErrors.push('Popost CLI 未构建（请先在仓库根目录执行 npm run build:skill）');
+    }
+    if (!config.tools.ffmpeg) {
+      preflightErrors.push('未检测到 FFmpeg（请安装 FFmpeg 并加入 PATH）');
+    }
+    if (!config.baseUrl || !config.hasApiKey) {
+      preflightErrors.push('尚未配置 MaaS Base URL 或 API Key（请点击右上角「模型与密钥设置」）');
+    }
+  }
+
   const maxDur = job.refVideoDurationSec && job.refVideoDurationSec > 0 ? job.refVideoDurationSec : 60;
+  const isShortVideo = job.refVideoDurationSec !== null && job.refVideoDurationSec > 0 && job.refVideoDurationSec < 3;
   const minGap = maxDur >= 3 ? 3 : Math.max(0.5, Number((maxDur / 2).toFixed(1)));
   const startMax = Math.max(0, Number((maxDur - minGap).toFixed(1)));
   const clampedStart = Math.max(0, Math.min(draft.trimStartSec, startMax));
@@ -188,16 +345,33 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
   const audioUploadDisabled = isLocked || uploadBusy || cloning || starting;
   const personThumbSrc = personImage ? withCacheBuster(personImage.url, personImage.createdAt) : undefined;
   const refAudioSrc = refAudio ? withCacheBuster(refAudio.url, refAudio.createdAt) : undefined;
+  const trimPendingConfirm = trimDirty && hasExistingPlanOrResult;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {preflightErrors.length > 0 && (
+        <div className="wb-alert-err" role="alert">
+          <strong>环境预检未通过：</strong>
+          {preflightErrors.join('；')}
+        </div>
+      )}
+
+      {config && (!config.tools.genAdapter || !config.tools.ttsAdapter) && (
+        <div className="wb-alert-warn" role="status">
+          <strong>适配器提醒：</strong>
+          检测到 {!config.tools.genAdapter ? '生图/视频适配器' : ''}
+          {!config.tools.genAdapter && !config.tools.ttsAdapter ? ' 与 ' : ''}
+          {!config.tools.ttsAdapter ? 'TTS 适配器' : ''} 缺失，请检查 skills/popost/tools/video/ 目录。
+        </div>
+      )}
+
       <div className="wb-card">
         <div className="wb-card-title">
           <span>1. 上传爆款参考视频 &amp; 选择复刻区间</span>
           <div className="wb-row">
             {(savingDraft || isDirty) && (
               <span className="wb-badge wb-badge-muted">
-                {savingDraft ? '保存中...' : '草稿待同步'}
+                {savingDraft ? '保存中...' : trimPendingConfirm ? '裁切待确认' : '草稿待同步'}
               </span>
             )}
             {refVideo && <span className="wb-badge wb-badge-ok">已上传 · {refVideo.filename}</span>}
@@ -222,17 +396,31 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
         >
           <strong>
             {uploading === 'ref_video'
-              ? '正在上传并探测时长...'
+              ? `正在上传参考视频 (${uploadProgress}%)...`
               : refVideo
                 ? `点击替换：${refVideo.filename}`
-                : '点击选择本地爆款参考视频 (MP4/MOV/WebM/MKV/M4V)'}
+                : '点击选择本地爆款参考视频 (MP4/MOV/WebM/MKV/M4V，≤ 500 MB)'}
           </strong>
           <span className="wb-muted">
             {job.refVideoDurationSec
               ? `视频总长 ${job.refVideoDurationSec.toFixed(1)} 秒，单段复刻建议 ≤ ${maxClipSec} 秒（先截取 Hook 段快速验证）`
-              : '支持任意抖音/小红书/TikTok 本地 MP4/MOV/WebM/MKV/M4V 视频，拆解与 OCR/ASR 全在本地免费完成'}
+              : '支持本地 MP4/MOV/WebM/MKV/M4V（单文件上限 500 MB），拆解与 OCR/ASR 全在本地免费完成'}
           </span>
         </button>
+
+        {uploading && (
+          <div className="wb-row" style={{ gap: 10 }}>
+            <div className="wb-progress-track" style={{ flex: 1 }} aria-label="上传进度">
+              <div className="wb-progress-fill" style={{ width: `${uploadProgress}%` }} />
+            </div>
+            <span className="wb-muted" style={{ fontFamily: 'var(--font-mono)', minWidth: 38, textAlign: 'right' }}>
+              {uploadProgress}%
+            </span>
+            <button type="button" className="wb-btn wb-btn-sm wb-btn-danger" onClick={handleCancelUpload}>
+              取消上传
+            </button>
+          </div>
+        )}
 
         <div className="wb-grid-2">
           <div className="wb-field">
@@ -250,7 +438,7 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
               onFocus={() => onFieldFocus('trimStartSec')}
               onBlur={() => {
                 endTrimDrag();
-                onFieldBlur('trimStartSec');
+                if (!hasExistingPlanOrResult) onFieldBlur('trimStartSec');
               }}
               onPointerDown={beginTrimDrag}
               onPointerUp={endTrimDrag}
@@ -280,7 +468,7 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
               onFocus={() => onFieldFocus('trimEndSec')}
               onBlur={() => {
                 endTrimDrag();
-                onFieldBlur('trimEndSec');
+                if (!hasExistingPlanOrResult) onFieldBlur('trimEndSec');
               }}
               onPointerDown={beginTrimDrag}
               onPointerUp={endTrimDrag}
@@ -295,6 +483,32 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
             />
           </div>
         </div>
+
+        {isShortVideo && (
+          <div className="wb-alert-warn" role="status">
+            当前视频时长 {job.refVideoDurationSec!.toFixed(1)}s，最小裁切长度 3.0s，后端将自动扩展。
+          </div>
+        )}
+
+        {trimPendingConfirm && (
+          <div className="wb-alert-warn wb-alert-dismissible" role="status">
+            <span>
+              当前任务已有拆解方案或成片，修改裁切区间将清空方案与预估费用并需重新拆解。
+            </span>
+            <div className="wb-row">
+              <button type="button" className="wb-btn wb-btn-sm" onClick={resetTrimFromCurrentJob}>
+                恢复原区间
+              </button>
+              <button
+                type="button"
+                className="wb-btn wb-btn-sm wb-btn-primary"
+                onClick={() => void handleConfirmApplyTrim()}
+              >
+                确认应用新区间
+              </button>
+            </div>
+          </div>
+        )}
 
         {exceedsMaxClip ? (
           <div className="wb-alert-err" role="alert">
@@ -312,20 +526,42 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
           <span>2. 复刻新主题 &amp; 人物参考图</span>
           {personImage && <span className="wb-badge wb-badge-ok">已上传 · {personImage.filename}</span>}
         </div>
-        <div className="wb-field">
-          <label className="wb-label" htmlFor="step1-topic">
-            改编新主题 / 产品卖点（将由 MaaS LLM 自动生成等字数卡点新文案）
-          </label>
-          <input
-            id="step1-topic"
-            className="wb-input"
-            value={draft.topic}
-            disabled={isLocked}
-            onFocus={() => onFieldFocus('topic')}
-            onBlur={() => onFieldBlur('topic')}
-            onChange={(e) => setTextField('topic', e.target.value)}
-            placeholder="例如：新能源家庭 SUV / 家用全自动咖啡机 / AI 智能眼镜"
-          />
+        <div className="wb-grid-2">
+          <div className="wb-field">
+            <label className="wb-label" htmlFor="step1-topic">
+              改编新主题 / 产品卖点（将由 MaaS LLM 自动生成等字数卡点新文案）
+            </label>
+            <input
+              id="step1-topic"
+              className="wb-input"
+              value={draft.topic}
+              disabled={isLocked}
+              onFocus={() => onFieldFocus('topic')}
+              onBlur={() => onFieldBlur('topic')}
+              onChange={(e) => setTextField('topic', e.target.value)}
+              placeholder="例如：新能源家庭 SUV / 家用全自动咖啡机 / AI 智能眼镜"
+            />
+          </div>
+          <div className="wb-field">
+            <label className="wb-label" htmlFor="step1-language">
+              目标口播语言（可选）
+            </label>
+            <select
+              id="step1-language"
+              className="wb-select"
+              value={draft.language}
+              disabled={isLocked}
+              onFocus={() => onFieldFocus('language')}
+              onBlur={() => onFieldBlur('language')}
+              onChange={(e) => setLanguage(e.target.value)}
+            >
+              <option value="">自动检测</option>
+              <option value="zh">中文 (zh)</option>
+              <option value="en">English (en)</option>
+              <option value="ja">日本語 (ja)</option>
+              <option value="other">其他</option>
+            </select>
+          </div>
         </div>
 
         <div className="wb-grid-2">
@@ -349,10 +585,10 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
             >
               <strong>
                 {uploading === 'person_image'
-                  ? '正在上传...'
+                  ? `正在上传人物图 (${uploadProgress}%)...`
                   : personImage
                     ? `人物图：${personImage.filename}`
-                    : '上传出镜人物参考图（可选，PNG/JPG/WebP）'}
+                    : '上传出镜人物参考图（可选，PNG/JPG/WebP，≤ 500 MB）'}
               </strong>
               <span className="wb-muted">用于生成室内定妆首帧，锁死人物长相与穿搭（不支持 SVG）</span>
             </button>
@@ -410,14 +646,14 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
             >
               <strong>
                 {uploading === 'ref_audio'
-                  ? '正在上传...'
+                  ? `正在上传参考干声 (${uploadProgress}%)...`
                   : cloning
                     ? '克隆试听中，暂不可替换干声'
                     : refAudio
                       ? `参考干声：${refAudio.filename}`
                       : '上传 5–15 秒参考人声 (WAV/MP3/M4A/OGG/FLAC/AAC)'}
               </strong>
-              <span className="wb-muted">用于零样本声音克隆试听与克隆旁白配音</span>
+              <span className="wb-muted">用于零样本声音克隆试听、克隆旁白配音或视频模型参考音色</span>
             </button>
           </div>
 
@@ -441,6 +677,22 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
         {missingCloneAudio && (
           <div className="wb-alert-warn" role="status">
             已选择「克隆旁白模式」，必须先上传 5–15 秒参考人声文件，才可启动拆解与克隆配音。
+          </div>
+        )}
+
+        {refAudio && job.voiceMode === 'native_host' && (
+          <div className="wb-alert-warn wb-alert-dismissible" role="status">
+            <span>
+              提示：当前为「真人口播模式」，已上传的参考干声仍会作为音频参考发送给视频模型（若网关支持），不会单独混入本地克隆音轨。
+            </span>
+            <button
+              type="button"
+              className="wb-btn wb-btn-sm"
+              disabled={isLocked}
+              onClick={() => void commitImmediate({ voiceMode: 'clone_narration' })}
+            >
+              切换为克隆旁白模式
+            </button>
           </div>
         )}
 
@@ -475,20 +727,24 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
                 value={previewText}
                 disabled={isLocked || cloning}
                 onChange={(e) => setPreviewText(e.target.value)}
-                placeholder="输入试听文本"
+                placeholder="请输入自定义试听文本（留空无法发起试听）"
               />
               <button
                 type="button"
                 className="wb-btn wb-btn-primary"
                 onClick={() => void handleClonePreview()}
-                disabled={cloning || isLocked || uploadBusy || starting}
+                disabled={cloning || isLocked || uploadBusy || starting || !previewText.trim()}
+                title={!previewText.trim() ? '请先输入试听文本' : undefined}
               >
                 {cloning ? '克隆中...' : '试听克隆效果'}
               </button>
             </div>
+            {!previewText.trim() && (
+              <span className="wb-muted">试听文本已清空：为避免误用无关默认文案，请填写后再点击「试听克隆效果」。</span>
+            )}
             {effectiveClonedAudioUrl && (
               <div className="wb-field">
-                <span className="wb-label">克隆试听结果</span>
+                <span className="wb-label">克隆试听结果（未混入成片）</span>
                 <audio controls src={effectiveClonedAudioUrl} style={{ width: '100%', height: 36 }} />
               </div>
             )}
@@ -505,22 +761,16 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
             <label className="wb-label" htmlFor="step1-model-video">
               视频生成模型
             </label>
-            <input
+            <ModelPicker
               id="step1-model-video"
-              className="wb-input"
-              list="step1-video-models"
               value={draft.models.video}
+              primaryOptions={models.video}
+              allOptions={models.all}
               disabled={isLocked}
               onFocus={() => onFieldFocus('models.video')}
               onBlur={() => onFieldBlur('models.video')}
-              onChange={(e) => setModelField('video', e.target.value)}
-              placeholder="从模型列表选择或输入视频模型 ID"
+              onChange={(nextValue) => setModelField('video', nextValue)}
             />
-            <datalist id="step1-video-models">
-              {videoOptions.map((m) => (
-                <option key={m} value={m} />
-              ))}
-            </datalist>
           </div>
           <div className="wb-field">
             <label className="wb-label" htmlFor="step1-video-resolution">
@@ -544,64 +794,46 @@ export function Step1Inputs({ job, models, onJobUpdated, onError, registerBefore
             <label className="wb-label" htmlFor="step1-model-llm">
               剧本改编 LLM / VLM 模型
             </label>
-            <input
+            <ModelPicker
               id="step1-model-llm"
-              className="wb-input"
-              list="step1-llm-models"
               value={draft.models.llm}
+              primaryOptions={models.llm}
+              allOptions={models.all}
               disabled={isLocked}
               onFocus={() => onFieldFocus('models.llm')}
               onBlur={() => onFieldBlur('models.llm')}
-              onChange={(e) => setModelField('llm', e.target.value)}
-              placeholder="从模型列表选择或输入 LLM 模型 ID"
+              onChange={(nextValue) => setModelField('llm', nextValue)}
             />
-            <datalist id="step1-llm-models">
-              {llmOptions.map((m) => (
-                <option key={m} value={m} />
-              ))}
-            </datalist>
           </div>
           <div className="wb-field">
             <label className="wb-label" htmlFor="step1-model-image">
               定妆照生图模型
             </label>
-            <input
+            <ModelPicker
               id="step1-model-image"
-              className="wb-input"
-              list="step1-image-models"
               value={draft.models.image}
+              primaryOptions={models.image}
+              allOptions={models.all}
               disabled={isLocked}
               onFocus={() => onFieldFocus('models.image')}
               onBlur={() => onFieldBlur('models.image')}
-              onChange={(e) => setModelField('image', e.target.value)}
-              placeholder="从模型列表选择或输入生图模型 ID"
+              onChange={(nextValue) => setModelField('image', nextValue)}
             />
-            <datalist id="step1-image-models">
-              {imageOptions.map((m) => (
-                <option key={m} value={m} />
-              ))}
-            </datalist>
           </div>
           <div className="wb-field">
             <label className="wb-label" htmlFor="step1-model-tts">
               声音克隆 / TTS 模型
             </label>
-            <input
+            <ModelPicker
               id="step1-model-tts"
-              className="wb-input"
-              list="step1-tts-models"
               value={draft.models.tts}
+              primaryOptions={models.tts}
+              allOptions={models.all}
               disabled={isLocked}
               onFocus={() => onFieldFocus('models.tts')}
               onBlur={() => onFieldBlur('models.tts')}
-              onChange={(e) => setModelField('tts', e.target.value)}
-              placeholder="从模型列表选择或输入 TTS / 克隆模型 ID"
+              onChange={(nextValue) => setModelField('tts', nextValue)}
             />
-            <datalist id="step1-tts-models">
-              {ttsOptions.map((m) => (
-                <option key={m} value={m} />
-              ))}
-            </datalist>
           </div>
         </div>
 

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { JobModels, JobRecord } from '../../../shared/types.ts';
-import { api } from '../api.ts';
+import { api, DEFAULT_JOB_TITLE } from '../api.ts';
 
 export type DraftField =
   | 'topic'
   | 'refAudioText'
+  | 'language'
   | 'trimStartSec'
   | 'trimEndSec'
   | 'models.llm'
@@ -16,9 +17,75 @@ export type DraftField =
 export interface JobDraftState {
   topic: string;
   refAudioText: string;
+  language: string;
   trimStartSec: number;
   trimEndSec: number;
   models: JobModels;
+}
+
+export const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
+
+const ALLOWED_EXTENSIONS: Record<'ref_video' | 'person_image' | 'ref_audio', readonly string[]> = {
+  ref_video: ['.mp4', '.mov', '.webm', '.mkv', '.m4v'],
+  person_image: ['.png', '.jpg', '.jpeg', '.webp'],
+  ref_audio: ['.wav', '.mp3', '.m4a', '.ogg', '.flac', '.aac'],
+};
+
+export function shouldApplyServerJob(prev: JobRecord | null | undefined, incoming: JobRecord): boolean {
+  if (!prev) return true;
+  if (prev.id !== incoming.id) return true;
+  const prevMs = Date.parse(prev.updatedAt);
+  const nextMs = Date.parse(incoming.updatedAt);
+  if (Number.isFinite(prevMs) && Number.isFinite(nextMs)) {
+    return nextMs >= prevMs;
+  }
+  return incoming.updatedAt >= prev.updatedAt;
+}
+
+export function getTrimInvalidationWarning(
+  job: Pick<JobRecord, 'trimStartSec' | 'trimEndSec' | 'plan' | 'status' | 'result'>,
+  nextStartSec: number,
+  nextEndSec: number,
+): string | null {
+  const changed =
+    Math.abs(nextStartSec - job.trimStartSec) > 0.01 ||
+    Math.abs(nextEndSec - job.trimEndSec) > 0.01;
+  if (!changed) return null;
+  if (job.status === 'completed' || Boolean(job.result?.outputMp4Url)) {
+    return '修改裁切区间将清空当前拆解方案与预估费用，并需要重新拆解与生成成片。确定继续应用新裁切区间吗？';
+  }
+  if (job.plan) {
+    return '修改裁切区间将清空当前已拆解的脚本方案与预估费用，需要重新执行拆解。确定继续应用新裁切区间吗？';
+  }
+  return null;
+}
+
+export function computeUploadPreflight(
+  role: 'ref_video' | 'person_image' | 'ref_audio',
+  file: { name: string; size: number },
+  maxBytes = MAX_UPLOAD_BYTES,
+): { ok: boolean; error?: string } {
+  if (!file || typeof file.size !== 'number' || file.size <= 0) {
+    return { ok: false, error: '所选文件为空，请重新选择有效素材。' };
+  }
+  if (file.size > maxBytes) {
+    const limitMb = Math.round(maxBytes / (1024 * 1024));
+    return {
+      ok: false,
+      error: `文件过大（${(file.size / (1024 * 1024)).toFixed(1)} MB），超过上限 ${limitMb} MB，请压缩后再上传。`,
+    };
+  }
+  const lowerName = file.name.toLowerCase();
+  const dotIdx = lowerName.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? lowerName.slice(dotIdx) : '';
+  const allowed = ALLOWED_EXTENSIONS[role];
+  if (!ext || !allowed.includes(ext)) {
+    return {
+      ok: false,
+      error: `不支持的文件格式「${ext || '无扩展名'}」，仅支持：${allowed.join(' / ')}。`,
+    };
+  }
+  return { ok: true };
 }
 
 type UpdateJobPatch = Parameters<typeof api.updateJob>[1];
@@ -27,6 +94,7 @@ function draftFromJob(job: JobRecord): JobDraftState {
   return {
     topic: job.topic,
     refAudioText: job.refAudioText,
+    language: job.language ?? '',
     trimStartSec: job.trimStartSec,
     trimEndSec: job.trimEndSec,
     models: { ...job.models },
@@ -36,18 +104,29 @@ function draftFromJob(job: JobRecord): JobDraftState {
 interface UseJobDraftOptions {
   job: JobRecord;
   isLocked: boolean;
+  deferTrimCommit?: boolean;
   onJobUpdated: (job: JobRecord) => void;
   onError: (msg: string) => void;
 }
 
-export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraftOptions) {
+export function useJobDraft({
+  job,
+  isLocked,
+  deferTrimCommit = false,
+  onJobUpdated,
+  onError,
+}: UseJobDraftOptions) {
   const [draft, setDraft] = useState<JobDraftState>(() => draftFromJob(job));
   const [isDirty, setIsDirty] = useState(false);
+  const [trimDirty, setTrimDirty] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
 
   const draftRef = useRef<JobDraftState>(draft);
   const jobRef = useRef<JobRecord>(job);
+  const jobIdRef = useRef<string>(job.id);
   const isLockedRef = useRef<boolean>(isLocked);
+  const prevIsLockedRef = useRef<boolean>(isLocked);
+  const deferTrimCommitRef = useRef<boolean>(deferTrimCommit);
   const onJobUpdatedRef = useRef(onJobUpdated);
   const onErrorRef = useRef(onError);
 
@@ -60,7 +139,9 @@ export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraf
   const inFlightRef = useRef<Promise<void>>(Promise.resolve());
 
   jobRef.current = job;
+  jobIdRef.current = job.id;
   isLockedRef.current = isLocked;
+  deferTrimCommitRef.current = deferTrimCommit;
   onJobUpdatedRef.current = onJobUpdated;
   onErrorRef.current = onError;
 
@@ -78,9 +159,19 @@ export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraf
     }
   }, []);
 
-  // Sync incoming server job updates without clobbering dirty, focused, or actively dragged fields
+  const syncDirtyFlags = useCallback(() => {
+    const dirty = dirtyFieldsRef.current;
+    setIsDirty(dirty.size > 0);
+    setTrimDirty(dirty.has('trimStartSec') || dirty.has('trimEndSec'));
+  }, []);
+
+  // Sync incoming server job updates without clobbering dirty, focused, or actively dragged fields.
+  // Clear dirty indicators when job transitions into a locked running status via SSE.
   useEffect(() => {
-    if (job.id !== prevJobIdRef.current) {
+    const lockedNow = isLocked && !prevIsLockedRef.current;
+    prevIsLockedRef.current = isLocked;
+
+    if (job.id !== prevJobIdRef.current || lockedNow) {
       clearDebounce();
       detachDragListeners();
       prevJobIdRef.current = job.id;
@@ -91,6 +182,7 @@ export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraf
       draftRef.current = next;
       setDraft(next);
       setIsDirty(false);
+      setTrimDirty(false);
       return;
     }
 
@@ -128,6 +220,10 @@ export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraf
           dirty.has('refAudioText') || focused === 'refAudioText'
             ? prev.refAudioText
             : job.refAudioText,
+        language:
+          dirty.has('language') || focused === 'language'
+            ? prev.language
+            : (job.language ?? ''),
         trimStartSec:
           dragging || dirty.has('trimStartSec') || focused === 'trimStartSec'
             ? prev.trimStartSec
@@ -142,6 +238,7 @@ export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraf
       const unchanged =
         next.topic === prev.topic &&
         next.refAudioText === prev.refAudioText &&
+        next.language === prev.language &&
         next.trimStartSec === prev.trimStartSec &&
         next.trimEndSec === prev.trimEndSec &&
         next.models.llm === prev.models.llm &&
@@ -154,7 +251,7 @@ export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraf
       draftRef.current = next;
       return next;
     });
-  }, [job, clearDebounce, detachDragListeners]);
+  }, [job, isLocked, clearDebounce, detachDragListeners]);
 
   useEffect(() => {
     return () => {
@@ -179,103 +276,123 @@ export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraf
     return next;
   }, []);
 
-  const flushDraft = useCallback(async (pass = 0): Promise<boolean> => {
-    clearDebounce();
-    let ok = true;
+  const flushDraft = useCallback(
+    async (pass = 0, options?: { includeTrim?: boolean }): Promise<boolean> => {
+      clearDebounce();
+      const includeTrim = options?.includeTrim ?? true;
+      let ok = true;
 
-    await enqueueMutation(async () => {
-      if (isLockedRef.current) return;
-      const dirty = dirtyFieldsRef.current;
-      if (dirty.size === 0) return;
+      await enqueueMutation(async () => {
+        if (isLockedRef.current) return;
+        const dirty = dirtyFieldsRef.current;
+        if (dirty.size === 0) return;
 
-      const currentJob = jobRef.current;
-      const snap = draftRef.current;
-      const fieldsToSend = new Set(dirty);
-      const patch: UpdateJobPatch = {};
+        const currentJob = jobRef.current;
+        const jobIdAtStart = currentJob.id;
+        const snap = draftRef.current;
+        const fieldsToSend = new Set(dirty);
+        if (!includeTrim) {
+          fieldsToSend.delete('trimStartSec');
+          fieldsToSend.delete('trimEndSec');
+        }
+        const patch: UpdateJobPatch = {};
 
-      if (fieldsToSend.has('topic')) {
-        patch.topic = snap.topic;
-        patch.title = snap.topic.trim() || currentJob.title;
-      }
-      if (fieldsToSend.has('refAudioText')) {
-        patch.refAudioText = snap.refAudioText;
-      }
-      if (fieldsToSend.has('trimStartSec') || fieldsToSend.has('trimEndSec')) {
-        patch.trimStartSec = snap.trimStartSec;
-        patch.trimEndSec = snap.trimEndSec;
-      }
-      if (
-        fieldsToSend.has('models.llm') ||
-        fieldsToSend.has('models.image') ||
-        fieldsToSend.has('models.video') ||
-        fieldsToSend.has('models.videoResolution') ||
-        fieldsToSend.has('models.tts')
-      ) {
-        patch.models = { ...snap.models };
-      }
-
-      if (Object.keys(patch).length === 0) return;
-
-      setSavingDraft(true);
-      try {
-        const res = await api.updateJob(currentJob.id, patch);
-        // Only clear dirty flags for fields whose local value still matches what was sent
-        const latest = draftRef.current;
-        if (fieldsToSend.has('topic') && latest.topic === snap.topic) {
-          dirty.delete('topic');
+        if (fieldsToSend.has('topic')) {
+          patch.topic = snap.topic;
+          patch.title = snap.topic.trim() || DEFAULT_JOB_TITLE;
         }
-        if (fieldsToSend.has('refAudioText') && latest.refAudioText === snap.refAudioText) {
-          dirty.delete('refAudioText');
+        if (fieldsToSend.has('refAudioText')) {
+          patch.refAudioText = snap.refAudioText;
         }
-        if (fieldsToSend.has('trimStartSec') && latest.trimStartSec === snap.trimStartSec) {
-          dirty.delete('trimStartSec');
+        if (fieldsToSend.has('language')) {
+          patch.language = snap.language;
         }
-        if (fieldsToSend.has('trimEndSec') && latest.trimEndSec === snap.trimEndSec) {
-          dirty.delete('trimEndSec');
-        }
-        if (fieldsToSend.has('models.llm') && latest.models.llm === snap.models.llm) {
-          dirty.delete('models.llm');
-        }
-        if (fieldsToSend.has('models.image') && latest.models.image === snap.models.image) {
-          dirty.delete('models.image');
-        }
-        if (fieldsToSend.has('models.video') && latest.models.video === snap.models.video) {
-          dirty.delete('models.video');
+        if (fieldsToSend.has('trimStartSec') || fieldsToSend.has('trimEndSec')) {
+          patch.trimStartSec = snap.trimStartSec;
+          patch.trimEndSec = snap.trimEndSec;
         }
         if (
-          fieldsToSend.has('models.videoResolution') &&
-          latest.models.videoResolution === snap.models.videoResolution
+          fieldsToSend.has('models.llm') ||
+          fieldsToSend.has('models.image') ||
+          fieldsToSend.has('models.video') ||
+          fieldsToSend.has('models.videoResolution') ||
+          fieldsToSend.has('models.tts')
         ) {
-          dirty.delete('models.videoResolution');
+          patch.models = { ...snap.models };
         }
-        if (fieldsToSend.has('models.tts') && latest.models.tts === snap.models.tts) {
-          dirty.delete('models.tts');
-        }
-        setIsDirty(dirty.size > 0);
-        if (res.job) {
-          onJobUpdatedRef.current(res.job);
-        }
-      } catch (e) {
-        ok = false;
-        onErrorRef.current(e instanceof Error ? e.message : String(e));
-      } finally {
-        setSavingDraft(false);
-      }
-    });
 
-    // If user modified a field again while the previous PATCH was in flight, flush with bounded retries
-    if (ok && pass < 2 && dirtyFieldsRef.current.size > 0 && !isLockedRef.current && !draggingTrimRef.current) {
-      return flushDraft(pass + 1);
-    }
-    return ok && (isLockedRef.current || dirtyFieldsRef.current.size === 0);
-  }, [clearDebounce, enqueueMutation]);
+        if (Object.keys(patch).length === 0) return;
+
+        setSavingDraft(true);
+        try {
+          const res = await api.updateJob(jobIdAtStart, patch);
+          if (jobIdRef.current !== jobIdAtStart) return;
+          // Only clear dirty flags for fields whose local value still matches what was sent
+          const latest = draftRef.current;
+          if (fieldsToSend.has('topic') && latest.topic === snap.topic) {
+            dirty.delete('topic');
+          }
+          if (fieldsToSend.has('refAudioText') && latest.refAudioText === snap.refAudioText) {
+            dirty.delete('refAudioText');
+          }
+          if (fieldsToSend.has('language') && latest.language === snap.language) {
+            dirty.delete('language');
+          }
+          if (fieldsToSend.has('trimStartSec') && latest.trimStartSec === snap.trimStartSec) {
+            dirty.delete('trimStartSec');
+          }
+          if (fieldsToSend.has('trimEndSec') && latest.trimEndSec === snap.trimEndSec) {
+            dirty.delete('trimEndSec');
+          }
+          if (fieldsToSend.has('models.llm') && latest.models.llm === snap.models.llm) {
+            dirty.delete('models.llm');
+          }
+          if (fieldsToSend.has('models.image') && latest.models.image === snap.models.image) {
+            dirty.delete('models.image');
+          }
+          if (fieldsToSend.has('models.video') && latest.models.video === snap.models.video) {
+            dirty.delete('models.video');
+          }
+          if (
+            fieldsToSend.has('models.videoResolution') &&
+            latest.models.videoResolution === snap.models.videoResolution
+          ) {
+            dirty.delete('models.videoResolution');
+          }
+          if (fieldsToSend.has('models.tts') && latest.models.tts === snap.models.tts) {
+            dirty.delete('models.tts');
+          }
+          syncDirtyFlags();
+          if (res.job) {
+            onJobUpdatedRef.current(res.job);
+          }
+        } catch (e) {
+          ok = false;
+          if (jobIdRef.current === jobIdAtStart) {
+            onErrorRef.current(e instanceof Error ? e.message : String(e));
+          }
+        } finally {
+          setSavingDraft(false);
+        }
+      });
+
+      const remainingNonTrim = Array.from(dirtyFieldsRef.current).some(
+        (f) => includeTrim || (f !== 'trimStartSec' && f !== 'trimEndSec'),
+      );
+      if (ok && pass < 2 && remainingNonTrim && !isLockedRef.current && !draggingTrimRef.current) {
+        return flushDraft(pass + 1, options);
+      }
+      return ok && (isLockedRef.current || !remainingNonTrim);
+    },
+    [clearDebounce, enqueueMutation, syncDirtyFlags],
+  );
 
   const scheduleCommit = useCallback(
-    (delayMs: number) => {
+    (delayMs: number, options?: { includeTrim?: boolean }) => {
       clearDebounce();
       debounceTimerRef.current = window.setTimeout(() => {
         debounceTimerRef.current = null;
-        void flushDraft();
+        void flushDraft(0, options);
       }, delayMs);
     },
     [clearDebounce, flushDraft],
@@ -287,16 +404,31 @@ export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraf
     dirtyFieldsRef.current.delete('trimEndSec');
     draggingTrimRef.current = false;
     detachDragListeners();
-    setIsDirty(dirtyFieldsRef.current.size > 0);
+    syncDirtyFlags();
+  }, [clearDebounce, detachDragListeners, syncDirtyFlags]);
+
+  const discardDraft = useCallback(() => {
+    clearDebounce();
+    detachDragListeners();
+    dirtyFieldsRef.current.clear();
+    focusedFieldRef.current = null;
+    draggingTrimRef.current = false;
+    const next = draftFromJob(jobRef.current);
+    draftRef.current = next;
+    setDraft(next);
+    setIsDirty(false);
+    setTrimDirty(false);
   }, [clearDebounce, detachDragListeners]);
 
   const prepareForVideoReplace = useCallback(async (): Promise<void> => {
-    cancelPendingTrim();
+    clearDebounce();
+    draggingTrimRef.current = false;
+    detachDragListeners();
     await inFlightRef.current.catch(() => undefined);
     if (dirtyFieldsRef.current.size > 0 && !isLockedRef.current) {
-      await flushDraft();
+      await flushDraft(0, { includeTrim: false });
     }
-  }, [cancelPendingTrim, flushDraft]);
+  }, [clearDebounce, detachDragListeners, flushDraft]);
 
   const resetTrimFromCurrentJob = useCallback(() => {
     const current = jobRef.current;
@@ -311,56 +443,68 @@ export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraf
     };
     draftRef.current = next;
     setDraft(next);
-    setIsDirty(dirtyFieldsRef.current.size > 0);
-  }, [detachDragListeners]);
+    syncDirtyFlags();
+  }, [detachDragListeners, syncDirtyFlags]);
 
   const setTextField = useCallback(
     (field: 'topic' | 'refAudioText', value: string) => {
       dirtyFieldsRef.current.add(field);
-      setIsDirty(true);
+      syncDirtyFlags();
       const next: JobDraftState = { ...draftRef.current, [field]: value };
       draftRef.current = next;
       setDraft(next);
-      scheduleCommit(500);
+      scheduleCommit(500, { includeTrim: !deferTrimCommitRef.current });
     },
-    [scheduleCommit],
+    [scheduleCommit, syncDirtyFlags],
+  );
+
+  const setLanguage = useCallback(
+    (value: string) => {
+      dirtyFieldsRef.current.add('language');
+      syncDirtyFlags();
+      const next: JobDraftState = { ...draftRef.current, language: value };
+      draftRef.current = next;
+      setDraft(next);
+      void flushDraft(0, { includeTrim: !deferTrimCommitRef.current });
+    },
+    [flushDraft, syncDirtyFlags],
   );
 
   const setModelField = useCallback(
     (key: 'llm' | 'image' | 'video' | 'tts', value: string) => {
       dirtyFieldsRef.current.add(`models.${key}` as DraftField);
-      setIsDirty(true);
+      syncDirtyFlags();
       const next: JobDraftState = {
         ...draftRef.current,
         models: { ...draftRef.current.models, [key]: value },
       };
       draftRef.current = next;
       setDraft(next);
-      scheduleCommit(500);
+      scheduleCommit(500, { includeTrim: !deferTrimCommitRef.current });
     },
-    [scheduleCommit],
+    [scheduleCommit, syncDirtyFlags],
   );
 
   const setVideoResolution = useCallback(
     (videoResolution: JobModels['videoResolution']) => {
       dirtyFieldsRef.current.add('models.videoResolution');
-      setIsDirty(true);
+      syncDirtyFlags();
       const next: JobDraftState = {
         ...draftRef.current,
         models: { ...draftRef.current.models, videoResolution },
       };
       draftRef.current = next;
       setDraft(next);
-      void flushDraft();
+      void flushDraft(0, { includeTrim: !deferTrimCommitRef.current });
     },
-    [flushDraft],
+    [flushDraft, syncDirtyFlags],
   );
 
   const setTrimRange = useCallback(
     (trimStartSec: number, trimEndSec: number) => {
       dirtyFieldsRef.current.add('trimStartSec');
       dirtyFieldsRef.current.add('trimEndSec');
-      setIsDirty(true);
+      syncDirtyFlags();
       const next: JobDraftState = {
         ...draftRef.current,
         trimStartSec,
@@ -368,9 +512,11 @@ export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraf
       };
       draftRef.current = next;
       setDraft(next);
-      scheduleCommit(300);
+      if (!deferTrimCommitRef.current) {
+        scheduleCommit(300, { includeTrim: true });
+      }
     },
-    [scheduleCommit],
+    [scheduleCommit, syncDirtyFlags],
   );
 
   const beginTrimDrag = useCallback(() => {
@@ -380,8 +526,11 @@ export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraf
       if (!draggingTrimRef.current) return;
       draggingTrimRef.current = false;
       detachDragListeners();
-      if (dirtyFieldsRef.current.has('trimStartSec') || dirtyFieldsRef.current.has('trimEndSec')) {
-        void flushDraft();
+      if (
+        !deferTrimCommitRef.current &&
+        (dirtyFieldsRef.current.has('trimStartSec') || dirtyFieldsRef.current.has('trimEndSec'))
+      ) {
+        void flushDraft(0, { includeTrim: true });
       }
     };
     window.addEventListener('pointerup', handleGlobalEnd);
@@ -399,8 +548,11 @@ export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraf
   const endTrimDrag = useCallback(() => {
     draggingTrimRef.current = false;
     detachDragListeners();
-    if (dirtyFieldsRef.current.has('trimStartSec') || dirtyFieldsRef.current.has('trimEndSec')) {
-      void flushDraft();
+    if (
+      !deferTrimCommitRef.current &&
+      (dirtyFieldsRef.current.has('trimStartSec') || dirtyFieldsRef.current.has('trimEndSec'))
+    ) {
+      void flushDraft(0, { includeTrim: true });
     }
   }, [detachDragListeners, flushDraft]);
 
@@ -414,7 +566,7 @@ export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraf
         focusedFieldRef.current = null;
       }
       if (dirtyFieldsRef.current.size > 0) {
-        void flushDraft();
+        void flushDraft(0, { includeTrim: !deferTrimCommitRef.current });
       }
     },
     [flushDraft],
@@ -425,15 +577,19 @@ export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraf
       let updated: JobRecord | null = null;
       await enqueueMutation(async () => {
         if (isLockedRef.current) return;
+        const jobIdAtStart = jobRef.current.id;
         setSavingDraft(true);
         try {
-          const res = await api.updateJob(jobRef.current.id, patch);
+          const res = await api.updateJob(jobIdAtStart, patch);
+          if (jobIdRef.current !== jobIdAtStart) return;
           if (res.job) {
             updated = res.job;
             onJobUpdatedRef.current(res.job);
           }
         } catch (e) {
-          onErrorRef.current(e instanceof Error ? e.message : String(e));
+          if (jobIdRef.current === jobIdAtStart) {
+            onErrorRef.current(e instanceof Error ? e.message : String(e));
+          }
         } finally {
           setSavingDraft(false);
         }
@@ -443,26 +599,31 @@ export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraf
     [enqueueMutation],
   );
 
-  const resetTrimFromJob = useCallback((nextJob: JobRecord) => {
-    dirtyFieldsRef.current.delete('trimStartSec');
-    dirtyFieldsRef.current.delete('trimEndSec');
-    draggingTrimRef.current = false;
-    detachDragListeners();
-    const next: JobDraftState = {
-      ...draftRef.current,
-      trimStartSec: nextJob.trimStartSec,
-      trimEndSec: nextJob.trimEndSec,
-    };
-    draftRef.current = next;
-    setDraft(next);
-    setIsDirty(dirtyFieldsRef.current.size > 0);
-  }, [detachDragListeners]);
+  const resetTrimFromJob = useCallback(
+    (nextJob: JobRecord) => {
+      dirtyFieldsRef.current.delete('trimStartSec');
+      dirtyFieldsRef.current.delete('trimEndSec');
+      draggingTrimRef.current = false;
+      detachDragListeners();
+      const next: JobDraftState = {
+        ...draftRef.current,
+        trimStartSec: nextJob.trimStartSec,
+        trimEndSec: nextJob.trimEndSec,
+      };
+      draftRef.current = next;
+      setDraft(next);
+      syncDirtyFlags();
+    },
+    [detachDragListeners, syncDirtyFlags],
+  );
 
   return {
     draft,
     isDirty,
+    trimDirty,
     savingDraft,
     setTextField,
+    setLanguage,
     setModelField,
     setVideoResolution,
     setTrimRange,
@@ -472,6 +633,7 @@ export function useJobDraft({ job, isLocked, onJobUpdated, onError }: UseJobDraf
     onFieldBlur,
     commitImmediate,
     cancelPendingTrim,
+    discardDraft,
     prepareForVideoReplace,
     resetTrimFromJob,
     resetTrimFromCurrentJob,

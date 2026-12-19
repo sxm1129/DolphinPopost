@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type { JobRecord, StudioSessionInfo } from '../../../shared/types.ts';
-import { api, withCacheBuster } from '../api.ts';
+import { api, isSafeHttpUrl, withCacheBuster } from '../api.ts';
 
 interface Props {
   job: JobRecord;
+  isLocked?: boolean;
+  onJobUpdated?: (job: JobRecord) => void;
   onError: (msg: string) => void;
 }
 
@@ -14,18 +16,26 @@ function getAudioExtension(url: string | undefined): string {
   return match?.[1]?.toLowerCase() || 'wav';
 }
 
-export function Step4Deliver({ job, onError }: Props) {
+export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onError }: Props) {
   const refVideoEl = useRef<HTMLVideoElement>(null);
   const outVideoEl = useRef<HTMLVideoElement>(null);
+  const lastSyncActionRef = useRef<'play' | 'pause' | 'seek' | null>(null);
+  const lastSyncSourceRef = useRef<HTMLVideoElement | null>(null);
   const syncingRef = useRef(false);
   const syncTimerRef = useRef<number | null>(null);
   const [studio, setStudio] = useState<StudioSessionInfo | null>(null);
   const [blockedStudioUrl, setBlockedStudioUrl] = useState<string | null>(null);
   const [openingStudio, setOpeningStudio] = useState(false);
+  const [syncingStudio, setSyncingStudio] = useState(false);
+  const [syncNotice, setSyncNotice] = useState('');
   const [embedStudio, setEmbedStudio] = useState(false);
   const [studioReloadKey, setStudioReloadKey] = useState(0);
+  const [failedMedia, setFailedMedia] = useState<Record<string, true>>({});
   const jobIdRef = useRef(job.id);
   jobIdRef.current = job.id;
+
+  const isLocked =
+    propIsLocked ?? ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
 
   useEffect(() => {
     return () => {
@@ -35,19 +45,47 @@ export function Step4Deliver({ job, onError }: Props) {
     };
   }, []);
 
-  const lockSync = (holdMs = 180) => {
+  // Clear stale Studio embed/session state when job switches or becomes locked (re-run started)
+  useEffect(() => {
+    setStudio(null);
+    setEmbedStudio(false);
+    setBlockedStudioUrl(null);
+    setSyncNotice('');
+    setFailedMedia({});
+  }, [job.id]);
+
+  useEffect(() => {
+    if (isLocked) {
+      setStudio(null);
+      setEmbedStudio(false);
+      setBlockedStudioUrl(null);
+    }
+  }, [isLocked]);
+
+  const lockSync = (source: HTMLVideoElement | null, action: 'play' | 'pause' | 'seek', holdMs = 180) => {
     syncingRef.current = true;
+    lastSyncSourceRef.current = source;
+    lastSyncActionRef.current = action;
     if (syncTimerRef.current !== null) {
       window.clearTimeout(syncTimerRef.current);
     }
     syncTimerRef.current = window.setTimeout(() => {
       syncingRef.current = false;
+      lastSyncSourceRef.current = null;
+      lastSyncActionRef.current = null;
       syncTimerRef.current = null;
     }, holdMs);
   };
 
   const mirror = (source: HTMLVideoElement | null, target: HTMLVideoElement | null, action: 'play' | 'pause' | 'seek') => {
-    if (!source || !target || syncingRef.current) return;
+    if (!source || !target) return;
+    // Never swallow an explicit user pause within 180ms of play; only ignore the direct echo on target
+    if (syncingRef.current) {
+      const isEchoFromTarget =
+        lastSyncSourceRef.current === target &&
+        (lastSyncActionRef.current === action || action === 'seek');
+      if (action !== 'pause' || isEchoFromTarget) return;
+    }
     if (action === 'pause' && (source.ended || target.paused)) return;
     if (
       action === 'play' &&
@@ -61,7 +99,7 @@ export function Step4Deliver({ job, onError }: Props) {
     if (action === 'seek' && drift <= 0.25) return;
     if (action === 'play' && !target.paused && drift <= 0.25) return;
 
-    lockSync(180);
+    lockSync(source, action, 180);
     if (drift > 0.25 && target.readyState >= 1) {
       target.currentTime = Math.min(
         source.currentTime,
@@ -76,7 +114,7 @@ export function Step4Deliver({ job, onError }: Props) {
     const a = refVideoEl.current;
     const b = outVideoEl.current;
     if (!a && !b) return;
-    lockSync(220);
+    lockSync(null, 'play', 220);
     if (a) {
       if (a.readyState >= 1) a.currentTime = 0;
       void a.play().catch(() => undefined);
@@ -91,9 +129,22 @@ export function Step4Deliver({ job, onError }: Props) {
     const a = refVideoEl.current;
     const b = outVideoEl.current;
     if (!a && !b) return;
-    lockSync(150);
+    lockSync(null, 'pause', 150);
     a?.pause();
     b?.pause();
+  };
+
+  const markMediaFailed = (url: string) => {
+    setFailedMedia((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  };
+
+  const retryMedia = (url: string) => {
+    setFailedMedia((prev) => {
+      if (!prev[url]) return prev;
+      const next = { ...prev };
+      delete next[url];
+      return next;
+    });
   };
 
   const hasOutput = Boolean(job.result?.outputMp4Url);
@@ -101,13 +152,27 @@ export function Step4Deliver({ job, onError }: Props) {
 
   const refVideoAsset = job.assets?.find((a) => a.role === 'ref_video');
   const finalAsset = job.assets?.find((a) => a.role === 'final_mp4');
-  const refClipSrc = withCacheBuster(job.result?.refClipMp4Url, refVideoAsset?.createdAt ?? job.updatedAt);
-  const outputSrc = withCacheBuster(job.result?.outputMp4Url, finalAsset?.createdAt ?? job.updatedAt);
+  const refClipSrc = withCacheBuster(job.result?.refClipMp4Url, refVideoAsset?.createdAt);
+  const outputSrc = withCacheBuster(job.result?.outputMp4Url, finalAsset?.createdAt);
+  const reviewSheetSrc = withCacheBuster(job.result?.reviewSheetUrl, finalAsset?.createdAt);
 
-  const voiceExt = getAudioExtension(job.result?.clonedWavUrl);
-  const voiceDownloadHref = job.result?.clonedWavUrl
-    ? `${job.result.clonedWavUrl.split('?')[0]}?download=1`
+  const isCloneMode = job.voiceMode === 'clone_narration';
+  const deliveredVoiceUrl = isCloneMode ? job.result?.clonedWavUrl : undefined;
+  const deliveredVoiceExt = getAudioExtension(deliveredVoiceUrl);
+  const deliveredVoiceDownloadHref = deliveredVoiceUrl
+    ? `${deliveredVoiceUrl.split('?')[0]}?download=1`
     : undefined;
+
+  const previewVoiceUrl =
+    job.result?.previewWavUrl ?? (!isCloneMode ? job.result?.clonedWavUrl : undefined);
+  const showSeparatePreviewWav =
+    Boolean(previewVoiceUrl) && previewVoiceUrl?.split('?')[0] !== deliveredVoiceUrl?.split('?')[0];
+  const previewVoiceExt = getAudioExtension(previewVoiceUrl);
+  const previewVoiceDownloadHref =
+    showSeparatePreviewWav && previewVoiceUrl
+      ? `${previewVoiceUrl.split('?')[0]}?download=1`
+      : undefined;
+
   const outputDownloadHref = job.result?.outputMp4Url
     ? `${job.result.outputMp4Url.split('?')[0]}?download=1`
     : undefined;
@@ -116,9 +181,16 @@ export function Step4Deliver({ job, onError }: Props) {
     typeof job.result?.speechShare === 'number' && Number.isFinite(job.result.speechShare)
       ? job.result.speechShare
       : null;
+  const durationSec =
+    typeof job.result?.durationSec === 'number' && Number.isFinite(job.result.durationSec)
+      ? job.result.durationSec
+      : null;
+  const studioExportAvailable = Boolean(job.result?.studioExportAvailable);
+  const safeStudioUrl = studio && isSafeHttpUrl(studio.url) ? studio.url : null;
+  const safeBlockedStudioUrl = blockedStudioUrl && isSafeHttpUrl(blockedStudioUrl) ? blockedStudioUrl : null;
 
   const handleOpenStudio = async (inline: boolean) => {
-    if (!hasOutput) return;
+    if (!hasOutput || isLocked || openingStudio) return;
     setOpeningStudio(true);
     setBlockedStudioUrl(null);
     onError('');
@@ -128,6 +200,11 @@ export function Step4Deliver({ job, onError }: Props) {
       const session = await api.openStudio(targetJobId);
       if (jobIdRef.current !== targetJobId) {
         if (popup && !popup.closed) popup.close();
+        return;
+      }
+      if (!isSafeHttpUrl(session.url)) {
+        if (popup && !popup.closed) popup.close();
+        onError('Studio 返回了不安全或无效的 URL，已阻止打开。');
         return;
       }
       setStudio(session);
@@ -156,12 +233,39 @@ export function Step4Deliver({ job, onError }: Props) {
     }
   };
 
+  const handleSyncStudioExport = async () => {
+    if (!hasOutput || isLocked || syncingStudio) return;
+    const targetJobId = job.id;
+    setSyncingStudio(true);
+    setSyncNotice('');
+    onError('');
+    try {
+      const res = await api.syncStudioExport(targetJobId);
+      if (jobIdRef.current !== targetJobId) return;
+      if (res.job) {
+        onJobUpdated?.(res.job);
+      }
+      setSyncNotice('已将 Studio 最新导出同步为当前交付成片。');
+    } catch (e) {
+      if (jobIdRef.current === targetJobId) {
+        onError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      if (jobIdRef.current === targetJobId) {
+        setSyncingStudio(false);
+      }
+    }
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       <div className="wb-card">
         <div className="wb-card-title">
           <span>原片 vs 复刻成片并排同步对比</span>
           <div className="wb-row">
+            {durationSec !== null && (
+              <span className="wb-badge wb-badge-muted">成片时长 {durationSec.toFixed(1)}s</span>
+            )}
             {speechShare !== null && (
               <span className={`wb-badge ${speechShare < 0.7 ? 'wb-badge-warn' : 'wb-badge-ok'}`}>
                 口播词级匹配 {Math.round(speechShare * 100)}%
@@ -186,6 +290,18 @@ export function Step4Deliver({ job, onError }: Props) {
           </div>
         </div>
 
+        <div className="wb-info-banner" role="status">
+          <span>
+            Studio 导出路径说明：在 Popost Video Studio 内点「导出」会输出到 Studio 导出目录（不会自动覆盖下方交付成片 <code>final.mp4</code>）。精修导出后，可点击下方「同步 Studio 最新导出为成片」更新并排对比与下载链接。
+          </span>
+        </div>
+
+        {syncNotice && (
+          <div className="wb-badge wb-badge-ok" role="status" style={{ alignSelf: 'flex-start', padding: '6px 10px' }}>
+            {syncNotice}
+          </div>
+        )}
+
         {job.result?.limitations && job.result.limitations.length > 0 && (
           <div className="wb-alert-warn" role="status">
             <strong>质检说明：</strong>
@@ -197,15 +313,25 @@ export function Step4Deliver({ job, onError }: Props) {
           <div className="wb-field">
             <span className="wb-label">参考原片片段</span>
             {refClipSrc ? (
-              <video
-                ref={refVideoEl}
-                controls
-                src={refClipSrc}
-                muted
-                onPlay={() => mirror(refVideoEl.current, outVideoEl.current, 'play')}
-                onPause={() => mirror(refVideoEl.current, outVideoEl.current, 'pause')}
-                onSeeked={() => mirror(refVideoEl.current, outVideoEl.current, 'seek')}
-              />
+              failedMedia[refClipSrc] ? (
+                <div className="wb-alert-warn wb-alert-dismissible" role="status">
+                  <span>参考片段加载失败。</span>
+                  <button type="button" className="wb-btn wb-btn-sm" onClick={() => retryMedia(refClipSrc)}>
+                    重试
+                  </button>
+                </div>
+              ) : (
+                <video
+                  ref={refVideoEl}
+                  controls
+                  src={refClipSrc}
+                  muted
+                  onPlay={() => mirror(refVideoEl.current, outVideoEl.current, 'play')}
+                  onPause={() => mirror(refVideoEl.current, outVideoEl.current, 'pause')}
+                  onSeeked={() => mirror(refVideoEl.current, outVideoEl.current, 'seek')}
+                  onError={() => markMediaFailed(refClipSrc)}
+                />
+              )
             ) : (
               <div className="wb-muted">无参考片段</div>
             )}
@@ -213,14 +339,24 @@ export function Step4Deliver({ job, onError }: Props) {
           <div className="wb-field">
             <span className="wb-label">复刻成片 MP4</span>
             {outputSrc ? (
-              <video
-                ref={outVideoEl}
-                controls
-                src={outputSrc}
-                onPlay={() => mirror(outVideoEl.current, refVideoEl.current, 'play')}
-                onPause={() => mirror(outVideoEl.current, refVideoEl.current, 'pause')}
-                onSeeked={() => mirror(outVideoEl.current, refVideoEl.current, 'seek')}
-              />
+              failedMedia[outputSrc] ? (
+                <div className="wb-alert-warn wb-alert-dismissible" role="status">
+                  <span>成片视频加载失败，请确认文件可用或重试。</span>
+                  <button type="button" className="wb-btn wb-btn-sm" onClick={() => retryMedia(outputSrc)}>
+                    重试
+                  </button>
+                </div>
+              ) : (
+                <video
+                  ref={outVideoEl}
+                  controls
+                  src={outputSrc}
+                  onPlay={() => mirror(outVideoEl.current, refVideoEl.current, 'play')}
+                  onPause={() => mirror(outVideoEl.current, refVideoEl.current, 'pause')}
+                  onSeeked={() => mirror(outVideoEl.current, refVideoEl.current, 'seek')}
+                  onError={() => markMediaFailed(outputSrc)}
+                />
+              )
             ) : (
               <div className="wb-muted">尚未生成成片</div>
             )}
@@ -243,14 +379,25 @@ export function Step4Deliver({ job, onError }: Props) {
                 下载成片 MP4
               </button>
             )}
-            {voiceDownloadHref && (
+            {deliveredVoiceDownloadHref && (
               <a
                 className="wb-btn"
-                href={voiceDownloadHref}
-                download={`cloned-voice.${voiceExt}`}
+                href={deliveredVoiceDownloadHref}
+                download={`cloned-voice.${deliveredVoiceExt}`}
                 style={{ textDecoration: 'none' }}
               >
-                下载克隆音频 ({voiceExt.toUpperCase()})
+                下载克隆音频 ({deliveredVoiceExt.toUpperCase()})
+              </a>
+            )}
+            {previewVoiceDownloadHref && (
+              <a
+                className="wb-btn"
+                href={previewVoiceDownloadHref}
+                download={`voice-preview.${previewVoiceExt}`}
+                style={{ textDecoration: 'none' }}
+                title="该文件为步骤①生成的克隆试听音频，未混入当前成片"
+              >
+                试听音频 (未混入成片)
               </a>
             )}
           </div>
@@ -258,10 +405,35 @@ export function Step4Deliver({ job, onError }: Props) {
           <div className="wb-row">
             <button
               type="button"
+              className={`wb-btn ${studioExportAvailable ? 'wb-btn-primary' : ''}`}
+              onClick={() => void handleSyncStudioExport()}
+              disabled={isLocked || syncingStudio || !hasOutput}
+              title={
+                isLocked
+                  ? '任务运行中，暂不可同步 Studio 导出'
+                  : !hasOutput
+                    ? '请先完成成片渲染'
+                    : '将 Popost Studio 最新导出的 MP4 同步为当前交付成片'
+              }
+            >
+              {syncingStudio
+                ? '同步中...'
+                : studioExportAvailable
+                  ? '同步 Studio 最新导出为成片（有新导出）'
+                  : '同步 Studio 最新导出为成片'}
+            </button>
+            <button
+              type="button"
               className="wb-btn"
               onClick={() => void handleOpenStudio(true)}
-              disabled={openingStudio || !hasOutput}
-              title={!hasOutput ? '请先完成成片渲染后再打开 Studio' : undefined}
+              disabled={isLocked || openingStudio || !hasOutput}
+              title={
+                isLocked
+                  ? '任务正在运行中，暂不可打开 Studio'
+                  : !hasOutput
+                    ? '请先完成成片渲染后再打开 Studio'
+                    : undefined
+              }
             >
               {openingStudio ? '启动 Studio...' : embedStudio ? '刷新内嵌 Studio' : '内嵌打开 Studio'}
             </button>
@@ -269,24 +441,31 @@ export function Step4Deliver({ job, onError }: Props) {
               type="button"
               className="wb-btn wb-btn-primary"
               onClick={() => void handleOpenStudio(false)}
-              disabled={openingStudio || !hasOutput}
-              title={!hasOutput ? '请先完成成片渲染后再打开 Studio' : undefined}
+              disabled={isLocked || openingStudio || !hasOutput}
+              title={
+                isLocked
+                  ? '任务正在运行中，暂不可打开 Studio'
+                  : !hasOutput
+                    ? '请先完成成片渲染后再打开 Studio'
+                    : undefined
+              }
             >
               新标签页打开 Popost Studio ↗
             </button>
           </div>
         </div>
-        {blockedStudioUrl && (
+
+        {safeBlockedStudioUrl && (
           <div className="wb-alert-warn wb-alert-dismissible" role="status">
             <span>
               弹窗已被浏览器拦截，请手动打开：{' '}
               <a
-                href={blockedStudioUrl}
+                href={safeBlockedStudioUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 style={{ color: 'inherit', textDecoration: 'underline' }}
               >
-                {blockedStudioUrl}
+                {safeBlockedStudioUrl}
               </a>
             </span>
             <button
@@ -301,10 +480,34 @@ export function Step4Deliver({ job, onError }: Props) {
         )}
       </div>
 
-      {embedStudio && studio && (
+      {reviewSheetSrc && (
         <div className="wb-card">
           <div className="wb-card-title">
-            <span>Popost Video Studio ({studio.url})</span>
+            <span>成片抽帧质检图</span>
+            {durationSec !== null && <span className="wb-muted">{durationSec.toFixed(1)}s</span>}
+          </div>
+          {failedMedia[reviewSheetSrc] ? (
+            <div className="wb-alert-warn wb-alert-dismissible" role="status">
+              <span>质检图加载失败，请确认文件可用或重试。</span>
+              <button type="button" className="wb-btn wb-btn-sm" onClick={() => retryMedia(reviewSheetSrc)}>
+                重试
+              </button>
+            </div>
+          ) : (
+            <img
+              className="wb-media-frame"
+              src={reviewSheetSrc}
+              alt="成片抽帧质检"
+              onError={() => markMediaFailed(reviewSheetSrc)}
+            />
+          )}
+        </div>
+      )}
+
+      {embedStudio && safeStudioUrl && !isLocked && (
+        <div className="wb-card">
+          <div className="wb-card-title">
+            <span>Popost Video Studio ({safeStudioUrl})</span>
             <button type="button" className="wb-btn wb-btn-sm" onClick={() => setEmbedStudio(false)}>
               收起内嵌视图
             </button>
@@ -312,9 +515,9 @@ export function Step4Deliver({ job, onError }: Props) {
           <iframe
             key={studioReloadKey}
             className="wb-studio-iframe"
-            src={withCacheBuster(studio.url, String(studioReloadKey))}
+            src={withCacheBuster(safeStudioUrl, String(studioReloadKey))}
             title="Popost Video Studio"
-            sandbox="allow-scripts allow-same-origin allow-downloads"
+            sandbox="allow-scripts allow-same-origin allow-downloads allow-popups"
             allow="clipboard-write"
             referrerPolicy="no-referrer"
           />

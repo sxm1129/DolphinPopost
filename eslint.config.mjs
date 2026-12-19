@@ -27,12 +27,23 @@ export default tseslint.config(globalIgnores(['**/dist']), {
     '@typescript-eslint/no-unused-vars': ['warn', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
   },
 }, {
-  files: ['packages/workbench/**/*.{ts,tsx}'],
+  files: ['packages/workbench/{server,shared}/**/*.ts'],
+  extends: [js.configs.recommended, ...tseslint.configs.recommended],
+  languageOptions: {
+    ecmaVersion: 2023,
+    globals: globals.node,
+  },
+  rules: {
+    '@typescript-eslint/no-explicit-any': 'error',
+    '@typescript-eslint/no-unused-vars': ['warn', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
+  },
+}, {
+  files: ['packages/workbench/web/**/*.{ts,tsx}'],
   extends: [js.configs.recommended, ...tseslint.configs.recommended],
   plugins: { 'react-hooks': reactHooks },
   languageOptions: {
     ecmaVersion: 2023,
-    globals: { ...globals.browser, ...globals.node },
+    globals: globals.browser,
   },
   rules: {
     'react-hooks/rules-of-hooks': 'error',

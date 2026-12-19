@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +9,7 @@ import { JobEventHub } from '../event-hub.ts';
 import { classifyModels } from '../maas-client.ts';
 import {
   buildToolEnv,
+  defaultChildRunner,
   MAX_SINGLE_CLIP_SEC,
   nearestAspectRatio,
   parseTimelineMd,
@@ -141,21 +143,36 @@ function makeStandardFetch(beats = [
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
     }
-    return new Response(JSON.stringify({ data: { output_price_per_m: '14.26' } }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    });
+    if (url.includes('/v1/models/demo-img')) {
+      return new Response(JSON.stringify({ data: { currency: 'CNY', image_price: '0.20' } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        data: {
+          currency: 'CNY',
+          pricing_unit: 'video_second',
+          pricing_tiers: { '480p': { unit_price: '0.35' } },
+        },
+      }),
+      {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      },
+    );
   };
 }
 
 describe('ReplicationPipeline & helpers', () => {
-  it('parses Popost timeline.md beats with on camera, spoken only, combined flags, and escaped quotes without false split-screen', () => {
+  it('parses Popost timeline.md beats verbatim (raw backslashes, flags, shown/speech, unsure) without false split-screen', () => {
     const md = `# Timeline
 ## Beats
 0 0.00-1.50 "最近列位发现了吗"
-1 1.50-2.50 on camera "咱身边换\\"新能源\\"了"
+1 1.50-2.50 on camera "咱身边换'新能源'了"
 2 2.50-4.30 spoken only on camera "国产大七座SUV" (unsure)
-3 4.30-6.00 on camera spoken only "反序标记\\\\路径"
+3 4.30-6.00 on camera spoken only "C:\\new\\tab\\路径\\"
 4 6.00-7.50 spoken only "纯旁白句子"
 ## Shots
 #01 0.00-1.60 @0-48 | in start
@@ -165,10 +182,17 @@ describe('ReplicationPipeline & helpers', () => {
     const parsed = parseTimelineMd(md);
     expect(parsed.beats).toHaveLength(5);
     expect(parsed.beats[0]?.originalText).toBe('最近列位发现了吗');
-    expect(parsed.beats[1]?.originalText).toBe('咱身边换"新能源"了');
+    expect(parsed.beats[0]?.shown).toBe(true);
+    expect(parsed.beats[0]?.speech).toBeUndefined();
+    expect(parsed.beats[1]?.originalText).toBe("咱身边换'新能源'了");
+    expect(parsed.beats[1]?.shown).toBe(true);
+    expect(parsed.beats[1]?.speech).toBe('on-camera');
     expect(parsed.beats[2]?.originalText).toBe('国产大七座SUV');
-    expect(parsed.beats[3]?.originalText).toBe('反序标记\\路径');
+    expect(parsed.beats[2]?.shown).toBe(false);
+    expect(parsed.beats[2]?.speech).toBe('on-camera');
+    expect(parsed.beats[3]?.originalText).toBe('C:\\new\\tab\\路径\\');
     expect(parsed.beats[4]?.originalText).toBe('纯旁白句子');
+    expect(parsed.beats[4]?.shown).toBe(false);
     expect(parsed.shotCount).toBe(3);
     expect(parsed.hasSplitScreen).toBe(false);
     expect(parsed.splitStartSec).toBeUndefined();
@@ -440,6 +464,7 @@ describe('ReplicationPipeline & helpers', () => {
   it('reconciles voiceMode switch (native_host -> clone_narration), cleans stale .speech.* sidecars, mutes fill/ffmpeg, registers voice.m4a, and clears missing reviewSheetUrl', async () => {
     const { workDir, configStore, db, hub } = createTestHarness({
       voiceMode: 'native_host',
+      withPerson: false,
       withRefAudio: true,
     });
 
@@ -549,14 +574,15 @@ describe('ReplicationPipeline & helpers', () => {
     expect(fillJson.shots).toHaveLength(2);
     expect(fillJson.shots.every((s) => s.audio === false)).toBe(true);
 
-    // voice.m4a registered & stale reviewSheetUrl explicitly cleared
+    // voice.m4a registered under voice_track & stale reviewSheetUrl explicitly cleared
     const done = db.getJob('job-test');
     expect(done?.status).toBe('completed');
     expect(done?.result?.clonedWavUrl).toContain('project/assets/voice.m4a');
     expect(done?.result?.reviewSheetUrl).toBeUndefined();
-    const audioAsset = db.getAssetByRole('job-test', 'cloned_preview');
+    const audioAsset = db.getAssetByRole('job-test', 'voice_track');
     expect(audioAsset?.filename).toBe('voice.m4a');
     expect(audioAsset?.mime).toBe('audio/mp4');
+    expect(db.getAssetByRole('job-test', 'cloned_preview')).toBeNull();
 
     hub.close();
     db.close();
@@ -677,7 +703,7 @@ describe('ReplicationPipeline & helpers', () => {
 
   it('fails fast in native_host when ffmpeg audio extraction fails or speech-check reports silent / zero-heard / non-zero exit', async () => {
     const setupJob = (asrCmd = '/usr/bin/fake-asr') => {
-      const h = createTestHarness({ voiceMode: 'native_host', extraEnv: { POPOST_ASR_CMD: asrCmd } });
+      const h = createTestHarness({ voiceMode: 'native_host', withPerson: false, extraEnv: { POPOST_ASR_CMD: asrCmd } });
       mkdirSync(join(h.workDir, 'template'), { recursive: true });
       mkdirSync(join(h.workDir, 'project/assets'), { recursive: true });
       writeFileSync(join(h.workDir, 'inputs/ref-clip.key'), 'k1');
@@ -1030,9 +1056,10 @@ describe('ReplicationPipeline & helpers', () => {
     db.close();
   });
 
-  it('blocks cross-site/foreign-origin/same-site cross-port mutating requests while allowing strict same-origin loopback and GET requests', () => {
-    expect(checkLoopbackCsrf('GET', { origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' }).ok).toBe(true);
-    expect(checkLoopbackCsrf('POST', {}).ok).toBe(true);
+  it('blocks cross-site/foreign-origin/same-site cross-port/missing-Host requests while allowing strict same-origin loopback and GET requests', () => {
+    expect(checkLoopbackCsrf('GET', { host: '127.0.0.1:4320', origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' }).ok).toBe(true);
+    expect(checkLoopbackCsrf('POST', {}).ok).toBe(false);
+    expect(checkLoopbackCsrf('POST', { host: '127.0.0.1:4320' }).ok).toBe(true);
     expect(
       checkLoopbackCsrf('POST', {
         host: '127.0.0.1:4320',
@@ -1047,9 +1074,9 @@ describe('ReplicationPipeline & helpers', () => {
         'sec-fetch-site': 'same-site',
       }).ok,
     ).toBe(false);
-    expect(checkLoopbackCsrf('POST', { 'sec-fetch-site': 'cross-site' }).ok).toBe(false);
-    expect(checkLoopbackCsrf('DELETE', { origin: 'https://evil.example' }).ok).toBe(false);
-    expect(checkLoopbackCsrf('PATCH', { origin: 'null' }).ok).toBe(false);
+    expect(checkLoopbackCsrf('POST', { host: '127.0.0.1:4320', 'sec-fetch-site': 'cross-site' }).ok).toBe(false);
+    expect(checkLoopbackCsrf('DELETE', { host: '127.0.0.1:4320', origin: 'https://evil.example' }).ok).toBe(false);
+    expect(checkLoopbackCsrf('PATCH', { host: '127.0.0.1:4320', origin: 'null' }).ok).toBe(false);
   });
 
   it('enforces Popost usageOf capacity across English->Chinese rewrites, mixed CJK+ASCII lines, and parses LookSheet objects', async () => {
@@ -1100,7 +1127,7 @@ describe('ReplicationPipeline & helpers', () => {
     h1.db.close();
 
     // Part 2: Mixed CJK+ASCII ("2026款旗舰SUV登场": 5 wide/10 + 7 narrow/20 = 0.85 <= 1) passes, and LookSheet object selects shot-02.jpg over shot-02-a.jpg
-    const h2 = createTestHarness({ voiceMode: 'native_host' });
+    const h2 = createTestHarness({ voiceMode: 'native_host', withPerson: false });
     mkdirSync(join(h2.workDir, 'template'), { recursive: true });
     writeFileSync(join(h2.workDir, 'inputs/ref-clip.key'), 'k-cap2');
     writeFileSync(join(h2.workDir, 'template/.speech-kind'), 'k-cap2:on-camera');
@@ -1176,6 +1203,7 @@ describe('ReplicationPipeline & helpers', () => {
   it('passes --clip to speech-check and removes stale non-active .speech.* and active .speech-observed.json sidecars', async () => {
     const { workDir, configStore, db, hub } = createTestHarness({
       voiceMode: 'native_host',
+      withPerson: false,
       extraEnv: { POPOST_ASR_CMD: '/usr/bin/fake-asr' },
     });
     const assetsDir = join(workDir, 'project/assets');
@@ -1244,7 +1272,7 @@ describe('ReplicationPipeline & helpers', () => {
   });
 
   it('aborts sibling host-talk video gen and waits for settlement when broll fails fast (and ignores stale broll when hasSplitScreen is false)', async () => {
-    const { workDir, configStore, db, hub } = createTestHarness({ voiceMode: 'native_host' });
+    const { workDir, configStore, db, hub } = createTestHarness({ voiceMode: 'native_host', withPerson: false });
     mkdirSync(join(workDir, 'template'), { recursive: true });
     writeFileSync(join(workDir, 'inputs/ref-clip.key'), 'k-par');
     writeFileSync(join(workDir, 'template/.speech-kind'), 'k-par:on-camera');
@@ -1542,7 +1570,7 @@ describe('ReplicationPipeline & helpers', () => {
     await pipeNoAsr.runAnalyzeStage('job-test', new AbortController().signal);
     expect(trimCount).toBe(1);
     expect(describeCount).toBe(1);
-    expect(readFileSync(join(workDir, 'ref/.describe-key'), 'utf8').trim()).toMatch(/:0:(0|1)$/);
+    expect(readFileSync(join(workDir, 'ref/.describe-key'), 'utf8').trim()).toMatch(/:0:(0|1):none:/);
 
     // Identical config + artifacts -> both trim and describe reused
     await pipeNoAsr.runAnalyzeStage('job-test', new AbortController().signal);
@@ -1564,21 +1592,42 @@ describe('ReplicationPipeline & helpers', () => {
     await pipeWithAsr.runAnalyzeStage('job-test', new AbortController().signal);
     expect(trimCount).toBe(1);
     expect(describeCount).toBe(3);
-    expect(readFileSync(join(workDir, 'ref/.describe-key'), 'utf8').trim()).toMatch(/:1:(0|1)$/);
+    expect(readFileSync(join(workDir, 'ref/.describe-key'), 'utf8').trim()).toMatch(/:1:(0|1):[a-f0-9]{16}:/);
+
+    // Change POPOST_ASR_CMD identity (boolean still true) -> invalidates describe cache
+    const csOtherAsr = new ConfigStore({
+      workbenchHome: dir,
+      env: { HOME: dir, MAAS_BASE_URL: 'https://maas.example', MAAS_API_KEY: 'sk-test-123456', POPOST_ASR_CMD: '/usr/bin/other-asr' },
+    });
+    const pipeOtherAsr = new ReplicationPipeline({ db, configStore: csOtherAsr, hub, runner, fetchImpl: makeStandardFetch([{ index: 0, newText: '新句' }]) });
+    await pipeOtherAsr.runAnalyzeStage('job-test', new AbortController().signal);
+    expect(trimCount).toBe(1);
+    expect(describeCount).toBe(4);
+
+    // Delete only template/template.json -> re-runs template save WITHOUT re-running describe
+    rmSync(join(workDir, 'template/template.json'));
+    await pipeOtherAsr.runAnalyzeStage('job-test', new AbortController().signal);
+    expect(trimCount).toBe(1);
+    expect(describeCount).toBe(4);
+    expect(existsSync(join(workDir, 'template/template.json'))).toBe(true);
 
     hub.close();
     db.close();
   });
 
-  it('validates voice clone previewText/sizeBytes, cleans temp files, avoids FK error on delete, and versions clonedWavUrl', async () => {
+  it('uses deterministic voice clone preview hash path, preserves/cleans .maas-job.json properly, writes previewWavUrl only, and handles FK delete', async () => {
     const { workDir, configStore, db, hub } = createTestHarness({ withRefAudio: true });
+    const seenOutPaths: string[] = [];
     const runner: ChildRunner = async (_cmd, args, opts) => {
+      const outPath = args[2]!;
+      seenOutPaths.push(outPath);
       if (opts?.signal?.aborted) {
         const err = new Error('aborted');
         err.name = 'AbortError';
         throw err;
       }
-      writeFileSync(args[2]!, 'WAV_OK');
+      writeFileSync(outPath, 'WAV_OK');
+      writeFileSync(`${outPath}.maas-job.json`, '{"jobId":"j1"}');
       return { code: 0, stdout: '', stderr: '' };
     };
     const pipe = new ReplicationPipeline({ db, configStore, hub, runner });
@@ -1590,18 +1639,67 @@ describe('ReplicationPipeline & helpers', () => {
       pipe.runVoiceClonePreview({ jobId: 'job-test', refAudioPath: join(workDir, 'inputs/ref_audio.wav'), previewText: '字'.repeat(1001) }),
     ).rejects.toThrow(/1000/);
 
+    // Retryable failure MUST preserve .maas-job.json at the deterministic hash path
+    const failOncePipe = new ReplicationPipeline({
+      db,
+      configStore,
+      hub,
+      runner: async (_cmd, args) => {
+        seenOutPaths.push(args[2]!);
+        writeFileSync(`${args[2]!}.maas-job.json`, '{"jobId":"pending-1"}');
+        return { code: 1, stdout: '', stderr: 'transient timeout' };
+      },
+    });
+    await expect(
+      failOncePipe.runVoiceClonePreview({
+        jobId: 'job-test',
+        refAudioPath: join(workDir, 'inputs/ref_audio.wav'),
+        previewText: '你好，试听一下',
+      }),
+    ).rejects.toThrow(/transient timeout/);
+    const firstOutPath = seenOutPaths[0]!;
+    expect(firstOutPath).toMatch(/cloned-preview-[a-f0-9]{16}\.wav$/);
+    expect(existsSync(`${firstOutPath}.maas-job.json`)).toBe(true);
+    expect(readdirSync(join(workDir, 'inputs')).filter((f) => f.endsWith('.txt'))).toEqual([]);
+
+    // Retry with identical inputs MUST reuse the exact same deterministic path and remove .maas-job.json on terminal success
     const out = await pipe.runVoiceClonePreview({
       jobId: 'job-test',
       refAudioPath: join(workDir, 'inputs/ref_audio.wav'),
       previewText: '你好，试听一下',
     });
+    expect(seenOutPaths[1]).toBe(firstOutPath);
+    expect(existsSync(`${firstOutPath}.maas-job.json`)).toBe(false);
     expect(out.sizeBytes).toBe(6);
-    expect(out.url).toContain('cloned-preview.wav');
+    expect(out.url).toMatch(/cloned-preview-[a-f0-9]{16}\.wav$/);
     expect(out.url).not.toContain('?v=');
-    expect(db.getJob('job-test')?.result?.clonedWavUrl).toMatch(/cloned-preview\.wav\?v=\d+$/);
-    expect(readdirSync(join(workDir, 'inputs')).filter((f) => f.startsWith('cloned-preview-'))).toEqual([]);
+    expect(db.getJob('job-test')?.result?.previewWavUrl).toMatch(/cloned-preview-[a-f0-9]{16}\.wav\?v=\d+$/);
+    expect(db.getJob('job-test')?.result?.clonedWavUrl).toBeUndefined();
+    expect(db.getAssetByRole('job-test', 'cloned_preview')?.relPath).toMatch(/^inputs\/cloned-preview-[a-f0-9]{16}\.wav$/);
 
-    // Zero-byte output rejected and temp files cleaned up
+    // Explicit cancel MUST remove .maas-job.json
+    const cancelAc = new AbortController();
+    const cancelPipe = new ReplicationPipeline({
+      db,
+      configStore,
+      hub,
+      runner: async (_cmd, args) => {
+        writeFileSync(`${args[2]!}.maas-job.json`, '{"jobId":"cancel-me"}');
+        cancelAc.abort();
+        return { code: 1, stdout: '', stderr: 'aborted' };
+      },
+    });
+    await expect(
+      cancelPipe.runVoiceClonePreview({
+        jobId: 'job-test',
+        refAudioPath: join(workDir, 'inputs/ref_audio.wav'),
+        previewText: '取消测试',
+        signal: cancelAc.signal,
+      }),
+    ).rejects.toThrow(/cancelled/i);
+    expect(readdirSync(join(workDir, 'inputs')).filter((f) => f.endsWith('.maas-job.json'))).toEqual([]);
+
+    // Zero-byte output rejected and empty wav removed
     const emptyOutPipe = new ReplicationPipeline({
       db,
       configStore,
@@ -1618,7 +1716,7 @@ describe('ReplicationPipeline & helpers', () => {
         previewText: '空文件测试',
       }),
     ).rejects.toThrow(/为空/);
-    expect(readdirSync(join(workDir, 'inputs')).filter((f) => f.startsWith('cloned-preview-'))).toEqual([]);
+    expect(readdirSync(join(workDir, 'inputs')).filter((f) => f.endsWith('.txt'))).toEqual([]);
 
     // Concurrent delete before runner resolves must throw 'Job not found', NOT SQLITE_CONSTRAINT_FOREIGNKEY
     const deletingPipe = new ReplicationPipeline({
@@ -1638,9 +1736,608 @@ describe('ReplicationPipeline & helpers', () => {
         previewText: '并发删除测试',
       }),
     ).rejects.toThrow('Job not found');
-    expect(readdirSync(join(workDir, 'inputs')).filter((f) => f.startsWith('cloned-preview-'))).toEqual([]);
+    expect(readdirSync(join(workDir, 'inputs')).filter((f) => f.endsWith('.txt'))).toEqual([]);
 
     hub.close();
     db.close();
+  });
+
+  it('hardens defaultChildRunner: exit 0 wins over abort, chunk-split + encoded secret redaction, and 2MB stdout cap', async () => {
+    const secret = 'sk-chunk/secret+abc=99';
+    const encLower = encodeURIComponent(secret).toLowerCase();
+    const jsonEsc = JSON.stringify(secret).slice(1, -1);
+
+    // 1. Chunk-split & URL-encoded & JSON-escaped stderr redaction (zero leaks!)
+    const seenLines: string[] = [];
+    const scriptStderr = [
+      `const s = ${JSON.stringify(secret)};`,
+      `const lo = ${JSON.stringify(encLower)};`,
+      `const je = ${JSON.stringify(jsonEsc)};`,
+      `process.stderr.write('tok=' + s.slice(0, 6));`,
+      `setTimeout(() => {`,
+      `  process.stderr.write(s.slice(6) + ' lo=' + lo.slice(0, 8));`,
+      `  setTimeout(() => {`,
+      `    process.stderr.write(lo.slice(8) + ' je=' + je + '\\n');`,
+      `  }, 15);`,
+      `}, 15);`,
+    ].join('\n');
+    const r1 = await defaultChildRunner(process.execPath, ['-e', scriptStderr], {
+      redact: secret,
+      onStderrLine: (line) => seenLines.push(line),
+    });
+    expect(r1.code).toBe(0);
+    expect(r1.stderr).not.toContain(secret);
+    expect(r1.stderr).not.toContain(encLower);
+    expect(r1.stderr).not.toContain(jsonEsc);
+    expect(r1.stderr).toContain('tok=[REDACTED] lo=[REDACTED] je=[REDACTED]');
+    expect(seenLines).toEqual(['tok=[REDACTED] lo=[REDACTED] je=[REDACTED]']);
+
+    // 2. Exit 0 resolves even when AbortSignal fires right before close
+    const ac = new AbortController();
+    const scriptRace = [
+      `process.on('SIGTERM', () => setTimeout(() => process.exit(0), 20));`,
+      `process.stderr.write('READY\\n');`,
+      `setTimeout(() => process.exit(0), 2000);`,
+    ].join('\n');
+    const r2 = await defaultChildRunner(process.execPath, ['-e', scriptRace], {
+      signal: ac.signal,
+      onStderrLine: (line) => {
+        if (line === 'READY') ac.abort();
+      },
+    });
+    expect(r2.code).toBe(0);
+
+    // 3. Stdout tail bounded at 2 MB
+    const scriptBigOut = `process.stdout.write('A'.repeat(2_500_000) + 'TAIL_END');`;
+    const r3 = await defaultChildRunner(process.execPath, ['-e', scriptBigOut], {});
+    expect(r3.code).toBe(0);
+    expect(r3.stdout.length).toBeLessThanOrEqual(2 * 1024 * 1024);
+    expect(r3.stdout.endsWith('TAIL_END')).toBe(true);
+  });
+
+  it('preserves shown/speech, enables captionShow:all, handles language-aware prompts/.speech.json, zero-beat native_host, and strips API secrets from render/look', async () => {
+    const { workDir, configStore, db, hub } = createTestHarness({
+      voiceMode: 'native_host',
+      withPerson: false,
+      extraEnv: { POPOST_ASR_CMD: '/usr/bin/fake-asr' },
+    });
+    mkdirSync(join(workDir, 'ref'), { recursive: true });
+    mkdirSync(join(workDir, 'template'), { recursive: true });
+    writeFileSync(join(workDir, 'ref/transcript.json'), JSON.stringify({ language: 'en', words: [] }));
+    writeFileSync(
+      join(workDir, 'template/template.json'),
+      JSON.stringify({
+        canvas: { width: 1080, height: 1920, fps: 30 },
+        shots: [{ frames: 240 }],
+        captions: {
+          script: 'latin',
+          beats: [{ start: 0, end: 120, text: 'Hello world', shown: false, speech: 'on-camera' }],
+        },
+      }),
+    );
+    writeFileSync(join(workDir, 'inputs/ref-clip.key'), 'k-en');
+    writeFileSync(join(workDir, 'template/.speech-kind'), 'k-en:on-camera');
+
+    const analysis = readStructuredAnalysis(workDir);
+    expect(analysis.beats[0]?.shown).toBe(false);
+    expect(analysis.beats[0]?.speech).toBe('on-camera');
+
+    // Run analyze -> English detected, captionShowAll set, stale ref/text.json removed
+    writeFileSync(join(workDir, 'ref/text.json'), '{"stale":true}');
+    let textJsonExistedDuringDescribe = true;
+    let hostReqPrompt = '';
+    let renderEnv: NodeJS.ProcessEnv | undefined;
+    let lookEnv: NodeJS.ProcessEnv | undefined;
+
+    const runner: ChildRunner = async (cmd, args, opts) => {
+      const joined = args.join(' ');
+      if (cmd === 'ffmpeg' && joined.includes('ref-clip.mp4.tmp')) {
+        writeFileSync(args[args.length - 1]!, 'TRIMMED');
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (cmd === 'ffmpeg' && args[0] === '-i') {
+        return { code: 1, stdout: '', stderr: 'Duration: 00:00:08.00, Video: h264, 1080x1920, 30 fps' };
+      }
+      if (cmd === 'ffmpeg' && joined.includes('.speech.wav')) {
+        writeFileSync(args[args.length - 1]!, 'WAV');
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (joined.includes('video describe')) {
+        textJsonExistedDuringDescribe = existsSync(join(workDir, 'ref/text.json'));
+        writeFileSync(join(workDir, 'ref/measure.json'), JSON.stringify({ source: { width: 1080, height: 1920, fps: 30, duration: 8 } }));
+        writeFileSync(join(workDir, 'ref/timeline.md'), '0 0.00-4.00 spoken only on camera "Hello world"\n#01 0.00-8.00\n');
+        return { code: 0, stdout: '{}', stderr: '' };
+      }
+      if (joined.includes('gen.mjs video')) {
+        const req = JSON.parse(readFileSync(args[2]!, 'utf8')) as { prompt: string };
+        hostReqPrompt = req.prompt;
+        writeFileSync(args[3]!, 'VIDEO_MP4');
+        return { code: 0, stdout: '{}', stderr: '' };
+      }
+      if (joined.includes('speech-check')) {
+        return {
+          code: 0,
+          stdout: `info log line\n${JSON.stringify({ ok: true, clips: [{ share: 0.55 }], problems: [{ level: 'warning', message: 'Low confidence word' }] })}`,
+          stderr: '',
+        };
+      }
+      if (joined.includes('template fill')) {
+        return {
+          code: 0,
+          stdout: `fill log\n${JSON.stringify({ ok: true, problems: [{ level: 'warning', message: 'Line 1 overrun warning' }], notes: [] })}`,
+          stderr: '',
+        };
+      }
+      if (joined.includes('video render')) {
+        renderEnv = opts?.env;
+        mkdirSync(join(workDir, 'project/out'), { recursive: true });
+        writeFileSync(join(workDir, 'project/out/final.mp4'), 'FINAL');
+        return { code: 0, stdout: '{}', stderr: '' };
+      }
+      if (joined.includes('video look')) {
+        lookEnv = opts?.env;
+        return { code: 1, stdout: 'no sheets', stderr: 'look failed' };
+      }
+      return { code: 0, stdout: '{}', stderr: '' };
+    };
+
+    // Seed stale result fields that re-analyze must drop
+    db.updateJob('job-test', {
+      result: {
+        outputMp4Url: '/old-final.mp4',
+        reviewSheetUrl: '/old-sheet.jpg',
+        speechShare: 0.8,
+        durationSec: 99,
+        limitations: ['old'],
+        clonedWavUrl: '/old-clone.wav',
+        studioModifiedAt: '2026-01-01',
+        studioExportAvailable: true,
+        previewWavUrl: '/keep-preview.wav',
+        anchorImageUrl: '/keep-anchor.png',
+      },
+    });
+
+    const pipe = new ReplicationPipeline({
+      db,
+      configStore,
+      hub,
+      runner,
+      fetchImpl: makeStandardFetch([{ index: 0, newText: 'Brew anywhere' }]),
+    });
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    expect(textJsonExistedDuringDescribe).toBe(false);
+    const afterAnalyze = db.getJob('job-test');
+    expect(afterAnalyze?.plan?.detectedLanguage).toBe('en');
+    expect(afterAnalyze?.plan?.captionShowAll).toBe(true);
+    expect(db.getAssetByRole('job-test', 'ref_clip')?.filename).toBe('ref-clip.mp4');
+    expect(db.getAssetByRole('job-test', 'generated_clip')).toBeNull();
+    // Stale fields dropped, valid preview/anchor kept
+    expect(afterAnalyze?.result?.outputMp4Url).toBeUndefined();
+    expect(afterAnalyze?.result?.reviewSheetUrl).toBeUndefined();
+    expect(afterAnalyze?.result?.speechShare).toBeUndefined();
+    expect(afterAnalyze?.result?.durationSec).toBeUndefined();
+    expect(afterAnalyze?.result?.limitations).toBeUndefined();
+    expect(afterAnalyze?.result?.clonedWavUrl).toBeUndefined();
+    expect(afterAnalyze?.result?.studioModifiedAt).toBeUndefined();
+    expect(afterAnalyze?.result?.studioExportAvailable).toBeUndefined();
+    expect(afterAnalyze?.result?.previewWavUrl).toBe('/keep-preview.wav');
+    expect(afterAnalyze?.result?.anchorImageUrl).toBe('/keep-anchor.png');
+
+    // Seed stale voice-asked.json, assets/voice.m4a, and clonedWavUrl before native_host produce
+    mkdirSync(join(workDir, 'project/assets'), { recursive: true });
+    writeFileSync(join(workDir, 'project/voice-asked.json'), '{"asked":true}');
+    writeFileSync(join(workDir, 'project/assets/voice.m4a'), 'OLD_VOICE');
+    db.updateJob('job-test', { result: { ...(afterAnalyze?.result ?? {}), clonedWavUrl: '/stale-clone.wav' } });
+
+    await pipe.runProduceStage('job-test', new AbortController().signal);
+    expect(hostReqPrompt).not.toContain('全程用普通话');
+    expect(existsSync(join(workDir, 'project/voice-asked.json'))).toBe(false);
+    expect(existsSync(join(workDir, 'project/assets/voice.m4a'))).toBe(false);
+
+    const speechReceipt = JSON.parse(readFileSync(join(workDir, 'project/assets/host-talk.mp4.speech.json'), 'utf8')) as {
+      language?: string;
+    };
+    expect(speechReceipt.language).toBe('en');
+
+    const fillJson = JSON.parse(readFileSync(join(workDir, 'fill.json'), 'utf8')) as { captionShow?: string };
+    expect(fillJson.captionShow).toBe('all');
+
+    expect(renderEnv?.MAAS_API_KEY).toBeUndefined();
+    expect(renderEnv?.POPOST_LLM_KEY).toBeUndefined();
+    expect(renderEnv?.POPOST_API_KEY).toBeUndefined();
+    expect(lookEnv?.MAAS_API_KEY).toBeUndefined();
+    expect(lookEnv?.POPOST_LLM_KEY).toBeUndefined();
+    expect(lookEnv?.POPOST_API_KEY).toBeUndefined();
+
+    const done = db.getJob('job-test');
+    expect(done?.status).toBe('completed');
+    expect(done?.result?.clonedWavUrl).toBeUndefined();
+    expect(done?.result?.speechShare).toBe(0.55);
+    expect(done?.result?.limitations?.some((l) => l.includes('Low confidence word'))).toBe(true);
+    expect(done?.result?.limitations?.some((l) => l.includes('偏低'))).toBe(true);
+    expect(done?.result?.limitations?.some((l) => l.includes('Line 1 overrun warning'))).toBe(true);
+    expect(done?.result?.limitations?.some((l) => l.includes('look exit 1'))).toBe(true);
+
+    // Zero-beat native_host skips .speech.json & ASR speech-check and avoids 「」
+    let zeroBeatPrompt = '';
+    let zeroBeatSpeechCheck = false;
+    db.updateJob('job-test', {
+      status: 'awaiting_confirm',
+      plan: {
+        referenceDurationSec: 6,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: '',
+        beats: [],
+        shots: [{ id: 'host-talk', kind: 'host_talk', seconds: 6, aspect: '9:16', prompt: 'Show product' }],
+      },
+    });
+    const zeroPipe = new ReplicationPipeline({
+      db,
+      configStore,
+      hub,
+      runner: async (_cmd, args) => {
+        const joined = args.join(' ');
+        if (joined.includes('gen.mjs video')) {
+          zeroBeatPrompt = (JSON.parse(readFileSync(args[2]!, 'utf8')) as { prompt: string }).prompt;
+          writeFileSync(args[3]!, 'SILENT_VIDEO');
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        if (joined.includes('speech-check')) {
+          zeroBeatSpeechCheck = true;
+        }
+        if (joined.includes('video render')) {
+          mkdirSync(join(workDir, 'project/out'), { recursive: true });
+          writeFileSync(join(workDir, 'project/out/final.mp4'), 'FINAL2');
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        return { code: 0, stdout: '{}', stderr: '' };
+      },
+    });
+    await zeroPipe.runProduceStage('job-test', new AbortController().signal);
+    expect(zeroBeatPrompt).not.toContain('「」');
+    expect(zeroBeatSpeechCheck).toBe(false);
+    expect(existsSync(join(workDir, 'project/assets/host-talk.mp4.speech.json'))).toBe(false);
+    expect(db.getJob('job-test')?.status).toBe('completed');
+
+    hub.close();
+    db.close();
+  });
+
+  it('guards anchorStrategy bypass, reconcile beat drift, autoRun >15s, <3s warning, baseUrl fingerprint, composite fps/setsar/atomic, broll aspect, and encoded reviewSheetUrl', async () => {
+    // 1. autoRun > 15s fails fast before trim/OCR/LLM/anchor, and <3s logs warning
+    const hLong = createTestHarness({ autoRun: true, trimStartSec: 0, trimEndSec: 20, withPerson: true });
+    let longCalls = 0;
+    const pipeLong = new ReplicationPipeline({
+      db: hLong.db,
+      configStore: hLong.configStore,
+      hub: hLong.hub,
+      runner: async () => {
+        longCalls += 1;
+        return { code: 0, stdout: '{}', stderr: '' };
+      },
+    });
+    await pipeLong.runAnalyzeStage('job-test', new AbortController().signal);
+    expect(hLong.db.getJob('job-test')?.status).toBe('failed');
+    expect(hLong.db.getJob('job-test')?.errorMessage).toContain('15s');
+    expect(longCalls).toBe(0);
+    hLong.hub.close();
+    hLong.db.close();
+
+    const hShort = createTestHarness({ autoRun: false, trimStartSec: 1, trimEndSec: 2.2, withPerson: false });
+    const pipeShort = new ReplicationPipeline({
+      db: hShort.db,
+      configStore: hShort.configStore,
+      hub: hShort.hub,
+      runner: async (cmd, args) => {
+        const joined = args.join(' ');
+        if (cmd === 'ffmpeg' && joined.includes('ref-clip.mp4.tmp')) {
+          writeFileSync(args[args.length - 1]!, 'T');
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'ffmpeg' && args[0] === '-i') {
+          return { code: 1, stdout: '', stderr: 'Duration: 00:00:05.00, Video: h264, 1080x1920, 30 fps' };
+        }
+        if (joined.includes('video describe')) {
+          mkdirSync(join(hShort.workDir, 'ref'), { recursive: true });
+          writeFileSync(join(hShort.workDir, 'ref/timeline.md'), '0 0.00-2.00 "你好"\n#01 0.00-3.00\n');
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        return { code: 0, stdout: '{}', stderr: '' };
+      },
+      fetchImpl: makeStandardFetch([{ index: 0, newText: '你好' }]),
+    });
+    await pipeShort.runAnalyzeStage('job-test', new AbortController().signal);
+    expect(hShort.db.listEvents('job-test', 50).some((e) => e.level === 'warn' && e.message.includes('3.0s'))).toBe(true);
+    hShort.hub.close();
+    hShort.db.close();
+
+    // 2. anchorStrategy bypass blocked before paid video gen
+    const hAnchor = createTestHarness({ withPerson: true });
+    hAnchor.db.updateJob('job-test', {
+      anchorStrategy: 'faithful_bg',
+      plan: {
+        referenceDurationSec: 6,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: '',
+        beats: [{ index: 0, startSec: 0, endSec: 3, originalText: 'hi', newText: '你好' }],
+        shots: [{ id: 'host-talk', kind: 'host_talk', seconds: 6, aspect: '9:16', prompt: 'p' }],
+      },
+    });
+    let anchorGenCalled = 0;
+    const pipeAnchor = new ReplicationPipeline({
+      db: hAnchor.db,
+      configStore: hAnchor.configStore,
+      hub: hAnchor.hub,
+      runner: async (_cmd, args) => {
+        if (args.join(' ').includes('gen.mjs')) anchorGenCalled += 1;
+        return { code: 0, stdout: '{}', stderr: '' };
+      },
+    });
+    await pipeAnchor.runProduceStage('job-test', new AbortController().signal);
+    expect(hAnchor.db.getJob('job-test')?.status).toBe('failed');
+    expect(hAnchor.db.getJob('job-test')?.errorMessage).toContain('定妆照缺失');
+    expect(anchorGenCalled).toBe(0);
+    hAnchor.hub.close();
+    hAnchor.db.close();
+
+    // 3. Reconcile beat count drift fails fast before paid video gen
+    const hDrift = createTestHarness({ voiceMode: 'clone_narration', withPerson: false, withRefAudio: true });
+    mkdirSync(join(hDrift.workDir, 'template'), { recursive: true });
+    writeFileSync(join(hDrift.workDir, 'inputs/ref-clip.key'), 'k-d');
+    writeFileSync(join(hDrift.workDir, 'template/.speech-kind'), 'k-d:on-camera');
+    hDrift.db.updateJob('job-test', {
+      plan: {
+        referenceDurationSec: 6,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: '',
+        beats: [
+          { index: 0, startSec: 0, endSec: 3, originalText: 'a', newText: '第一句' },
+          { index: 1, startSec: 3, endSec: 6, originalText: 'b', newText: '第二句' },
+        ],
+        shots: [{ id: 'host-talk', kind: 'host_talk', seconds: 6, aspect: '9:16', prompt: 'p' }],
+      },
+    });
+    let driftGen = 0;
+    const pipeDrift = new ReplicationPipeline({
+      db: hDrift.db,
+      configStore: hDrift.configStore,
+      hub: hDrift.hub,
+      runner: async (_cmd, args) => {
+        const joined = args.join(' ');
+        if (joined.includes('template save')) {
+          writeFileSync(
+            join(hDrift.workDir, 'template/template.json'),
+            JSON.stringify({ canvas: { width: 1080, height: 1920, fps: 30 }, captions: { beats: [{ start: 0, end: 90, text: 'a' }] } }),
+          );
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        if (joined.includes('gen.mjs')) driftGen += 1;
+        return { code: 0, stdout: '{}', stderr: '' };
+      },
+    });
+    await pipeDrift.runProduceStage('job-test', new AbortController().signal);
+    expect(hDrift.db.getJob('job-test')?.status).toBe('failed');
+    expect(hDrift.db.getJob('job-test')?.errorMessage).toContain('节拍数发生变化');
+    expect(driftGen).toBe(0);
+    hDrift.hub.close();
+    hDrift.db.close();
+
+    // 4. baseUrl in host/broll fp + composite probed fps + setsar=1 + atomic .tmp + encoded reviewSheetUrl
+    const hComp = createTestHarness({ withPerson: false });
+    mkdirSync(join(hComp.workDir, 'template'), { recursive: true });
+    writeFileSync(join(hComp.workDir, 'inputs/ref-clip.key'), 'k-c');
+    writeFileSync(join(hComp.workDir, 'template/.speech-kind'), 'k-c:on-camera');
+    hComp.db.updateJob('job-test', {
+      plan: {
+        referenceDurationSec: 6,
+        canvasWidth: 1080,
+        canvasHeight: 1920,
+        aspect: '9:16',
+        shotCount: 2,
+        hasSplitScreen: true,
+        splitStartSec: 1,
+        splitEndSec: 4,
+        anchorPrompt: '',
+        beats: [{ index: 0, startSec: 0, endSec: 4, originalText: 'a', newText: '你好' }],
+        shots: [
+          { id: 'host-talk', kind: 'host_talk', seconds: 6, aspect: '9:16', prompt: 'h' },
+          { id: 'broll', kind: 'broll', seconds: 4, aspect: '4:3', prompt: 'b', splitStartSec: 1, splitEndSec: 4 },
+        ],
+      },
+    });
+    let compArgs: readonly string[] = [];
+    let hostGenCount = 0;
+    const compRunner: ChildRunner = async (cmd, args) => {
+      const joined = args.join(' ');
+      if (joined.includes('gen.mjs video')) {
+        if (args[3]!.endsWith('host-talk.mp4')) hostGenCount += 1;
+        writeFileSync(args[3]!, 'MP4');
+        return { code: 0, stdout: '{}', stderr: '' };
+      }
+      if (cmd === 'ffmpeg' && args[0] === '-i') {
+        return { code: 1, stdout: '', stderr: 'Duration: 00:00:06.00, Stream #0:0: Video: h264, 1080x1920, 30 fps, 30 tbr' };
+      }
+      if (cmd === 'ffmpeg' && joined.includes('host-talk-composite.mp4.tmp')) {
+        compArgs = [...args];
+        writeFileSync(args[args.length - 1]!, 'COMP');
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (cmd === 'ffmpeg' && joined.includes('.speech.wav')) {
+        writeFileSync(args[args.length - 1]!, 'WAV');
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (joined.includes('video render')) {
+        mkdirSync(join(hComp.workDir, 'project/out'), { recursive: true });
+        writeFileSync(join(hComp.workDir, 'project/out/final.mp4'), 'FINAL');
+        return { code: 0, stdout: '{}', stderr: '' };
+      }
+      if (joined.includes('video look')) {
+        mkdirSync(join(hComp.workDir, 'review/shots'), { recursive: true });
+        writeFileSync(join(hComp.workDir, 'review/shots/sheet #1.jpg'), 'JPG');
+        return { code: 0, stdout: JSON.stringify({ ok: true, sheets: [{ file: 'review/shots/sheet #1.jpg' }] }), stderr: '' };
+      }
+      return { code: 0, stdout: '{}', stderr: '' };
+    };
+    const pipeComp = new ReplicationPipeline({ db: hComp.db, configStore: hComp.configStore, hub: hComp.hub, runner: compRunner });
+    await pipeComp.runProduceStage('job-test', new AbortController().signal);
+    expect(hostGenCount).toBe(1);
+    expect(compArgs).toContain('30');
+    expect(compArgs).not.toContain('24');
+    expect(compArgs.join(' ')).toContain('setsar=1');
+    expect(compArgs[compArgs.length - 1]).toMatch(/host-talk-composite\.mp4\.tmp$/);
+    expect(existsSync(join(hComp.workDir, 'project/assets/host-talk-composite.mp4'))).toBe(true);
+    expect(existsSync(join(hComp.workDir, 'project/assets/host-talk-composite.mp4.tmp'))).toBe(false);
+    expect(hComp.db.getJob('job-test')?.result?.reviewSheetUrl).toContain('sheet%20%231.jpg');
+
+    // Change baseUrl -> host fingerprint invalidated -> regenerates!
+    const otherConfigStore = new ConfigStore({
+      workbenchHome: hComp.dir,
+      env: { HOME: hComp.dir, MAAS_BASE_URL: 'https://other-maas.example', MAAS_API_KEY: 'sk-test-123456' },
+    });
+    const pipeCompOther = new ReplicationPipeline({
+      db: hComp.db,
+      configStore: otherConfigStore,
+      hub: hComp.hub,
+      runner: compRunner,
+    });
+    await pipeCompOther.runProduceStage('job-test', new AbortController().signal);
+    expect(hostGenCount).toBe(2);
+
+    hComp.hub.close();
+    hComp.db.close();
+  });
+
+  it('persists host-talk fingerprint on exit 0 even when abort fires right after completion', async () => {
+    const h = createTestHarness({ withPerson: false });
+    mkdirSync(join(h.workDir, 'template'), { recursive: true });
+    writeFileSync(join(h.workDir, 'inputs/ref-clip.key'), 'k-race');
+    writeFileSync(join(h.workDir, 'template/.speech-kind'), 'k-race:on-camera');
+    h.db.updateJob('job-test', {
+      plan: {
+        referenceDurationSec: 6,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: '',
+        beats: [{ index: 0, startSec: 0, endSec: 3, originalText: 'a', newText: '你好' }],
+        shots: [{ id: 'host-talk', kind: 'host_talk', seconds: 6, aspect: '9:16', prompt: 'p' }],
+      },
+    });
+    const ac = new AbortController();
+    const pipe = new ReplicationPipeline({
+      db: h.db,
+      configStore: h.configStore,
+      hub: h.hub,
+      runner: async (_cmd, args) => {
+        if (args.join(' ').includes('gen.mjs video')) {
+          writeFileSync(args[3]!, 'DONE_RIGHT_ON_CANCEL');
+          ac.abort();
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        return { code: 0, stdout: '{}', stderr: '' };
+      },
+    });
+    await pipe.runProduceStage('job-test', ac.signal);
+    expect(h.db.getJob('job-test')?.status).toBe('cancelled');
+    expect(existsSync(join(h.workDir, 'project/assets/host-talk.mp4.workbench-req.sha256'))).toBe(true);
+    h.hub.close();
+    h.db.close();
+  });
+
+  it('computes brollShot.aspect from inset panel box instead of hardcoding 16:9', async () => {
+    const h = createTestHarness({ withPerson: false });
+    const runner: ChildRunner = async (cmd, args) => {
+      const joined = args.join(' ');
+      if (cmd === 'ffmpeg' && joined.includes('ref-clip.mp4.tmp')) {
+        writeFileSync(args[args.length - 1]!, 'T');
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (cmd === 'ffmpeg' && args[0] === '-i') {
+        return { code: 1, stdout: '', stderr: 'Duration: 00:00:08.00, Video: h264, 1920x1080, 30 fps' };
+      }
+      if (joined.includes('video describe')) {
+        mkdirSync(join(h.workDir, 'ref'), { recursive: true });
+        writeFileSync(join(h.workDir, 'ref/measure.json'), JSON.stringify({ source: { width: 1920, height: 1080, fps: 30, duration: 8 } }));
+        writeFileSync(join(h.workDir, 'ref/timeline.md'), '0 0.00-3.00 "你好"\n#01 0.00-4.00\n#02 4.00-8.00\n');
+        writeFileSync(join(h.workDir, 'ref/inset.json'), JSON.stringify({ kind: 'split', box: [0.5, 0.1, 0.45, 0.8] }));
+        return { code: 0, stdout: '{}', stderr: '' };
+      }
+      return { code: 0, stdout: '{}', stderr: '' };
+    };
+    const pipe = new ReplicationPipeline({
+      db: h.db,
+      configStore: h.configStore,
+      hub: h.hub,
+      runner,
+      fetchImpl: makeStandardFetch([{ index: 0, newText: '你好' }]),
+    });
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    const broll = h.db.getJob('job-test')?.plan?.shots.find((s) => s.kind === 'broll');
+    // 1920*0.45 = 864, 1080*0.8 = 864 -> square panel => 1:1
+    expect(broll?.aspect).toBe('1:1');
+    h.hub.close();
+    h.db.close();
+  });
+
+  const hasFfmpeg = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
+  it.skipIf(!hasFfmpeg)('real ffmpeg lavfi smoke test: trim hardens odd-dim (321x241), no-audio clip to even yuv420p + faststart', async () => {
+    const h = createTestHarness({ trimStartSec: 0, trimEndSec: 3.1, withPerson: false });
+    const rawOddPath = join(h.workDir, 'inputs/ref_video.mp4');
+    const genOdd = spawnSync(
+      'ffmpeg',
+      [
+        '-y',
+        '-loglevel',
+        'error',
+        '-f',
+        'lavfi',
+        '-i',
+        'testsrc=duration=3.5:size=321x241:rate=25',
+        '-pix_fmt',
+        'yuv444p',
+        '-c:v',
+        'libx264',
+        rawOddPath,
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(genOdd.status).toBe(0);
+
+    const pipe = new ReplicationPipeline({
+      db: h.db,
+      configStore: h.configStore,
+      hub: h.hub,
+      runner: async (cmd, args, opts) => {
+        if (cmd === 'ffmpeg') return defaultChildRunner(cmd, args, opts);
+        if (args.join(' ').includes('video describe')) {
+          mkdirSync(join(h.workDir, 'ref'), { recursive: true });
+          writeFileSync(join(h.workDir, 'ref/timeline.md'), '0 0.00-2.00 "Test"\n#01 0.00-3.10\n');
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        return { code: 0, stdout: '{}', stderr: '' };
+      },
+      fetchImpl: makeStandardFetch([{ index: 0, newText: 'Test' }]),
+    });
+
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    const clipAbs = join(h.workDir, 'inputs/ref-clip.mp4');
+    expect(existsSync(clipAbs)).toBe(true);
+
+    // Verify even dimensions (320x240) and yuv420p pixel format
+    const probeRes = spawnSync('ffmpeg', ['-i', clipAbs], { encoding: 'utf8' });
+    expect(probeRes.stderr).toMatch(/\b320x240\b/);
+    expect(probeRes.stderr).toContain('yuv420p');
+
+    // Verify +faststart: moov atom appears before mdat atom
+    const bytes = readFileSync(clipAbs);
+    const moovIdx = bytes.indexOf(Buffer.from('moov'));
+    const mdatIdx = bytes.indexOf(Buffer.from('mdat'));
+    expect(moovIdx).toBeGreaterThan(0);
+    expect(mdatIdx).toBeGreaterThan(moovIdx);
+
+    h.hub.close();
+    h.db.close();
   });
 });

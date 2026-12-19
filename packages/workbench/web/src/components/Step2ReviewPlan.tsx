@@ -1,6 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { AnchorStrategy, GroupedModels, JobRecord, VoiceMode } from '../../../shared/types.ts';
-import { api, buildModelOptions, type BeatWithMeta, type PlanWithMeta, withCacheBuster } from '../api.ts';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  AnchorStrategy,
+  GroupedModels,
+  JobRecord,
+  VoiceMode,
+  WorkbenchPublicConfig,
+} from '../../../shared/types.ts';
+import {
+  api,
+  formatEstimatePrice,
+  type BeatWithMeta,
+  type PlanWithMeta,
+  withCacheBuster,
+} from '../api.ts';
+import { ModelPicker } from './SettingsDrawer.tsx';
+
+export const MAX_ANCHOR_PROMPT_LEN = 2000;
 
 const WIDE_CHAR_RE =
   /[\u{1100}-\u{115f}\u{2e80}-\u{303f}\u{3040}-\u{30ff}\u{3100}-\u{9fff}\u{ac00}-\u{d7af}\u{f900}-\u{faff}\u{fe30}-\u{fe4f}\u{ff00}-\u{ff60}\u{ffe0}-\u{ffe6}\u{1f300}-\u{1faff}\u{20000}-\u{3134f}]/u;
@@ -64,12 +79,98 @@ export function getBeatCapacityStatus(beat: BeatWithMeta): { charCount: number; 
   };
 }
 
+export interface ConfirmBlockersInput {
+  hasPersonImage: boolean;
+  hasAnchorAsset: boolean;
+  anchorStrategy: AnchorStrategy;
+  voiceMode: VoiceMode;
+  hasRefAudio: boolean;
+  plan: PlanWithMeta;
+  rewriteWarningAcked: boolean;
+  config?: WorkbenchPublicConfig | null;
+  videoModel: string;
+  ttsModel: string;
+  studioModifiedAt?: string | null;
+}
+
+export function computeConfirmBlockers(input: ConfirmBlockersInput): {
+  blockers: string[];
+  overLimitBeats: BeatWithMeta[];
+  planExceedsMaxClip: boolean;
+  emptyCloneBeats: boolean;
+  missingCloneAudio: boolean;
+  missingAnchor: boolean;
+  requiresStudioOverwriteConfirm: boolean;
+} {
+  const blockers: string[] = [];
+  const maxClipSec = input.plan.maxClipSec ?? 15;
+  const hostShot = input.plan.shots.find((s) => s.kind === 'host_talk');
+  const planExceedsMaxClip =
+    (Number.isFinite(input.plan.referenceDurationSec) && input.plan.referenceDurationSec > maxClipSec) ||
+    Boolean(hostShot && hostShot.seconds > maxClipSec);
+  const missingCloneAudio = input.voiceMode === 'clone_narration' && !input.hasRefAudio;
+  const emptyCloneBeats =
+    input.voiceMode === 'clone_narration' && !input.plan.beats.some((b) => b.newText.trim().length > 0);
+  const overLimitBeats = input.plan.beats.filter((b) => getBeatCapacityStatus(b).isOver);
+  const missingAnchor =
+    input.hasPersonImage && !input.hasAnchorAsset && input.anchorStrategy !== 'raw_original';
+
+  if (missingAnchor) {
+    blockers.push('请先重新生成定妆照，或将定妆策略切换为原图直出');
+  }
+  if (input.plan.rewriteWarning && !input.rewriteWarningAcked) {
+    blockers.push('请先勾选确认已检查回退/拼凑文案');
+  }
+  if (input.plan.anchorPrompt.length > MAX_ANCHOR_PROMPT_LEN) {
+    blockers.push(
+      `定妆照提示词超过 ${MAX_ANCHOR_PROMPT_LEN} 字符上限（当前 ${input.plan.anchorPrompt.length}）`,
+    );
+  }
+  if (input.config) {
+    const effectiveVideo = input.videoModel.trim() || input.config.defaults.video.trim();
+    const effectiveTts = input.ttsModel.trim() || input.config.defaults.tts.trim();
+    if (!input.config.baseUrl.trim() || !input.config.hasApiKey) {
+      blockers.push('尚未配置 MaaS Base URL 或 API Key，请先在右上角完成设置');
+    }
+    if (!effectiveVideo) {
+      blockers.push('尚未配置视频生成模型');
+    }
+    if (input.voiceMode === 'clone_narration' && !effectiveTts) {
+      blockers.push('克隆旁白模式需要先配置声音克隆 / TTS 模型');
+    }
+  }
+  if (missingCloneAudio) {
+    blockers.push('克隆旁白模式需先上传参考人声');
+  }
+  if (planExceedsMaxClip) {
+    blockers.push(`片段时长超过单段上限 ${maxClipSec}s，请返回第 1 步缩短裁切区间后重新拆解`);
+  }
+  if (emptyCloneBeats) {
+    blockers.push('克隆旁白模式至少需要 1 条非空字幕台词');
+  }
+  if (overLimitBeats.length > 0) {
+    blockers.push(`有 ${overLimitBeats.length} 句文案超出字数上限，请先精简标红句子`);
+  }
+
+  return {
+    blockers,
+    overLimitBeats,
+    planExceedsMaxClip,
+    emptyCloneBeats,
+    missingCloneAudio,
+    missingAnchor,
+    requiresStudioOverwriteConfirm: Boolean(input.studioModifiedAt),
+  };
+}
+
 interface Props {
   job: JobRecord;
+  config?: WorkbenchPublicConfig | null;
   models: GroupedModels;
   onJobUpdated: (job: JobRecord) => void;
   onError: (msg: string) => void;
   registerBeforeLeave?: (fn: (() => Promise<boolean>) | null) => void;
+  registerDiscardChanges?: (fn: (() => void) | null) => void;
 }
 
 function getPlanFingerprint(plan: PlanWithMeta | null): string {
@@ -88,12 +189,16 @@ function getPlanFingerprint(plan: PlanWithMeta | null): string {
     aspect: plan.aspect ?? null,
     maxClipSec: plan.maxClipSec ?? null,
     rewriteWarning: plan.rewriteWarning ?? null,
+    partialRewrite: plan.partialRewrite ?? null,
+    detectedLanguage: plan.detectedLanguage ?? null,
+    captionShowAll: plan.captionShowAll ?? null,
     beats: plan.beats.map((b) => [
       b.index,
       b.startSec,
       b.endSec,
       b.originalText,
       b.newText,
+      b.shown ?? null,
       b.maxChars ?? null,
       b.maxCjk ?? null,
       b.maxLatin ?? null,
@@ -110,15 +215,25 @@ function getPlanFingerprint(plan: PlanWithMeta | null): string {
   })}`;
 }
 
-export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBeforeLeave }: Props) {
+export function Step2ReviewPlan({
+  job,
+  config = null,
+  models,
+  onJobUpdated,
+  onError,
+  registerBeforeLeave,
+  registerDiscardChanges,
+}: Props) {
   const serverPlan = job.plan as PlanWithMeta | null;
 
   const [plan, setPlan] = useState<PlanWithMeta | null>(serverPlan);
   const [isDirty, setIsDirty] = useState(false);
+  const [metaDirty, setMetaDirty] = useState(false);
   const [voiceModeDirty, setVoiceModeDirty] = useState(false);
   const [voiceMode, setVoiceMode] = useState<VoiceMode>(job.voiceMode);
   const [anchorStrategy, setAnchorStrategy] = useState<AnchorStrategy>(job.anchorStrategy);
   const [imageModel, setImageModel] = useState(job.models.image);
+  const [rewriteWarningAcked, setRewriteWarningAcked] = useState(false);
   const [saving, setSaving] = useState(false);
   const [regenLoading, setRegenLoading] = useState(false);
   const [producing, setProducing] = useState(false);
@@ -129,9 +244,8 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
   const anchorAsset = job.assets?.find((a) => a.role === 'anchor_image');
   const anchorPreviewSrc = withCacheBuster(
     job.result?.anchorImageUrl ?? anchorAsset?.url,
-    anchorAsset?.createdAt ?? job.updatedAt,
+    anchorAsset?.createdAt,
   );
-  const missingCloneAudio = voiceMode === 'clone_narration' && !hasRefAudio;
 
   const lastServerFpRef = useRef<string>(getPlanFingerprint(serverPlan));
   const anchorStrategyDirtyRef = useRef(false);
@@ -147,6 +261,7 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
   const anchorStrategyRef = useRef<AnchorStrategy>(anchorStrategy);
   const imageModelRef = useRef<string>(imageModel);
   const isLockedRef = useRef(isLocked);
+  const prevIsLockedRef = useRef(isLocked);
   const regenLoadingRef = useRef(regenLoading);
   const producingRef = useRef(producing);
   const jobIdRef = useRef(job.id);
@@ -165,14 +280,36 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
   onJobUpdatedRef.current = onJobUpdated;
   onErrorRef.current = onError;
 
+  const syncMetaDirty = useCallback(() => {
+    setMetaDirty(anchorStrategyDirtyRef.current || imageModelDirtyRef.current);
+  }, []);
+
+  // Reset dirty flags when job transitions into locked running status
+  useEffect(() => {
+    const lockedNow = isLocked && !prevIsLockedRef.current;
+    prevIsLockedRef.current = isLocked;
+    if (lockedNow) {
+      isDirtyRef.current = false;
+      setIsDirty(false);
+      anchorStrategyDirtyRef.current = false;
+      imageModelDirtyRef.current = false;
+      voiceModeDirtyRef.current = false;
+      setMetaDirty(false);
+      setVoiceModeDirty(false);
+    }
+  }, [isLocked]);
+
   // Sync whenever a NEW server plan arrives (e.g. after re-analyze or ref_video replacement),
   // while preserving unsaved local edits when unrelated updates (like anchor regen) arrive.
   useEffect(() => {
     const nextFp = getPlanFingerprint(serverPlan);
     if (nextFp !== lastServerFpRef.current) {
       lastServerFpRef.current = nextFp;
+      planRef.current = serverPlan;
       setPlan(serverPlan);
+      isDirtyRef.current = false;
       setIsDirty(false);
+      setRewriteWarningAcked(false);
     }
   }, [serverPlan]);
 
@@ -195,15 +332,17 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
     }
   }, [job.models.image]);
 
+  const anyDirty = isDirty || metaDirty || voiceModeDirty;
+
   useEffect(() => {
-    if ((!isDirty && !voiceModeDirty) || isLocked) return;
+    if (!anyDirty || isLocked) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = '';
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [isDirty, voiceModeDirty, isLocked]);
+  }, [anyDirty, isLocked]);
 
   const savePlanInternal = useCallback(
     async (
@@ -215,26 +354,53 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
         .catch(() => true)
         .then(async (): Promise<boolean> => {
           const currentPlan = planRef.current;
+          const jobIdAtStart = jobIdRef.current;
           if (!currentPlan || isLockedRef.current) return true;
           if (regenLoadingRef.current || (!opts?.allowDuringProduce && producingRef.current)) {
-            onErrorRef.current('正在重抽定妆照或提交生成，请稍后再保存');
+            if (jobIdRef.current === jobIdAtStart) {
+              onErrorRef.current('正在重抽定妆照或提交生成，请稍后再保存');
+            }
             return false;
           }
           const nextVoiceMode = overrideVoiceMode ?? voiceModeRef.current;
           const isVoiceModeSave = overrideVoiceMode !== undefined;
+          const sendAnchorStrategy = anchorStrategyDirtyRef.current;
+          const sendImageModel = imageModelDirtyRef.current;
+          const submittedStrategy = anchorStrategyRef.current;
+          const submittedImageModel = imageModelRef.current;
+
           pendingSaveCountRef.current += 1;
           if (isVoiceModeSave) pendingVoiceModeSavesRef.current += 1;
           setSaving(true);
-          onErrorRef.current('');
+          if (jobIdRef.current === jobIdAtStart) onErrorRef.current('');
           try {
-            const res = await api.savePlan(jobIdRef.current, currentPlan, nextVoiceMode);
+            // Persist anchorStrategy / imageModel edits via updateJob so they are never silently dropped
+            if (sendAnchorStrategy || sendImageModel) {
+              const metaPatch: Parameters<typeof api.updateJob>[1] = {};
+              if (sendAnchorStrategy) metaPatch.anchorStrategy = submittedStrategy;
+              if (sendImageModel) metaPatch.models = { image: submittedImageModel };
+              const metaRes = await api.updateJob(jobIdAtStart, metaPatch);
+              if (jobIdRef.current !== jobIdAtStart) return false;
+              if (sendAnchorStrategy && anchorStrategyRef.current === submittedStrategy) {
+                anchorStrategyDirtyRef.current = false;
+              }
+              if (sendImageModel && imageModelRef.current === submittedImageModel) {
+                imageModelDirtyRef.current = false;
+              }
+              syncMetaDirty();
+              if (metaRes.job) onJobUpdatedRef.current(metaRes.job);
+            }
+
+            const res = await api.savePlan(jobIdAtStart, currentPlan, nextVoiceMode);
+            if (jobIdRef.current !== jobIdAtStart) return false;
             const savedPlan = (res.job?.plan ?? currentPlan) as PlanWithMeta;
             lastServerFpRef.current = getPlanFingerprint(savedPlan);
             lastSavedVoiceModeRef.current = res.job?.voiceMode ?? nextVoiceMode;
             if (planRef.current === currentPlan) {
+              planRef.current = savedPlan;
               setPlan(savedPlan);
-              setIsDirty(false);
               isDirtyRef.current = false;
+              setIsDirty(false);
             }
             if (voiceModeRef.current === nextVoiceMode) {
               voiceModeDirtyRef.current = false;
@@ -243,7 +409,9 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
             if (res.job) onJobUpdatedRef.current(res.job);
             return true;
           } catch (e) {
-            onErrorRef.current(e instanceof Error ? e.message : String(e));
+            if (jobIdRef.current === jobIdAtStart) {
+              onErrorRef.current(e instanceof Error ? e.message : String(e));
+            }
             return false;
           } finally {
             pendingSaveCountRef.current = Math.max(0, pendingSaveCountRef.current - 1);
@@ -255,18 +423,20 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
         });
       inFlightRef.current = next;
       const ok = await next;
-      if (overrideVoiceMode === undefined && ok && pass < 2 && isDirtyRef.current && !isLockedRef.current) {
+      const stillDirty =
+        isDirtyRef.current || anchorStrategyDirtyRef.current || imageModelDirtyRef.current;
+      if (overrideVoiceMode === undefined && ok && pass < 2 && stillDirty && !isLockedRef.current) {
         return savePlanInternal(undefined, pass + 1, opts);
       }
       if (overrideVoiceMode === undefined) {
-        return ok && (isLockedRef.current || !isDirtyRef.current);
+        return ok && (isLockedRef.current || !stillDirty);
       }
       return ok;
     },
-    [],
+    [syncMetaDirty],
   );
 
-  // Auto-save dirty plan edits before switching steps or jobs so edits are never silently discarded
+  // Auto-save dirty plan/meta edits before switching steps or jobs so edits are never silently discarded
   useEffect(() => {
     if (!registerBeforeLeave) return;
     registerBeforeLeave(async () => {
@@ -275,8 +445,16 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
         onErrorRef.current('正在重抽定妆照或提交生成，请稍后再切换步骤');
         return false;
       }
-      if (!isDirtyRef.current && !voiceModeDirtyRef.current && pendingSaveCountRef.current === 0) return true;
-      if (pendingSaveCountRef.current > 0 && !isDirtyRef.current) {
+      const hasMetaDirty = anchorStrategyDirtyRef.current || imageModelDirtyRef.current;
+      if (
+        !isDirtyRef.current &&
+        !voiceModeDirtyRef.current &&
+        !hasMetaDirty &&
+        pendingSaveCountRef.current === 0
+      ) {
+        return true;
+      }
+      if (pendingSaveCountRef.current > 0 && !isDirtyRef.current && !hasMetaDirty) {
         return inFlightRef.current.catch(() => false);
       }
       return savePlanInternal();
@@ -284,38 +462,50 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
     return () => registerBeforeLeave(null);
   }, [registerBeforeLeave, savePlanInternal]);
 
-  const imageOptions = useMemo(() => buildModelOptions(models.image, models.all), [models.image, models.all]);
+  useEffect(() => {
+    if (!registerDiscardChanges) return;
+    registerDiscardChanges(() => {
+      isDirtyRef.current = false;
+      setIsDirty(false);
+      anchorStrategyDirtyRef.current = false;
+      imageModelDirtyRef.current = false;
+      voiceModeDirtyRef.current = false;
+      setMetaDirty(false);
+      setVoiceModeDirty(false);
+    });
+    return () => registerDiscardChanges(null);
+  }, [registerDiscardChanges]);
 
   if (!plan) {
     return (
       <div className="wb-card">
-        <div className="wb-muted">请先在「① 素材与声音」中完成视频拆解与脚本生成。</div>
+        <div className="wb-muted">请先在「① 素材与克隆试听」中完成视频拆解与脚本生成。</div>
       </div>
     );
   }
 
-  const updateBeat = (idx: number, newText: string) => {
-    setPlan((prev) =>
-      prev
-        ? {
-            ...prev,
-            beats: prev.beats.map((b) => (b.index === idx ? { ...b, newText } : b)),
-          }
-        : prev,
-    );
+  const applyPlanUpdate = (updater: (prev: PlanWithMeta) => PlanWithMeta) => {
+    const prev = planRef.current;
+    if (!prev) return;
+    const next = updater(prev);
+    planRef.current = next;
+    isDirtyRef.current = true;
+    setPlan(next);
     setIsDirty(true);
   };
 
+  const updateBeat = (idx: number, newText: string) => {
+    applyPlanUpdate((prev) => ({
+      ...prev,
+      beats: prev.beats.map((b) => (b.index === idx ? { ...b, newText } : b)),
+    }));
+  };
+
   const updateShotPrompt = (shotId: string, prompt: string) => {
-    setPlan((prev) =>
-      prev
-        ? {
-            ...prev,
-            shots: prev.shots.map((s) => (s.id === shotId ? { ...s, prompt } : s)),
-          }
-        : prev,
-    );
-    setIsDirty(true);
+    applyPlanUpdate((prev) => ({
+      ...prev,
+      shots: prev.shots.map((s) => (s.id === shotId ? { ...s, prompt } : s)),
+    }));
   };
 
   const handleVoiceModeChange = async (nextMode: VoiceMode) => {
@@ -336,26 +526,37 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
 
   const handleRegenAnchor = async () => {
     if (!hasPersonImage || regenLoadingRef.current || producingRef.current || saving || isLocked) return;
+    const currentPlan = planRef.current;
+    if (!currentPlan) return;
+    if (currentPlan.anchorPrompt.length > MAX_ANCHOR_PROMPT_LEN) {
+      onError(`定妆照提示词超过 ${MAX_ANCHOR_PROMPT_LEN} 字符上限，请精简后再重新生成。`);
+      return;
+    }
+    const jobIdAtStart = job.id;
     const submittedStrategy = anchorStrategy;
     const submittedImageModel = imageModel;
     regenLoadingRef.current = true;
     setRegenLoading(true);
     onError('');
     try {
-      const res = await api.regenerateAnchor(job.id, {
-        prompt: plan.anchorPrompt,
+      const res = await api.regenerateAnchor(jobIdAtStart, {
+        prompt: currentPlan.anchorPrompt,
         strategy: submittedStrategy,
         imageModel: submittedImageModel,
       });
+      if (jobIdRef.current !== jobIdAtStart) return;
       if (anchorStrategyRef.current === submittedStrategy) {
         anchorStrategyDirtyRef.current = false;
       }
       if (imageModelRef.current === submittedImageModel) {
         imageModelDirtyRef.current = false;
       }
+      syncMetaDirty();
       if (res.job) onJobUpdated(res.job);
     } catch (e) {
-      onError(e instanceof Error ? e.message : String(e));
+      if (jobIdRef.current === jobIdAtStart) {
+        onError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
       regenLoadingRef.current = false;
       setRegenLoading(false);
@@ -364,37 +565,46 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
 
   const maxClipSec = plan.maxClipSec ?? 15;
   const hostShot = plan.shots.find((s) => s.kind === 'host_talk');
-  const planExceedsMaxClip =
-    (Number.isFinite(plan.referenceDurationSec) && plan.referenceDurationSec > maxClipSec) ||
-    Boolean(hostShot && hostShot.seconds > maxClipSec);
-  const emptyCloneBeats =
-    voiceMode === 'clone_narration' && !plan.beats.some((b) => b.newText.trim().length > 0);
-  const overLimitBeats = plan.beats.filter((b) => getBeatCapacityStatus(b).isOver);
-  const confirmBlocked =
-    missingCloneAudio || overLimitBeats.length > 0 || planExceedsMaxClip || emptyCloneBeats;
-  const confirmBlockedTitle = missingCloneAudio
-    ? '克隆旁白模式需先上传参考人声'
-    : planExceedsMaxClip
-      ? `片段时长超过单段上限 ${maxClipSec}s，请返回第 1 步缩短裁切区间后重新拆解`
-      : emptyCloneBeats
-        ? '克隆旁白模式至少需要 1 条非空字幕台词'
-        : overLimitBeats.length > 0
-          ? `有 ${overLimitBeats.length} 句文案超出字数上限，请先精简标红句子`
-          : undefined;
+  const gate = computeConfirmBlockers({
+    hasPersonImage,
+    hasAnchorAsset: Boolean(anchorAsset),
+    anchorStrategy,
+    voiceMode,
+    hasRefAudio,
+    plan,
+    rewriteWarningAcked,
+    config,
+    videoModel: job.models.video,
+    ttsModel: job.models.tts,
+    studioModifiedAt: job.result?.studioModifiedAt,
+  });
+  const confirmBlocked = gate.blockers.length > 0;
+  const confirmBlockedTitle = gate.blockers[0];
   const editableShots = plan.shots;
 
   const handleConfirmProduce = async () => {
     if (confirmBlocked || isLocked || saving || regenLoadingRef.current || producingRef.current) return;
+    if (gate.requiresStudioOverwriteConfirm) {
+      const ok = window.confirm(
+        '检测到该任务已在 Popost Video Studio 中手动修改过，重新生成成片将覆盖 Studio 的手动修改。确定继续吗？',
+      );
+      if (!ok) return;
+    }
+    const jobIdAtStart = job.id;
     producingRef.current = true;
     setProducing(true);
     onError('');
     try {
       const saved = await savePlanInternal(undefined, 0, { allowDuringProduce: true });
+      if (jobIdRef.current !== jobIdAtStart) return;
       if (!saved) return;
-      const res = await api.startProduce(job.id);
+      const res = await api.startProduce(jobIdAtStart);
+      if (jobIdRef.current !== jobIdAtStart) return;
       if (res.job) onJobUpdated(res.job);
     } catch (e) {
-      onError(e instanceof Error ? e.message : String(e));
+      if (jobIdRef.current === jobIdAtStart) {
+        onError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
       producingRef.current = false;
       setProducing(false);
@@ -404,15 +614,26 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       {plan.rewriteWarning && (
-        <div className="wb-alert-warn">
-          <strong>文案自动改编回退提示：</strong>
-          {plan.rewriteWarning}
+        <div className="wb-alert-warn" role="alert">
+          <div style={{ marginBottom: 8 }}>
+            <strong>文案自动改编回退提示{plan.partialRewrite ? '（部分句回退拼凑）' : ''}：</strong>
+            {plan.rewriteWarning}
+          </div>
+          <label className="wb-row" style={{ cursor: isLocked ? 'not-allowed' : 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={rewriteWarningAcked}
+              disabled={isLocked}
+              onChange={(e) => setRewriteWarningAcked(e.target.checked)}
+            />
+            <span>我已检查回退/拼凑文案，确认继续付费生成</span>
+          </label>
         </div>
       )}
 
-      {isDirty && !isLocked && (
+      {(isDirty || metaDirty) && !isLocked && (
         <div className="wb-alert-warn wb-alert-dismissible">
-          <span>当前文案或提示词存在未保存修改（切换步骤时将自动保存，也可手动点击「保存修改」）。</span>
+          <span>当前文案、提示词或定妆配置存在未保存修改（切换步骤时将自动保存，也可手动点击「保存修改」）。</span>
           <button
             type="button"
             className="wb-btn wb-btn-sm"
@@ -434,7 +655,13 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
                 {plan.aspect ? ` (${plan.aspect})` : ''}
               </span>
             )}
-            {isDirty && <span className="wb-badge wb-badge-warn">未保存</span>}
+            {plan.detectedLanguage && (
+              <span className="wb-badge wb-badge-muted">检测语言: {plan.detectedLanguage}</span>
+            )}
+            {plan.captionShowAll && (
+              <span className="wb-badge wb-badge-accent">全量字幕显示（含 ASR 无烧录句）</span>
+            )}
+            {(isDirty || metaDirty) && <span className="wb-badge wb-badge-warn">未保存</span>}
           </div>
           <button
             type="button"
@@ -446,51 +673,68 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
           </button>
         </div>
 
-        {overLimitBeats.length > 0 && (
+        <div className="wb-muted" style={{ fontSize: 11 }}>
+          容量说明：成对包裹的 <code>*重点词*</code> 仅用于高亮、不计入可见字数；中/日/韩及全角符号按「中文上限」计，英文/数字/半角符号按「拉丁上限」计。
+        </div>
+
+        {gate.overLimitBeats.length > 0 && (
           <div className="wb-alert-err" role="alert">
-            有 {overLimitBeats.length} 句新文案超出单句字数上限，服务端将拦截付费生视频，请先精简标红句子。
+            有 {gate.overLimitBeats.length} 句新文案超出单句字数上限，服务端将拦截付费生视频，请先精简标红句子。
           </div>
         )}
-        {planExceedsMaxClip && (
+        {gate.planExceedsMaxClip && (
           <div className="wb-alert-err" role="alert">
             当前方案时长（{Math.max(plan.referenceDurationSec, hostShot?.seconds ?? 0).toFixed(1)}s）超过单段上限 {maxClipSec}s，请返回「① 素材与克隆试听」缩短裁切区间后重新拆解。
           </div>
         )}
-        {emptyCloneBeats && (
+        {gate.emptyCloneBeats && (
           <div className="wb-alert-err" role="alert">
             克隆旁白模式至少需要 1 条非空字幕台词，请补充文案后再提交生成。
           </div>
         )}
 
         <div className="wb-beat-table">
-          {plan.beats.map((b) => {
-            const capStatus = getBeatCapacityStatus(b);
-            const isOver = capStatus.isOver;
+          {plan.beats.length === 0 ? (
+            <div className="wb-alert-warn" role="status">
+              未识别到字幕或台词（可能是纯音乐/无口播视频，或本地 OCR/ASR 未检出文字）。若需配音或字幕，可先在步骤①检查工具健康度后重新拆解。
+            </div>
+          ) : (
+            plan.beats.map((b) => {
+              const capStatus = getBeatCapacityStatus(b);
+              const isOver = capStatus.isOver;
 
-            return (
-              <div className="wb-beat-row" key={b.index}>
-                <span className="wb-muted" style={{ fontFamily: 'var(--font-mono)' }}>
-                  {b.startSec.toFixed(1)}-{b.endSec.toFixed(1)}s
-                </span>
-                <span className="wb-muted" title={b.originalText}>
-                  {b.originalText}
-                </span>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  <textarea
-                    className={`wb-textarea wb-beat-textarea ${isOver ? 'wb-input-err' : ''}`}
-                    aria-label={`第 ${b.index + 1} 句新文案（${b.startSec.toFixed(1)}-${b.endSec.toFixed(1)}s）`}
-                    rows={2}
-                    value={b.newText}
-                    disabled={isLocked}
-                    onChange={(e) => updateBeat(b.index, e.target.value)}
-                  />
-                  <div className="wb-char-meta">
-                    <span className={isOver ? 'wb-char-over' : 'wb-muted'}>{capStatus.summary}</span>
+              return (
+                <div className="wb-beat-row" key={b.index}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <span className="wb-muted" style={{ fontFamily: 'var(--font-mono)' }}>
+                      {b.startSec.toFixed(1)}-{b.endSec.toFixed(1)}s
+                    </span>
+                    {b.shown === false && (
+                      <span className="wb-badge wb-badge-warn" style={{ alignSelf: 'flex-start' }}>
+                        无原烧录字幕 (ASR)
+                      </span>
+                    )}
+                  </div>
+                  <span className="wb-muted" title={b.originalText}>
+                    {b.originalText}
+                  </span>
+                  <div className="wb-beat-edit-col" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <textarea
+                      className={`wb-textarea wb-beat-textarea ${isOver ? 'wb-input-err' : ''}`}
+                      aria-label={`第 ${b.index + 1} 句新文案（${b.startSec.toFixed(1)}-${b.endSec.toFixed(1)}s）`}
+                      rows={2}
+                      value={b.newText}
+                      disabled={isLocked}
+                      onChange={(e) => updateBeat(b.index, e.target.value)}
+                    />
+                    <div className="wb-char-meta">
+                      <span className={isOver ? 'wb-char-over' : 'wb-muted'}>{capStatus.summary}</span>
+                    </div>
                   </div>
                 </div>
-              </div>
-            );
-          })}
+              );
+            })
+          )}
         </div>
       </div>
 
@@ -538,29 +782,26 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
         <div className="wb-card-title">
           <span>人物定妆照核对与重抽（确认满意后再生成视频）</span>
           {!hasPersonImage && <span className="wb-badge wb-badge-muted">未上传人物图</span>}
+          {gate.missingAnchor && <span className="wb-badge wb-badge-err">待生成定妆照</span>}
         </div>
         <div className="wb-grid-2">
           <div className="wb-field">
             <label className="wb-label" htmlFor="step2-image-model">
               生图模型
             </label>
-            <input
+            <ModelPicker
               id="step2-image-model"
-              className="wb-input"
-              list="step2-image-models"
               value={imageModel}
+              primaryOptions={models.image}
+              allOptions={models.all}
               disabled={isLocked}
-              onChange={(e) => {
+              onChange={(nextValue) => {
                 imageModelDirtyRef.current = true;
-                setImageModel(e.target.value);
+                imageModelRef.current = nextValue;
+                setImageModel(nextValue);
+                syncMetaDirty();
               }}
-              placeholder="从模型列表选择或输入生图模型 ID"
             />
-            <datalist id="step2-image-models">
-              {imageOptions.map((m) => (
-                <option key={m} value={m} />
-              ))}
-            </datalist>
           </div>
           <div className="wb-field">
             <label className="wb-label" htmlFor="step2-anchor-strategy">
@@ -572,8 +813,11 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
               value={anchorStrategy}
               disabled={isLocked}
               onChange={(e) => {
+                const nextStrategy = e.target.value as AnchorStrategy;
                 anchorStrategyDirtyRef.current = true;
-                setAnchorStrategy(e.target.value as AnchorStrategy);
+                anchorStrategyRef.current = nextStrategy;
+                setAnchorStrategy(nextStrategy);
+                syncMetaDirty();
               }}
             >
               <option value="faithful_bg">高保真换背景（锁五官/墨镜）</option>
@@ -584,17 +828,28 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
         </div>
 
         <div className="wb-field">
-          <label className="wb-label" htmlFor="step2-anchor-prompt">
-            定妆照提示词
-          </label>
+          <div className="wb-row" style={{ justifyContent: 'space-between' }}>
+            <label className="wb-label" htmlFor="step2-anchor-prompt">
+              定妆照提示词
+            </label>
+            <span
+              className={
+                plan.anchorPrompt.length > MAX_ANCHOR_PROMPT_LEN ? 'wb-char-over' : 'wb-muted'
+              }
+              style={{ fontSize: 11, fontFamily: 'var(--font-mono)' }}
+            >
+              {plan.anchorPrompt.length} / {MAX_ANCHOR_PROMPT_LEN}
+            </span>
+          </div>
           <textarea
             id="step2-anchor-prompt"
-            className="wb-textarea"
+            className={`wb-textarea ${plan.anchorPrompt.length > MAX_ANCHOR_PROMPT_LEN ? 'wb-input-err' : ''}`}
+            maxLength={MAX_ANCHOR_PROMPT_LEN}
             value={plan.anchorPrompt}
             disabled={isLocked}
             onChange={(e) => {
-              setPlan((prev) => (prev ? { ...prev, anchorPrompt: e.target.value } : prev));
-              setIsDirty(true);
+              const nextVal = e.target.value;
+              applyPlanUpdate((prev) => ({ ...prev, anchorPrompt: nextVal }));
             }}
           />
         </div>
@@ -629,7 +884,9 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
           <span>配音模式 &amp; MaaS 生视频预估费用</span>
           {job.estimate && (
             <span className="wb-badge wb-badge-warn">
-              {job.estimate.totalCny !== null ? `预估合计 ¥${job.estimate.totalCny.toFixed(2)}` : '按平台实时单价计费'}
+              {job.estimate.totalCny !== null
+                ? `预估合计 ${formatEstimatePrice(job.estimate.totalCny, job.estimate.currency)}`
+                : '按平台实时单价计费'}
             </span>
           )}
         </div>
@@ -659,7 +916,7 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
           </label>
         </div>
 
-        {missingCloneAudio && (
+        {gate.missingCloneAudio && (
           <div className="wb-alert-warn">
             克隆旁白模式需要参考人声文件，请先回到「① 素材与克隆试听」上传参考干声后再启动生视频。
           </div>
@@ -672,11 +929,28 @@ export function Step2ReviewPlan({ job, models, onJobUpdated, onError, registerBe
                 <span>
                   {item.label} · {item.model} ({item.detail})
                 </span>
-                <span>{item.estimatedCny !== null ? `¥${item.estimatedCny.toFixed(2)}` : '待计费'}</span>
+                <span>{formatEstimatePrice(item.estimatedCny, job.estimate?.currency, '待计费')}</span>
               </div>
             ))}
+            {job.estimate.omittedCosts && job.estimate.omittedCosts.length > 0 && (
+              <div className="wb-alert-warn" role="status">
+                <strong>未计入项：</strong>
+                {job.estimate.omittedCosts.join('、')}
+              </div>
+            )}
             {job.estimate.note && <div className="wb-muted">{job.estimate.note}</div>}
           </>
+        )}
+
+        {gate.blockers.length > 0 && !isLocked && (
+          <div className="wb-alert-err" role="alert">
+            <strong>暂无法提交付费生成：</strong>
+            <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+              {gate.blockers.map((reason) => (
+                <li key={reason}>{reason}</li>
+              ))}
+            </ul>
+          </div>
         )}
 
         <div className="wb-row" style={{ justifyContent: 'flex-end', marginTop: 6 }}>

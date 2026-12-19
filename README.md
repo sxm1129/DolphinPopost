@@ -358,7 +358,7 @@ This repository contains the [Popost Skill and CLI](./skills/popost/), the [vide
 
 ### Local development
 
-You need Node.js `^20.19.0 || >=22.12.0` and npm. Run these commands from the repository root. `npm run check` runs type checking, lint, and tests for the editor and Skill. See the [GitHub Actions workflow](./.github/workflows/ci.yml) for the full CI checks.
+You need Node.js `>=22.13.0` (for root `npm run check` and the local [Workbench](./packages/workbench/README.md); the standalone `popost` Skill still supports `^20.19.0 || >=22.12.0`) and npm. Run these commands from the repository root. `npm run check` runs type checking, lint, and tests for the editor, Skill, and Workbench. See the [GitHub Actions workflow](./.github/workflows/ci.yml) for the full CI checks.
 
 ```bash
 npm ci

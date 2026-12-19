@@ -1,0 +1,356 @@
+import { describe, expect, it } from 'vitest';
+import type { JobRecord, WorkbenchPublicConfig } from '../../../shared/types.ts';
+import {
+  CUSTOM_MODEL_OPTION,
+  formatEstimatePrice,
+  isSafeHttpUrl,
+  normalizeModelPickerState,
+  type PlanWithMeta,
+} from '../api.ts';
+import { computeConfirmBlockers, MAX_ANCHOR_PROMPT_LEN } from '../components/Step2ReviewPlan.tsx';
+import {
+  computeUploadPreflight,
+  getTrimInvalidationWarning,
+  MAX_UPLOAD_BYTES,
+  shouldApplyServerJob,
+} from '../hooks/useJobDraft.ts';
+
+function makeJob(overrides: Partial<JobRecord> = {}): JobRecord {
+  return {
+    id: 'job-1',
+    title: '新爆款视频复刻',
+    status: 'draft',
+    stage: 'upload',
+    autoRun: false,
+    voiceMode: 'native_host',
+    topic: '',
+    trimStartSec: 0,
+    trimEndSec: 10,
+    refVideoDurationSec: 20,
+    anchorStrategy: 'faithful_bg',
+    refAudioText: '',
+    models: {
+      llm: 'gpt-4o',
+      image: 'flux-pro',
+      video: 'veo-2',
+      videoResolution: '480P',
+      tts: 'tts-1',
+    },
+    plan: null,
+    estimate: null,
+    result: null,
+    errorMessage: null,
+    workDir: '/tmp/job-1',
+    createdAt: '2026-12-19T10:00:00.000Z',
+    updatedAt: '2026-12-19T10:00:00.000Z',
+    assets: [],
+    ...overrides,
+  };
+}
+
+function makePlan(overrides: Partial<PlanWithMeta> = {}): PlanWithMeta {
+  return {
+    referenceDurationSec: 10,
+    shotCount: 1,
+    hasSplitScreen: false,
+    anchorPrompt: 'indoor studio portrait',
+    beats: [
+      {
+        index: 0,
+        startSec: 0,
+        endSec: 3,
+        originalText: '原字幕',
+        newText: '新字幕',
+        maxCjk: 10,
+        maxLatin: 20,
+      },
+    ],
+    shots: [
+      {
+        id: 's1',
+        kind: 'host_talk',
+        seconds: 10,
+        aspect: '9:16',
+        prompt: 'host talks',
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makeConfig(overrides: Partial<WorkbenchPublicConfig> = {}): WorkbenchPublicConfig {
+  return {
+    baseUrl: 'https://maas.example',
+    hasApiKey: true,
+    maskedApiKey: 'sk-***',
+    defaults: {
+      llm: 'gpt-4o',
+      image: 'flux-pro',
+      video: 'veo-2',
+      videoResolution: '480P',
+      tts: 'tts-1',
+    },
+    tools: {
+      cliBuilt: true,
+      ffmpeg: true,
+      asr: true,
+      ocr: true,
+      genAdapter: true,
+      ttsAdapter: true,
+    },
+    ...overrides,
+  };
+}
+
+describe('shouldApplyServerJob', () => {
+  it('accepts incoming job when prev is null or belongs to a different job id', () => {
+    const incoming = makeJob({ id: 'job-2', updatedAt: '2026-12-19T09:00:00.000Z' });
+    expect(shouldApplyServerJob(null, incoming)).toBe(true);
+    expect(shouldApplyServerJob(makeJob({ id: 'job-1', updatedAt: '2026-12-19T12:00:00.000Z' }), incoming)).toBe(true);
+  });
+
+  it('rejects stale SSE updates with older updatedAt and accepts equal or newer timestamps', () => {
+    const current = makeJob({ updatedAt: '2026-12-19T10:05:00.000Z' });
+    expect(shouldApplyServerJob(current, makeJob({ updatedAt: '2026-12-19T10:04:59.999Z' }))).toBe(false);
+    expect(shouldApplyServerJob(current, makeJob({ updatedAt: '2026-12-19T10:05:00.000Z' }))).toBe(true);
+    expect(shouldApplyServerJob(current, makeJob({ updatedAt: '2026-12-19T10:05:01.000Z' }))).toBe(true);
+  });
+
+  it('falls back to lexicographic comparison when timestamps are non-ISO strings', () => {
+    const current = makeJob({ updatedAt: 'v2' });
+    expect(shouldApplyServerJob(current, makeJob({ updatedAt: 'v1' }))).toBe(false);
+    expect(shouldApplyServerJob(current, makeJob({ updatedAt: 'v2' }))).toBe(true);
+    expect(shouldApplyServerJob(current, makeJob({ updatedAt: 'v3' }))).toBe(true);
+  });
+});
+
+describe('getTrimInvalidationWarning', () => {
+  it('returns null when delta is within 0.01s or job has no plan/result', () => {
+    const withPlan = makeJob({ trimStartSec: 1, trimEndSec: 10, plan: makePlan() });
+    expect(getTrimInvalidationWarning(withPlan, 1.005, 9.995)).toBeNull();
+    expect(getTrimInvalidationWarning(makeJob(), 2, 12)).toBeNull();
+  });
+
+  it('returns plan warning when job has a plan and trim changes', () => {
+    const withPlan = makeJob({ trimStartSec: 0, trimEndSec: 10, plan: makePlan() });
+    const msg = getTrimInvalidationWarning(withPlan, 0.5, 10);
+    expect(msg).toContain('脚本方案');
+  });
+
+  it('returns stronger warning when job is completed or has outputMp4Url', () => {
+    const completed = makeJob({
+      status: 'completed',
+      plan: makePlan(),
+      result: { outputMp4Url: '/api/jobs/job-1/files/final.mp4' },
+    });
+    const msg = getTrimInvalidationWarning(completed, 0, 8);
+    expect(msg).toContain('生成成片');
+  });
+});
+
+describe('computeUploadPreflight', () => {
+  it('rejects empty files and files over 500 MB', () => {
+    expect(computeUploadPreflight('ref_video', { name: 'clip.mp4', size: 0 }).ok).toBe(false);
+    expect(computeUploadPreflight('ref_video', { name: 'clip.mp4', size: MAX_UPLOAD_BYTES + 1 }).ok).toBe(false);
+  });
+
+  it('validates allowed extensions case-insensitively per asset role', () => {
+    expect(computeUploadPreflight('ref_video', { name: 'Demo.MOV', size: 1024 })).toEqual({ ok: true });
+    expect(computeUploadPreflight('ref_video', { name: 'Demo.avi', size: 1024 }).ok).toBe(false);
+    expect(computeUploadPreflight('person_image', { name: 'host.WEBP', size: 1024 })).toEqual({ ok: true });
+    expect(computeUploadPreflight('person_image', { name: 'host.svg', size: 1024 }).ok).toBe(false);
+    expect(computeUploadPreflight('ref_audio', { name: 'voice.m4a', size: 1024 })).toEqual({ ok: true });
+    expect(computeUploadPreflight('ref_audio', { name: 'voice', size: 1024 }).ok).toBe(false);
+  });
+});
+
+describe('computeConfirmBlockers', () => {
+  it('blocks when person image exists without anchor image unless strategy is raw_original', () => {
+    const blocked = computeConfirmBlockers({
+      hasPersonImage: true,
+      hasAnchorAsset: false,
+      anchorStrategy: 'faithful_bg',
+      voiceMode: 'native_host',
+      hasRefAudio: false,
+      plan: makePlan(),
+      rewriteWarningAcked: true,
+      config: makeConfig(),
+      videoModel: 'veo-2',
+      ttsModel: 'tts-1',
+    });
+    expect(blocked.missingAnchor).toBe(true);
+    expect(blocked.blockers).toContain('请先重新生成定妆照，或将定妆策略切换为原图直出');
+
+    const rawAllowed = computeConfirmBlockers({
+      hasPersonImage: true,
+      hasAnchorAsset: false,
+      anchorStrategy: 'raw_original',
+      voiceMode: 'native_host',
+      hasRefAudio: false,
+      plan: makePlan(),
+      rewriteWarningAcked: true,
+      config: makeConfig(),
+      videoModel: 'veo-2',
+      ttsModel: 'tts-1',
+    });
+    expect(rawAllowed.missingAnchor).toBe(false);
+    expect(rawAllowed.blockers).toEqual([]);
+  });
+
+  it('blocks when rewriteWarning is present and unacknowledged', () => {
+    const plan = makePlan({ rewriteWarning: '部分句子回退到原文' });
+    const unacked = computeConfirmBlockers({
+      hasPersonImage: false,
+      hasAnchorAsset: false,
+      anchorStrategy: 'faithful_bg',
+      voiceMode: 'native_host',
+      hasRefAudio: false,
+      plan,
+      rewriteWarningAcked: false,
+      config: makeConfig(),
+      videoModel: 'veo-2',
+      ttsModel: 'tts-1',
+    });
+    expect(unacked.blockers).toContain('请先勾选确认已检查回退/拼凑文案');
+
+    const acked = computeConfirmBlockers({
+      hasPersonImage: false,
+      hasAnchorAsset: false,
+      anchorStrategy: 'faithful_bg',
+      voiceMode: 'native_host',
+      hasRefAudio: false,
+      plan,
+      rewriteWarningAcked: true,
+      config: makeConfig(),
+      videoModel: 'veo-2',
+      ttsModel: 'tts-1',
+    });
+    expect(acked.blockers).toEqual([]);
+  });
+
+  it('blocks when anchorPrompt exceeds 2000 characters and allows exactly 2000', () => {
+    const tooLong = computeConfirmBlockers({
+      hasPersonImage: false,
+      hasAnchorAsset: false,
+      anchorStrategy: 'faithful_bg',
+      voiceMode: 'native_host',
+      hasRefAudio: false,
+      plan: makePlan({ anchorPrompt: 'a'.repeat(MAX_ANCHOR_PROMPT_LEN + 1) }),
+      rewriteWarningAcked: true,
+      config: makeConfig(),
+      videoModel: 'veo-2',
+      ttsModel: 'tts-1',
+    });
+    expect(tooLong.blockers.some((b) => b.includes('2000'))).toBe(true);
+
+    const exact = computeConfirmBlockers({
+      hasPersonImage: false,
+      hasAnchorAsset: false,
+      anchorStrategy: 'faithful_bg',
+      voiceMode: 'native_host',
+      hasRefAudio: false,
+      plan: makePlan({ anchorPrompt: 'a'.repeat(MAX_ANCHOR_PROMPT_LEN) }),
+      rewriteWarningAcked: true,
+      config: makeConfig(),
+      videoModel: 'veo-2',
+      ttsModel: 'tts-1',
+    });
+    expect(exact.blockers).toEqual([]);
+  });
+
+  it('checks missing credentials, video model, and tts model for clone_narration', () => {
+    const missingCreds = computeConfirmBlockers({
+      hasPersonImage: false,
+      hasAnchorAsset: false,
+      anchorStrategy: 'faithful_bg',
+      voiceMode: 'clone_narration',
+      hasRefAudio: true,
+      plan: makePlan(),
+      rewriteWarningAcked: true,
+      config: makeConfig({
+        baseUrl: '',
+        hasApiKey: false,
+        defaults: { llm: '', image: '', video: '', videoResolution: '480P', tts: '' },
+      }),
+      videoModel: '',
+      ttsModel: '',
+    });
+    expect(missingCreds.blockers).toHaveLength(3);
+
+    const nativeWithoutTts = computeConfirmBlockers({
+      hasPersonImage: false,
+      hasAnchorAsset: false,
+      anchorStrategy: 'faithful_bg',
+      voiceMode: 'native_host',
+      hasRefAudio: false,
+      plan: makePlan(),
+      rewriteWarningAcked: true,
+      config: makeConfig({
+        defaults: { llm: 'gpt-4o', image: 'flux', video: 'veo-2', videoResolution: '480P', tts: '' },
+      }),
+      videoModel: 'veo-2',
+      ttsModel: '',
+    });
+    expect(nativeWithoutTts.blockers).toEqual([]);
+  });
+
+  it('flags requiresStudioOverwriteConfirm when studioModifiedAt is set', () => {
+    const res = computeConfirmBlockers({
+      hasPersonImage: false,
+      hasAnchorAsset: false,
+      anchorStrategy: 'faithful_bg',
+      voiceMode: 'native_host',
+      hasRefAudio: false,
+      plan: makePlan(),
+      rewriteWarningAcked: true,
+      config: makeConfig(),
+      videoModel: 'veo-2',
+      ttsModel: 'tts-1',
+      studioModifiedAt: '2026-12-19T11:00:00.000Z',
+    });
+    expect(res.requiresStudioOverwriteConfirm).toBe(true);
+  });
+});
+
+describe('isSafeHttpUrl', () => {
+  it('allows only http and https URLs', () => {
+    expect(isSafeHttpUrl('http://127.0.0.1:4173/studio')).toBe(true);
+    expect(isSafeHttpUrl('https://popost.ai/workspace')).toBe(true);
+    expect(isSafeHttpUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeHttpUrl('data:text/html,<script>alert(1)</script>')).toBe(false);
+    expect(isSafeHttpUrl('file:///etc/passwd')).toBe(false);
+    expect(isSafeHttpUrl('')).toBe(false);
+    expect(isSafeHttpUrl('not a url')).toBe(false);
+  });
+});
+
+describe('formatEstimatePrice', () => {
+  it('never stamps yen sign when currency is non-CNY or missing', () => {
+    expect(formatEstimatePrice(12.345, 'CNY')).toBe('¥12.35');
+    expect(formatEstimatePrice(4.5, 'USD')).toBe('USD 4.50');
+    expect(formatEstimatePrice(4.5, null)).toBe('4.50 (币种未知)');
+    expect(formatEstimatePrice(null, 'CNY')).toBe('待计费');
+    expect(formatEstimatePrice(Number.NaN, 'CNY', '按量计费')).toBe('按量计费');
+  });
+});
+
+describe('normalizeModelPickerState', () => {
+  it('distinguishes empty, known option, and custom model IDs', () => {
+    const opts = ['model-a', 'model-b'];
+    expect(normalizeModelPickerState(opts, '')).toEqual({
+      selectValue: '',
+      isCustom: false,
+      hasCurrentInOptions: false,
+    });
+    expect(normalizeModelPickerState(opts, 'model-a')).toEqual({
+      selectValue: 'model-a',
+      isCustom: false,
+      hasCurrentInOptions: true,
+    });
+    expect(normalizeModelPickerState(opts, 'custom-org/model-x')).toEqual({
+      selectValue: CUSTOM_MODEL_OPTION,
+      isCustom: true,
+      hasCurrentInOptions: false,
+    });
+  });
+});

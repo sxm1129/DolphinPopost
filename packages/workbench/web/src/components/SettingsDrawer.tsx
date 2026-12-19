@@ -1,12 +1,118 @@
-import { useEffect, useRef, useState } from 'react';
+import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { GroupedModels, JobModels, WorkbenchPublicConfig } from '../../../shared/types.ts';
 import {
   api,
   buildModelOptions,
+  CUSTOM_MODEL_OPTION,
   EMPTY_MODELS,
   extractOrigin,
+  normalizeModelPickerState,
   type MaaSConnectionState,
 } from '../api.ts';
+
+export interface ModelPickerProps {
+  id: string;
+  value: string;
+  primaryOptions: string[];
+  allOptions: string[];
+  disabled?: boolean;
+  placeholder?: string;
+  customPlaceholder?: string;
+  onFocus?: () => void;
+  onBlur?: () => void;
+  onChange: (nextValue: string) => void;
+}
+
+export function ModelPicker({
+  id,
+  value,
+  primaryOptions,
+  allOptions,
+  disabled,
+  placeholder = '-- 请选择模型 --',
+  customPlaceholder = '输入自定义模型 ID',
+  onFocus,
+  onBlur,
+  onChange,
+}: ModelPickerProps) {
+  const customInputRef = useRef<HTMLInputElement>(null);
+  const dedupedPrimary = useMemo(() => buildModelOptions(primaryOptions, []), [primaryOptions]);
+  const mergedOptions = useMemo(() => buildModelOptions(primaryOptions, allOptions), [primaryOptions, allOptions]);
+  const fallbackOptions = useMemo(() => {
+    const primarySet = new Set(dedupedPrimary);
+    return mergedOptions.filter((m) => !primarySet.has(m));
+  }, [dedupedPrimary, mergedOptions]);
+
+  const normalized = normalizeModelPickerState(mergedOptions, value);
+  const [manualCustom, setManualCustom] = useState(normalized.isCustom);
+  const showCustomInput = manualCustom || normalized.isCustom;
+
+  useEffect(() => {
+    if (normalized.hasCurrentInOptions) {
+      setManualCustom(false);
+    }
+  }, [normalized.hasCurrentInOptions, value]);
+
+  const selectValue = showCustomInput ? CUSTOM_MODEL_OPTION : normalized.selectValue;
+
+  return (
+    <div className="wb-model-picker">
+      <select
+        id={id}
+        className="wb-select"
+        value={selectValue}
+        disabled={disabled}
+        onFocus={onFocus}
+        onBlur={onBlur}
+        onChange={(e) => {
+          const next = e.target.value;
+          if (next === CUSTOM_MODEL_OPTION) {
+            setManualCustom(true);
+            window.setTimeout(() => customInputRef.current?.focus(), 0);
+            return;
+          }
+          setManualCustom(false);
+          onChange(next);
+        }}
+      >
+        <option value="">{placeholder}</option>
+        {dedupedPrimary.length > 0 && (
+          <optgroup label="推荐分类">
+            {dedupedPrimary.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </optgroup>
+        )}
+        {fallbackOptions.length > 0 && (
+          <optgroup label={dedupedPrimary.length > 0 ? '全部可用模型' : '可用模型'}>
+            {fallbackOptions.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </optgroup>
+        )}
+        <option value={CUSTOM_MODEL_OPTION}>自定义模型 ID...</option>
+      </select>
+      {showCustomInput && (
+        <input
+          ref={customInputRef}
+          type="text"
+          className="wb-input"
+          aria-label={`${id} 自定义模型 ID`}
+          value={value}
+          disabled={disabled}
+          onFocus={onFocus}
+          onBlur={onBlur}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={customPlaceholder}
+        />
+      )}
+    </div>
+  );
+}
 
 interface Props {
   config: WorkbenchPublicConfig;
@@ -29,15 +135,28 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   const [saving, setSaving] = useState(false);
   const [clearingKey, setClearingKey] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [dirtyDefaultsCount, setDirtyDefaultsCount] = useState(0);
   const [err, setErr] = useState('');
   const [notice, setNotice] = useState('');
 
   const actionSeqRef = useRef(0);
   const baseUrlDirtyRef = useRef(false);
   const dirtyDefaultsRef = useRef<Set<keyof JobModels>>(new Set());
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const busy = saving || clearingKey || refreshing;
   const closeLocked = saving || clearingKey;
+  const isDirty = baseUrlDirtyRef.current || apiKey.trim().length > 0 || dirtyDefaultsCount > 0;
+
+  const requestClose = useCallback(() => {
+    if (closeLocked) return;
+    if (isDirty) {
+      const ok = window.confirm('当前有未保存的设置修改，确定放弃并关闭吗？');
+      if (!ok) return;
+    }
+    onClose();
+  }, [closeLocked, isDirty, onClose]);
 
   useEffect(() => {
     return () => {
@@ -45,19 +164,54 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
     };
   }, []);
 
+  // Body scroll-lock + focus-in / restore focus on close
+  useEffect(() => {
+    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const focusTimer = window.setTimeout(() => {
+      drawerRef.current?.focus();
+    }, 0);
+    return () => {
+      window.clearTimeout(focusTimer);
+      document.body.style.overflow = prevOverflow;
+      previousFocusRef.current?.focus?.();
+    };
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !closeLocked) {
-        onClose();
+        requestClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [closeLocked, onClose]);
+  }, [closeLocked, requestClose]);
 
   useEffect(() => {
     setCatalog(models);
   }, [models]);
+
+  const handleDrawerKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'Tab' || !drawerRef.current) return;
+    const focusables = Array.from(
+      drawerRef.current.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    );
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (!first || !last) return;
+    if (e.shiftKey && (document.activeElement === first || document.activeElement === drawerRef.current)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
 
   const savedOrigin = extractOrigin(config.baseUrl);
   const nextOrigin = extractOrigin(baseUrl);
@@ -94,14 +248,28 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
     try {
       const trimmedUrl = baseUrl.trim();
       const trimmedKey = apiKey.trim();
-      const updated = await api.updateConfig({
-        baseUrl: trimmedUrl,
+      const dirtyDefaults: Partial<JobModels> = {};
+      for (const key of dirtyDefaultsRef.current) {
+        if (key === 'videoResolution') {
+          dirtyDefaults.videoResolution = defaults.videoResolution;
+        } else {
+          dirtyDefaults[key] = defaults[key];
+        }
+      }
+      const patch: Parameters<typeof api.updateConfig>[0] = {
+        ...(baseUrlDirtyRef.current || configLoadFailed || trimmedUrl !== config.baseUrl
+          ? { baseUrl: trimmedUrl }
+          : {}),
         ...(trimmedKey ? { apiKey: trimmedKey } : {}),
-        defaults,
-      });
+        ...(Object.keys(dirtyDefaults).length > 0 ? { defaults: dirtyDefaults } : {}),
+      };
+      const updated = await api.updateConfig(patch);
       if (seq !== actionSeqRef.current) return;
       baseUrlDirtyRef.current = false;
       dirtyDefaultsRef.current.clear();
+      setDirtyDefaultsCount(0);
+      setBaseUrl(updated.baseUrl);
+      setDefaults(updated.defaults);
 
       if (updated.baseUrl && updated.hasApiKey) {
         try {
@@ -116,6 +284,15 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
           setCatalog(nextModels);
           setApiKey('');
           onSaved(updated, nextModels, 'connected', '');
+          const missingDefault =
+            !updated.defaults.llm.trim() ||
+            !updated.defaults.image.trim() ||
+            !updated.defaults.video.trim() ||
+            !updated.defaults.tts.trim();
+          if (missingDefault) {
+            setNotice('已连接，请选择默认模型后再保存');
+            return;
+          }
           onClose();
           return;
         } catch (modelErr) {
@@ -195,52 +372,56 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
     }
   };
 
+  const updateDefaultField = (key: keyof Omit<JobModels, 'videoResolution'>, value: string) => {
+    dirtyDefaultsRef.current.add(key);
+    setDirtyDefaultsCount(dirtyDefaultsRef.current.size);
+    setDefaults((prev) => ({ ...prev, [key]: value }));
+  };
+
   const renderSelect = (label: string, key: keyof Omit<JobModels, 'videoResolution'>, primary: string[]) => {
-    const options = buildModelOptions(primary, catalog.all);
     const inputId = `settings-model-${key}`;
     return (
       <div className="wb-field">
         <label className="wb-label" htmlFor={inputId}>
           {label}
         </label>
-        <input
+        <ModelPicker
           id={inputId}
-          className="wb-input"
-          list={`list-${key}`}
           value={defaults[key]}
-          onChange={(e) => {
-            dirtyDefaultsRef.current.add(key);
-            const value = e.target.value;
-            setDefaults((prev) => ({ ...prev, [key]: value }));
-          }}
-          placeholder="从列表选择或手动输入模型 ID"
+          primaryOptions={primary}
+          allOptions={catalog.all}
+          disabled={busy}
+          onChange={(nextValue) => updateDefaultField(key, nextValue)}
         />
-        <datalist id={`list-${key}`}>
-          {options.map((m) => (
-            <option key={m} value={m} />
-          ))}
-        </datalist>
       </div>
     );
   };
 
+  const toolHints: string[] = [];
+  if (!config.tools.cliBuilt) toolHints.push('Popost CLI 未构建：请在仓库根目录执行 npm run build:skill');
+  if (!config.tools.ffmpeg) toolHints.push('缺少 FFmpeg：请先安装 FFmpeg 并确保在 PATH 中可用（如 brew install ffmpeg）');
+  if (!config.tools.genAdapter || !config.tools.ttsAdapter) {
+    toolHints.push('适配器脚本缺失：请检查 skills/popost/tools/video/ 下的 gen/tts 适配器');
+  }
+  if (!config.tools.asr || !config.tools.ocr) {
+    toolHints.push('本地 ASR/OCR 为可选项：配置 faster-whisper 与 RapidOCR 后可获得更完整的字幕与口播质检');
+  }
+
   return (
-    <div
-      className="wb-drawer-backdrop"
-      onClick={() => {
-        if (!closeLocked) onClose();
-      }}
-    >
+    <div className="wb-drawer-backdrop" onClick={requestClose}>
       <div
+        ref={drawerRef}
+        tabIndex={-1}
         className="wb-drawer"
         role="dialog"
         aria-modal="true"
         aria-label="MaaS 平台与默认模型设置"
+        onKeyDown={handleDrawerKeyDown}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="wb-card-title">
           <span>MaaS 平台与默认模型设置</span>
-          <button type="button" className="wb-btn wb-btn-sm" disabled={closeLocked} onClick={onClose}>
+          <button type="button" className="wb-btn wb-btn-sm" disabled={closeLocked} onClick={requestClose}>
             关闭
           </button>
         </div>
@@ -255,7 +436,11 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
             {err}
           </div>
         )}
-        {notice && <div className="wb-alert-warn" role="status">{notice}</div>}
+        {notice && (
+          <div className="wb-alert-warn" role="status">
+            {notice}
+          </div>
+        )}
 
         <div className="wb-field">
           <label className="wb-label" htmlFor="settings-base-url">
@@ -300,6 +485,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
             id="settings-api-key"
             className="wb-input"
             type="password"
+            autoComplete="off"
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
             placeholder="仅存本机受限配置，永不回传浏览器"
@@ -330,8 +516,10 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
             id="settings-video-resolution"
             className="wb-select"
             value={defaults.videoResolution}
+            disabled={busy}
             onChange={(e) => {
               dirtyDefaultsRef.current.add('videoResolution');
+              setDirtyDefaultsCount(dirtyDefaultsRef.current.size);
               const value = e.target.value as JobModels['videoResolution'];
               setDefaults((prev) => ({ ...prev, videoResolution: value }));
             }}
@@ -353,6 +541,12 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
             <span className={`wb-badge ${config.tools.ffmpeg ? 'wb-badge-ok' : 'wb-badge-err'}`}>
               FFmpeg {config.tools.ffmpeg ? '就绪' : '缺失'}
             </span>
+            <span className={`wb-badge ${config.tools.genAdapter ? 'wb-badge-ok' : 'wb-badge-err'}`}>
+              生图/视频适配器 {config.tools.genAdapter ? '就绪' : '缺失'}
+            </span>
+            <span className={`wb-badge ${config.tools.ttsAdapter ? 'wb-badge-ok' : 'wb-badge-err'}`}>
+              TTS 适配器 {config.tools.ttsAdapter ? '就绪' : '缺失'}
+            </span>
             <span className={`wb-badge ${config.tools.asr ? 'wb-badge-ok' : 'wb-badge-warn'}`}>
               本地 ASR {config.tools.asr ? '就绪' : '未配置'}
             </span>
@@ -360,6 +554,15 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
               本地 OCR {config.tools.ocr ? '就绪' : '未配置'}
             </span>
           </div>
+          {toolHints.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
+              {toolHints.map((hint) => (
+                <span key={hint} className="wb-muted" style={{ fontSize: 11 }}>
+                  · {hint}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
 
         <button

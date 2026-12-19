@@ -87,4 +87,33 @@ describe('JobQueue', () => {
     expect(busyInsideRun).toBe(true);
     await new Promise((r) => setTimeout(r, 10));
   });
+
+  it('cancels all active and pending tasks in cancelAllAndWait', async () => {
+    const queue = new JobQueue(1);
+    const events: string[] = [];
+    queue.enqueue({
+      jobId: 'active-1',
+      run: (signal) =>
+        new Promise<void>((resolve) => {
+          events.push('active-1:start');
+          signal.addEventListener('abort', () => {
+            events.push('active-1:abort');
+            setTimeout(() => {
+              events.push('active-1:done');
+              resolve();
+            }, 30);
+          });
+        }),
+    });
+    queue.enqueue({
+      jobId: 'pending-1',
+      run: () => {
+        events.push('pending-1:start');
+        return Promise.resolve();
+      },
+    });
+    await queue.cancelAllAndWait(2000);
+    expect(events).toEqual(['active-1:start', 'active-1:abort', 'active-1:done']);
+    expect(queue.stats()).toEqual({ active: 0, queued: 0, maxConcurrency: 1 });
+  });
 });

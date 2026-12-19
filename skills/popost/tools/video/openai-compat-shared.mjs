@@ -16,11 +16,42 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { isIP } from 'node:net';
 import { dirname, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const DEFAULT_MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+export const DEFAULT_MAX_TOTAL_UPLOAD_BYTES = 120 * 1024 * 1024;
 export const DEFAULT_MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024;
+export const DEFAULT_MAX_JSON_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_404_GRACE_MS = 30_000;
+export const DEFAULT_MAX_404_GRACE_MS = 300_000;
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+export const DEFAULT_LOCK_STALE_MS = 30 * 60 * 1000;
+export const DEFAULT_MAX_REDIRECTS = 5;
+
+export const TERMINAL_SUCCESS_STATES = new Set(['succeeded', 'completed', 'done', 'success']);
+export const TERMINAL_FAIL_STATES = new Set([
+  'failed',
+  'error',
+  'cancelled',
+  'canceled',
+  'expired',
+  'timeout',
+  'timed_out',
+  'rejected',
+  'aborted',
+  'content_filtered',
+  'blocked',
+]);
+
+const CONTENT_REJECTED_RE =
+  /\b(content[_\s-]?filter(?:ed)?|content[_\s-]?rejected|content[_\s-]?policy|moderation|nsfw|safety[_\s-]?filter|safety[_\s-]?block|policy[_\s-]?violation|sensitive[_\s-]?content|prohibited[_\s-]?content|harmful[_\s-]?content)\b/i;
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const activeTempFiles = new Set();
+const activeLockCleanups = new Set();
+let signalCleanupRegistered = false;
 
 export const MIME_BY_EXT = Object.freeze({
   '.png': 'image/png',
@@ -64,19 +95,63 @@ const REJECTED_MEDIA_MIMES = new Set([
   'application/xhtml+xml',
 ]);
 
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildCaseInsensitivePctRegex(encoded) {
+  const parts = encoded.split(/(%[0-9A-Fa-f]{2})/g);
+  const pattern = parts
+    .map((part) => {
+      if (/^%[0-9A-Fa-f]{2}$/.test(part)) {
+        const hex = part.slice(1);
+        const chars = [...hex].map((ch) =>
+          /[A-Fa-f]/.test(ch) ? `[${ch.toLowerCase()}${ch.toUpperCase()}]` : ch,
+        );
+        return `%${chars.join('')}`;
+      }
+      return escapeRegExp(part);
+    })
+    .join('');
+  return new RegExp(pattern, 'g');
+}
+
 export function redactSecret(text, secret) {
   const s = String(text);
   if (!secret || secret.length < 4) return s;
   let out = s.split(secret).join('[REDACTED]');
   const encoded = encodeURIComponent(secret);
   if (encoded && encoded !== secret) {
-    out = out.split(encoded).join('[REDACTED]');
+    out = out.replace(buildCaseInsensitivePctRegex(encoded), '[REDACTED]');
+  }
+  const jsonEscaped = JSON.stringify(secret).slice(1, -1);
+  if (jsonEscaped && jsonEscaped !== secret) {
+    out = out.split(jsonEscaped).join('[REDACTED]');
+  }
+  if (jsonEscaped && jsonEscaped.includes('/')) {
+    const slashEscaped = jsonEscaped.replace(/\//g, '\\/');
+    if (slashEscaped !== jsonEscaped && slashEscaped !== secret) {
+      out = out.split(slashEscaped).join('[REDACTED]');
+    }
   }
   return out;
 }
 
 export function safeSnippet(text, maxLen, secret) {
   return redactSecret(text, secret).slice(0, maxLen);
+}
+
+/**
+ * Decode a bounded UTF-8 prefix large enough that secrets straddling `maxLen` bytes/chars are
+ * fully present during redaction before truncating the returned snippet.
+ */
+export function safeSnippetFromBuffer(buf, maxLen, secret = '') {
+  if (!buf || buf.length === 0) return '';
+  const secretStr = typeof secret === 'string' ? secret : '';
+  const extraPad = secretStr ? Buffer.byteLength(secretStr, 'utf8') * 3 : 0;
+  const prefixLen = Math.min(buf.length, Math.max(4096, maxLen * 4) + extraPad);
+  const raw = buf.subarray(0, prefixLen).toString('utf8');
+  return safeSnippet(raw, maxLen, secretStr);
 }
 
 export function normalizeBaseUrl(raw) {
@@ -87,7 +162,7 @@ export function normalizeBaseUrl(raw) {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
-    const cleanPath = parsed.pathname.replace(/\/+$/, '').replace(/\/v1$/, '').replace(/\/+$/, '');
+    const cleanPath = parsed.pathname.replace(/\/+$/, '').replace(/\/v1$/i, '').replace(/\/+$/, '');
     return `${parsed.origin}${cleanPath}`;
   } catch {
     return null;
@@ -111,6 +186,312 @@ export function removeIfExists(filePath) {
   } catch {
     // best-effort cleanup
   }
+}
+
+export function resolve404GraceMs(raw) {
+  return Math.min(DEFAULT_MAX_404_GRACE_MS, nonNegativeInt(raw, DEFAULT_404_GRACE_MS));
+}
+
+export function resolveDownloadUrl(rawUrl, baseUrl) {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) {
+    const err = new Error('Media URL is empty');
+    err.name = 'InvalidMediaUrlError';
+    err.code = 'INVALID_MEDIA_URL';
+    err.retryable = false;
+    throw err;
+  }
+  let parsed;
+  try {
+    parsed = baseUrl ? new URL(trimmed, `${String(baseUrl).replace(/\/+$/, '')}/`) : new URL(trimmed);
+  } catch {
+    const err = new Error(`Invalid media URL: ${trimmed.slice(0, 120)}`);
+    err.name = 'InvalidMediaUrlError';
+    err.code = 'INVALID_MEDIA_URL';
+    err.retryable = false;
+    throw err;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    const err = new Error(`Unsupported media URL scheme: ${parsed.protocol}`);
+    err.name = 'InvalidMediaUrlError';
+    err.code = 'INVALID_MEDIA_URL';
+    err.retryable = false;
+    throw err;
+  }
+  return parsed.toString();
+}
+
+function isPrivateIpv4Octets(a, b) {
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT / metadata)
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
+function expandIpv6Groups(host) {
+  let normalized = host;
+  let ipv4Tail = null;
+  const lastColon = normalized.lastIndexOf(':');
+  if (lastColon !== -1 && normalized.slice(lastColon + 1).includes('.')) {
+    const tailParts = normalized.slice(lastColon + 1).split('.').map(Number);
+    if (tailParts.length !== 4 || tailParts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return null;
+    }
+    ipv4Tail = [(tailParts[0] << 8) | tailParts[1], (tailParts[2] << 8) | tailParts[3]];
+    normalized = normalized.slice(0, lastColon);
+  }
+  const halves = normalized.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
+  const tailLen = ipv4Tail ? 2 : 0;
+  const fill = 8 - left.length - right.length - tailLen;
+  if (halves.length === 2 ? fill < 0 : fill !== 0) return null;
+  const toInt = (seg) => parseInt(seg, 16);
+  const groups = [
+    ...left.map(toInt),
+    ...(halves.length === 2 ? new Array(fill).fill(0) : []),
+    ...right.map(toInt),
+    ...(ipv4Tail || []),
+  ];
+  return groups.length === 8 && groups.every((g) => Number.isInteger(g) && g >= 0 && g <= 0xffff) ? groups : null;
+}
+
+export function isPrivateOrMetadataHost(rawHost) {
+  const host = String(rawHost || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .split('%')[0]
+    .replace(/\.+$/, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog'
+  ) {
+    return true;
+  }
+  const ipVersion = isIP(host);
+  if (ipVersion === 4) {
+    const [a, b] = host.split('.').map(Number);
+    return isPrivateIpv4Octets(a, b);
+  }
+  if (ipVersion === 6) {
+    const g = expandIpv6Groups(host);
+    if (!g) return true;
+    const allZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+    if (allZeroPrefix && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) {
+      return true; // :: or ::1
+    }
+    if (allZeroPrefix && (g[5] === 0xffff || g[5] === 0)) {
+      const a = (g[6] >> 8) & 0xff;
+      const b = g[6] & 0xff;
+      return isPrivateIpv4Octets(a, b); // ::ffff:a.b.c.d or ::a.b.c.d
+    }
+    if ((g[0] & 0xfe00) === 0xfc00) return true; // fc00::/7
+    if ((g[0] & 0xffc0) === 0xfe80) return true; // fe80::/10
+    if ((g[0] & 0xff00) === 0xff00) return true; // ff00::/8
+  }
+  return false;
+}
+
+export function clampTimeoutMs(timeoutMs, deadline, nowImpl = () => Date.now()) {
+  const base = Math.min(positiveInt(timeoutMs, 60_000), MAX_TIMEOUT_MS);
+  if (typeof deadline === 'number' && Number.isFinite(deadline)) {
+    const remaining = deadline - nowImpl();
+    if (remaining <= 0) {
+      const err = new Error('Operation deadline exceeded');
+      err.name = 'TimeoutError';
+      err.code = 'ETIMEDOUT';
+      err.retryable = false;
+      throw err;
+    }
+    return Math.max(1, Math.min(base, Math.floor(remaining), MAX_TIMEOUT_MS));
+  }
+  return base;
+}
+
+function makeUnsafeUrlError(code, message) {
+  const err = new Error(message);
+  err.name = 'UnsafeUrlError';
+  err.code = code;
+  err.retryable = false;
+  return err;
+}
+
+/**
+ * Perform HTTP fetch with `redirect: 'manual'`, clamped AbortSignal.timeout, strict same-origin
+ * Authorization handling, and cross-origin private/loopback/metadata IP blocking (while keeping the
+ * user-configured `baseUrl` origin itself allowed even on loopback/LAN).
+ */
+export async function fetchWithSafeRedirects(fetchImpl, rawUrl, init = {}, opts = {}) {
+  const baseUrl = opts.baseUrl;
+  const apiKey = typeof opts.apiKey === 'string' ? opts.apiKey : '';
+  const timeoutMs = positiveInt(opts.timeoutMs, 60_000);
+  const deadline = opts.deadline;
+  const nowImpl = opts.nowImpl || (() => Date.now());
+  const maxRedirects = nonNegativeInt(opts.maxRedirects, DEFAULT_MAX_REDIRECTS);
+  const method = String(init.method || 'GET').toUpperCase();
+
+  let currentUrl = resolveDownloadUrl(rawUrl, baseUrl);
+  const baseHeaders = new Headers(init.headers || undefined);
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const sameOrigin = Boolean(baseUrl && isSameOrigin(currentUrl, baseUrl));
+    if (!sameOrigin) {
+      const host = new URL(currentUrl).hostname;
+      if (isPrivateOrMetadataHost(host)) {
+        throw makeUnsafeUrlError(
+          'UNSAFE_MEDIA_URL',
+          `Blocked cross-origin request to private or local host: ${host}`,
+        );
+      }
+    }
+
+    const reqHeaders = new Headers(baseHeaders);
+    if (opts.isDownload) {
+      if (sameOrigin && apiKey) {
+        reqHeaders.set('Authorization', `Bearer ${apiKey}`);
+      } else {
+        reqHeaders.delete('Authorization');
+      }
+    } else if (!sameOrigin && method === 'GET') {
+      reqHeaders.delete('Authorization');
+    }
+
+    const attemptTimeout = clampTimeoutMs(timeoutMs, deadline, nowImpl);
+    const res = await fetchImpl(currentUrl, {
+      ...init,
+      method,
+      headers: reqHeaders,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(attemptTimeout),
+    });
+
+    if (!REDIRECT_STATUSES.has(res.status)) {
+      return res;
+    }
+
+    const location = res.headers?.get?.('location');
+    if (!location) {
+      return res;
+    }
+
+    try {
+      await res.body?.cancel?.();
+    } catch {
+      // best-effort cancel before redirect
+    }
+
+    let nextUrl;
+    try {
+      const parsedNext = new URL(String(location).trim(), currentUrl);
+      if (parsedNext.protocol !== 'http:' && parsedNext.protocol !== 'https:') {
+        throw makeUnsafeUrlError(
+          'INVALID_MEDIA_URL',
+          `Unsupported redirect URL scheme: ${parsedNext.protocol}`,
+        );
+      }
+      nextUrl = parsedNext.toString();
+    } catch (err) {
+      if (err && typeof err === 'object' && err.code === 'INVALID_MEDIA_URL') throw err;
+      throw makeUnsafeUrlError(
+        'INVALID_MEDIA_URL',
+        `Invalid redirect URL: ${String(location).trim().slice(0, 120)}`,
+      );
+    }
+    if (method === 'POST') {
+      if (res.status === 307 || res.status === 308) {
+        if (!baseUrl || !isSameOrigin(nextUrl, baseUrl)) {
+          throw makeUnsafeUrlError(
+            'UNSAFE_REDIRECT',
+            `Refusing cross-origin HTTP ${res.status} redirect on POST`,
+          );
+        }
+      } else {
+        throw makeUnsafeUrlError(
+          'UNSUPPORTED_REDIRECT',
+          `POST received HTTP ${res.status} redirect; update MAAS_BASE_URL to the canonical endpoint`,
+        );
+      }
+    }
+
+    if (hop >= maxRedirects) {
+      throw makeUnsafeUrlError('TOO_MANY_REDIRECTS', `Exceeded maximum redirect limit (${maxRedirects})`);
+    }
+    currentUrl = nextUrl;
+  }
+
+  throw makeUnsafeUrlError('TOO_MANY_REDIRECTS', `Exceeded maximum redirect limit (${maxRedirects})`);
+}
+
+export function extractJobId(obj) {
+  const candidates = [
+    obj?.job_id,
+    obj?.task_id,
+    obj?.id,
+    obj?.data?.job_id,
+    obj?.data?.task_id,
+    obj?.data?.id,
+  ];
+  for (const v of candidates) {
+    if (typeof v === 'string' && v.trim() !== '') return v.trim();
+    if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) return String(v);
+  }
+  return '';
+}
+
+export function extractMediaUrl(obj, primaryKey) {
+  const dataFirst = Array.isArray(obj?.data) ? obj.data[0] : null;
+  const candidates = [
+    obj?.[primaryKey],
+    obj?.content?.[primaryKey],
+    obj?.output?.[primaryKey],
+    obj?.result?.[primaryKey],
+    obj?.url,
+    obj?.output?.url,
+    obj?.result?.url,
+    dataFirst?.[primaryKey],
+    dataFirst?.url,
+  ];
+  for (const v of candidates) {
+    if (typeof v === 'string' && v.trim() !== '') return v.trim();
+  }
+  return '';
+}
+
+export function extractBase64(obj) {
+  const dataFirst = Array.isArray(obj?.data) ? obj.data[0] : null;
+  const candidates = [
+    obj?.b64_json,
+    obj?.content?.b64_json,
+    obj?.output?.b64_json,
+    obj?.result?.b64_json,
+    dataFirst?.b64_json,
+  ];
+  for (const v of candidates) {
+    if (typeof v === 'string' && v.length > 0) return v;
+  }
+  return '';
+}
+
+export function extractCredits(obj) {
+  for (const v of [obj?.credits, obj?.usage?.credits]) {
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v;
+  }
+  return undefined;
+}
+
+export function isContentRejected(rawStatus, message) {
+  if (rawStatus === 'content_filtered' || rawStatus === 'blocked') return true;
+  return typeof message === 'string' && CONTENT_REJECTED_RE.test(message);
 }
 
 /**
@@ -213,6 +594,8 @@ export async function withTransientRetry(fn, opts = {}) {
   const maxAttempts = positiveInt(opts.maxAttempts, 4);
   const baseDelayMs = nonNegativeInt(opts.baseDelayMs, 500);
   const maxDelayMs = nonNegativeInt(opts.maxDelayMs, 10_000);
+  const jitterRatio = typeof opts.jitterRatio === 'number' && opts.jitterRatio > 0 ? opts.jitterRatio : 0;
+  const randomImpl = opts.randomImpl || Math.random;
   const sleepImpl = opts.sleepImpl || ((ms) => new Promise((r) => setTimeout(r, ms)));
   const nowImpl = opts.nowImpl || (() => Date.now());
   const deadline = typeof opts.deadline === 'number' && Number.isFinite(opts.deadline) ? opts.deadline : undefined;
@@ -237,8 +620,11 @@ export async function withTransientRetry(fn, opts = {}) {
         throw err;
       }
       let delayMs = baseDelayMs === 0 ? 0 : Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
-      if (baseDelayMs > 0 && typeof err?.retryAfterMs === 'number' && Number.isFinite(err.retryAfterMs)) {
+      if (typeof err?.retryAfterMs === 'number' && Number.isFinite(err.retryAfterMs) && err.retryAfterMs >= 0) {
         delayMs = Math.min(maxDelayMs, Math.max(delayMs, Math.floor(err.retryAfterMs)));
+      }
+      if (jitterRatio > 0 && delayMs > 0) {
+        delayMs = Math.min(maxDelayMs, Math.round(delayMs * (1 + randomImpl() * jitterRatio)));
       }
       if (deadline !== undefined) {
         const remaining = deadline - nowImpl();
@@ -255,7 +641,7 @@ export async function withTransientRetry(fn, opts = {}) {
   throw lastErr;
 }
 
-function makeMediaTooLargeError(actualBytes, maxBytes, direction) {
+export function makeMediaTooLargeError(actualBytes, maxBytes, direction) {
   const err = new Error(
     `Media ${direction} exceeds maximum allowed size (${actualBytes} > ${maxBytes} bytes)`,
   );
@@ -372,6 +758,32 @@ export async function readResponseBytesLimited(
   return buf;
 }
 
+export async function readResponseTextLimited(res, maxBytes = DEFAULT_MAX_JSON_BYTES) {
+  const buf = await readResponseBytesLimited(res, positiveInt(maxBytes, DEFAULT_MAX_JSON_BYTES));
+  return buf.toString('utf8');
+}
+
+export function decodeBase64MediaLimited(rawB64, maxBytes = DEFAULT_MAX_DOWNLOAD_BYTES) {
+  const limit = positiveInt(maxBytes, DEFAULT_MAX_DOWNLOAD_BYTES);
+  const raw = String(rawB64 ?? '');
+  const maxRawChars = Math.ceil((limit * 4) / 3);
+  if (raw.length > limit * 2 + 65_536) {
+    throw makeMediaTooLargeError(Math.floor((raw.length * 3) / 4), limit, 'download');
+  }
+  const cleaned = stripDataUriBase64(raw);
+  if (!cleaned) return Buffer.alloc(0);
+  const pad = cleaned.endsWith('==') ? 2 : cleaned.endsWith('=') ? 1 : 0;
+  const unpaddedLen = cleaned.length - pad;
+  if (unpaddedLen > maxRawChars) {
+    throw makeMediaTooLargeError(Math.floor((unpaddedLen * 3) / 4), limit, 'download');
+  }
+  const buf = Buffer.from(cleaned, 'base64');
+  if (buf.length > limit) {
+    throw makeMediaTooLargeError(buf.length, limit, 'download');
+  }
+  return buf;
+}
+
 export function stripDataUriBase64(b64) {
   const raw = String(b64 ?? '').trim();
   let payload = raw;
@@ -432,32 +844,28 @@ function isWhitespaceOnly(buf) {
   return true;
 }
 
-function isLikelyAsciiText(buf) {
-  const len = Math.min(buf.length, 512);
-  let i = 0;
-  if (len >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
-    i = 3;
-  }
-  if (i >= len) return true;
-  for (; i < len; i += 1) {
-    const b = buf[i];
-    const isAsciiTextByte = (b >= 0x20 && b <= 0x7e) || b === 0x09 || b === 0x0a || b === 0x0d;
-    if (!isAsciiTextByte) return false;
-  }
-  return true;
-}
-
 const VIDEO_ATOMS = new Set(['ftyp', 'moov', 'mdat', 'wide', 'free', 'skip', 'pnot', 'moof', 'styp']);
 const AUDIO_ATOMS = new Set(['ftyp', 'moov', 'mdat', 'styp']);
+const IMAGE_FTYP_BRANDS = new Set(['avif', 'avis', 'heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1', 'miaf']);
 
 function hasMediaMagic(buf, kind) {
   if (kind === 'image') {
-    if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return true; // PNG
+    if (
+      buf.length >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    ) {
+      return true; // PNG
+    }
     if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true; // JPEG
     if (buf.length >= 6 && (startsWithAscii(buf, 'GIF87a') || startsWithAscii(buf, 'GIF89a'))) return true; // GIF
-    if (buf.length >= 4 && startsWithAscii(buf, 'RIFF')) {
-      return buf.length < 12 || startsWithAscii(buf, 'WEBP', 8); // WebP / short RIFF
-    }
+    if (buf.length >= 12 && startsWithAscii(buf, 'RIFF') && startsWithAscii(buf, 'WEBP', 8)) return true; // WebP
     if (
       buf.length >= 14 &&
       buf[0] === 0x42 &&
@@ -477,16 +885,20 @@ function hasMediaMagic(buf, kind) {
       return true; // TIFF
     }
     if (buf.length >= 4 && buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] === 0x00) return true; // ICO
-    if (buf.length >= 8 && startsWithAscii(buf, 'ftyp', 4)) return true; // AVIF / HEIC
+    if (
+      buf.length >= 12 &&
+      startsWithAscii(buf, 'ftyp', 4) &&
+      IMAGE_FTYP_BRANDS.has(buf.subarray(8, 12).toString('ascii').toLowerCase())
+    ) {
+      return true; // AVIF / HEIC
+    }
     return false;
   }
 
   if (kind === 'video') {
     if (buf.length >= 8 && VIDEO_ATOMS.has(buf.subarray(4, 8).toString('ascii'))) return true; // MP4 / MOV
     if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return true; // EBML
-    if (buf.length >= 4 && startsWithAscii(buf, 'RIFF')) {
-      return buf.length < 12 || startsWithAscii(buf, 'AVI ', 8); // AVI / short RIFF
-    }
+    if (buf.length >= 12 && startsWithAscii(buf, 'RIFF') && startsWithAscii(buf, 'AVI ', 8)) return true; // AVI
     if (buf.length >= 4 && buf[0] === 0x46 && buf[1] === 0x4c && buf[2] === 0x56 && buf[3] === 0x01) return true; // FLV
     if (
       buf.length >= 8 &&
@@ -504,15 +916,13 @@ function hasMediaMagic(buf, kind) {
     if (buf.length >= 4 && buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && (buf[3] === 0xba || buf[3] === 0xb3)) {
       return true; // MPEG-PS
     }
-    if (buf.length >= 1 && buf[0] === 0x47 && (buf.length < 189 || buf[188] === 0x47)) return true; // MPEG-TS
+    if (buf.length >= 189 && buf[0] === 0x47 && buf[188] === 0x47) return true; // MPEG-TS
     if (buf.length >= 4 && startsWithAscii(buf, 'OggS')) return true; // Ogg
     return false;
   }
 
   if (kind === 'audio') {
-    if (buf.length >= 4 && startsWithAscii(buf, 'RIFF')) {
-      return buf.length < 12 || startsWithAscii(buf, 'WAVE', 8); // WAV / short RIFF
-    }
+    if (buf.length >= 12 && startsWithAscii(buf, 'RIFF') && startsWithAscii(buf, 'WAVE', 8)) return true; // WAV
     if (buf.length >= 3 && startsWithAscii(buf, 'ID3') && (buf.length < 5 || (buf[3] <= 0x04 && buf[4] === 0x00))) {
       return true; // ID3v2
     }
@@ -535,6 +945,12 @@ function hasMediaMagic(buf, kind) {
   return true;
 }
 
+const JSON_OBJECT_ERROR_PREFIX_RE =
+  /^\{\s*"(?:error|errors|message|msg|detail|details|code|status|type|reason|err)"\s*:/i;
+const JSON_ARRAY_ERROR_PREFIX_RE =
+  /^\[\s*\{\s*"(?:error|errors|message|msg|detail|details|code|status|type|reason|err)"\s*:/i;
+const JSON_ERROR_KEYS = ['error', 'errors', 'message', 'msg', 'detail', 'details', 'code', 'status', 'reason', 'err'];
+
 function sniffTextErrorPayload(buf, mime = '') {
   const head = buf
     .subarray(0, Math.min(buf.length, 512))
@@ -544,12 +960,28 @@ function sniffTextErrorPayload(buf, mime = '') {
   if (!head) return null;
 
   const lower = head.toLowerCase();
-  if (lower.startsWith('<!doctype html') || lower.startsWith('<html')) {
+  if (
+    lower.startsWith('<!doctype html') ||
+    lower.startsWith('<html') ||
+    lower.startsWith('<head') ||
+    lower.startsWith('<body') ||
+    lower.startsWith('<h1')
+  ) {
     return 'HTML';
+  }
+  if (lower.startsWith('<svg')) {
+    return 'SVG';
   }
   if (lower.startsWith('<?xml') || lower.startsWith('<error')) {
     return 'XML';
   }
+  const isMediaMime =
+    mime.startsWith('image/') ||
+    mime.startsWith('video/') ||
+    mime.startsWith('audio/') ||
+    mime === 'application/octet-stream' ||
+    mime === 'binary/octet-stream';
+
   if (head.startsWith('{')) {
     if (buf.length <= 65_536) {
       try {
@@ -559,13 +991,28 @@ function sniffTextErrorPayload(buf, mime = '') {
         // not valid JSON
       }
     }
-    const isMediaMime =
-      mime.startsWith('image/') ||
-      mime.startsWith('video/') ||
-      mime.startsWith('audio/') ||
-      mime === 'application/octet-stream' ||
-      mime === 'binary/octet-stream';
+    if (JSON_OBJECT_ERROR_PREFIX_RE.test(head)) {
+      return 'JSON';
+    }
     if (mime && !isMediaMime) {
+      return 'JSON';
+    }
+  }
+  if (head.startsWith('[')) {
+    if (buf.length <= 65_536) {
+      try {
+        const parsed = JSON.parse(buf.toString('utf8'));
+        if (
+          Array.isArray(parsed) &&
+          parsed.some((item) => item && typeof item === 'object' && JSON_ERROR_KEYS.some((k) => k in item))
+        ) {
+          return 'JSON';
+        }
+      } catch {
+        // not valid JSON
+      }
+    }
+    if (JSON_ARRAY_ERROR_PREFIX_RE.test(head)) {
       return 'JSON';
     }
   }
@@ -573,8 +1020,9 @@ function sniffTextErrorPayload(buf, mime = '') {
 }
 
 /**
- * Reject empty/whitespace-only payloads, HTTP 200 text/HTML/JSON/XML/JS responses, payloads whose leading
- * bytes sniff as HTML/XML/JSON error bodies, and obvious ASCII prose masquerading as media bytes.
+ * Reject empty/whitespace-only payloads, gzip payloads, HTTP 200 text/HTML/JSON/XML/JS/SVG responses,
+ * payloads whose leading bytes sniff as HTML/XML/SVG/JSON error bodies, and payloads lacking valid
+ * media magic bytes for known `image`/`video`/`audio` kinds.
  */
 export function validateMediaResponse(res, buf, kind = 'media', secret = '') {
   const status = typeof res?.status === 'number' ? res.status : 200;
@@ -594,15 +1042,21 @@ export function validateMediaResponse(res, buf, kind = 'media', secret = '') {
       mime.endsWith('+json') ||
       mime.endsWith('+xml'))
   ) {
-    const snippet = safeSnippet(buf.subarray(0, 300).toString('utf8'), 200, secret);
+    const snippet = safeSnippetFromBuffer(buf, 200, secret);
     throw makeMediaValidationError(
       `Unexpected ${kind} response (HTTP ${status}, content-type ${mime}): ${snippet}`,
     );
   }
 
+  if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+    throw makeMediaValidationError(
+      `Unexpected ${kind} response (HTTP ${status}, compressed gzip payload)`,
+    );
+  }
+
   const sniffed = sniffTextErrorPayload(buf, mime);
   if (sniffed) {
-    const snippet = safeSnippet(buf.subarray(0, 300).toString('utf8'), 200, secret);
+    const snippet = safeSnippetFromBuffer(buf, 200, secret);
     throw makeMediaValidationError(
       `Unexpected ${kind} response (HTTP ${status}, sniffed ${sniffed}): ${snippet}`,
     );
@@ -617,8 +1071,8 @@ export function validateMediaResponse(res, buf, kind = 'media', secret = '') {
           `Unexpected ${kind} response (HTTP ${status}, RIFF subtype ${fourcc})`,
         );
       }
-    } else if (!hasMediaMagic(buf, kind) && isLikelyAsciiText(buf)) {
-      const snippet = safeSnippet(buf.subarray(0, 300).toString('utf8'), 200, secret);
+    } else if (!hasMediaMagic(buf, kind)) {
+      const snippet = safeSnippetFromBuffer(buf, 200, secret);
       throw makeMediaValidationError(
         `Unexpected ${kind} response (HTTP ${status}, invalid magic bytes): ${snippet}`,
       );
@@ -658,14 +1112,154 @@ export function fingerprintMediaRef(ref) {
   return `file:${extname(pathToRead).toLowerCase()}:${sha256File(pathToRead)}`;
 }
 
+function sleepSyncMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function registerSignalCleanup() {
+  if (signalCleanupRegistered) return;
+  signalCleanupRegistered = true;
+  const cleanup = (exitCode) => {
+    for (const tmp of [...activeTempFiles]) {
+      removeIfExists(tmp);
+      activeTempFiles.delete(tmp);
+    }
+    for (const release of [...activeLockCleanups]) {
+      try {
+        release();
+      } catch {
+        // best-effort cleanup
+      }
+    }
+    process.exit(exitCode);
+  };
+  process.once('SIGINT', () => cleanup(130));
+  process.once('SIGTERM', () => cleanup(143));
+}
+
+/**
+ * Acquire an exclusive sidecar lockfile using `O_CREAT | O_EXCL` (`'wx'`), recovering stale locks
+ * older than `staleAgeMs` (default 30m) or owned by a dead PID on POSIX.
+ */
+export function acquireJobLock(lockPath, opts = {}) {
+  const staleAgeMs = positiveInt(opts.staleAgeMs, DEFAULT_LOCK_STALE_MS);
+  const nowImpl = opts.nowImpl || (() => Date.now());
+  mkdirSync(dirname(lockPath), { recursive: true });
+  const token = randomBytes(8).toString('hex');
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    let fd;
+    try {
+      fd = openSync(lockPath, 'wx');
+      const payload = JSON.stringify({ pid: process.pid, token, createdAt: nowImpl() });
+      writeFileSync(fd, payload, 'utf8');
+      closeSync(fd);
+      fd = undefined;
+
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        activeLockCleanups.delete(release);
+        try {
+          if (existsSync(lockPath)) {
+            const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
+            if (cur?.token === token) {
+              unlinkSync(lockPath);
+            }
+          }
+        } catch {
+          // best-effort cleanup
+        }
+      };
+      activeLockCleanups.add(release);
+      return release;
+    } catch (err) {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+      if (err?.code !== 'EEXIST') throw err;
+
+      let holder = null;
+      let fileAgeMs = 0;
+      try {
+        const st = statSync(lockPath);
+        fileAgeMs = nowImpl() - st.mtimeMs;
+        holder = JSON.parse(readFileSync(lockPath, 'utf8'));
+      } catch {
+        holder = null;
+      }
+
+      const holderCreatedAt =
+        typeof holder?.createdAt === 'number' && Number.isFinite(holder.createdAt) ? holder.createdAt : null;
+      const ageMs = holderCreatedAt !== null ? nowImpl() - holderCreatedAt : fileAgeMs;
+      const holderPid = typeof holder?.pid === 'number' && Number.isInteger(holder.pid) ? holder.pid : null;
+      const deadOnPosix =
+        process.platform !== 'win32' && holderPid !== null && holderPid !== process.pid && !isPidAlive(holderPid);
+      const isStale = ageMs > staleAgeMs || deadOnPosix || (holder === null && fileAgeMs > 5_000);
+
+      if (isStale && attempt < 2) {
+        removeIfExists(lockPath);
+        continue;
+      }
+      const lockErr = new Error(
+        `Job sidecar is locked by another process${holderPid ? ` (pid ${holderPid})` : ''}: ${lockPath}`,
+      );
+      lockErr.name = 'JobLockedError';
+      lockErr.code = 'JOB_LOCKED';
+      lockErr.retryable = false;
+      throw lockErr;
+    }
+  }
+
+  const lockErr = new Error(`Unable to acquire job sidecar lock: ${lockPath}`);
+  lockErr.name = 'JobLockedError';
+  lockErr.code = 'JOB_LOCKED';
+  lockErr.retryable = false;
+  throw lockErr;
+}
+
 export function writeFileAtomic(destPath, buf) {
   mkdirSync(dirname(destPath), { recursive: true });
   const tmp = `${destPath}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`;
+  activeTempFiles.add(tmp);
   try {
     writeFileSync(tmp, buf);
-    renameSync(tmp, destPath);
+    const maxRenameAttempts = process.platform === 'win32' ? 5 : 1;
+    for (let attempt = 1; attempt <= maxRenameAttempts; attempt += 1) {
+      try {
+        renameSync(tmp, destPath);
+        break;
+      } catch (err) {
+        if (
+          process.platform === 'win32' &&
+          (err?.code === 'EPERM' || err?.code === 'EBUSY') &&
+          attempt < maxRenameAttempts
+        ) {
+          sleepSyncMs(25 * attempt);
+          continue;
+        }
+        throw err;
+      }
+    }
   } catch (err) {
     removeIfExists(tmp);
     throw err;
+  } finally {
+    activeTempFiles.delete(tmp);
   }
 }

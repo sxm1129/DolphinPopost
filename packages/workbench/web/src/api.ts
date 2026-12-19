@@ -7,11 +7,15 @@ import type {
   JobModels,
   JobPlan,
   JobRecord,
+  JobsPageResponse,
   ScriptBeat,
   StudioSessionInfo,
   VoiceMode,
   WorkbenchPublicConfig,
 } from '../../shared/types.ts';
+
+export const DEFAULT_JOB_TITLE = '新爆款视频复刻';
+export const CUSTOM_MODEL_OPTION = '__popost_custom_model__';
 
 export type BeatWithMeta = ScriptBeat & {
   maxChars?: number;
@@ -78,6 +82,47 @@ export function buildModelOptions(primary: string[], all: string[]): string[] {
   return out;
 }
 
+export function normalizeModelPickerState(
+  options: string[],
+  currentValue: string,
+): { selectValue: string; isCustom: boolean; hasCurrentInOptions: boolean } {
+  const trimmed = currentValue.trim();
+  if (!trimmed) {
+    return { selectValue: '', isCustom: false, hasCurrentInOptions: false };
+  }
+  if (options.includes(currentValue)) {
+    return { selectValue: currentValue, isCustom: false, hasCurrentInOptions: true };
+  }
+  if (options.includes(trimmed)) {
+    return { selectValue: trimmed, isCustom: false, hasCurrentInOptions: true };
+  }
+  return { selectValue: CUSTOM_MODEL_OPTION, isCustom: true, hasCurrentInOptions: false };
+}
+
+export function isSafeHttpUrl(rawUrl: string | null | undefined): boolean {
+  if (!rawUrl) return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function formatEstimatePrice(
+  amount: number | null,
+  currency: string | null | undefined,
+  fallbackLabel = '待计费',
+): string {
+  if (amount === null || !Number.isFinite(amount)) return fallbackLabel;
+  const cur = typeof currency === 'string' ? currency.trim() : '';
+  if (cur === 'CNY') return `¥${amount.toFixed(2)}`;
+  if (cur) return `${cur} ${amount.toFixed(2)}`;
+  return `${amount.toFixed(2)} (币种未知)`;
+}
+
 export function withCacheBuster(url: string | null | undefined, version?: string | null): string | undefined {
   if (!url) return undefined;
   if (!version) return url;
@@ -100,6 +145,19 @@ export function extractOrigin(rawUrl: string): string | null {
   } catch {
     return null;
   }
+}
+
+function createAbortError(message = '上传已取消'): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException(message, 'AbortError');
+  }
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+export function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -126,7 +184,32 @@ export const api = {
 
   listMaasModels: () => requestJson<GroupedModels & { unconfigured?: boolean }>('/api/maas/models'),
 
-  listJobs: () => requestJson<{ jobs: JobRecord[] }>('/api/jobs'),
+  listJobs: async (params?: { limit?: number; offset?: number }): Promise<JobsPageResponse> => {
+    const query = new URLSearchParams();
+    if (typeof params?.limit === 'number' && Number.isFinite(params.limit)) {
+      query.set('limit', String(Math.max(1, Math.floor(params.limit))));
+    }
+    if (typeof params?.offset === 'number' && Number.isFinite(params.offset)) {
+      query.set('offset', String(Math.max(0, Math.floor(params.offset))));
+    }
+    const qs = query.toString();
+    const data = await requestJson<Partial<JobsPageResponse> & { jobs: JobRecord[] }>(
+      qs ? `/api/jobs?${qs}` : '/api/jobs',
+    );
+    const list = Array.isArray(data.jobs) ? data.jobs : [];
+    return {
+      jobs: list,
+      total: typeof data.total === 'number' && Number.isFinite(data.total) ? data.total : list.length,
+      limit:
+        typeof data.limit === 'number' && Number.isFinite(data.limit)
+          ? data.limit
+          : (params?.limit ?? list.length),
+      offset:
+        typeof data.offset === 'number' && Number.isFinite(data.offset)
+          ? data.offset
+          : (params?.offset ?? 0),
+    };
+  },
 
   createJob: (input: Partial<{
     title: string;
@@ -137,6 +220,7 @@ export const api = {
     trimEndSec: number;
     anchorStrategy: AnchorStrategy;
     refAudioText: string;
+    language: string;
     models: Partial<JobModels>;
   }>) =>
     requestJson<{ job: JobRecord }>('/api/jobs', {
@@ -158,6 +242,7 @@ export const api = {
       trimEndSec: number;
       anchorStrategy: AnchorStrategy;
       refAudioText: string;
+      language: string;
       models: Partial<JobModels>;
     }>,
   ) =>
@@ -170,11 +255,67 @@ export const api = {
   deleteJob: (jobId: string) =>
     requestJson<{ ok: boolean }>(`/api/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' }),
 
-  uploadAsset: (jobId: string, role: AssetRole, file: File) =>
-    requestJson<{ asset: JobAsset; durationSec: number | null; job: JobRecord }>(
-      `/api/jobs/${encodeURIComponent(jobId)}/upload?role=${encodeURIComponent(role)}&filename=${encodeURIComponent(file.name)}`,
-      { method: 'POST', body: file },
-    ),
+  uploadAsset: (
+    jobId: string,
+    role: AssetRole,
+    file: File,
+    options?: { onProgress?: (pct: number) => void; signal?: AbortSignal },
+  ): Promise<{ asset: JobAsset; durationSec: number | null; job: JobRecord }> =>
+    new Promise((resolve, reject) => {
+      if (options?.signal?.aborted) {
+        reject(createAbortError());
+        return;
+      }
+
+      const xhr = new XMLHttpRequest();
+      const url = `/api/jobs/${encodeURIComponent(jobId)}/upload?role=${encodeURIComponent(role)}&filename=${encodeURIComponent(file.name)}`;
+
+      const cleanup = () => {
+        options?.signal?.removeEventListener('abort', onAbort);
+      };
+
+      const onAbort = () => {
+        cleanup();
+        xhr.abort();
+      };
+
+      options?.signal?.addEventListener('abort', onAbort, { once: true });
+
+      xhr.open('POST', url);
+      xhr.upload.onprogress = (event) => {
+        if (!event.lengthComputable || event.total <= 0) return;
+        const pct = Math.max(0, Math.min(100, Math.round((event.loaded / event.total) * 100)));
+        options?.onProgress?.(pct);
+      };
+
+      xhr.onload = () => {
+        cleanup();
+        let data: { error?: string; asset?: JobAsset; durationSec?: number | null; job?: JobRecord } = {};
+        try {
+          data = JSON.parse(xhr.responseText || '{}') as typeof data;
+        } catch {
+          data = {};
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          options?.onProgress?.(100);
+          resolve(data as { asset: JobAsset; durationSec: number | null; job: JobRecord });
+          return;
+        }
+        reject(new Error(data.error || `HTTP ${xhr.status}`));
+      };
+
+      xhr.onerror = () => {
+        cleanup();
+        reject(new Error('网络错误，上传失败'));
+      };
+
+      xhr.onabort = () => {
+        cleanup();
+        reject(createAbortError());
+      };
+
+      xhr.send(file);
+    }),
 
   previewVoiceClone: (jobId: string, body: { previewText: string; refAudioText?: string; ttsModel?: string }) =>
     requestJson<{ url: string; sizeBytes: number }>(`/api/jobs/${encodeURIComponent(jobId)}/voice/preview`, {
@@ -212,4 +353,7 @@ export const api = {
 
   openStudio: (jobId: string) =>
     requestJson<StudioSessionInfo>(`/api/jobs/${encodeURIComponent(jobId)}/studio`, { method: 'POST' }),
+
+  syncStudioExport: (jobId: string) =>
+    requestJson<{ job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}/studio/sync`, { method: 'POST' }),
 };

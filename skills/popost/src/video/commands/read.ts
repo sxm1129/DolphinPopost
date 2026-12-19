@@ -315,6 +315,7 @@ const describe = command(
     await writeJsonFile(rt, rt.path.join(dir, TRACKS_FILE), tracksFile(m));
     await writeJsonFile(rt, rt.path.join(dir, UNRECOVERED_FILE), unrecoveredFile(d.unrecovered));
     if (cues) await writeJsonFile(rt, rt.path.join(dir, 'text.json'), cues);
+    else await rt.fs.rm(rt.path.join(dir, 'text.json'));
     if (spoken) await writeJsonFile(rt, rt.path.join(dir, 'transcript.json'), spoken);
     else await rt.fs.rm(rt.path.join(dir, 'transcript.json'));
     await writeJsonFile(rt, rt.path.join(dir, SPEECH_FILE), speech);

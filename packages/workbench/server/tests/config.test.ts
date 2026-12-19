@@ -290,4 +290,46 @@ describe('ConfigStore', () => {
     expect(switched.hasApiKey).toBe(false);
     expect(store.getResolved().apiKey).toBe('');
   });
+
+  it('keeps cleared defaults empty, drops invalid env baseUrl, and guards env key when env baseUrl is empty', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-cfg-hardening-'));
+    dirs.push(dir);
+
+    const store = new ConfigStore({
+      workbenchHome: dir,
+      env: {
+        HOME: dir,
+        MAAS_BASE_URL: 'https://user:pass@evil.example?token=1',
+        MAAS_API_KEY: 'sk-env-unbound-secret',
+        POPOST_LLM_MODEL: 'env-llm',
+        MAAS_IMAGE_MODEL: 'env-img',
+        MAAS_VIDEO_MODEL: 'env-vid',
+        MAAS_TTS_MODEL: 'env-tts',
+      },
+    });
+
+    // Invalid env MAAS_BASE_URL is never exposed raw
+    expect(store.getResolved().baseUrl).toBe('');
+    expect(store.getPublic().baseUrl).toBe('');
+    expect(store.getPublic().hasApiKey).toBe(true);
+
+    // Clearing a default model stays empty instead of resurrecting the env var
+    const clearedModel = store.update({ defaults: { llm: '', tts: '' } });
+    expect(clearedModel.defaults.llm).toBe('');
+    expect(clearedModel.defaults.tts).toBe('');
+    expect(clearedModel.defaults.image).toBe('env-img');
+    expect(store.getResolved().defaults.llm).toBe('');
+
+    // Setting a new baseUrl when prevOrigin === null with blank apiKey must NOT bind env MAAS_API_KEY
+    const rebound = store.update({ baseUrl: 'https://new-gateway.example' });
+    expect(rebound.baseUrl).toBe('https://new-gateway.example');
+    expect(rebound.hasApiKey).toBe(false);
+    expect(rebound.apiKeyCleared).toBe(true);
+    expect(store.getResolved().apiKey).toBe('');
+
+    // Explicit apiKey still works
+    const explicit = store.update({ baseUrl: 'https://new-gateway.example', apiKey: 'sk-explicit-1234' });
+    expect(explicit.hasApiKey).toBe(true);
+    expect(store.getResolved().apiKey).toBe('sk-explicit-1234');
+  });
 });

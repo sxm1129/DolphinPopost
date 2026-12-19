@@ -11,7 +11,7 @@ export interface TtsDeps {
 
 export function redactSecret(text: string, secret: string): string;
 export function normalizeBaseUrl(raw: string | undefined): string | null;
-export function toAudioDataUri(filePath: string): string;
+export function toAudioDataUri(filePath: string, opts?: { maxBytes?: number }): string;
 export function runTts(
   argv: readonly string[],
   env?: Readonly<Record<string, string | undefined>>,

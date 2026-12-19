@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
-import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, lstatSync, readdirSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ConfigStore } from './config.ts';
 import { assertSupportedNodeVersion, WorkbenchDb } from './db.ts';
@@ -11,6 +11,40 @@ import { createRequestHandler } from './router.ts';
 import { StudioProcessPool } from './studio-pool.ts';
 
 assertSupportedNodeVersion();
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const ORPHAN_TEMP_RE = /(?:\.upload-[^/\\]+\.tmp$|^anchor-req-.*\.json$|^cloned-preview-.*\.txt$|\.tmp$)/i;
+
+function sweepOrphanTempFiles(rootDir: string, maxDepth = 6): number {
+  let removed = 0;
+  const walk = (dir: string, depth: number) => {
+    if (depth > maxDepth) return;
+    let entries;
+    try {
+      const st = lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) return;
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const fullPath = join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        walk(fullPath, depth + 1);
+      } else if (entry.isFile() && ORPHAN_TEMP_RE.test(entry.name)) {
+        try {
+          rmSync(fullPath, { force: true });
+          removed += 1;
+        } catch {
+          // ignore locked/unremovable file
+        }
+      }
+    }
+  };
+  walk(rootDir, 0);
+  return removed;
+}
 
 function parsePort(raw: string | undefined, fallback = 4320): number {
   if (raw === undefined || raw.trim() === '') return fallback;
@@ -30,7 +64,15 @@ const PORT = parsePort(process.env.WORKBENCH_PORT, 4320);
 const HOST = process.env.WORKBENCH_HOST?.trim() || '127.0.0.1';
 const MAX_CONCURRENCY = parseMaxConcurrency(process.env.WORKBENCH_MAX_CONCURRENCY, 2);
 
+if (!LOOPBACK_HOSTS.has(HOST.toLowerCase())) {
+  console.warn(
+    `[workbench] WARNING: WORKBENCH_HOST is set to non-loopback "${HOST}". ` +
+      `Requests with non-loopback Host headers are still rejected (403); bind to 127.0.0.1 for normal local use.`,
+  );
+}
+
 const configStore = new ConfigStore();
+const sweptTempFiles = sweepOrphanTempFiles(configStore.jobsDir);
 const db = new WorkbenchDb(configStore.dbPath);
 const recovered = db.recoverInterruptedJobs();
 const hub = new JobEventHub();
@@ -40,18 +82,31 @@ const pipeline = new ReplicationPipeline({ db, configStore, hub });
 
 const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
 const staticDir = resolve(pkgRoot, 'dist/web');
+const hasStaticFrontend = existsSync(staticDir);
+const hasBuiltCli = existsSync(configStore.getResolved().tools.cliPath);
 
-const server = createServer(
-  createRequestHandler({
-    db,
-    configStore,
-    hub,
-    queue,
-    pipeline,
-    studioPool,
-    staticDir: existsSync(staticDir) ? staticDir : undefined,
-  }),
-);
+if (!hasStaticFrontend) {
+  console.warn(
+    '[workbench] HINT: dist/web is missing. Run "npm run build:workbench" to serve the UI here, or run "npm run dev:web -w @popost/workbench" in another terminal.',
+  );
+}
+if (!hasBuiltCli) {
+  console.warn(
+    '[workbench] HINT: skills/popost/dist/cli.js is missing. Run "npm run build:skill" before analyzing/producing videos or opening Studio.',
+  );
+}
+
+const requestHandler = createRequestHandler({
+  db,
+  configStore,
+  hub,
+  queue,
+  pipeline,
+  studioPool,
+  staticDir: hasStaticFrontend ? staticDir : undefined,
+});
+
+const server = createServer(requestHandler);
 
 let dbClosed = false;
 const closeDbOnce = () => {
@@ -82,7 +137,9 @@ server.listen(PORT, HOST, () => {
       url: `http://${displayHost}:${actualPort}/`,
       db: configStore.dbPath,
       recoveredInterruptedJobs: recovered,
-      staticFrontend: existsSync(staticDir),
+      sweptTempFiles,
+      staticFrontend: hasStaticFrontend,
+      cliBuilt: hasBuiltCli,
     }),
   );
 });
@@ -102,6 +159,7 @@ const shutdown = () => {
   }, 6500);
   forceExit.unref();
   void Promise.all([
+    requestHandler.abortActiveOpsAndWait(5000),
     queue.cancelAllAndWait(5000),
     studioPool.closeAllAndWait(5000),
   ]).finally(() => {

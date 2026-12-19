@@ -1,14 +1,18 @@
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
+  copyFileSync,
   createReadStream,
   createWriteStream,
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
 } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -27,7 +31,7 @@ import { ConfigValidationError, type ConfigStore, type ConfigUpdatePatch } from 
 import type { UpdateJobPatch, WorkbenchDb } from './db.ts';
 import type { JobEventHub } from './event-hub.ts';
 import { estimateProductionCost, listGroupedModels } from './maas-client.ts';
-import { probeMediaDuration, type ReplicationPipeline } from './pipeline.ts';
+import { probeMediaDuration, type ChildRunner, type ReplicationPipeline } from './pipeline.ts';
 import type { JobQueue } from './queue.ts';
 import { StudioPoolError, type StudioProcessPool } from './studio-pool.ts';
 
@@ -123,10 +127,66 @@ function isUploadRole(role: string | null): role is UploadRole {
 
 const VALID_ANCHOR_STRATEGIES = new Set<string>(['faithful_bg', 'creative', 'raw_original']);
 const DEFAULT_MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
+const MAX_TITLE_LEN = 120;
+const MAX_TOPIC_LEN = 500;
 const MAX_PREVIEW_TEXT_LEN = 1000;
 const MAX_REF_AUDIO_TEXT_LEN = 1000;
 const MAX_MODEL_NAME_LEN = 200;
 const MAX_ANCHOR_PROMPT_LEN = 2000;
+const DEFAULT_JOB_TITLE = '新爆款视频复刻';
+const PROBE_TIMEOUT_MS = 30_000;
+const SAFE_LANGUAGE_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
+const STUDIO_SYNC_MTIME_SKEW_MS = 2000;
+
+function createBoundedProbeRunner(signal: AbortSignal, timeoutMs = PROBE_TIMEOUT_MS): ChildRunner {
+  return (cmd, args) =>
+    new Promise((resolveRun) => {
+      if (signal.aborted) {
+        resolveRun({ code: -1, stdout: '', stderr: '' });
+        return;
+      }
+      execFile(
+        cmd,
+        [...args],
+        {
+          signal,
+          timeout: timeoutMs,
+          killSignal: 'SIGKILL',
+          maxBuffer: 2 * 1024 * 1024,
+        },
+        (err, stdout, stderr) => {
+          const codeField = err && (err as { code?: unknown }).code;
+          const exitCode = typeof codeField === 'number' ? codeField : err ? 1 : 0;
+          resolveRun({
+            code: exitCode,
+            stdout: typeof stdout === 'string' ? stdout : String(stdout ?? ''),
+            stderr: typeof stderr === 'string' ? stderr : String(stderr ?? ''),
+          });
+        },
+      );
+    });
+}
+
+function parseOptionalLanguage(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') {
+    throw new HttpError(400, 'language must be a string');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.toLowerCase() === 'other') return 'other';
+  if (trimmed.length > 24 || !SAFE_LANGUAGE_RE.test(trimmed)) {
+    throw new HttpError(400, 'language must be a valid BCP-47 tag (<= 24 chars, e.g. zh-CN, en)');
+  }
+  return trimmed;
+}
+
+function parsePaginationParam(raw: string | null, fallback: number, min: number, max: number): number {
+  if (raw === null || raw.trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
 
 function formatMaxBytes(bytes: number): string {
   if (bytes >= 1024 * 1024 && bytes % (1024 * 1024) === 0) {
@@ -225,16 +285,15 @@ async function readJsonBody<T>(req: IncomingMessage, maxBytes = 2 * 1024 * 1024)
   return parsed as T;
 }
 
-async function streamUploadToFile(
+async function streamUploadToTempFile(
   req: IncomingMessage,
   targetPath: string,
   maxBytes = DEFAULT_MAX_UPLOAD_BYTES,
-  beforeCommit?: () => void,
   signal?: AbortSignal,
-): Promise<number> {
+): Promise<{ tmpPath: string; sizeBytes: number }> {
   mkdirSync(resolve(targetPath, '..'), { recursive: true });
   const tmpPath = `${targetPath}.upload-${randomUUID()}.tmp`;
-  return await new Promise<number>((resolveDone, reject) => {
+  return await new Promise<{ tmpPath: string; sizeBytes: number }>((resolveDone, reject) => {
     const ws = createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 });
     let total = 0;
     let settled = false;
@@ -248,8 +307,14 @@ async function streamUploadToFile(
       }
     };
 
+    const makeAbortError = () => {
+      const err = new Error('Upload cancelled');
+      err.name = 'AbortError';
+      return err;
+    };
+
     const onAbort = () => {
-      cleanupAndReject(new HttpError(404, 'Upload cancelled'));
+      cleanupAndReject(makeAbortError());
     };
 
     const cleanupListeners = () => {
@@ -279,7 +344,7 @@ async function streamUploadToFile(
     };
 
     if (signal?.aborted) {
-      cleanupAndReject(new HttpError(404, 'Upload cancelled'));
+      cleanupAndReject(makeAbortError());
       return;
     }
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -304,14 +369,17 @@ async function streamUploadToFile(
       if (settled || !finished) return;
       settled = true;
       cleanupListeners();
-      try {
-        beforeCommit?.();
-        renameSync(tmpPath, targetPath);
-        resolveDone(total);
-      } catch (err) {
+      if (signal?.aborted) {
         removeTmp();
-        reject(err instanceof Error ? err : new Error(String(err)));
+        reject(makeAbortError());
+        return;
       }
+      if (total === 0) {
+        removeTmp();
+        reject(new HttpError(400, '上传的文件为空（0 字节），请选择有效文件'));
+        return;
+      }
+      resolveDone({ tmpPath, sizeBytes: total });
     });
     req.pipe(ws);
   });
@@ -380,7 +448,7 @@ function sendFileWithRange(
   req: IncomingMessage,
   res: ServerResponse,
   absPath: string,
-  options: { downloadName?: string; sandboxed?: boolean; headOnly?: boolean } = {},
+  options: { downloadName?: string; sandboxed?: boolean; headOnly?: boolean; cacheControl?: string } = {},
 ): void {
   let stat;
   try {
@@ -404,16 +472,26 @@ function sendFileWithRange(
   const baseHeaders: Record<string, string | number> = {
     'content-type': mime,
     'accept-ranges': 'bytes',
-    'cache-control': 'no-store',
+    'cache-control': options.cacheControl ?? 'no-store',
     'x-content-type-options': 'nosniff',
   };
   if (sandboxed) {
     baseHeaders['content-security-policy'] = "default-src 'none'; sandbox";
+  } else {
+    baseHeaders['x-frame-options'] = 'DENY';
+    if (ext === '.html') {
+      baseHeaders['content-security-policy'] = "frame-ancestors 'none'";
+    }
   }
   const forcedAttachmentName = sandboxed && !mappedMime ? absPath.split(/[/\\]/).pop() || 'file.bin' : undefined;
   const effectiveDownloadName = options.downloadName || forcedAttachmentName;
   if (effectiveDownloadName) {
-    baseHeaders['content-disposition'] = `attachment; filename="${effectiveDownloadName.replace(/[^a-zA-Z0-9._-]/g, '_')}"`;
+    const asciiName = effectiveDownloadName.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const utf8Name = encodeURIComponent(effectiveDownloadName).replace(
+      /['()*]/g,
+      (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
+    baseHeaders['content-disposition'] = `attachment; filename="${asciiName}"; filename*=UTF-8''${utf8Name}`;
   }
 
   const range = req.headers.range;
@@ -462,8 +540,14 @@ function sendFileWithRange(
 }
 
 function sanitizeFilename(name: string, fallback: string): string {
-  const cleaned = name.replace(/[^a-zA-Z0-9._\u4e00-\u9fff-]/g, '_').slice(0, 120);
-  return cleaned || fallback;
+  const cleaned = name.replace(/[^a-zA-Z0-9._\u4e00-\u9fff-]/g, '_');
+  if (!cleaned) return fallback;
+  if (cleaned.length <= 120) return cleaned;
+  const ext = extname(cleaned);
+  if (ext && ext.length < 120) {
+    return `${cleaned.slice(0, 120 - ext.length)}${ext}`;
+  }
+  return cleaned.slice(0, 120);
 }
 
 function resolveUploadExtension(role: UploadRole, rawFilenameParam: string | null): { safeName: string; ext: string } {
@@ -472,12 +556,14 @@ function resolveUploadExtension(role: UploadRole, rawFilenameParam: string | nul
   if (!trimmed) {
     return { safeName: `${role}${defaultExt}`, ext: defaultExt };
   }
-  const safeName = sanitizeFilename(trimmed, `${role}${defaultExt}`);
-  let rawExt = extname(safeName).toLowerCase();
+  // Extract and validate extension BEFORE truncating stem to 120 chars
+  const cleanedFull = trimmed.replace(/[^a-zA-Z0-9._\u4e00-\u9fff-]/g, '_');
+  let rawExt = extname(cleanedFull).toLowerCase();
   // Catch dotfile-style extension tricks like ".svg" or ".html" where path.extname returns ""
-  if (!rawExt && /^\.[a-z0-9]+$/i.test(safeName)) {
-    rawExt = safeName.toLowerCase();
+  if (!rawExt && /^\.[a-z0-9]+$/i.test(cleanedFull)) {
+    rawExt = cleanedFull.toLowerCase();
   }
+  const safeName = sanitizeFilename(cleanedFull, `${role}${defaultExt}`);
   if (!rawExt) {
     return { safeName, ext: defaultExt };
   }
@@ -499,19 +585,23 @@ function safeRmPath(absPath: string | null): void {
   }
 }
 
-export function invalidateJobArtifacts(job: JobRecord, role: UploadRole, db: WorkbenchDb): void {
-  if (role === 'ref_video') {
+export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim', db: WorkbenchDb): void {
+  if (role === 'ref_video' || role === 'trim') {
     for (const rel of ['inputs/ref-clip.mp4', 'inputs/ref-clip.key', 'ref', 'template', 'generated', 'project']) {
       safeRmPath(resolveInside(job.workDir, rel));
     }
     const anchorAsset = db.getAssetByRole(job.id, 'anchor_image');
     const clonedPreviewAsset = db.getAssetByRole(job.id, 'cloned_preview');
-    const rolesToDelete: AssetRole[] = ['generated_clip', 'final_mp4'];
+    const voiceTrackAsset = db.getAssetByRole(job.id, 'voice_track');
+    const rolesToDelete: AssetRole[] = ['ref_clip', 'generated_clip', 'final_mp4'];
     if (anchorAsset && anchorAsset.relPath.startsWith('project/')) {
       rolesToDelete.push('anchor_image');
     }
     if (clonedPreviewAsset && clonedPreviewAsset.relPath.startsWith('project/')) {
       rolesToDelete.push('cloned_preview');
+    }
+    if (voiceTrackAsset && voiceTrackAsset.relPath.startsWith('project/')) {
+      rolesToDelete.push('voice_track');
     }
     db.deleteAssetsByRoles(job.id, rolesToDelete);
     db.updateJob(job.id, {
@@ -519,7 +609,9 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole, db: Wor
       estimate: null,
       result: null,
       errorMessage: null,
-      refVideoDurationSec: null,
+      ...(role === 'ref_video'
+        ? { refVideoDurationSec: null, trimStartSec: 0, trimEndSec: 10.7 }
+        : {}),
       status: 'draft',
       stage: 'upload',
     });
@@ -541,10 +633,27 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole, db: Wor
     }
     db.deleteAssetsByRoles(job.id, ['anchor_image']);
     const latest = db.getJob(job.id);
-    if (latest?.result && latest.result.anchorImageUrl !== undefined) {
-      const nextResult: JobResult = { ...latest.result };
+    if (latest) {
+      const nextResult: JobResult = latest.result ? { ...latest.result } : {};
       delete nextResult.anchorImageUrl;
-      db.updateJob(job.id, { result: Object.keys(nextResult).length > 0 ? nextResult : null });
+      const patch: UpdateJobPatch = {};
+      if (latest.status === 'completed') {
+        safeRmPath(resolveInside(job.workDir, 'project/out/final.mp4'));
+        db.deleteAssetsByRoles(job.id, ['final_mp4']);
+        delete nextResult.outputMp4Url;
+        delete nextResult.reviewSheetUrl;
+        delete nextResult.speechShare;
+        delete nextResult.durationSec;
+        delete nextResult.limitations;
+        delete nextResult.studioExportAvailable;
+        patch.status = latest.plan ? 'awaiting_confirm' : 'draft';
+        patch.stage = latest.plan ? 'anchor' : 'upload';
+        patch.errorMessage = null;
+      }
+      if (latest.result || patch.status !== undefined) {
+        patch.result = Object.keys(nextResult).length > 0 ? nextResult : null;
+        db.updateJob(job.id, patch);
+      }
     }
     return;
   }
@@ -559,11 +668,145 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole, db: Wor
     }
     db.deleteAssetsByRoles(job.id, ['cloned_preview']);
     const latest = db.getJob(job.id);
-    if (latest?.result && latest.result.clonedWavUrl !== undefined) {
-      const nextResult: JobResult = { ...latest.result };
+    if (latest) {
+      const nextResult: JobResult = latest.result ? { ...latest.result } : {};
       delete nextResult.clonedWavUrl;
-      db.updateJob(job.id, { result: Object.keys(nextResult).length > 0 ? nextResult : null });
+      delete nextResult.previewWavUrl;
+      const patch: UpdateJobPatch = {};
+      if (latest.status === 'completed') {
+        safeRmPath(resolveInside(job.workDir, 'project/out/final.mp4'));
+        db.deleteAssetsByRoles(job.id, ['final_mp4', 'voice_track']);
+        delete nextResult.outputMp4Url;
+        delete nextResult.reviewSheetUrl;
+        delete nextResult.speechShare;
+        delete nextResult.durationSec;
+        delete nextResult.limitations;
+        delete nextResult.studioExportAvailable;
+        patch.status = latest.plan ? 'awaiting_confirm' : 'draft';
+        patch.stage = latest.plan ? 'plan' : 'upload';
+        patch.errorMessage = null;
+      }
+      if (latest.result || patch.status !== undefined) {
+        patch.result = Object.keys(nextResult).length > 0 ? nextResult : null;
+        db.updateJob(job.id, patch);
+      }
     }
+  }
+}
+
+interface StudioExportCandidate {
+  absPath: string;
+  relPath: string;
+  mtimeMs: number;
+  sizeBytes: number;
+}
+
+function inspectCandidateExport(projectReal: string, absPath: string, relPath: string): StudioExportCandidate | null {
+  try {
+    const lst = lstatSync(absPath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return null;
+    const real = realpathSync(absPath);
+    if (!isRelInside(relative(projectReal, real))) return null;
+    const st = statSync(real);
+    if (!st.isFile() || st.size <= 0) return null;
+    return { absPath: real, relPath, mtimeMs: st.mtimeMs, sizeBytes: st.size };
+  } catch {
+    return null;
+  }
+}
+
+function findNewestStudioExport(projectDir: string): StudioExportCandidate | null {
+  let projectReal: string;
+  try {
+    projectReal = realpathSync(projectDir);
+  } catch {
+    return null;
+  }
+  const candidates: StudioExportCandidate[] = [];
+  const outMp4 = inspectCandidateExport(projectReal, join(projectDir, 'out.mp4'), 'project/out.mp4');
+  if (outMp4) candidates.push(outMp4);
+
+  const exportsDir = join(projectDir, '.studio', 'exports');
+  try {
+    const dirLst = lstatSync(exportsDir);
+    if (!dirLst.isSymbolicLink() && dirLst.isDirectory()) {
+      const exportsReal = realpathSync(exportsDir);
+      if (isRelInside(relative(projectReal, exportsReal))) {
+        for (const name of readdirSync(exportsReal)) {
+          if (!name.toLowerCase().endsWith('.mp4')) continue;
+          const candidate = inspectCandidateExport(
+            projectReal,
+            join(exportsReal, name),
+            `project/.studio/exports/${name}`,
+          );
+          if (candidate) candidates.push(candidate);
+        }
+      }
+    }
+  } catch {
+    // Missing or unreadable exports dir is normal
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates[0] ?? null;
+}
+
+function enrichJobWithStudioState(job: JobRecord, db: WorkbenchDb): JobRecord {
+  try {
+    const projectDir = resolveInside(job.workDir, 'project');
+    if (!projectDir) return job;
+
+    const finalAbs = join(projectDir, 'out', 'final.mp4');
+    let finalMtimeMs = 0;
+    let hasFinalFile = false;
+    try {
+      const st = statSync(finalAbs);
+      if (st.isFile() && st.size > 0) {
+        finalMtimeMs = st.mtimeMs;
+        hasFinalFile = true;
+      }
+    } catch {
+      // final.mp4 not rendered yet
+    }
+
+    const finalAsset = db.getAssetByRole(job.id, 'final_mp4');
+    const finalAssetMs = finalAsset ? Date.parse(finalAsset.createdAt) || 0 : 0;
+    const baselineMs = Math.max(finalMtimeMs, finalAssetMs);
+
+    let studioModifiedAt: string | undefined;
+    if (baselineMs > 0) {
+      try {
+        const vjStat = statSync(join(projectDir, 'video.json'));
+        if (vjStat.isFile() && vjStat.mtimeMs > baselineMs + STUDIO_SYNC_MTIME_SKEW_MS) {
+          studioModifiedAt = new Date(vjStat.mtimeMs).toISOString();
+        }
+      } catch {
+        // ignore missing video.json
+      }
+    }
+
+    const newestExport = baselineMs > 0 ? findNewestStudioExport(projectDir) : null;
+    const studioExportAvailable = Boolean(
+      newestExport && newestExport.mtimeMs > (hasFinalFile ? finalMtimeMs : baselineMs) + STUDIO_SYNC_MTIME_SKEW_MS,
+    );
+
+    if (!job.result && !studioModifiedAt && !studioExportAvailable) {
+      return job;
+    }
+
+    const nextResult: JobResult = { ...(job.result ?? {}) };
+    if (studioModifiedAt) {
+      nextResult.studioModifiedAt = studioModifiedAt;
+    } else {
+      delete nextResult.studioModifiedAt;
+    }
+    if (studioExportAvailable || job.result?.studioExportAvailable !== undefined) {
+      nextResult.studioExportAvailable = studioExportAvailable;
+    }
+    return { ...job, result: nextResult };
+  } catch {
+    return job;
   }
 }
 
@@ -574,6 +817,9 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
   if (typeof raw.anchorPrompt !== 'string') {
     throw new HttpError(400, 'plan.anchorPrompt must be a string');
   }
+  if (raw.anchorPrompt.length > MAX_ANCHOR_PROMPT_LEN) {
+    throw new HttpError(400, `plan.anchorPrompt exceeds maximum length of ${MAX_ANCHOR_PROMPT_LEN} characters`);
+  }
   if (!Array.isArray(raw.beats)) {
     throw new HttpError(400, 'plan.beats must be an array');
   }
@@ -581,13 +827,18 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
     throw new HttpError(400, 'plan.shots must be an array');
   }
 
+  let prevBeatIndex = -1;
   const beats: ScriptBeat[] = raw.beats.map((item, idx) => {
     if (!isPlainObject(item)) {
       throw new HttpError(400, `plan.beats[${idx}] must be an object`);
     }
-    if (typeof item.index !== 'number' || !Number.isFinite(item.index)) {
-      throw new HttpError(400, `plan.beats[${idx}].index must be a finite number`);
+    if (typeof item.index !== 'number' || !Number.isSafeInteger(item.index) || item.index < 0) {
+      throw new HttpError(400, `plan.beats[${idx}].index must be a non-negative safe integer`);
     }
+    if (idx > 0 && item.index <= prevBeatIndex) {
+      throw new HttpError(400, `plan.beats[${idx}].index must be unique and strictly increasing`);
+    }
+    prevBeatIndex = item.index;
     if (typeof item.startSec !== 'number' || !Number.isFinite(item.startSec) || item.startSec < 0) {
       throw new HttpError(400, `plan.beats[${idx}].startSec must be a non-negative finite number`);
     }
@@ -607,6 +858,12 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
       originalText: item.originalText,
       newText: item.newText,
     };
+    if (typeof item.shown === 'boolean') {
+      beat.shown = item.shown;
+    }
+    if (typeof item.speech === 'string') {
+      beat.speech = item.speech;
+    }
     if (item.maxChars !== undefined) {
       if (typeof item.maxChars !== 'number' || !Number.isFinite(item.maxChars) || item.maxChars <= 0) {
         throw new HttpError(400, `plan.beats[${idx}].maxChars must be a positive number`);
@@ -727,9 +984,14 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
     plan.splitEndSec = raw.splitEndSec;
   }
   // Preserve optional extended plan metadata fields (added by pipeline-eng)
-  for (const strKey of ['planVersion', 'aspect', 'rewriteWarning'] as const) {
+  for (const strKey of ['planVersion', 'aspect', 'rewriteWarning', 'detectedLanguage'] as const) {
     if (typeof raw[strKey] === 'string') {
       plan[strKey] = raw[strKey];
+    }
+  }
+  for (const boolKey of ['partialRewrite', 'captionShowAll'] as const) {
+    if (typeof raw[boolKey] === 'boolean') {
+      plan[boolKey] = raw[boolKey];
     }
   }
   for (const numKey of ['canvasWidth', 'canvasHeight', 'maxClipSec'] as const) {
@@ -803,6 +1065,7 @@ async function recomputeJobEstimate(
       job.voiceMode,
       totalChars,
       deps.fetchImpl,
+      options.guard?.signal,
     );
     const current = canApplySnapshot();
     if (!current) {
@@ -853,20 +1116,18 @@ function normalizeLoopbackHostHeader(rawHost: string): string | null {
 function checkHeaderOriginMatchesHost(
   headerName: 'Origin' | 'Referer',
   headerValue: string,
-  normalizedHost: string | null,
+  normalizedHost: string,
 ): { ok: true } | { ok: false; reason: string } {
   try {
     const parsed = new URL(headerValue);
-    const protoOk = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    const protoOk = parsed.protocol === 'http:';
     const hostOk = LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
     if (!protoOk || !hostOk) {
       return { ok: false, reason: `Cross-origin request blocked (${headerName}: ${headerValue})` };
     }
-    if (normalizedHost !== null) {
-      const expectedHost = new URL(`${parsed.protocol}//${normalizedHost}`).host.toLowerCase();
-      if (parsed.host.toLowerCase() !== expectedHost) {
-        return { ok: false, reason: `Cross-origin request blocked (${headerName}: ${headerValue} != Host: ${normalizedHost})` };
-      }
+    const expectedHost = new URL(`http://${normalizedHost}`).host.toLowerCase();
+    if (parsed.host.toLowerCase() !== expectedHost) {
+      return { ok: false, reason: `Cross-origin request blocked (${headerName}: ${headerValue} != Host: ${normalizedHost})` };
     }
     return { ok: true };
   } catch {
@@ -877,20 +1138,25 @@ function checkHeaderOriginMatchesHost(
 /**
  * Defense-in-depth DNS rebinding + strict same-origin CSRF guard for the local loopback workbench API:
  * - Validates `Host` against the loopback allowlist on ALL HTTP methods (including GET/HEAD)
- *   to defeat DNS rebinding.
- * - Blocks cross-site / cross-port browser mutations carrying foreign Sec-Fetch-Site, Origin, or Referer headers
- *   while permitting same-origin UI requests (including Vite dev proxy with changeOrigin: false) and headerless local CLI/curl calls.
+ *   to defeat DNS rebinding (and rejects missing `Host`).
+ * - Blocks cross-site / cross-port / scheme-mismatched browser mutations carrying foreign Sec-Fetch-Site,
+ *   Origin, or Referer headers while permitting same-origin UI requests (including Vite dev proxy with
+ *   changeOrigin: false) and headerless local CLI/curl calls.
  */
 export function checkLoopbackCsrf(
   method: string,
   headers: IncomingMessage['headers'],
 ): { ok: true } | { ok: false; reason: string } {
-  let normalizedHost: string | null = null;
-  if (headers.host !== undefined) {
-    normalizedHost = typeof headers.host === 'string' ? normalizeLoopbackHostHeader(headers.host) : null;
-    if (!normalizedHost) {
-      return { ok: false, reason: `Non-loopback Host header blocked (Host: ${String(headers.host)})` };
-    }
+  const rawHost = headers.host;
+  const normalizedHost = typeof rawHost === 'string' ? normalizeLoopbackHostHeader(rawHost) : null;
+  if (!normalizedHost) {
+    return {
+      ok: false,
+      reason:
+        rawHost === undefined || rawHost === ''
+          ? 'Missing Host header blocked'
+          : `Non-loopback Host header blocked (Host: ${String(rawHost)})`,
+    };
   }
 
   if (!MUTATING_METHODS.has(method.toUpperCase())) return { ok: true };
@@ -934,7 +1200,11 @@ function validateOptionalBoundedString(value: unknown, field: string, maxLen: nu
   return value;
 }
 
-export function createRequestHandler(deps: RouterDeps) {
+export type WorkbenchRequestHandler = ((req: IncomingMessage, res: ServerResponse) => Promise<void>) & {
+  abortActiveOpsAndWait: (timeoutMs?: number) => Promise<void>;
+};
+
+export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler {
   const activeOps = new Map<string, AbortController>();
   const activeOpPromises = new Map<string, Promise<void>>();
   const deletingJobs = new Set<string>();
@@ -993,7 +1263,19 @@ export function createRequestHandler(deps: RouterDeps) {
     return latest;
   };
 
-  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+  const abortActiveOpsAndWait = async (timeoutMs = 5000): Promise<void> => {
+    const promises = [...activeOpPromises.values()];
+    for (const controller of activeOps.values()) {
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
+    }
+    if (promises.length > 0) {
+      await waitWithTimeout(Promise.allSettled(promises), timeoutMs);
+    }
+  };
+
+  const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const method = (req.method || 'GET').toUpperCase();
     let url: URL;
     let pathname: string;
@@ -1042,7 +1324,11 @@ export function createRequestHandler(deps: RouterDeps) {
 
       // --- Jobs collection ---
       if (method === 'GET' && pathname === '/api/jobs') {
-        sendJson(res, 200, { jobs: deps.db.listJobs(50) });
+        const limit = parsePaginationParam(url.searchParams.get('limit'), 50, 1, 200);
+        const offset = parsePaginationParam(url.searchParams.get('offset'), 0, 0, Number.MAX_SAFE_INTEGER);
+        const total = deps.db.countJobs();
+        const jobs = deps.db.listJobs(limit, offset);
+        sendJson(res, 200, { jobs, total, limit, offset });
         return;
       }
 
@@ -1065,6 +1351,7 @@ export function createRequestHandler(deps: RouterDeps) {
         if (trimEndSec <= trimStartSec) {
           throw new HttpError(400, '裁切结束时间必须大于开始时间 (trimEndSec > trimStartSec)');
         }
+        const language = parseOptionalLanguage(body.language);
 
         const resolved = deps.configStore.getResolved();
         let mergedModels: JobModels = { ...resolved.defaults };
@@ -1090,26 +1377,34 @@ export function createRequestHandler(deps: RouterDeps) {
         const workDir = join(resolved.jobsDir, id);
         mkdirSync(join(workDir, 'inputs'), { recursive: true });
 
-        const titleStr = typeof body.title === 'string' ? body.title.trim() : '';
-        const topicStr = typeof body.topic === 'string' ? body.topic.trim() : '';
-        const refAudioTextStr = typeof body.refAudioText === 'string' ? body.refAudioText.trim() : '';
+        const titleStr = typeof body.title === 'string' ? body.title.trim().slice(0, MAX_TITLE_LEN) : '';
+        const topicStr = typeof body.topic === 'string' ? body.topic.trim().slice(0, MAX_TOPIC_LEN) : '';
+        const refAudioTextStr =
+          typeof body.refAudioText === 'string' ? body.refAudioText.trim().slice(0, MAX_REF_AUDIO_TEXT_LEN) : '';
 
-        const job = deps.db.createJob({
-          id,
-          title: titleStr || topicStr || `复刻任务 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`,
-          topic: topicStr,
-          voiceMode: body.voiceMode === 'clone_narration' ? 'clone_narration' : 'native_host',
-          autoRun: Boolean(body.autoRun),
-          trimStartSec,
-          trimEndSec,
-          anchorStrategy:
-            body.anchorStrategy === 'creative' || body.anchorStrategy === 'raw_original'
-              ? body.anchorStrategy
-              : 'faithful_bg',
-          refAudioText: refAudioTextStr,
-          models: mergedModels,
-          workDir,
-        });
+        let job: JobRecord;
+        try {
+          job = deps.db.createJob({
+            id,
+            title: titleStr || topicStr || `复刻任务 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`,
+            topic: topicStr,
+            voiceMode: body.voiceMode === 'clone_narration' ? 'clone_narration' : 'native_host',
+            autoRun: Boolean(body.autoRun),
+            trimStartSec,
+            trimEndSec,
+            anchorStrategy:
+              body.anchorStrategy === 'creative' || body.anchorStrategy === 'raw_original'
+                ? body.anchorStrategy
+                : 'faithful_bg',
+            refAudioText: refAudioTextStr,
+            ...(language !== undefined ? { language } : {}),
+            models: mergedModels,
+            workDir,
+          });
+        } catch (err) {
+          safeRmPath(workDir);
+          throw err;
+        }
         sendJson(res, 201, { job });
         return;
       }
@@ -1130,17 +1425,22 @@ export function createRequestHandler(deps: RouterDeps) {
         }
 
         if (method === 'GET' && !sub) {
-          sendJson(res, 200, { job, events: deps.db.listEvents(jobId, 100) });
+          sendJson(res, 200, { job: enrichJobWithStudioState(job, deps.db), events: deps.db.listEvents(jobId, 100) });
           return;
         }
 
         if (method === 'PATCH' && !sub) {
           await withJobOp(jobId, async (op) => {
             const raw = await readJsonBody<Record<string, unknown>>(req);
-            const currentJob = requireLiveEditableJob(jobId, op);
+            let currentJob = requireLiveEditableJob(jobId, op);
             const safePatch: UpdateJobPatch = {};
-            if (typeof raw.title === 'string') safePatch.title = raw.title.trim().slice(0, 120) || currentJob.title;
-            if (typeof raw.topic === 'string') safePatch.topic = raw.topic.slice(0, 500);
+            if (typeof raw.title === 'string') {
+              safePatch.title = raw.title.trim().slice(0, MAX_TITLE_LEN) || DEFAULT_JOB_TITLE;
+            }
+            if (typeof raw.topic === 'string') safePatch.topic = raw.topic.slice(0, MAX_TOPIC_LEN);
+            if (raw.language !== undefined) {
+              safePatch.language = parseOptionalLanguage(raw.language);
+            }
             if (raw.voiceMode !== undefined) {
               if (raw.voiceMode !== 'native_host' && raw.voiceMode !== 'clone_narration') {
                 throw new HttpError(400, 'Invalid voiceMode (native_host | clone_narration)');
@@ -1185,6 +1485,10 @@ export function createRequestHandler(deps: RouterDeps) {
               if (trimReallyChanged) {
                 safePatch.plan = null;
                 safePatch.estimate = null;
+                safePatch.result = null;
+                safePatch.errorMessage = null;
+                safePatch.status = 'draft';
+                safePatch.stage = 'upload';
               }
             }
             if (
@@ -1194,7 +1498,9 @@ export function createRequestHandler(deps: RouterDeps) {
             ) {
               safePatch.anchorStrategy = raw.anchorStrategy;
             }
-            if (typeof raw.refAudioText === 'string') safePatch.refAudioText = raw.refAudioText.slice(0, 1000);
+            if (typeof raw.refAudioText === 'string') {
+              safePatch.refAudioText = raw.refAudioText.slice(0, MAX_REF_AUDIO_TEXT_LEN);
+            }
             if (raw.models !== undefined) {
               if (!isPlainObject(raw.models)) {
                 throw new HttpError(400, 'models must be an object');
@@ -1211,6 +1517,12 @@ export function createRequestHandler(deps: RouterDeps) {
                 videoResolution: nextRes,
                 tts: typeof m.tts === 'string' ? m.tts.trim() : currentJob.models.tts,
               };
+            }
+
+            if (trimReallyChanged) {
+              await deps.studioPool.closeJobAndWait(jobId);
+              currentJob = requireLiveEditableJob(jobId, op);
+              invalidateJobArtifacts(currentJob, 'trim', deps.db);
             }
 
             let updated: JobRecord | null = deps.db.updateJob(jobId, safePatch);
@@ -1233,8 +1545,9 @@ export function createRequestHandler(deps: RouterDeps) {
               sendJson(res, 404, { error: 'Job not found' });
               return;
             }
-            deps.hub.emit(jobId, 'job', updated);
-            sendJson(res, 200, { job: updated });
+            const enriched = enrichJobWithStudioState(updated, deps.db);
+            deps.hub.emit(jobId, 'job', enriched);
+            sendJson(res, 200, { job: enriched });
           });
           return;
         }
@@ -1253,16 +1566,22 @@ export function createRequestHandler(deps: RouterDeps) {
               deps.studioPool.closeJobAndWait(jobId),
             ]);
             deps.hub.closeJob(jobId);
+            const jobsDir = deps.configStore.jobsDir;
+            const safeWorkDir = resolveInside(jobsDir, relative(jobsDir, job.workDir));
             deps.db.deleteJob(jobId);
-            try {
-              rmSync(job.workDir, { recursive: true, force: true });
-            } catch {
-              await new Promise((r) => setTimeout(r, 100));
+            if (safeWorkDir) {
               try {
-                rmSync(job.workDir, { recursive: true, force: true });
+                rmSync(safeWorkDir, { recursive: true, force: true });
               } catch {
-                // ignore residual OS lock after DB row is deleted
+                await new Promise((r) => setTimeout(r, 100));
+                try {
+                  rmSync(safeWorkDir, { recursive: true, force: true });
+                } catch {
+                  // ignore residual OS lock after DB row is deleted
+                }
               }
+            } else {
+              console.warn(`[workbench] Refusing to remove job directory outside jobs root: "${job.workDir}"`);
             }
             sendJson(res, 200, { ok: true });
           } finally {
@@ -1278,7 +1597,7 @@ export function createRequestHandler(deps: RouterDeps) {
           }
           if (!deps.hub.subscribe(jobId, res)) return;
           const recent = deps.db.listEvents(jobId, 100);
-          deps.hub.send(jobId, res, 'snapshot', { job, events: recent });
+          deps.hub.send(jobId, res, 'snapshot', { job: enrichJobWithStudioState(job, deps.db), events: recent });
           return;
         }
 
@@ -1304,27 +1623,77 @@ export function createRequestHandler(deps: RouterDeps) {
             }
             const prevAsset = deps.db.getAssetByRole(jobId, role);
 
-            const sizeBytes = await streamUploadToFile(
-              req,
-              absPath,
-              maxUploadBytes,
-              () => {
-                requireLiveEditableJob(jobId, op);
-              },
-              op.signal,
-            );
+            const { tmpPath, sizeBytes } = await streamUploadToTempFile(req, absPath, maxUploadBytes, op.signal);
 
-            // Guard against concurrent job deletion during upload
+            // Guard against concurrent job deletion or abort before touching existing file or DB
             if (deletingJobs.has(jobId)) {
-              safeRmPath(absPath);
+              safeRmPath(tmpPath);
               sendJson(res, 404, { error: 'Job not found' });
               return;
             }
-            const currentJob = deps.db.getJob(jobId);
+            if (op.signal.aborted) {
+              safeRmPath(tmpPath);
+              throw new HttpError(409, '任务操作已取消');
+            }
+            let currentJob = deps.db.getJob(jobId);
             if (!currentJob) {
-              safeRmPath(absPath);
+              safeRmPath(tmpPath);
               sendJson(res, 404, { error: 'Job not found' });
               return;
+            }
+
+            // Close Studio session BEFORE removing project/ artifacts or replacing active inputs
+            if (
+              role === 'ref_video' ||
+              role === 'person_image' ||
+              (role === 'ref_audio' && currentJob.status === 'completed')
+            ) {
+              await deps.studioPool.closeJobAndWait(jobId);
+              if (deletingJobs.has(jobId)) {
+                safeRmPath(tmpPath);
+                sendJson(res, 404, { error: 'Job not found' });
+                return;
+              }
+              if (op.signal.aborted) {
+                safeRmPath(tmpPath);
+                throw new HttpError(409, '任务操作已取消');
+              }
+              const refreshed = deps.db.getJob(jobId);
+              if (!refreshed) {
+                safeRmPath(tmpPath);
+                sendJson(res, 404, { error: 'Job not found' });
+                return;
+              }
+              currentJob = refreshed;
+            }
+
+            try {
+              requireLiveEditableJob(jobId, op);
+            } catch (err) {
+              safeRmPath(tmpPath);
+              throw err;
+            }
+
+            // Atomically swap new upload into place while keeping a backup of any overwritten file
+            // so a transient DB error never deletes the previous valid file.
+            let backupPath: string | null = null;
+            if (existsSync(absPath)) {
+              const candidateBackup = `${absPath}.bak-${randomUUID()}`;
+              renameSync(absPath, candidateBackup);
+              backupPath = candidateBackup;
+            }
+            try {
+              renameSync(tmpPath, absPath);
+            } catch (err) {
+              safeRmPath(tmpPath);
+              if (backupPath) {
+                try {
+                  renameSync(backupPath, absPath);
+                } catch {
+                  // ignore restore failure
+                }
+              }
+              throw err;
             }
 
             const mime = SAFE_JOB_FILE_MIME_MAP[ext] || 'application/octet-stream';
@@ -1339,8 +1708,17 @@ export function createRequestHandler(deps: RouterDeps) {
                 mime,
                 sizeBytes,
               });
+              if (backupPath) safeRmPath(backupPath);
             } catch (dbErr) {
-              safeRmPath(absPath);
+              if (backupPath) {
+                try {
+                  renameSync(backupPath, absPath);
+                } catch {
+                  // leave existing path intact if restore fails
+                }
+              } else {
+                safeRmPath(absPath);
+              }
               if (deletingJobs.has(jobId) || !deps.db.getJob(jobId)) {
                 sendJson(res, 404, { error: 'Job not found' });
                 return;
@@ -1348,58 +1726,55 @@ export function createRequestHandler(deps: RouterDeps) {
               throw dbErr;
             }
 
-            // Close Studio session BEFORE removing project/ artifacts on ref_video replacement
-            let jobForInvalidation = currentJob;
-            if (role === 'ref_video') {
-              await deps.studioPool.closeJobAndWait(jobId);
-              if (deletingJobs.has(jobId)) {
-                safeRmPath(absPath);
-                sendJson(res, 404, { error: 'Job not found' });
-                return;
-              }
-              const refreshed = deps.db.getJob(jobId);
-              if (!refreshed) {
-                safeRmPath(absPath);
-                sendJson(res, 404, { error: 'Job not found' });
-                return;
-              }
-              jobForInvalidation = refreshed;
-            }
-
             // Remove any orphaned old file with a different extension for the same role
             if (prevAsset && prevAsset.relPath !== relPath) {
-              const prevAbs = resolveInside(jobForInvalidation.workDir, prevAsset.relPath);
+              const prevAbs = resolveInside(currentJob.workDir, prevAsset.relPath);
               if (prevAbs && prevAbs !== absPath) {
                 safeRmPath(prevAbs);
               }
             }
             for (const otherExt of ALLOWED_UPLOAD_EXTS[role]) {
               if (otherExt !== ext) {
-                const otherAbs = resolveInside(jobForInvalidation.workDir, `inputs/${role}${otherExt}`);
+                const otherAbs = resolveInside(currentJob.workDir, `inputs/${role}${otherExt}`);
                 if (otherAbs && otherAbs !== absPath) {
                   safeRmPath(otherAbs);
                 }
               }
             }
 
-            invalidateJobArtifacts(jobForInvalidation, role, deps.db);
+            invalidateJobArtifacts(currentJob, role, deps.db);
 
             let durationSec: number | null = null;
             if (role === 'ref_video') {
               const resolved = deps.configStore.getResolved();
-              durationSec = await probeMediaDuration(absPath, undefined, resolved.tools.ffmpegBin);
+              durationSec = await probeMediaDuration(
+                absPath,
+                createBoundedProbeRunner(op.signal, PROBE_TIMEOUT_MS),
+                resolved.tools.ffmpegBin,
+              );
               if (deletingJobs.has(jobId)) {
                 sendJson(res, 404, { error: 'Job not found' });
                 return;
               }
+              if (op.signal.aborted) {
+                throw new HttpError(409, '任务操作已取消');
+              }
               const activeRefAsset = deps.db.getAssetByRole(jobId, 'ref_video');
-              if (activeRefAsset?.id === asset.id && durationSec !== null && durationSec > 0) {
-                const defaultEnd = Math.max(0.1, Number(Math.min(durationSec, 10.7).toFixed(1)));
-                deps.db.updateJob(jobId, {
-                  refVideoDurationSec: durationSec,
-                  trimStartSec: 0,
-                  trimEndSec: defaultEnd,
-                });
+              if (activeRefAsset?.id === asset.id) {
+                if (durationSec !== null && durationSec > 0) {
+                  const defaultEnd = Math.max(0.1, Number(Math.min(durationSec, 10.7).toFixed(1)));
+                  deps.db.updateJob(jobId, {
+                    refVideoDurationSec: durationSec,
+                    trimStartSec: 0,
+                    trimEndSec: defaultEnd,
+                  });
+                } else {
+                  deps.db.updateJob(jobId, {
+                    refVideoDurationSec: null,
+                    trimStartSec: 0,
+                    trimEndSec: 10.7,
+                  });
+                }
               }
             }
 
@@ -1408,8 +1783,9 @@ export function createRequestHandler(deps: RouterDeps) {
               sendJson(res, 404, { error: 'Job not found' });
               return;
             }
-            deps.hub.emit(jobId, 'job', latest);
-            sendJson(res, 200, { asset, durationSec, job: latest });
+            const enriched = enrichJobWithStudioState(latest, deps.db);
+            deps.hub.emit(jobId, 'job', enriched);
+            sendJson(res, 200, { asset, durationSec, job: enriched });
           });
           return;
         }
@@ -1459,23 +1835,36 @@ export function createRequestHandler(deps: RouterDeps) {
         }
 
         if (method === 'POST' && sub === 'analyze') {
-          assertJobEditableNow(jobId);
-          if (!deps.db.getAssetByRole(jobId, 'ref_video')) {
-            sendJson(res, 400, { error: '请先上传参考视频' });
-            return;
-          }
-          if (job.voiceMode === 'clone_narration' && !deps.db.getAssetByRole(jobId, 'ref_audio')) {
-            sendJson(res, 400, { error: '克隆旁白模式请先上传参考声音文件' });
-            return;
-          }
-          deps.db.updateJob(jobId, { status: 'queued', stage: 'trim', errorMessage: null });
-          const queued = deps.queue.enqueue({
-            jobId,
-            run: (signal) => deps.pipeline.runAnalyzeStage(jobId, signal),
+          await withJobOp(jobId, async (op) => {
+            const currentJob = requireLiveEditableJob(jobId, op);
+            if (!deps.db.getAssetByRole(jobId, 'ref_video')) {
+              sendJson(res, 400, { error: '请先上传参考视频' });
+              return;
+            }
+            if (currentJob.voiceMode === 'clone_narration' && !deps.db.getAssetByRole(jobId, 'ref_audio')) {
+              sendJson(res, 400, { error: '克隆旁白模式请先上传参考声音文件' });
+              return;
+            }
+            const resolved = deps.configStore.getResolved();
+            if (!existsSync(resolved.tools.cliPath)) {
+              sendJson(res, 400, { error: 'Popost CLI 尚未构建，请先在仓库根目录运行 npm run build:skill' });
+              return;
+            }
+            if (!resolved.tools.ffmpegAvailable) {
+              sendJson(res, 400, { error: '未检测到 FFmpeg，请先安装 ffmpeg 并确保其在 PATH 中（或设置 POPOST_FFMPEG）' });
+              return;
+            }
+            await deps.studioPool.closeJobAndWait(jobId);
+            requireLiveEditableJob(jobId, op);
+            deps.db.updateJob(jobId, { status: 'queued', stage: 'trim', errorMessage: null });
+            const queued = deps.queue.enqueue({
+              jobId,
+              run: (signal) => deps.pipeline.runAnalyzeStage(jobId, signal),
+            });
+            const latest = deps.db.getJob(jobId);
+            if (latest) deps.hub.emit(jobId, 'job', latest);
+            sendJson(res, 202, { ok: true, position: queued.position, job: latest });
           });
-          const latest = deps.db.getJob(jobId);
-          if (latest) deps.hub.emit(jobId, 'job', latest);
-          sendJson(res, 202, { ok: true, position: queued.position, job: latest });
           return;
         }
 
@@ -1513,8 +1902,9 @@ export function createRequestHandler(deps: RouterDeps) {
               sendJson(res, 404, { error: 'Job not found' });
               return;
             }
-            deps.hub.emit(jobId, 'job', updated);
-            sendJson(res, 200, { job: updated });
+            const enriched = enrichJobWithStudioState(updated, deps.db);
+            deps.hub.emit(jobId, 'job', enriched);
+            sendJson(res, 200, { job: enriched });
           });
           return;
         }
@@ -1533,11 +1923,15 @@ export function createRequestHandler(deps: RouterDeps) {
               strategy = body.strategy as AnchorStrategy;
             }
 
+            await deps.studioPool.closeJobAndWait(jobId);
+            requireLiveEditableJob(jobId, op);
+
             const out = await deps.pipeline.generateAnchorImage(jobId, {
               ...(prompt !== undefined ? { prompt } : {}),
               ...(strategy !== undefined ? { strategy } : {}),
               ...(imageModel !== undefined ? { imageModel } : {}),
               signal: op.signal,
+              skipJobEmit: true,
             });
             if (deletingJobs.has(jobId)) {
               sendJson(res, 404, { error: 'Job not found' });
@@ -1551,40 +1945,54 @@ export function createRequestHandler(deps: RouterDeps) {
             if (op.signal.aborted) {
               throw new HttpError(409, '任务操作已取消');
             }
-            sendJson(res, 200, { ...out, job: latest });
+            const enriched = enrichJobWithStudioState(latest, deps.db);
+            deps.hub.emit(jobId, 'job', enriched);
+            sendJson(res, 200, { ...out, job: enriched });
           });
           return;
         }
 
         if (method === 'POST' && sub === 'produce') {
-          assertJobEditableNow(jobId);
-          if (!job.plan) {
-            sendJson(res, 400, { error: '请先完成拆解与脚本规划' });
-            return;
-          }
-          const resolved = deps.configStore.getResolved();
-          const videoModel = job.models.video || resolved.defaults.video;
-          const ttsModel = job.models.tts || resolved.defaults.tts;
-          if (!resolved.baseUrl || !resolved.apiKey || !videoModel) {
-            sendJson(res, 400, { error: '请先在设置或任务中配置 MaaS 地址、API Key 与视频生成模型' });
-            return;
-          }
-          if (job.voiceMode === 'clone_narration' && !deps.db.getAssetByRole(jobId, 'ref_audio')) {
-            sendJson(res, 400, { error: '克隆旁白模式请先上传参考声音文件' });
-            return;
-          }
-          if (job.voiceMode === 'clone_narration' && !ttsModel) {
-            sendJson(res, 400, { error: '克隆旁白模式需要先配置声音克隆模型' });
-            return;
-          }
-          deps.db.updateJob(jobId, { status: 'queued', stage: 'video_gen', errorMessage: null });
-          const queued = deps.queue.enqueue({
-            jobId,
-            run: (signal) => deps.pipeline.runProduceStage(jobId, signal),
+          await withJobOp(jobId, async (op) => {
+            const currentJob = requireLiveEditableJob(jobId, op);
+            if (!currentJob.plan) {
+              sendJson(res, 400, { error: '请先完成拆解与脚本规划' });
+              return;
+            }
+            const resolved = deps.configStore.getResolved();
+            const videoModel = currentJob.models.video || resolved.defaults.video;
+            const ttsModel = currentJob.models.tts || resolved.defaults.tts;
+            if (!resolved.baseUrl || !resolved.apiKey || !videoModel) {
+              sendJson(res, 400, { error: '请先在设置或任务中配置 MaaS 地址、API Key 与视频生成模型' });
+              return;
+            }
+            if (currentJob.voiceMode === 'clone_narration' && !deps.db.getAssetByRole(jobId, 'ref_audio')) {
+              sendJson(res, 400, { error: '克隆旁白模式请先上传参考声音文件' });
+              return;
+            }
+            if (currentJob.voiceMode === 'clone_narration' && !ttsModel) {
+              sendJson(res, 400, { error: '克隆旁白模式需要先配置声音克隆模型' });
+              return;
+            }
+            if (!existsSync(resolved.tools.cliPath)) {
+              sendJson(res, 400, { error: 'Popost CLI 尚未构建，请先在仓库根目录运行 npm run build:skill' });
+              return;
+            }
+            if (!resolved.tools.ffmpegAvailable) {
+              sendJson(res, 400, { error: '未检测到 FFmpeg，请先安装 ffmpeg 并确保其在 PATH 中（或设置 POPOST_FFMPEG）' });
+              return;
+            }
+            await deps.studioPool.closeJobAndWait(jobId);
+            requireLiveEditableJob(jobId, op);
+            deps.db.updateJob(jobId, { status: 'queued', stage: 'video_gen', errorMessage: null });
+            const queued = deps.queue.enqueue({
+              jobId,
+              run: (signal) => deps.pipeline.runProduceStage(jobId, signal),
+            });
+            const latest = deps.db.getJob(jobId);
+            if (latest) deps.hub.emit(jobId, 'job', latest);
+            sendJson(res, 202, { ok: true, position: queued.position, job: latest });
           });
-          const latest = deps.db.getJob(jobId);
-          if (latest) deps.hub.emit(jobId, 'job', latest);
-          sendJson(res, 202, { ok: true, position: queued.position, job: latest });
           return;
         }
 
@@ -1598,7 +2006,7 @@ export function createRequestHandler(deps: RouterDeps) {
           }
           const cancelled = queueCancelled || opCancelled;
           if (queueCancelled) {
-            const updated = deps.db.updateJob(jobId, { status: 'cancelled', errorMessage: '任务已取消' });
+            const updated = deps.db.cancelJobIfActive(jobId, '任务已取消');
             if (updated) deps.hub.emit(jobId, 'job', updated);
           }
           sendJson(res, 200, { ok: true, cancelled });
@@ -1620,6 +2028,7 @@ export function createRequestHandler(deps: RouterDeps) {
             jobId,
             cliPath: resolved.tools.cliPath,
             projectDir,
+            workDir: job.workDir,
             referencePath: refClip && existsSync(refClip) ? refClip : undefined,
           });
           if (deletingJobs.has(jobId) || !deps.db.getJob(jobId)) {
@@ -1632,6 +2041,97 @@ export function createRequestHandler(deps: RouterDeps) {
             throw new HttpError(409, '任务状态已变更，请重试打开 Studio');
           }
           sendJson(res, 200, session);
+          return;
+        }
+
+        if (method === 'POST' && sub === 'studio/sync') {
+          await withJobOp(jobId, async (op) => {
+            const currentJob = requireLiveEditableJob(jobId, op);
+            const projectDir = resolveInside(currentJob.workDir, 'project');
+            if (!projectDir || !existsSync(projectDir)) {
+              sendJson(res, 400, { error: '该任务尚未生成 Studio 工程目录' });
+              return;
+            }
+            const newest = findNewestStudioExport(projectDir);
+            if (!newest) {
+              sendJson(res, 404, { error: '未找到可用的 Studio 导出成片（project/.studio/exports/*.mp4 或 project/out.mp4）' });
+              return;
+            }
+            const outDir = resolveInside(currentJob.workDir, 'project/out');
+            if (!outDir) {
+              throw new HttpError(403, 'Forbidden output directory');
+            }
+            mkdirSync(outDir, { recursive: true });
+            const finalAbs = join(outDir, 'final.mp4');
+            const tmpCopy = `${finalAbs}.sync-${randomUUID()}.tmp`;
+            const resolved = deps.configStore.getResolved();
+            let probedDuration: number | null = null;
+            let finalStat: ReturnType<typeof statSync>;
+            try {
+              copyFileSync(newest.absPath, tmpCopy);
+              probedDuration = await probeMediaDuration(
+                tmpCopy,
+                createBoundedProbeRunner(op.signal, PROBE_TIMEOUT_MS),
+                resolved.tools.ffmpegBin,
+              );
+              if (deletingJobs.has(jobId)) {
+                safeRmPath(tmpCopy);
+                sendJson(res, 404, { error: 'Job not found' });
+                return;
+              }
+              if (op.signal.aborted) {
+                safeRmPath(tmpCopy);
+                throw new HttpError(409, '任务操作已取消');
+              }
+              renameSync(tmpCopy, finalAbs);
+              finalStat = statSync(finalAbs);
+              if (finalStat.mtimeMs < newest.mtimeMs) {
+                try {
+                  const syncedTime = new Date(newest.mtimeMs);
+                  utimesSync(finalAbs, syncedTime, syncedTime);
+                  finalStat = statSync(finalAbs);
+                } catch {
+                  // ignore utimes failure on restricted filesystems
+                }
+              }
+            } catch (err) {
+              safeRmPath(tmpCopy);
+              throw err;
+            }
+            const asset = deps.db.upsertAsset({
+              id: randomUUID(),
+              jobId,
+              role: 'final_mp4',
+              filename: 'final.mp4',
+              relPath: 'project/out/final.mp4',
+              mime: 'video/mp4',
+              sizeBytes: finalStat.size,
+            });
+            const updatedAt = new Date().toISOString();
+            const latestBefore = deps.db.getJob(jobId);
+            if (!latestBefore) {
+              sendJson(res, 404, { error: 'Job not found' });
+              return;
+            }
+            const nextResult: JobResult = {
+              ...(latestBefore.result ?? {}),
+              outputMp4Url: asset.url,
+              studioExportAvailable: false,
+            };
+            if (probedDuration !== null && probedDuration > 0) {
+              nextResult.durationSec = probedDuration;
+            } else if (resolved.tools.ffmpegAvailable) {
+              delete nextResult.durationSec;
+            }
+            const updated = deps.db.updateJob(jobId, { result: nextResult });
+            if (!updated || deletingJobs.has(jobId)) {
+              sendJson(res, 404, { error: 'Job not found' });
+              return;
+            }
+            const enriched = enrichJobWithStudioState(updated, deps.db);
+            deps.hub.emit(jobId, 'job', enriched);
+            sendJson(res, 200, { job: enriched, syncedFrom: newest.relPath, updatedAt });
+          });
           return;
         }
 
@@ -1684,7 +2184,12 @@ export function createRequestHandler(deps: RouterDeps) {
             isFile = false;
           }
           if (isFile) {
-            sendFileWithRange(req, res, candidate, { sandboxed: false, headOnly: method === 'HEAD' });
+            const isImmutableAsset = pathname.startsWith('/assets/');
+            sendFileWithRange(req, res, candidate, {
+              sandboxed: false,
+              headOnly: method === 'HEAD',
+              cacheControl: isImmutableAsset ? 'public, max-age=31536000, immutable' : 'no-store',
+            });
             return;
           }
         }
@@ -1713,4 +2218,5 @@ export function createRequestHandler(deps: RouterDeps) {
       sendJson(res, status, { error: message });
     }
   };
+  return Object.assign(handler, { abortActiveOpsAndWait });
 }

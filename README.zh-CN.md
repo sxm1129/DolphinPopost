@@ -358,7 +358,7 @@ Popost 本身免费使用。你本地使用的 Agent 和模型服务各有自己
 
 ### 本地开发
 
-需要 Node.js `^20.19.0 || >=22.12.0` 和 npm。在仓库根目录运行以下命令。编辑器和 Skill 的类型检查、Lint 和测试由 `npm run check` 执行，其余构建和检查见 [GitHub Actions CI](./.github/workflows/ci.yml)。
+仓库根目录运行 `npm run check` 和本地 [Workbench 工作台](./packages/workbench/README.md) 需要 Node.js `>=22.13.0` 和 npm（独立的 `popost` Skill 包仍兼容 `^20.19.0 || >=22.12.0`）。在仓库根目录运行以下命令。编辑器、Skill 和工作台的类型检查、Lint 和测试由 `npm run check` 执行，其余构建和检查见 [GitHub Actions CI](./.github/workflows/ci.yml)。
 
 ```bash
 npm ci

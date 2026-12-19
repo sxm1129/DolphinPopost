@@ -179,18 +179,98 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
     expect(out.beats[0]?.newText).toBe('咖啡党看过来');
   });
 
-  it('does NOT retry on HTTP 401 or 429 and returns explicit fallbackReason', async () => {
-    for (const status of [401, 429]) {
-      let calls = 0;
-      const mockFetch: typeof fetch = async () => {
-        calls += 1;
-        return new Response(`error ${status}`, { status });
-      };
-      const out = await rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', baseRewriteInput, mockFetch);
-      expect(calls).toBe(1);
-      expect(out.fallbackReason).toContain(String(status));
-      expect(out.beats[0]?.newText).toBe(baseRewriteInput.beats[0]?.originalText);
-    }
+  it('does NOT retry on HTTP 401, retries with backoff on 429/503/network errors, and respects AbortSignal during backoff', async () => {
+    // 401: zero retries
+    let calls401 = 0;
+    const fetch401: typeof fetch = async () => {
+      calls401 += 1;
+      return new Response('unauthorized', { status: 401 });
+    };
+    const out401 = await rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', baseRewriteInput, fetch401);
+    expect(calls401).toBe(1);
+    expect(out401.fallbackReason).toContain('401');
+    expect(out401.beats[0]?.newText).toBe(baseRewriteInput.beats[0]?.originalText);
+
+    // 429 with Retry-After: 0 -> succeeds on 3rd attempt (2 retries)
+    let calls429 = 0;
+    const fetch429: typeof fetch = async () => {
+      calls429 += 1;
+      if (calls429 < 3) {
+        return new Response('rate limit', { status: 429, headers: { 'retry-after': '0' } });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  beats: [
+                    { index: 0, newText: '咖啡机真好用' },
+                    { index: 1, newText: '户外随时手冲' },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    };
+    const out429 = await rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', baseRewriteInput, fetch429);
+    expect(calls429).toBe(3);
+    expect(out429.fallbackReason).toBeUndefined();
+    expect(out429.beats[0]?.newText).toBe('咖啡机真好用');
+
+    // Persistent 503 -> bounded at 3 total attempts (1 initial + 2 retries)
+    let calls503 = 0;
+    const fetch503: typeof fetch = async () => {
+      calls503 += 1;
+      return new Response('unavailable', { status: 503, headers: { 'retry-after': '0' } });
+    };
+    const out503 = await rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', baseRewriteInput, fetch503);
+    expect(calls503).toBe(3);
+    expect(out503.fallbackReason).toContain('503');
+
+    // Transient network error -> retries and succeeds
+    let callsNet = 0;
+    const fetchNet: typeof fetch = async () => {
+      callsNet += 1;
+      if (callsNet === 1) throw new TypeError('fetch failed');
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  beats: [
+                    { index: 0, newText: '重连成功啦' },
+                    { index: 1, newText: '随时喝热咖啡' },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    };
+    const outNet = await rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', baseRewriteInput, fetchNet);
+    expect(callsNet).toBe(2);
+    expect(outNet.fallbackReason).toBeUndefined();
+    expect(outNet.beats[0]?.newText).toBe('重连成功啦');
+
+    // AbortSignal cancels retry backoff promptly
+    const ac = new AbortController();
+    let callsAbort = 0;
+    const fetchAbort: typeof fetch = async () => {
+      callsAbort += 1;
+      setTimeout(() => ac.abort(), 15);
+      return new Response('rate limit', { status: 429, headers: { 'retry-after': '5' } });
+    };
+    await expect(
+      rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', { ...baseRewriteInput, signal: ac.signal }, fetchAbort),
+    ).rejects.toThrow(/cancelled/i);
+    expect(callsAbort).toBe(1);
   });
 
   it('returns explicit fallbackReason when LLM returns malformed JSON or empty beats', async () => {
@@ -329,6 +409,7 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
     const out = await rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', baseRewriteInput, partialFetch);
     expect(out.beats[0]?.newText).toBe('改写第一句');
     expect(out.beats[1]?.newText).toBe(baseRewriteInput.beats[1]?.originalText);
+    expect(out.partialRewrite).toBe(true);
     expect(out.fallbackReason).toContain('1');
     expect(out.fallbackReason).toContain('缺失索引');
   });
@@ -431,5 +512,373 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
     expect(grouped.llm).toEqual([]);
     expect(grouped.image).toEqual([]);
     expect(grouped.all).toEqual(['asr-meta-1', 'upscale-meta-1']);
+  });
+
+  it('redacts raw, uppercase/lowercase percent-encoded, and JSON-escaped secret variants', () => {
+    const secret = 'sk-a/b+c"d\\e';
+    const encUpper = encodeURIComponent(secret);
+    const encLower = encUpper.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+    const jsonEsc = JSON.stringify(secret).slice(1, -1);
+    expect(encLower).not.toBe(encUpper);
+    expect(jsonEsc).not.toBe(secret);
+    const out = redactSecret(`raw=${secret} up=${encUpper} lo=${encLower} json=${jsonEsc}`, secret);
+    expect(out).toBe('raw=[REDACTED] up=[REDACTED] lo=[REDACTED] json=[REDACTED]');
+  });
+
+  it('prioritizes i2v before image, excludes non-gen models, keeps multimodal audio/vision LLMs in llm, and supports open families & bare/models responses', async () => {
+    const grouped = classifyModels([
+      'demo/kling-image2video',
+      'demo/wan-2.1-image-to-video',
+      'demo/img2vid-turbo',
+      'demo/sora-2',
+      'demo/veo-3',
+      'demo/runway-gen4',
+      'demo/luma-ray2',
+      'demo/pika-2',
+      'demo/vidu-q1',
+      'demo/flux-pro',
+      'demo/sdxl-turbo',
+      'demo/dall-e-3',
+      'demo/elevenlabs-v2',
+      'demo/chatterbox-turbo',
+      'demo/gpt-4o-audio',
+      'demo/qwen2-audio',
+      'demo/minicpm-v',
+      'demo/whisper-large-v3',
+      'demo/paraformer-zh',
+      'demo/sensevoice-small',
+      'demo/bge-m3',
+      'demo/gte-large',
+      'demo/e5-mistral',
+      'demo/jina-clip-v1',
+      { id: 'opaque/vlm-itt', task: 'image-text-to-text' },
+    ]);
+
+    expect(grouped.video).toEqual([
+      'demo/img2vid-turbo',
+      'demo/kling-image2video',
+      'demo/luma-ray2',
+      'demo/pika-2',
+      'demo/runway-gen4',
+      'demo/sora-2',
+      'demo/veo-3',
+      'demo/vidu-q1',
+      'demo/wan-2.1-image-to-video',
+    ]);
+    expect(grouped.image).toEqual(['demo/dall-e-3', 'demo/flux-pro', 'demo/sdxl-turbo']);
+    expect(grouped.tts).toEqual(['demo/chatterbox-turbo', 'demo/elevenlabs-v2']);
+    expect(grouped.llm).toEqual(['demo/gpt-4o-audio', 'demo/minicpm-v', 'demo/qwen2-audio', 'opaque/vlm-itt']);
+
+    // Bare-array response
+    const bareRes = await listGroupedModels(
+      'https://maas.example',
+      'sk-key',
+      async () => new Response(JSON.stringify(['demo/flux-schnell', 'demo/sora-turbo']), { status: 200 }),
+    );
+    expect(bareRes.image).toEqual(['demo/flux-schnell']);
+    expect(bareRes.video).toEqual(['demo/sora-turbo']);
+
+    // { models: [...] } response
+    const modelsRes = await listGroupedModels(
+      'https://maas.example',
+      'sk-key',
+      async () => new Response(JSON.stringify({ models: [{ id: 'demo/chatterbox-v1' }] }), { status: 200 }),
+    );
+    expect(modelsRes.tts).toEqual(['demo/chatterbox-v1']);
+
+    // Truncated + redacted HTTP error snippet
+    const secret = 'sk-models-secret-999';
+    await expect(
+      listGroupedModels(
+        'https://maas.example',
+        secret,
+        async () => new Response(`bad key ${secret} ${'z'.repeat(250)}`, { status: 500 }),
+      ),
+    ).rejects.toThrow(/HTTP 500: bad key \[REDACTED\]/);
+  });
+
+  it('computes accurate estimateProductionCost with strict currency, pricing_unit, case-insensitive tiers, numeric strings, anchor image, TTS unmark, and omittedCosts', async () => {
+    const models = {
+      llm: 'demo-llm',
+      image: 'demo-img',
+      video: 'demo-vid',
+      videoResolution: '480P' as const,
+      tts: 'demo-tts',
+    };
+    const shots = [{ id: 'host-talk', kind: 'host_talk' as const, seconds: 5, aspect: '9:16', prompt: 'p' }];
+
+    // Case 1: Confirmed CNY with string prices, lowercase tier key "480p", per_1k_chars, anchor image_price
+    const cnyFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/demo-vid')) {
+        return new Response(
+          JSON.stringify({ data: { currency: 'CNY', pricing_unit: 'video_second', pricing_tiers: { '480p': { unit_price: '0.12' } } } }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/demo-img')) {
+        return new Response(JSON.stringify({ data: { currency: 'CNY', image_price: '0.25' } }), { status: 200 });
+      }
+      if (url.endsWith('/demo-tts')) {
+        return new Response(JSON.stringify({ data: { currency: 'CNY', pricing_unit: '1k_chars', unit_price: '1.00' } }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const est1 = await estimateProductionCost(
+      'https://maas.example',
+      'sk-key',
+      models,
+      shots,
+      'clone_narration',
+      999,
+      cnyFetch,
+      undefined,
+      { includeAnchorImage: true, ttsText: '*你好*😀世界' },
+    );
+    expect(est1.currency).toBe('CNY');
+    // image=0.25, video=5*0.12=0.60, tts=5 codepoints/1000*1=0.005 (0.855 -> toFixed(2) === 0.85 in IEEE-754)
+    expect(est1.items.map((i) => i.estimatedCny)).toEqual([0.25, 0.6, 0.005]);
+    expect(est1.totalCny).toBe(0.85);
+    expect(est1.omittedCosts).toEqual(['LLM 文案改写']);
+
+    // Case 2: Non-CNY currency & output_price_per_m fallback MUST NOT be guessed as CNY
+    const usdFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/demo-vid')) {
+        return new Response(JSON.stringify({ data: { currency: 'USD', output_price_per_m: '14.26' } }), { status: 200 });
+      }
+      if (url.endsWith('/demo-tts')) {
+        return new Response(JSON.stringify({ data: { currency: 'CNY', pricing_unit: 'per_1m_chars', unit_price: '100' } }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const est2 = await estimateProductionCost('https://maas.example', 'sk-key', models, shots, 'clone_narration', 1000, usdFetch);
+    expect(est2.totalCny).toBeNull();
+    expect(est2.currency).toBeNull();
+    expect(est2.items[0]?.estimatedCny).toBeNull();
+    expect(est2.items[1]?.estimatedCny).toBe(0.1);
+    expect(est2.omittedCosts).toContain('LLM 文案改写');
+    expect(est2.omittedCosts).toContain('主口播/主体视频');
+    expect(est2.note).toContain('USD');
+
+    // Case 3: Missing currency on unit_price -> currency null + note; TTS audio_second & per_request & unknown unit
+    const unknownUnitFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/demo-vid')) {
+        return new Response(JSON.stringify({ data: { pricing_unit: 'video_second', unit_price: '0.5' } }), { status: 200 });
+      }
+      if (url.endsWith('/demo-tts')) {
+        return new Response(JSON.stringify({ data: { currency: 'CNY', pricing_unit: 'mystery_unit', unit_price: '2' } }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const est3 = await estimateProductionCost('https://maas.example', 'sk-key', models, shots, 'clone_narration', 50, unknownUnitFetch);
+    expect(est3.currency).toBeNull();
+    expect(est3.totalCny).toBeNull();
+    expect(est3.items[0]?.estimatedCny).toBeNull();
+    expect(est3.items[1]?.estimatedCny).toBeNull();
+    expect(est3.note).toContain('币种');
+    expect(est3.note).toContain('单位未知');
+
+    const audioSecEst = await estimateProductionCost(
+      'https://maas.example',
+      'sk-key',
+      models,
+      shots,
+      'clone_narration',
+      10,
+      async (input) =>
+        String(input).endsWith('/demo-tts')
+          ? new Response(JSON.stringify({ data: { currency: 'CNY', pricing_unit: 'audio_second', unit_price: '0.1' } }), { status: 200 })
+          : new Response('{}', { status: 404 }),
+    );
+    expect(audioSecEst.items[1]?.estimatedCny).toBe(0.5);
+
+    const reqEst = await estimateProductionCost(
+      'https://maas.example',
+      'sk-key',
+      models,
+      shots,
+      'clone_narration',
+      10,
+      async (input) =>
+        String(input).endsWith('/demo-tts')
+          ? new Response(JSON.stringify({ data: { currency: 'CNY', pricing_unit: 'per_request', unit_price: '0.3' } }), { status: 200 })
+          : new Response('{}', { status: 404 }),
+    );
+    expect(reqEst.items[1]?.estimatedCny).toBe(0.3);
+  });
+
+  it('hardens rewriteScriptWithLlm: max_tokens, finish_reason=length, object-with-beats, non-zh prompt, dual caps, duplicate indices, and capacity repair retry', async () => {
+    // 1. finish_reason === 'length' gives explicit truncation error & max_tokens: 4096 is sent
+    let capturedBody: Record<string, unknown> = {};
+    const truncatedOut = await rewriteScriptWithLlm(
+      'https://maas.example',
+      'sk-key',
+      'demo-llm',
+      baseRewriteInput,
+      async (_input, init) => {
+        capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({ choices: [{ finish_reason: 'length', message: { content: '' } }] }),
+          { status: 200 },
+        );
+      },
+    );
+    expect(capturedBody.max_tokens).toBe(4096);
+    expect(truncatedOut.fallbackReason).toContain('finish_reason=length');
+
+    // 2. Prefers JSON object containing beats array over earlier prose object
+    const proseOut = await rewriteScriptWithLlm(
+      'https://maas.example',
+      'sk-key',
+      'demo-llm',
+      baseRewriteInput,
+      async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    '说明 {"meta":"example"} 正式结果：{"beats":[{"index":0,"newText":"便携咖啡神器"},{"index":1,"newText":"露营也能手冲"}]}',
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+    );
+    expect(proseOut.fallbackReason).toBeUndefined();
+    expect(proseOut.beats[0]?.newText).toBe('便携咖啡神器');
+
+    // 3. Non-Chinese language omits Mandarin-only instructions & passes dual caps / unmarkedLen
+    let enPromptText = '';
+    const enOut = await rewriteScriptWithLlm(
+      'https://maas.example',
+      'sk-key',
+      'demo-llm',
+      {
+        topic: 'Portable espresso maker',
+        language: 'en',
+        aspect: '16:9',
+        hasSplitScreen: false,
+        anchorStrategy: 'faithful_bg',
+        hasPersonImage: true,
+        beats: [
+          {
+            index: 0,
+            startSec: 0,
+            endSec: 2,
+            originalText: '*Hello* world',
+            newText: '*Hello* world',
+            maxCjk: 10,
+            maxLatin: 20,
+          },
+        ],
+      },
+      async (_input, init) => {
+        enPromptText = String(init?.body ?? '');
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ beats: [{ index: 0, newText: 'Fresh coffee anywhere' }] }) } }],
+          }),
+          { status: 200 },
+        );
+      },
+    );
+    expect(enPromptText).not.toContain('适合中文短视频口播');
+    expect(enPromptText).not.toContain('±2字');
+    expect(enPromptText).toContain('maxCjk=10');
+    expect(enPromptText).toContain('maxLatin=20');
+    expect(enPromptText).toContain('unmarkedLen=11');
+    expect(enOut.fallbackReason).toContain('超出容量上限'); // "Fresh coffee anywhere" is 21 > 20
+
+    // 4. Duplicate beat indices reported cleanly & 1 repair retry shrinks over-capacity beat
+    let repairCalls = 0;
+    const repairOut = await rewriteScriptWithLlm(
+      'https://maas.example',
+      'sk-key',
+      'demo-llm',
+      {
+        ...baseRewriteInput,
+        beats: [
+          { index: 0, startSec: 0, endSec: 2, originalText: '大家看过来', newText: '大家看过来', maxChars: 6 },
+          { index: 1, startSec: 2, endSec: 4, originalText: '好物推荐', newText: '好物推荐', maxChars: 6 },
+        ],
+      },
+      async () => {
+        repairCalls += 1;
+        if (repairCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      beats: [
+                        { index: 0, newText: '这是一句明显超长的第一句' },
+                        { index: 0, newText: '重复的零号句' },
+                        { index: 1, newText: '咖啡神器' },
+                      ],
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    beats: [
+                      { index: 0, newText: '便携咖啡机' },
+                      { index: 1, newText: '随时喝手冲' },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    );
+    expect(repairCalls).toBe(2);
+    expect(repairOut.fallbackReason).toBeUndefined();
+    expect(repairOut.beats[0]?.newText).toBe('便携咖啡机');
+
+    // Duplicate index without repair still surfaces warning
+    const dupOut = await rewriteScriptWithLlm(
+      'https://maas.example',
+      'sk-key',
+      'demo-llm',
+      baseRewriteInput,
+      async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    beats: [
+                      { index: 0, newText: '第一句保留' },
+                      { index: 0, newText: '第一句重复' },
+                      { index: 1, newText: '第二句正常' },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+    );
+    expect(dupOut.beats[0]?.newText).toBe('第一句保留');
+    expect(dupOut.fallbackReason).toContain('重复节拍索引');
   });
 });

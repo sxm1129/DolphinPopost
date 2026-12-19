@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import type { StudioSessionInfo } from '../shared/types.ts';
 
 export class StudioPoolError extends Error {
@@ -12,6 +13,8 @@ export class StudioPoolError extends Error {
 }
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const STRIPPED_ENV_KEYS = new Set(['MAAS_API_KEY', 'POPOST_API_KEY', 'POPOST_LLM_KEY', 'POPOST_BASE_URL', 'POPOST_HOME']);
+const DEFAULT_MAX_SESSIONS = 4;
 
 interface ManagedStudio {
   jobId: string;
@@ -33,16 +36,56 @@ function isProcessAlive(proc: ChildProcess): boolean {
   return proc.exitCode === null && proc.signalCode === null;
 }
 
+function isProcessGroupAlive(pid: number): boolean {
+  if (process.platform === 'win32' || !pid || pid <= 0) return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+function signalProcessGroup(pid: number, sig: NodeJS.Signals): boolean {
+  if (process.platform === 'win32' || !pid || pid <= 0) return false;
+  try {
+    process.kill(-pid, sig);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function runWindowsTaskkill(pid: number): void {
+  if (process.platform !== 'win32' || !pid || pid <= 0) return;
+  try {
+    const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    killer.on('error', () => {
+      // ignore if taskkill is unavailable
+    });
+    killer.unref();
+  } catch {
+    // ignore
+  }
+}
+
 function signalProcess(proc: ChildProcess, sig: NodeJS.Signals): void {
-  if (process.platform !== 'win32' && proc.pid) {
-    try {
-      process.kill(-proc.pid, sig);
-      return;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === 'ESRCH') {
-        // Group may not exist or already exited — still try direct kill below
-      }
+  if (process.platform === 'win32') {
+    if (sig === 'SIGKILL' && proc.pid) {
+      runWindowsTaskkill(proc.pid);
     }
+    try {
+      proc.kill(sig);
+    } catch {
+      // ignore already exited
+    }
+    return;
+  }
+  if (proc.pid && signalProcessGroup(proc.pid, sig)) {
+    return;
   }
   try {
     proc.kill(sig);
@@ -51,8 +94,32 @@ function signalProcess(proc: ChildProcess, sig: NodeJS.Signals): void {
   }
 }
 
+function resolveIsolatedPopostHome(projectDir: string, workDir?: string): string {
+  const root = workDir || (basename(projectDir) === 'project' ? dirname(projectDir) : projectDir);
+  const popostHome = join(root, '.popost-home');
+  mkdirSync(popostHome, { recursive: true, mode: 0o700 });
+  return popostHome;
+}
+
+function buildStudioChildEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  overrides: NodeJS.ProcessEnv | undefined,
+  popostHome: string,
+): NodeJS.ProcessEnv {
+  const childEnv: NodeJS.ProcessEnv = { ...baseEnv, ...overrides };
+  for (const key of Object.keys(childEnv)) {
+    if (STRIPPED_ENV_KEYS.has(key.toUpperCase())) {
+      delete childEnv[key];
+    }
+  }
+  childEnv.POPOST_HOME = popostHome;
+  return childEnv;
+}
+
 function terminateChildAndWait(proc: ChildProcess, done: Promise<void>, timeoutMs: number): Promise<void> {
-  if (!isProcessAlive(proc)) return done;
+  const pid = proc.pid;
+  const groupAlive = () => (process.platform !== 'win32' && pid ? isProcessGroupAlive(pid) : false);
+  if (!isProcessAlive(proc) && !groupAlive()) return done;
 
   const bounded = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 6000;
   const escalateAfter = Math.max(100, Math.min(3000, Math.floor(bounded * 0.55)));
@@ -61,25 +128,81 @@ function terminateChildAndWait(proc: ChildProcess, done: Promise<void>, timeoutM
 
   return new Promise<void>((resolve) => {
     let finished = false;
+    let groupPollTimer: ReturnType<typeof setInterval> | null = null;
+    const startedAt = Date.now();
     const complete = () => {
       if (finished) return;
       finished = true;
       clearTimeout(escalateTimer);
       clearTimeout(totalTimer);
+      if (groupPollTimer) {
+        clearInterval(groupPollTimer);
+        groupPollTimer = null;
+      }
       resolve();
     };
 
-    const escalateTimer = setTimeout(() => {
+    const forceKillAll = () => {
+      if (process.platform === 'win32') {
+        if (pid) runWindowsTaskkill(pid);
+        if (isProcessAlive(proc)) {
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      if (pid && isProcessGroupAlive(pid)) {
+        signalProcessGroup(pid, 'SIGKILL');
+      }
       if (isProcessAlive(proc)) {
-        signalProcess(proc, 'SIGKILL');
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const escalateTimer = setTimeout(() => {
+      if (isProcessAlive(proc) || groupAlive()) {
+        forceKillAll();
       }
     }, escalateAfter);
     escalateTimer.unref();
 
-    const totalTimer = setTimeout(complete, bounded);
+    const totalTimer = setTimeout(() => {
+      if (isProcessAlive(proc) || groupAlive()) {
+        forceKillAll();
+      }
+      complete();
+    }, bounded);
     totalTimer.unref();
 
-    void done.finally(complete);
+    void done.finally(() => {
+      if (finished) return;
+      if (!groupAlive()) {
+        complete();
+        return;
+      }
+      // Leader exited on SIGTERM while grandchild processes (Chrome/ffmpeg) still hold the process group.
+      // Give grandchildren a brief grace window to exit on the initial SIGTERM, then SIGKILL -pid.
+      const graceMs = Math.max(50, Math.min(250, escalateAfter - (Date.now() - startedAt)));
+      const killDeadline = Date.now() + Math.max(50, graceMs);
+      groupPollTimer = setInterval(() => {
+        if (!groupAlive()) {
+          complete();
+          return;
+        }
+        if (Date.now() >= killDeadline) {
+          forceKillAll();
+          complete();
+        }
+      }, 25);
+      groupPollTimer.unref();
+    });
   });
 }
 
@@ -96,19 +219,47 @@ export class StudioProcessPool {
   private readonly sweeper: ReturnType<typeof setInterval>;
   private readonly idleTtlMs: number;
   private readonly startupTimeoutMs: number;
+  private readonly maxSessions: number;
   private closed = false;
 
-  constructor(idleTtlMs = 30 * 60 * 1000, startupTimeoutMs = 15_000) {
+  constructor(idleTtlMs = 30 * 60 * 1000, startupTimeoutMs = 15_000, maxSessions = DEFAULT_MAX_SESSIONS) {
     this.idleTtlMs = idleTtlMs;
     this.startupTimeoutMs = startupTimeoutMs;
+    this.maxSessions =
+      Number.isFinite(maxSessions) && maxSessions >= 1 ? Math.floor(maxSessions) : DEFAULT_MAX_SESSIONS;
     this.sweeper = setInterval(() => this.sweepIdle(), 60_000);
     this.sweeper.unref();
+  }
+
+  private countActiveSlots(excludingJobId?: string): number {
+    const ids = new Set<string>();
+    for (const id of this.sessions.keys()) ids.add(id);
+    for (const [id, op] of this.openingProcs.entries()) {
+      if (!op.cancelled) ids.add(id);
+    }
+    if (excludingJobId !== undefined) ids.delete(excludingJobId);
+    return ids.size;
+  }
+
+  private pickLruEvictionCandidate(excludingJobId: string): string | null {
+    let oldestId: string | null = null;
+    let oldestTs = Infinity;
+    for (const [id, entry] of this.sessions.entries()) {
+      if (id === excludingJobId) continue;
+      if (this.openingProcs.has(id) || this.closing.has(id)) continue;
+      if (entry.lastUsedAt < oldestTs) {
+        oldestTs = entry.lastUsedAt;
+        oldestId = id;
+      }
+    }
+    return oldestId;
   }
 
   async open(options: {
     jobId: string;
     cliPath: string;
     projectDir: string;
+    workDir?: string;
     referencePath?: string;
     env?: NodeJS.ProcessEnv;
   }): Promise<StudioSessionInfo> {
@@ -132,6 +283,33 @@ export class StudioProcessPool {
     const inFlightProc = this.openingProcs.get(options.jobId);
     if (inFlight && (!inFlightProc || !inFlightProc.cancelled)) return inFlight;
 
+    while (this.countActiveSlots(options.jobId) >= this.maxSessions) {
+      const victimId = this.pickLruEvictionCandidate(options.jobId);
+      if (!victimId) {
+        throw new StudioPoolError(
+          429,
+          `Studio session limit reached (${this.maxSessions}). Close an active Studio session and retry.`,
+        );
+      }
+      await this.closeJobAndWait(victimId, 3500);
+      if (this.closed) {
+        throw new StudioPoolError(503, 'Studio process pool is closed');
+      }
+      while (this.closing.has(options.jobId)) {
+        await this.closing.get(options.jobId);
+        if (this.closed) {
+          throw new StudioPoolError(503, 'Studio process pool is closed');
+        }
+      }
+      const reopened = this.sessions.get(options.jobId);
+      if (reopened && isProcessAlive(reopened.proc) && !reopened.proc.killed) {
+        return touchSession(reopened);
+      }
+      const concurrent = this.opening.get(options.jobId);
+      const concurrentProc = this.openingProcs.get(options.jobId);
+      if (concurrent && (!concurrentProc || !concurrentProc.cancelled)) return concurrent;
+    }
+
     const promise = this.spawnStudio(options).finally(() => {
       if (this.opening.get(options.jobId) === promise) {
         this.opening.delete(options.jobId);
@@ -145,6 +323,7 @@ export class StudioProcessPool {
     jobId: string;
     cliPath: string;
     projectDir: string;
+    workDir?: string;
     referencePath?: string;
     env?: NodeJS.ProcessEnv;
   }): Promise<StudioSessionInfo> {
@@ -170,10 +349,8 @@ export class StudioProcessPool {
       args.push('--reference', options.referencePath);
     }
 
-    const childEnv: NodeJS.ProcessEnv = { ...process.env, ...options.env };
-    delete childEnv.MAAS_API_KEY;
-    delete childEnv.POPOST_API_KEY;
-    delete childEnv.POPOST_LLM_KEY;
+    const popostHome = resolveIsolatedPopostHome(options.projectDir, options.workDir);
+    const childEnv = buildStudioChildEnv(process.env, options.env, popostHome);
 
     return await new Promise<StudioSessionInfo>((resolve, reject) => {
       const proc = spawn(process.execPath, args, {
@@ -218,7 +395,7 @@ export class StudioProcessPool {
           if (!settled) {
             settled = true;
             clearTimeout(timer);
-            reject(new Error(`Studio launch cancelled for job ${options.jobId}`));
+            reject(new StudioPoolError(409, `Studio launch cancelled for job ${options.jobId}`));
           }
           return killAndTrack(timeoutMs);
         },
@@ -230,7 +407,12 @@ export class StudioProcessPool {
         settled = true;
         clearOpeningProc();
         void killAndTrack(3500);
-        reject(new Error(`Studio failed to start within ${Math.round(this.startupTimeoutMs / 1000)}s: ${stderrBuf.slice(-300)}`));
+        reject(
+          new StudioPoolError(
+            504,
+            `Studio failed to start within ${Math.round(this.startupTimeoutMs / 1000)}s: ${stderrBuf.slice(-300)}`,
+          ),
+        );
       }, this.startupTimeoutMs);
 
       proc.on('error', (err) => {
@@ -241,7 +423,7 @@ export class StudioProcessPool {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
-          reject(new Error(`Failed to spawn Studio: ${err.message}`));
+          reject(new StudioPoolError(502, `Failed to spawn Studio: ${err.message}`));
         }
       });
 
@@ -283,7 +465,8 @@ export class StudioProcessPool {
               clearOpeningProc();
               void killAndTrack(3500);
               reject(
-                new Error(
+                new StudioPoolError(
+                  502,
                   `Studio returned malformed URL "${parsed.url}": ${urlErr instanceof Error ? urlErr.message : String(urlErr)}`,
                 ),
               );
@@ -295,7 +478,12 @@ export class StudioProcessPool {
               clearTimeout(timer);
               clearOpeningProc();
               void killAndTrack(3500);
-              reject(new Error(`Studio launch cancelled for job ${options.jobId}`));
+              reject(
+                new StudioPoolError(
+                  this.closed ? 503 : 409,
+                  `Studio launch cancelled for job ${options.jobId}`,
+                ),
+              );
               return;
             }
 
@@ -322,7 +510,7 @@ export class StudioProcessPool {
             clearTimeout(timer);
             clearOpeningProc();
             void killAndTrack(3500);
-            reject(new Error(parsed.error || 'Studio refused to start'));
+            reject(new StudioPoolError(502, parsed.error || 'Studio refused to start'));
             return;
           }
         }
@@ -341,7 +529,7 @@ export class StudioProcessPool {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
-          reject(new Error(`Studio exited early with code ${String(code)}: ${stderrBuf.slice(-300)}`));
+          reject(new StudioPoolError(502, `Studio exited early with code ${String(code)}: ${stderrBuf.slice(-300)}`));
         }
       });
     });

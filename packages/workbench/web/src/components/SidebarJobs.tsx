@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { JobRecord, JobStatus } from '../../../shared/types.ts';
+import { DEFAULT_JOB_TITLE } from '../api.ts';
 
 const STATUS_META: Record<JobStatus, { label: string; cls: string }> = {
   draft: { label: '草稿', cls: 'wb-badge-muted' },
@@ -13,15 +14,45 @@ const STATUS_META: Record<JobStatus, { label: string; cls: string }> = {
   cancelled: { label: '已取消', cls: 'wb-badge-warn' },
 };
 
+const RUNNING_STATUSES: ReadonlySet<JobStatus> = new Set([
+  'queued',
+  'analyzing',
+  'generating',
+  'rendering',
+]);
+
+function formatShortTime(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
 interface Props {
   jobs: JobRecord[];
+  total?: number;
+  loadingMore?: boolean;
   activeJobId: string | null;
   onSelect: (jobId: string) => void;
   onCreate: () => void;
   onDelete: (jobId: string) => void | Promise<void>;
+  onLoadMore?: () => void;
 }
 
-export function SidebarJobs({ jobs, activeJobId, onSelect, onCreate, onDelete }: Props) {
+export function SidebarJobs({
+  jobs,
+  total,
+  loadingMore = false,
+  activeJobId,
+  onSelect,
+  onCreate,
+  onDelete,
+  onLoadMore,
+}: Props) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
@@ -30,6 +61,15 @@ export function SidebarJobs({ jobs, activeJobId, onSelect, onCreate, onDelete }:
       setConfirmDeleteId(null);
     }
   }, [jobs, confirmDeleteId]);
+
+  const labelCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const job of jobs) {
+      const label = job.topic || job.title;
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    return counts;
+  }, [jobs]);
 
   const handleConfirmDelete = async (jobId: string) => {
     setDeletingId(jobId);
@@ -41,10 +81,15 @@ export function SidebarJobs({ jobs, activeJobId, onSelect, onCreate, onDelete }:
     }
   };
 
+  const totalCount = typeof total === 'number' && total > jobs.length ? total : jobs.length;
+  const hasMore = typeof total === 'number' && jobs.length < total && Boolean(onLoadMore);
+
   return (
     <aside className="wb-sidebar">
       <div className="wb-sidebar-head">
-        <span style={{ fontWeight: 600 }}>历史复刻任务 ({jobs.length})</span>
+        <span style={{ fontWeight: 600 }}>
+          历史复刻任务 ({totalCount > jobs.length ? `${jobs.length}/${totalCount}` : totalCount})
+        </span>
         <button type="button" className="wb-btn wb-btn-primary wb-btn-sm" onClick={onCreate}>
           + 新建
         </button>
@@ -57,9 +102,12 @@ export function SidebarJobs({ jobs, activeJobId, onSelect, onCreate, onDelete }:
         )}
         {jobs.map((job) => {
           const st = STATUS_META[job.status] ?? STATUS_META.draft;
+          const isRunning = RUNNING_STATUSES.has(job.status);
           const isConfirming = confirmDeleteId === job.id;
           const isDeleting = deletingId === job.id;
           const label = job.topic || job.title;
+          const showShortTime = label === DEFAULT_JOB_TITLE || (labelCounts.get(label) ?? 0) > 1;
+          const shortTime = showShortTime ? formatShortTime(job.createdAt) : '';
 
           return (
             <div
@@ -73,11 +121,12 @@ export function SidebarJobs({ jobs, activeJobId, onSelect, onCreate, onDelete }:
                   aria-current={job.id === activeJobId ? 'true' : undefined}
                   onClick={() => onSelect(job.id)}
                 >
-                  <div className="wb-job-title" title={label}>
+                  <div className="wb-job-title" title={shortTime ? `${label} (${shortTime})` : label}>
                     {label}
                   </div>
                   <div className="wb-job-meta">
                     <span className={`wb-badge ${st.cls}`}>{st.label}</span>
+                    {shortTime && <span className="wb-job-time">{shortTime}</span>}
                   </div>
                 </button>
                 {!isConfirming && (
@@ -85,9 +134,10 @@ export function SidebarJobs({ jobs, activeJobId, onSelect, onCreate, onDelete }:
                     type="button"
                     className="wb-btn wb-btn-sm wb-job-delete-btn"
                     style={{ padding: '2px 6px', fontSize: 11 }}
+                    aria-label={`删除任务 ${label}`}
                     disabled={isDeleting}
                     onClick={() => setConfirmDeleteId(job.id)}
-                    title="删除任务"
+                    title={`删除任务：${label}`}
                   >
                     删除
                   </button>
@@ -97,7 +147,9 @@ export function SidebarJobs({ jobs, activeJobId, onSelect, onCreate, onDelete }:
               {isConfirming && (
                 <div className="wb-confirm-box">
                   <div className="wb-confirm-text">
-                    删除「{label}」？将永久清理已生成的视频、音频和定妆照。
+                    {isRunning
+                      ? `警告：任务「${label}」正在运行（${st.label}），删除将尝试中止当前可能计费的流水线并永久清理所有产物。确定删除吗？`
+                      : `删除「${label}」？将永久清理已生成的视频、音频和定妆照。`}
                   </div>
                   <div className="wb-row" style={{ justifyContent: 'flex-end', gap: 6 }}>
                     <button
@@ -124,6 +176,19 @@ export function SidebarJobs({ jobs, activeJobId, onSelect, onCreate, onDelete }:
             </div>
           );
         })}
+        {hasMore && (
+          <div className="wb-sidebar-footer">
+            <button
+              type="button"
+              className="wb-btn wb-btn-sm"
+              style={{ width: '100%' }}
+              disabled={loadingMore}
+              onClick={onLoadMore}
+            >
+              {loadingMore ? '加载中...' : `加载更多（剩余 ${totalCount - jobs.length}）`}
+            </button>
+          </div>
+        )}
       </div>
     </aside>
   );

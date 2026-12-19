@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { JobRecord, JobStage, JobStatus } from '../../../shared/types.ts';
 import { api } from '../api.ts';
 
@@ -36,8 +36,11 @@ interface Props {
 
 export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
   const [cancelling, setCancelling] = useState(false);
+  const [cancelPending, setCancelPending] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [reanalyzing, setReanalyzing] = useState(false);
+  const jobIdRef = useRef(job.id);
+  jobIdRef.current = job.id;
 
   const activeIdx = STAGES.findIndex((s) => s.id === job.stage);
   const isRunning = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
@@ -46,48 +49,91 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
   const canRetry = isFailed || isCancelled;
   const shouldRetryProduce = STAGE2_STAGES.has(job.stage) && Boolean(job.plan);
   const hasRefVideo = Boolean(job.assets?.some((a) => a.role === 'ref_video'));
+  const hasPersonImage = Boolean(job.assets?.some((a) => a.role === 'person_image'));
   const hasRefAudio = Boolean(job.assets?.some((a) => a.role === 'ref_audio'));
   const missingCloneAudio = job.voiceMode === 'clone_narration' && !hasRefAudio;
   const actionBusy = cancelling || retrying || reanalyzing;
   const statusBadge = STATUS_BADGE[job.status] ?? STATUS_BADGE.draft;
 
+  useEffect(() => {
+    setCancelPending(false);
+    setCancelling(false);
+    setRetrying(false);
+    setReanalyzing(false);
+  }, [job.id]);
+
+  useEffect(() => {
+    if (!isRunning) {
+      setCancelPending(false);
+    }
+  }, [isRunning]);
+
   const handleCancel = async () => {
+    if (actionBusy || cancelPending) return;
+    const jobIdAtStart = job.id;
     setCancelling(true);
+    setCancelPending(true);
     onError('');
     try {
-      await api.cancelJob(job.id);
-      const res = await api.getJob(job.id);
+      await api.cancelJob(jobIdAtStart);
+      if (jobIdRef.current !== jobIdAtStart) return;
+      const res = await api.getJob(jobIdAtStart);
+      if (jobIdRef.current !== jobIdAtStart) return;
       onJobUpdated(res.job);
+      if (!['queued', 'analyzing', 'generating', 'rendering'].includes(res.job.status)) {
+        setCancelPending(false);
+      }
     } catch (e) {
-      onError(e instanceof Error ? e.message : String(e));
+      if (jobIdRef.current === jobIdAtStart) {
+        setCancelPending(false);
+        onError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setCancelling(false);
+      if (jobIdRef.current === jobIdAtStart) {
+        setCancelling(false);
+      }
     }
   };
 
   const handleRetry = async () => {
+    if (actionBusy) return;
+    const jobIdAtStart = job.id;
     setRetrying(true);
     onError('');
     try {
-      const res = shouldRetryProduce ? await api.startProduce(job.id) : await api.startAnalyze(job.id);
+      const res = shouldRetryProduce
+        ? await api.startProduce(jobIdAtStart)
+        : await api.startAnalyze(jobIdAtStart);
+      if (jobIdRef.current !== jobIdAtStart) return;
       if (res.job) onJobUpdated(res.job);
     } catch (e) {
-      onError(e instanceof Error ? e.message : String(e));
+      if (jobIdRef.current === jobIdAtStart) {
+        onError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setRetrying(false);
+      if (jobIdRef.current === jobIdAtStart) {
+        setRetrying(false);
+      }
     }
   };
 
   const handleReanalyze = async () => {
+    if (actionBusy) return;
+    const jobIdAtStart = job.id;
     setReanalyzing(true);
     onError('');
     try {
-      const res = await api.startAnalyze(job.id);
+      const res = await api.startAnalyze(jobIdAtStart);
+      if (jobIdRef.current !== jobIdAtStart) return;
       if (res.job) onJobUpdated(res.job);
     } catch (e) {
-      onError(e instanceof Error ? e.message : String(e));
+      if (jobIdRef.current === jobIdAtStart) {
+        onError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setReanalyzing(false);
+      if (jobIdRef.current === jobIdAtStart) {
+        setReanalyzing(false);
+      }
     }
   };
 
@@ -106,14 +152,24 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
             <button
               type="button"
               className="wb-btn wb-btn-danger wb-btn-sm"
-              disabled={actionBusy}
+              disabled={actionBusy || cancelPending}
               onClick={() => void handleCancel()}
             >
-              {cancelling ? '取消中...' : '取消当前任务'}
+              {cancelPending ? '正在中止子进程...' : '取消当前任务'}
             </button>
           )}
           {canRetry && (
             <>
+              {job.plan && onGoStep && (
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-sm"
+                  disabled={actionBusy}
+                  onClick={() => onGoStep(2)}
+                >
+                  返回 ② 修改脚本
+                </button>
+              )}
               {shouldRetryProduce && (
                 <button
                   type="button"
@@ -162,6 +218,12 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
         </div>
       </div>
 
+      {cancelPending && isRunning && (
+        <div className="wb-alert-warn" role="status">
+          正在中止子进程... 已发送取消请求，等待当前步骤安全退出并更新状态。
+        </div>
+      )}
+
       {job.errorMessage && (
         <div
           className={isCancelled ? 'wb-alert-warn' : 'wb-alert-err'}
@@ -171,7 +233,7 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
         </div>
       )}
 
-      {job.status === 'queued' && (
+      {job.status === 'queued' && !cancelPending && (
         <div className="wb-muted" role="status">
           任务排队中，等待当前执行任务完成后自动启动。
         </div>
@@ -197,6 +259,8 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
           const isStageFailed = isCurrent && isFailed;
           const isStageCancelled = isCurrent && isCancelled;
           const isStageAwaiting = isCurrent && job.status === 'awaiting_confirm';
+          const isAnchorSkipped =
+            st.id === 'anchor' && !hasPersonImage && (isDone || (isCurrent && !isStageRunning));
 
           let icon = '○';
           let badgeCls = 'wb-badge-muted';
@@ -204,7 +268,11 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
           let borderColor = 'var(--border)';
           let bgColor = 'var(--bg-0)';
 
-          if (isDone) {
+          if (isAnchorSkipped) {
+            icon = '–';
+            badgeCls = 'wb-badge-muted';
+            badgeText = '已跳过';
+          } else if (isDone) {
             icon = '✓';
             badgeCls = 'wb-badge-ok';
             badgeText = '已完成';

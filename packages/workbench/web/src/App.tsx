@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { GroupedModels, JobEvent, JobRecord, WorkbenchPublicConfig } from '../../shared/types.ts';
-import { api, EMPTY_MODELS, FALLBACK_CONFIG, type MaaSConnectionState } from './api.ts';
+import { api, DEFAULT_JOB_TITLE, EMPTY_MODELS, FALLBACK_CONFIG, type MaaSConnectionState } from './api.ts';
 import { RightPreviewPanel } from './components/RightPreviewPanel.tsx';
 import { SettingsDrawer } from './components/SettingsDrawer.tsx';
 import { SidebarJobs } from './components/SidebarJobs.tsx';
@@ -8,8 +8,11 @@ import { Step1Inputs } from './components/Step1Inputs.tsx';
 import { Step2ReviewPlan } from './components/Step2ReviewPlan.tsx';
 import { Step3Progress } from './components/Step3Progress.tsx';
 import { Step4Deliver } from './components/Step4Deliver.tsx';
+import { shouldApplyServerJob } from './hooks/useJobDraft.ts';
 
 type ActiveStep = 1 | 2 | 3 | 4;
+
+const JOBS_PAGE_SIZE = 50;
 
 const RUNNING_STATUSES: ReadonlySet<JobRecord['status']> = new Set([
   'queued',
@@ -56,6 +59,25 @@ function mergeEvents(prev: JobEvent[], incoming: JobEvent[]): JobEvent[] {
     .slice(-200);
 }
 
+function mergeJobsById(existing: JobRecord[], incoming: JobRecord[]): JobRecord[] {
+  const byId = new Map<string, JobRecord>();
+  const order: string[] = [];
+  for (const job of existing) {
+    byId.set(job.id, job);
+    order.push(job.id);
+  }
+  for (const job of incoming) {
+    const prev = byId.get(job.id);
+    if (!prev) {
+      byId.set(job.id, job);
+      order.push(job.id);
+    } else if (shouldApplyServerJob(prev, job)) {
+      byId.set(job.id, job);
+    }
+  }
+  return order.map((id) => byId.get(id)!);
+}
+
 function safeParseJson<T>(raw: string): T | null {
   try {
     return JSON.parse(raw) as T;
@@ -71,35 +93,90 @@ export function App() {
   const [maasError, setMaasError] = useState('');
   const [models, setModels] = useState<GroupedModels>(EMPTY_MODELS);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
+  const [jobsTotal, setJobsTotal] = useState(0);
+  const [loadingMoreJobs, setLoadingMoreJobs] = useState(false);
   const [activeJob, setActiveJob] = useState<JobRecord | null>(null);
   const [events, setEvents] = useState<JobEvent[]>([]);
   const [step, setStep] = useState<ActiveStep>(1);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [sseReconnecting, setSseReconnecting] = useState(false);
+  const [sseDisconnected, setSseDisconnected] = useState(false);
+  const [sseNonce, setSseNonce] = useState(0);
   const [dismissedStatusKey, setDismissedStatusKey] = useState('');
 
   const selectSeqRef = useRef(0);
+  const maasFetchSeqRef = useRef(0);
+  const jobsCountRef = useRef(JOBS_PAGE_SIZE);
   const prevStatusRef = useRef<JobRecord['status'] | null>(null);
+  const activeJobRef = useRef<JobRecord | null>(null);
   const activeJobIdRef = useRef<string | null>(null);
   const beforeLeaveStepRef = useRef<(() => Promise<boolean>) | null>(null);
+  const beforeLeaveDiscardRef = useRef<(() => void) | null>(null);
 
+  activeJobRef.current = activeJob;
   activeJobIdRef.current = activeJob?.id ?? null;
+  jobsCountRef.current = Math.max(JOBS_PAGE_SIZE, jobs.length);
 
   const registerBeforeLeave = useCallback((fn: (() => Promise<boolean>) | null) => {
     beforeLeaveStepRef.current = fn;
   }, []);
 
+  const registerDiscardChanges = useCallback((fn: (() => void) | null) => {
+    beforeLeaveDiscardRef.current = fn;
+  }, []);
+
   const refreshJobList = useCallback(async () => {
-    const { jobs: list } = await api.listJobs();
-    setJobs(list);
-    return list;
+    const page = await api.listJobs({ limit: Math.max(JOBS_PAGE_SIZE, jobsCountRef.current), offset: 0 });
+    setJobs(page.jobs);
+    setJobsTotal(page.total);
+    return page.jobs;
+  }, []);
+
+  const handleLoadMoreJobs = useCallback(async () => {
+    if (loadingMoreJobs) return;
+    setLoadingMoreJobs(true);
+    try {
+      const page = await api.listJobs({ limit: JOBS_PAGE_SIZE, offset: jobs.length });
+      setJobs((prev) => mergeJobsById(prev, page.jobs));
+      setJobsTotal(page.total);
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingMoreJobs(false);
+    }
+  }, [loadingMoreJobs, jobs.length]);
+
+  const applyServerJob = useCallback((updated: JobRecord) => {
+    setJobs((prev) =>
+      prev.map((j) => (j.id === updated.id && shouldApplyServerJob(j, updated) ? updated : j)),
+    );
+
+    const currentActive = activeJobRef.current;
+    if (currentActive?.id === updated.id && shouldApplyServerJob(currentActive, updated)) {
+      const prevStatus = prevStatusRef.current;
+      prevStatusRef.current = updated.status;
+      activeJobRef.current = updated;
+      setActiveJob(updated);
+      if (updated.status !== prevStatus) {
+        if (updated.status === 'awaiting_confirm' || updated.status === 'completed') {
+          setErrorMsg('');
+        }
+        const target = shouldAutoJumpStep(prevStatus, updated.status);
+        if (target !== null) setStep(target);
+      }
+      return true;
+    }
+    return false;
   }, []);
 
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      const [cfgRes, listRes] = await Promise.allSettled([api.getConfig(), api.listJobs()]);
+      const [cfgRes, listRes] = await Promise.allSettled([
+        api.getConfig(),
+        api.listJobs({ limit: JOBS_PAGE_SIZE, offset: 0 }),
+      ]);
       if (cancelled) return;
 
       if (cfgRes.status === 'fulfilled') {
@@ -107,11 +184,12 @@ export function App() {
         setConfig(cfg);
         setConfigLoadFailed(false);
         if (cfg.baseUrl && cfg.hasApiKey) {
+          const maasSeq = ++maasFetchSeqRef.current;
           setMaasState('checking');
           api
             .listMaasModels()
             .then((m) => {
-              if (cancelled) return;
+              if (cancelled || maasSeq !== maasFetchSeqRef.current) return;
               if (m.unconfigured) {
                 setModels(EMPTY_MODELS);
                 setMaasState('unconfigured');
@@ -123,7 +201,7 @@ export function App() {
               }
             })
             .catch((e) => {
-              if (cancelled) return;
+              if (cancelled || maasSeq !== maasFetchSeqRef.current) return;
               setModels(EMPTY_MODELS);
               setMaasState('error');
               setMaasError(e instanceof Error ? e.message : String(e));
@@ -142,12 +220,14 @@ export function App() {
 
       if (listRes.status === 'fulfilled') {
         setJobs(listRes.value.jobs);
+        setJobsTotal(listRes.value.total);
         const first = listRes.value.jobs[0];
         if (first && selectSeqRef.current === 0) {
           try {
             const detail = await api.getJob(first.id);
             if (cancelled || selectSeqRef.current !== 0) return;
             prevStatusRef.current = detail.job.status;
+            activeJobRef.current = detail.job;
             setActiveJob(detail.job);
             setEvents(detail.events);
             setStep(inferStep(detail.job));
@@ -171,6 +251,7 @@ export function App() {
   useEffect(() => {
     if (!activeJob?.id) {
       setSseReconnecting(false);
+      setSseDisconnected(false);
       return;
     }
     let closed = false;
@@ -180,15 +261,16 @@ export function App() {
     es.onopen = () => {
       if (closed) return;
       setSseReconnecting(false);
+      setSseDisconnected(false);
     };
 
     es.onerror = () => {
       if (closed) return;
       if (es.readyState === EventSource.CLOSED) {
         setSseReconnecting(false);
+        setSseDisconnected(true);
         es.close();
         void refreshJobList().catch(() => undefined);
-        setErrorMsg('实时日志连接已断开（任务可能已被删除或服务不可用），请刷新列表确认。');
         return;
       }
       setSseReconnecting(true);
@@ -199,13 +281,9 @@ export function App() {
       const payload = safeParseJson<{ job: JobRecord; events: JobEvent[] }>((e as MessageEvent).data);
       if (!payload?.job || payload.job.id !== activeJobIdRef.current) return;
       setSseReconnecting(false);
-      const prevStatus = prevStatusRef.current;
-      prevStatusRef.current = payload.job.status;
-      setActiveJob(payload.job);
+      setSseDisconnected(false);
+      applyServerJob(payload.job);
       setEvents((prev) => mergeEvents(prev, Array.isArray(payload.events) ? payload.events : []));
-      setJobs((prev) => prev.map((j) => (j.id === payload.job.id ? payload.job : j)));
-      const target = shouldAutoJumpStep(prevStatus, payload.job.status);
-      if (target !== null) setStep(target);
       void refreshJobList().catch(() => undefined);
     });
 
@@ -214,13 +292,10 @@ export function App() {
       const updated = safeParseJson<JobRecord>((e as MessageEvent).data);
       if (!updated?.id || updated.id !== activeJobIdRef.current) return;
       setSseReconnecting(false);
+      setSseDisconnected(false);
       const prevStatus = prevStatusRef.current;
-      prevStatusRef.current = updated.status;
-      setActiveJob((prev) => (prev?.id === updated.id ? updated : prev));
-      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
-      if (updated.status !== prevStatus) {
-        const target = shouldAutoJumpStep(prevStatus, updated.status);
-        if (target !== null) setStep(target);
+      const applied = applyServerJob(updated);
+      if (applied && updated.status !== prevStatus) {
         void refreshJobList().catch(() => undefined);
       }
     });
@@ -237,7 +312,7 @@ export function App() {
       setSseReconnecting(false);
       es.close();
     };
-  }, [activeJob?.id, refreshJobList]);
+  }, [activeJob?.id, sseNonce, refreshJobList, applyServerJob]);
 
   // Periodically refresh sidebar job list when non-active jobs are running in the background
   const hasInactiveRunningJob = jobs.some(
@@ -253,27 +328,40 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [hasInactiveRunningJob, refreshJobList]);
 
+  const confirmLeaveCurrentStep = async (): Promise<boolean> => {
+    if (!beforeLeaveStepRef.current) return true;
+    const ok = await beforeLeaveStepRef.current().catch(() => false);
+    if (ok) return true;
+    const discard = window.confirm('当前有未保存修改且保存失败，是否放弃修改并离开？');
+    if (discard) {
+      beforeLeaveDiscardRef.current?.();
+      setErrorMsg('');
+    }
+    return discard;
+  };
+
   const handleStepChange = async (nextStep: ActiveStep) => {
     if (nextStep === step) return;
-    if (beforeLeaveStepRef.current) {
-      const ok = await beforeLeaveStepRef.current().catch(() => false);
-      if (!ok) return;
-    }
+    const canLeave = await confirmLeaveCurrentStep();
+    if (!canLeave) return;
+    setErrorMsg('');
     setStep(nextStep);
   };
 
   const handleSelectJob = async (jobId: string) => {
     const seq = ++selectSeqRef.current;
-    if (activeJobIdRef.current && jobId !== activeJobIdRef.current && beforeLeaveStepRef.current) {
-      const ok = await beforeLeaveStepRef.current().catch(() => false);
-      if (!ok) return;
+    if (activeJobIdRef.current && jobId !== activeJobIdRef.current) {
+      const canLeave = await confirmLeaveCurrentStep();
+      if (!canLeave) return;
     }
     if (seq !== selectSeqRef.current) return;
     setErrorMsg('');
+    setSseDisconnected(false);
     try {
       const detail = await api.getJob(jobId);
       if (seq !== selectSeqRef.current) return;
       prevStatusRef.current = detail.job.status;
+      activeJobRef.current = detail.job;
       setActiveJob(detail.job);
       setEvents(detail.events);
       setStep(inferStep(detail.job));
@@ -284,17 +372,17 @@ export function App() {
 
   const handleCreateJob = async () => {
     const seq = ++selectSeqRef.current;
-    if (beforeLeaveStepRef.current) {
-      const ok = await beforeLeaveStepRef.current().catch(() => false);
-      if (!ok) return;
-    }
+    const canLeave = await confirmLeaveCurrentStep();
+    if (!canLeave) return;
     if (seq !== selectSeqRef.current) return;
     setErrorMsg('');
+    setSseDisconnected(false);
     try {
-      const { job } = await api.createJob({ title: '新爆款视频复刻' });
+      const { job } = await api.createJob({ title: DEFAULT_JOB_TITLE });
       await refreshJobList();
       if (seq !== selectSeqRef.current) return;
       prevStatusRef.current = job.status;
+      activeJobRef.current = job;
       setActiveJob(job);
       setEvents([]);
       setStep(1);
@@ -311,11 +399,14 @@ export function App() {
       if (activeJobIdRef.current === jobId) {
         selectSeqRef.current += 1;
         beforeLeaveStepRef.current = null;
+        beforeLeaveDiscardRef.current = null;
+        setSseDisconnected(false);
         const next = list[0];
         if (next) {
           await handleSelectJob(next.id);
         } else {
           prevStatusRef.current = null;
+          activeJobRef.current = null;
           setActiveJob(null);
           setEvents([]);
         }
@@ -325,16 +416,18 @@ export function App() {
     }
   };
 
-  const handleJobUpdated = useCallback((updated: JobRecord) => {
-    if (activeJobIdRef.current === updated.id) {
-      const prevStatus = prevStatusRef.current;
-      prevStatusRef.current = updated.status;
-      const target = shouldAutoJumpStep(prevStatus, updated.status);
-      if (target !== null) setStep(target);
-    }
-    setActiveJob((prev) => (prev?.id === updated.id ? updated : prev));
-    setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
-  }, []);
+  const handleJobUpdated = useCallback(
+    (updated: JobRecord) => {
+      applyServerJob(updated);
+    },
+    [applyServerJob],
+  );
+
+  const handleReconnectSse = () => {
+    setSseDisconnected(false);
+    setSseReconnecting(true);
+    setSseNonce((n) => n + 1);
+  };
 
   const renderMaasBadge = () => {
     if (configLoadFailed) {
@@ -363,12 +456,17 @@ export function App() {
     return <span className="wb-badge wb-badge-warn">已保存配置 (0 模型)</span>;
   };
 
+  const activeIsLocked = activeJob ? RUNNING_STATUSES.has(activeJob.status) : false;
   const activeStatusKey = activeJob ? `${activeJob.id}:${activeJob.status}:${activeJob.updatedAt}` : '';
   const showCompactStatusBar =
     Boolean(activeJob) &&
     step !== 3 &&
     (activeJob?.status === 'failed' || activeJob?.status === 'cancelled') &&
     dismissedStatusKey !== activeStatusKey;
+  const step2Done =
+    activeJob?.status === 'generating' ||
+    activeJob?.status === 'rendering' ||
+    activeJob?.status === 'completed';
 
   return (
     <div className="wb-shell">
@@ -408,13 +506,25 @@ export function App() {
       <div className="wb-body">
         <SidebarJobs
           jobs={jobs}
+          total={jobsTotal}
+          loadingMore={loadingMoreJobs}
           activeJobId={activeJob?.id ?? null}
           onSelect={(id) => void handleSelectJob(id)}
           onCreate={() => void handleCreateJob()}
           onDelete={handleDeleteJob}
+          onLoadMore={() => void handleLoadMoreJobs()}
         />
 
         <main className="wb-main">
+          {sseDisconnected && activeJob && (
+            <div className="wb-alert-warn wb-alert-dismissible" role="alert">
+              <span>实时日志连接已断开（可能因服务限流 429/503、任务被删除或服务重启），可手动重新连接。</span>
+              <button type="button" className="wb-btn wb-btn-sm" onClick={handleReconnectSse}>
+                重新连接
+              </button>
+            </div>
+          )}
+
           {errorMsg && (
             <div className="wb-alert-err wb-alert-dismissible" role="alert">
               <span>{errorMsg}</span>
@@ -486,7 +596,7 @@ export function App() {
                 </button>
                 <button
                   type="button"
-                  className={`wb-step-pill ${step === 2 ? 'active' : activeJob.status === 'completed' ? 'done' : ''}`}
+                  className={`wb-step-pill ${step === 2 ? 'active' : step2Done ? 'done' : ''}`}
                   aria-current={step === 2 ? 'step' : undefined}
                   onClick={() => void handleStepChange(2)}
                 >
@@ -514,20 +624,24 @@ export function App() {
                 <Step1Inputs
                   key={activeJob.id}
                   job={activeJob}
+                  config={config}
                   models={models}
                   onJobUpdated={handleJobUpdated}
                   onError={setErrorMsg}
                   registerBeforeLeave={registerBeforeLeave}
+                  registerDiscardChanges={registerDiscardChanges}
                 />
               )}
               {step === 2 && (
                 <Step2ReviewPlan
                   key={activeJob.id}
                   job={activeJob}
+                  config={config}
                   models={models}
                   onJobUpdated={handleJobUpdated}
                   onError={setErrorMsg}
                   registerBeforeLeave={registerBeforeLeave}
+                  registerDiscardChanges={registerDiscardChanges}
                 />
               )}
               {step === 3 && (
@@ -539,7 +653,15 @@ export function App() {
                   onGoStep={(target) => void handleStepChange(target)}
                 />
               )}
-              {step === 4 && <Step4Deliver key={activeJob.id} job={activeJob} onError={setErrorMsg} />}
+              {step === 4 && (
+                <Step4Deliver
+                  key={activeJob.id}
+                  job={activeJob}
+                  isLocked={activeIsLocked}
+                  onJobUpdated={handleJobUpdated}
+                  onError={setErrorMsg}
+                />
+              )}
             </>
           )}
         </main>
@@ -555,6 +677,7 @@ export function App() {
           configLoadFailed={configLoadFailed}
           onClose={() => setSettingsOpen(false)}
           onSaved={(nextCfg, nextModels, connectionState, errDetail) => {
+            maasFetchSeqRef.current += 1;
             if (nextCfg) {
               setConfig(nextCfg);
               setConfigLoadFailed(false);

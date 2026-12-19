@@ -17,31 +17,47 @@
  *   MAAS_REQUEST_TIMEOUT_MS   Per-HTTP-call timeout in ms (default: 60000)
  *   MAAS_POLL_INTERVAL_MS     Async audio job poll interval in ms (default: 1500)
  *   MAAS_POLL_TIMEOUT_MS      Total async audio job wait budget in ms (default: 180000)
+ *   MAAS_404_GRACE_MS         Grace window in ms to retry poll 404s before deleting sidecar (default: 30000, max: 300000)
  *   MAAS_RETRY_MAX_ATTEMPTS   Max attempts for transient poll/download retries (default: 4)
  *   MAAS_RETRY_BASE_DELAY_MS  Base backoff delay in ms for transient retries (default: min(500, pollIntervalMs))
+ *   MAAS_MAX_JSON_BYTES       Max bytes for JSON/error responses (default: 2097152)
+ *   MAAS_SEND_IDEMPOTENCY_KEY When "1", send Idempotency-Key: <reqHash> on POST submits
  */
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { extname } from 'node:path';
 import {
   DEFAULT_MAX_DOWNLOAD_BYTES,
+  DEFAULT_MAX_JSON_BYTES,
+  DEFAULT_MAX_TOTAL_UPLOAD_BYTES,
   DEFAULT_MAX_UPLOAD_BYTES,
+  TERMINAL_FAIL_STATES,
+  TERMINAL_SUCCESS_STATES,
+  acquireJobLock,
   createHttpError,
+  decodeBase64MediaLimited,
+  extractBase64,
+  extractJobId,
+  extractMediaUrl,
+  fetchWithSafeRedirects,
   fingerprintMediaRef,
   isMainModule,
-  isSameOrigin,
   isTransientHttpStatus,
   isTransientNetworkError,
+  makeMediaTooLargeError,
   nonNegativeInt,
   normalizeBaseUrl,
   parseRetryAfterMs,
   positiveInt,
   readResponseBytesLimited,
+  readResponseTextLimited,
   redactSecret,
+  registerSignalCleanup,
   removeIfExists,
+  resolve404GraceMs,
+  resolveDownloadUrl,
   safeSnippet,
   sha256File,
-  stripDataUriBase64,
   toDataUri,
   validateMediaResponse,
   withTransientRetry,
@@ -50,8 +66,9 @@ import {
 
 export { normalizeBaseUrl, redactSecret };
 
-const TERMINAL_SUCCESS_STATES = new Set(['succeeded', 'completed', 'done', 'success']);
-const TERMINAL_FAIL_STATES = new Set(['failed', 'error', 'cancelled', 'canceled']);
+const MAX_OUTAGE_ERROR_STREAK = 60;
+const MAX_OUTAGE_DELAY_MS = 30_000;
+
 const TTS_FORMAT_BY_EXT = Object.freeze({
   '.mp3': 'mp3',
   '.m4a': 'm4a',
@@ -117,10 +134,15 @@ export async function runTts(argv, env = process.env, deps = {}) {
   const timeoutMs = positiveInt(env.MAAS_REQUEST_TIMEOUT_MS, 60_000);
   const pollIntervalMs = positiveInt(env.MAAS_POLL_INTERVAL_MS, 1_500);
   const pollTimeoutMs = positiveInt(env.MAAS_POLL_TIMEOUT_MS, 180_000);
+  const poll404GraceMs = resolve404GraceMs(env.MAAS_404_GRACE_MS);
   const retryMaxAttempts = positiveInt(env.MAAS_RETRY_MAX_ATTEMPTS, 4);
   const retryBaseDelayMs = nonNegativeInt(env.MAAS_RETRY_BASE_DELAY_MS, Math.min(500, pollIntervalMs));
   const uploadMaxBytes = positiveInt(env.POPOST_MEDIA_MAX_UPLOAD_BYTES, DEFAULT_MAX_UPLOAD_BYTES);
+  const totalUploadMaxBytes = positiveInt(env.POPOST_MEDIA_MAX_TOTAL_UPLOAD_BYTES, DEFAULT_MAX_TOTAL_UPLOAD_BYTES);
   const downloadMaxBytes = positiveInt(env.POPOST_MEDIA_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_DOWNLOAD_BYTES);
+  const jsonMaxBytes = positiveInt(env.MAAS_MAX_JSON_BYTES, DEFAULT_MAX_JSON_BYTES);
+  const b64EnvelopeMaxBytes = Math.ceil((downloadMaxBytes * 4) / 3) + 65_536;
+  const sendIdempotencyKey = env.MAAS_SEND_IDEMPOTENCY_KEY === '1';
   const responseFormat = TTS_FORMAT_BY_EXT[extname(outWav).toLowerCase()] || 'wav';
 
   let refAudioFingerprint = null;
@@ -156,32 +178,28 @@ export async function runTts(argv, env = process.env, deps = {}) {
     .digest('hex')
     .slice(0, 16);
 
-  let jobId = null;
-  if (existsSync(jobFile)) {
-    try {
-      const saved = JSON.parse(readFileSync(jobFile, 'utf8'));
-      if (saved && saved.reqHash === reqHash && typeof saved.jobId === 'string' && saved.jobId) {
-        jobId = saved.jobId;
-      }
-    } catch {
-      // ignore corrupted job file and submit fresh
-    }
-  }
+  const fetchSafe = (url, init = {}, opts = {}) =>
+    fetchWithSafeRedirects(fetchImpl, url, init, {
+      baseUrl,
+      apiKey,
+      timeoutMs,
+      deadline: opts.deadline,
+      nowImpl,
+      isDownload: Boolean(opts.isDownload),
+    });
 
-  const fetchWithTimeout = (url, init = {}) =>
-    fetchImpl(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-
-  const downloadAudio = async (audioUrl, deadline) => {
-    const headers = isSameOrigin(audioUrl, baseUrl) ? { Authorization: `Bearer ${apiKey}` } : {};
+  const downloadAudio = async (rawAudioUrl, deadline) => {
+    const resolvedUrl = resolveDownloadUrl(rawAudioUrl, baseUrl);
     const effectiveDeadline =
       typeof deadline === 'number' && Number.isFinite(deadline)
         ? deadline
         : nowImpl() + timeoutMs;
     await withTransientRetry(
       async () => {
-        const dlRes = await fetchWithTimeout(audioUrl, { method: 'GET', headers });
+        const dlRes = await fetchSafe(resolvedUrl, { method: 'GET' }, { deadline: effectiveDeadline, isDownload: true });
         if (!dlRes.ok) {
-          const errSnippet = safeSnippet(await dlRes.text().catch(() => ''), 200, apiKey);
+          const errText = await readResponseTextLimited(dlRes, jsonMaxBytes).catch(() => '');
+          const errSnippet = safeSnippet(errText, 200, apiKey);
           const retryAfterMs = parseRetryAfterMs(dlRes.headers?.get?.('retry-after'), nowImpl());
           throw createHttpError(
             dlRes.status,
@@ -204,13 +222,51 @@ export async function runTts(argv, env = process.env, deps = {}) {
   };
 
   const writeBase64Audio = (rawB64) => {
-    const buf = Buffer.from(stripDataUriBase64(rawB64), 'base64');
+    const buf = decodeBase64MediaLimited(rawB64, downloadMaxBytes);
     validateMediaResponse(null, buf, 'audio', apiKey);
     writeFileAtomic(outWav, buf);
   };
 
-  let freshSubmit = false;
+  let releaseLock = null;
   try {
+    releaseLock = acquireJobLock(`${jobFile}.lock`, { nowImpl });
+
+    let jobId = null;
+    let jobState = null;
+    if (existsSync(jobFile)) {
+      try {
+        const saved = JSON.parse(readFileSync(jobFile, 'utf8'));
+        const savedJobId = extractJobId({ job_id: saved?.jobId });
+        if (saved && saved.reqHash === reqHash && savedJobId) {
+          jobId = savedJobId;
+          const savedCreatedAtMs = Date.parse(saved.createdAt);
+          jobState = {
+            jobId,
+            reqHash,
+            model: typeof saved.model === 'string' && saved.model ? saved.model : model,
+            createdAt: Number.isFinite(savedCreatedAtMs) ? saved.createdAt : new Date(nowImpl()).toISOString(),
+            hasSeenJob: Boolean(saved.hasSeenJob),
+            pollMisses: nonNegativeInt(saved.pollMisses, 0),
+          };
+        }
+      } catch {
+        // ignore corrupted job file and submit fresh
+      }
+    }
+
+    const persistJobState = (strict) => {
+      try {
+        writeFileAtomic(jobFile, Buffer.from(JSON.stringify(jobState, null, 2)));
+      } catch (writeErr) {
+        if (!strict) return;
+        const msg = writeErr instanceof Error ? writeErr.message : String(writeErr);
+        const err = new Error(`Upstream TTS job ${jobId} was submitted, but failed to persist ${jobFile}: ${msg}`);
+        err.code = 'JOB_PERSIST_FAILED';
+        err.retryable = false;
+        throw err;
+      }
+    };
+
     if (!jobId) {
       const body = {
         model,
@@ -223,6 +279,10 @@ export async function runTts(argv, env = process.env, deps = {}) {
         let audioPayload;
         try {
           audioPayload = toAudioDataUri(refAudioRaw, { maxBytes: uploadMaxBytes });
+          const payloadBytes = Buffer.byteLength(audioPayload, 'utf8');
+          if (payloadBytes > totalUploadMaxBytes) {
+            throw makeMediaTooLargeError(payloadBytes, totalUploadMaxBytes, 'total upload');
+          }
         } catch (err) {
           return {
             exitCode: 1,
@@ -239,18 +299,20 @@ export async function runTts(argv, env = process.env, deps = {}) {
         body.voice = voice;
       }
 
-      const res = await fetchWithTimeout(`${baseUrl}/v1/audio/speech`, {
+      const submitHeaders = {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        ...(sendIdempotencyKey ? { 'Idempotency-Key': reqHash } : {}),
+      };
+      const res = await fetchSafe(`${baseUrl}/v1/audio/speech`, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-        },
+        headers: submitHeaders,
         body: JSON.stringify(body),
       });
 
       if (!res.ok) {
-        const errText = safeSnippet(await res.text(), 300, apiKey);
-        return { exitCode: 1, stderr: `TTS failed HTTP ${res.status}: ${errText}` };
+        const errRaw = await readResponseTextLimited(res, jsonMaxBytes);
+        return { exitCode: 1, stderr: `TTS failed HTTP ${res.status}: ${safeSnippet(errRaw, 300, apiKey)}` };
       }
 
       const contentType = String(res.headers.get('content-type') || '').toLowerCase();
@@ -265,7 +327,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
 
       // Asynchronous audio task (e.g. voice-clone models returning {"id": "...", "status": "processing"})
       // or JSON envelope containing b64_json / audio_url audio
-      const text = await res.text();
+      const text = await readResponseTextLimited(res, b64EnvelopeMaxBytes);
       let created;
       try {
         created = JSON.parse(text);
@@ -278,76 +340,90 @@ export async function runTts(argv, env = process.env, deps = {}) {
         return { exitCode: 1, stderr: `TTS request failed: ${safeSnippet(JSON.stringify(created?.error || created), 200, apiKey)}` };
       }
 
-      const inlineB64 =
-        typeof created?.b64_json === 'string' && created.b64_json
-          ? created.b64_json
-          : Array.isArray(created?.data) && typeof created.data[0]?.b64_json === 'string' && created.data[0].b64_json
-            ? created.data[0].b64_json
-            : '';
-      if (inlineB64) {
+      const inlineB64 = extractBase64(created);
+      if (inlineB64 && (!createdStatus || TERMINAL_SUCCESS_STATES.has(createdStatus))) {
         writeBase64Audio(inlineB64);
         removeIfExists(jobFile);
         return { exitCode: 0, stderr: '' };
       }
 
-      const inlineUrl =
-        typeof created?.audio_url === 'string' && created.audio_url.trim()
-          ? created.audio_url.trim()
-          : Array.isArray(created?.data) && typeof created.data[0]?.url === 'string' && created.data[0].url.trim()
-            ? created.data[0].url.trim()
-            : '';
+      const inlineUrl = extractMediaUrl(created, 'audio_url');
       if (inlineUrl && (!createdStatus || TERMINAL_SUCCESS_STATES.has(createdStatus))) {
         await downloadAudio(inlineUrl, nowImpl() + timeoutMs);
         removeIfExists(jobFile);
         return { exitCode: 0, stderr: '' };
       }
 
-      jobId = String(created?.job_id || created?.id || '').trim();
+      jobId = extractJobId(created);
       if (!jobId) {
         return { exitCode: 1, stderr: `TTS JSON response missing job id: ${safeSnippet(text, 200, apiKey)}` };
       }
 
-      writeFileAtomic(
-        jobFile,
-        Buffer.from(JSON.stringify({ jobId, reqHash, model, createdAt: new Date(nowImpl()).toISOString() }, null, 2)),
-      );
-      freshSubmit = true;
+      jobState = {
+        jobId,
+        reqHash,
+        model,
+        createdAt: new Date(nowImpl()).toISOString(),
+        hasSeenJob: false,
+        pollMisses: 0,
+      };
+      persistJobState(true);
     }
 
     const deadline = nowImpl() + pollTimeoutMs;
-    let allowFresh404Retry = freshSubmit;
 
     const pollOnce = async () =>
       withTransientRetry(
         async () => {
-          const pollRes = await fetchWithTimeout(`${baseUrl}/v1/audio/jobs/${encodeURIComponent(jobId)}`, {
-            method: 'GET',
-            headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
-          });
-          const pollText = await pollRes.text();
-          if (pollRes.status === 404 && allowFresh404Retry) {
-            allowFresh404Retry = false;
-            const snippet = safeSnippet(pollText, 200, apiKey);
-            const retryAfterMs = parseRetryAfterMs(pollRes.headers?.get?.('retry-after'), nowImpl());
-            const err = createHttpError(
-              404,
-              `TTS job ${jobId} not yet visible after submit (HTTP 404)${snippet ? `: ${snippet}` : ''}`,
-              retryAfterMs,
-            );
-            err.retryable = true;
-            throw err;
-          }
-          allowFresh404Retry = false;
-          if (pollRes.status === 404 || pollRes.status === 410) {
+          const pollRes = await fetchSafe(
+            `${baseUrl}/v1/audio/jobs/${encodeURIComponent(jobId)}`,
+            {
+              method: 'GET',
+              headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+            },
+            { deadline },
+          );
+          if (pollRes.status === 410) {
+            const pollText = await readResponseTextLimited(pollRes, jsonMaxBytes).catch(() => '');
             removeIfExists(jobFile);
             return {
               fatal: {
                 exitCode: 1,
-                stderr: `TTS job ${jobId} is no longer available (HTTP ${pollRes.status}): ${safeSnippet(pollText, 200, apiKey)}`,
+                stderr: `TTS job ${jobId} is no longer available (HTTP 410): ${safeSnippet(pollText, 200, apiKey)}`,
               },
             };
           }
+          if (pollRes.status === 404) {
+            const pollText = await readResponseTextLimited(pollRes, jsonMaxBytes).catch(() => '');
+            jobState.pollMisses = nonNegativeInt(jobState.pollMisses, 0) + 1;
+            const createdAtMs = Date.parse(jobState.createdAt);
+            const ageMs = Number.isFinite(createdAtMs) ? nowImpl() - createdAtMs : poll404GraceMs;
+            const shouldDelete = jobState.hasSeenJob
+              ? jobState.pollMisses >= 3
+              : ageMs >= poll404GraceMs;
+            if (shouldDelete) {
+              removeIfExists(jobFile);
+              return {
+                fatal: {
+                  exitCode: 1,
+                  stderr: `TTS job ${jobId} is no longer available (HTTP 404): ${safeSnippet(pollText, 200, apiKey)}`,
+                },
+              };
+            }
+            persistJobState(false);
+            const snippet = safeSnippet(pollText, 200, apiKey);
+            const retryAfterMs = parseRetryAfterMs(pollRes.headers?.get?.('retry-after'), nowImpl());
+            const err = createHttpError(
+              404,
+              `TTS job ${jobId} not yet visible (HTTP 404, miss ${jobState.pollMisses})${snippet ? `: ${snippet}` : ''}`,
+              retryAfterMs,
+            );
+            err.code = 'JOB_NOT_FOUND';
+            err.retryable = true;
+            throw err;
+          }
           if (!pollRes.ok) {
+            const pollText = await readResponseTextLimited(pollRes, jsonMaxBytes).catch(() => '');
             const snippet = safeSnippet(pollText, 200, apiKey);
             if (!isTransientHttpStatus(pollRes.status)) {
               return { fatal: { exitCode: 1, stderr: `TTS poll failed HTTP ${pollRes.status}: ${snippet}` } };
@@ -356,11 +432,17 @@ export async function runTts(argv, env = process.env, deps = {}) {
             throw createHttpError(pollRes.status, `TTS poll failed HTTP ${pollRes.status}: ${snippet}`, retryAfterMs);
           }
 
+          const pollText = await readResponseTextLimited(pollRes, b64EnvelopeMaxBytes);
           let state;
           try {
             state = JSON.parse(pollText);
           } catch {
             return { fatal: { exitCode: 1, stderr: `TTS poll response is not valid JSON: ${safeSnippet(pollText, 200, apiKey)}` } };
+          }
+          if (!jobState.hasSeenJob || jobState.pollMisses !== 0) {
+            jobState.hasSeenJob = true;
+            jobState.pollMisses = 0;
+            persistJobState(false);
           }
           return { state };
         },
@@ -380,29 +462,50 @@ export async function runTts(argv, env = process.env, deps = {}) {
         },
       );
 
+    const allowOuterOutageRetry = retryMaxAttempts > 1;
+    let outageStreak = 0;
     while (nowImpl() <= deadline) {
-      const polled = await pollOnce();
+      let polled;
+      try {
+        polled = await pollOnce();
+        outageStreak = 0;
+      } catch (err) {
+        const retryable =
+          err && typeof err === 'object' && typeof err.retryable === 'boolean'
+            ? err.retryable
+            : isTransientNetworkError(err);
+        const remaining = deadline - nowImpl();
+        if (!allowOuterOutageRetry || !retryable || remaining <= 0 || outageStreak >= MAX_OUTAGE_ERROR_STREAK) {
+          throw err;
+        }
+        outageStreak += 1;
+        const expDelay =
+          retryBaseDelayMs === 0 ? 0 : Math.min(MAX_OUTAGE_DELAY_MS, retryBaseDelayMs * 2 ** (outageStreak - 1));
+        const retryAfter =
+          typeof err?.retryAfterMs === 'number' && Number.isFinite(err.retryAfterMs) && err.retryAfterMs >= 0
+            ? Math.floor(err.retryAfterMs)
+            : 0;
+        let delayMs = Math.min(MAX_OUTAGE_DELAY_MS, Math.max(expDelay, retryAfter));
+        if (delayMs > 0) {
+          delayMs = Math.min(MAX_OUTAGE_DELAY_MS, Math.round(delayMs * (1 + Math.random() * 0.25)));
+        }
+        delayMs = Math.min(delayMs, remaining);
+        if (delayMs > 0) {
+          await sleepImpl(delayMs);
+        }
+        continue;
+      }
       if (polled.fatal) return polled.fatal;
       const state = polled.state;
 
-      const status = String(state?.status || 'processing').trim().toLowerCase();
-      if (TERMINAL_FAIL_STATES.has(status)) {
+      const rawStatus = typeof state?.status === 'string' ? state.status.trim().toLowerCase() : '';
+      if (TERMINAL_FAIL_STATES.has(rawStatus)) {
         removeIfExists(jobFile);
         return { exitCode: 1, stderr: `TTS job ${jobId} failed: ${safeSnippet(JSON.stringify(state?.error || state), 200, apiKey)}` };
       }
-      if (TERMINAL_SUCCESS_STATES.has(status)) {
-        const pollAudioUrl =
-          typeof state?.audio_url === 'string' && state.audio_url.trim()
-            ? state.audio_url.trim()
-            : typeof state?.content?.audio_url === 'string' && state.content.audio_url.trim()
-              ? state.content.audio_url.trim()
-              : '';
-        const pollB64 =
-          typeof state?.b64_json === 'string' && state.b64_json
-            ? state.b64_json
-            : Array.isArray(state?.data) && typeof state.data[0]?.b64_json === 'string' && state.data[0].b64_json
-              ? state.data[0].b64_json
-              : '';
+      const pollAudioUrl = extractMediaUrl(state, 'audio_url');
+      const pollB64 = extractBase64(state);
+      if (TERMINAL_SUCCESS_STATES.has(rawStatus) || (rawStatus === '' && (pollAudioUrl || pollB64))) {
         if (pollAudioUrl) {
           await downloadAudio(pollAudioUrl, deadline);
         } else if (pollB64) {
@@ -415,16 +518,19 @@ export async function runTts(argv, env = process.env, deps = {}) {
       }
 
       if (nowImpl() >= deadline) break;
-      await sleepImpl(pollIntervalMs);
+      await sleepImpl(Math.min(pollIntervalMs, Math.max(0, deadline - nowImpl())));
     }
 
     return { exitCode: 1, stderr: `TTS job ${jobId} timed out after ${Math.round(pollTimeoutMs / 1000)}s` };
   } catch (err) {
     return { exitCode: 1, stderr: redactSecret(err instanceof Error ? err.message : String(err), apiKey) };
+  } finally {
+    if (releaseLock) releaseLock();
   }
 }
 
 if (isMainModule(import.meta.url, process.argv[1])) {
+  registerSignalCleanup();
   runTts(process.argv.slice(2), process.env).then((res) => {
     if (res.stderr) process.stderr.write(`${res.stderr}\n`);
     process.exit(res.exitCode);

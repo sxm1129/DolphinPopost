@@ -27,9 +27,11 @@ export type AnchorStrategy = 'faithful_bg' | 'creative' | 'raw_original';
 
 export type AssetRole =
   | 'ref_video'
+  | 'ref_clip'
   | 'person_image'
   | 'ref_audio'
   | 'cloned_preview'
+  | 'voice_track'
   | 'anchor_image'
   | 'generated_clip'
   | 'final_mp4';
@@ -48,6 +50,8 @@ export interface ScriptBeat {
   endSec: number;
   originalText: string;
   newText: string;
+  shown?: boolean;
+  speech?: string;
   maxChars?: number;
   maxCjk?: number;
   maxLatin?: number;
@@ -76,6 +80,9 @@ export interface JobPlan {
   splitEndSec?: number;
   anchorPrompt: string;
   rewriteWarning?: string;
+  partialRewrite?: boolean;
+  detectedLanguage?: string;
+  captionShowAll?: boolean;
   beats: ScriptBeat[];
   shots: PlannedShot[];
 }
@@ -88,9 +95,10 @@ export interface CostEstimateItem {
 }
 
 export interface CostEstimate {
-  currency: 'CNY';
+  currency: 'CNY' | string | null;
   items: CostEstimateItem[];
   totalCny: number | null;
+  omittedCosts?: string[];
   note?: string;
 }
 
@@ -98,11 +106,14 @@ export interface JobResult {
   outputMp4Url?: string;
   refClipMp4Url?: string;
   anchorImageUrl?: string;
+  previewWavUrl?: string;
   clonedWavUrl?: string;
   reviewSheetUrl?: string;
   speechShare?: number;
   durationSec?: number;
   limitations?: string[];
+  studioModifiedAt?: string;
+  studioExportAvailable?: boolean;
 }
 
 export interface JobAsset {
@@ -139,6 +150,7 @@ export interface JobRecord {
   refVideoDurationSec: number | null;
   anchorStrategy: AnchorStrategy;
   refAudioText: string;
+  language?: string;
   models: JobModels;
   plan: JobPlan | null;
   estimate: CostEstimate | null;
@@ -177,4 +189,11 @@ export interface StudioSessionInfo {
   jobId: string;
   url: string;
   port: number;
+}
+
+export interface JobsPageResponse {
+  jobs: JobRecord[];
+  total: number;
+  limit: number;
+  offset: number;
 }

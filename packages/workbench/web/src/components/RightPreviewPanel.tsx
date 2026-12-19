@@ -7,8 +7,19 @@ interface Props {
   events: JobEvent[];
 }
 
+function formatLogTime(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
 export function RightPreviewPanel({ job, events }: Props) {
   const [logsOpen, setLogsOpen] = useState(true);
+  const [mediaTab, setMediaTab] = useState<'anchor' | 'ref'>('anchor');
   const [failedUrls, setFailedUrls] = useState<Record<string, true>>({});
   const logsBodyRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
@@ -22,6 +33,7 @@ export function RightPreviewPanel({ job, events }: Props) {
       prevJobIdRef.current = currentId;
       stickToBottomRef.current = true;
       setFailedUrls({});
+      setMediaTab('anchor');
     }
     if (logsOpen && stickToBottomRef.current && logsBodyRef.current) {
       logsBodyRef.current.scrollTop = logsBodyRef.current.scrollHeight;
@@ -71,13 +83,17 @@ export function RightPreviewPanel({ job, events }: Props) {
   const anchorAsset = job.assets?.find((a) => a.role === 'anchor_image');
   const finalAsset = job.assets?.find((a) => a.role === 'final_mp4');
 
-  const outputUrl = withCacheBuster(job.result?.outputMp4Url, finalAsset?.createdAt ?? job.updatedAt);
+  const outputUrl = withCacheBuster(job.result?.outputMp4Url, finalAsset?.createdAt);
   const anchorUrl = withCacheBuster(
     job.result?.anchorImageUrl ?? anchorAsset?.url,
-    anchorAsset?.createdAt ?? job.updatedAt,
+    anchorAsset?.createdAt,
   );
-  const reviewSheetUrl = withCacheBuster(job.result?.reviewSheetUrl, job.updatedAt);
+  // Cache-bust review sheet by final_mp4 asset createdAt (not job.updatedAt) to avoid reload flicker
+  const reviewSheetUrl = withCacheBuster(job.result?.reviewSheetUrl, finalAsset?.createdAt);
   const refVideoUrl = refVideo ? withCacheBuster(refVideo.url, refVideo.createdAt) : undefined;
+  const limitations = job.result?.limitations ?? [];
+  const showRefAndAnchorTabs = Boolean(refVideoUrl && (anchorUrl || outputUrl));
+  const activeTab = showRefAndAnchorTabs ? (mediaTab === 'anchor' && !anchorUrl ? 'ref' : mediaTab) : 'anchor';
 
   return (
     <aside className="wb-right">
@@ -86,6 +102,13 @@ export function RightPreviewPanel({ job, events }: Props) {
           <span>实时预览画布</span>
           <span className="wb-muted">{job.id}</span>
         </div>
+
+        {limitations.length > 0 && (
+          <div className="wb-alert-warn" role="status">
+            <strong>质检说明：</strong>
+            {limitations.join('；')}
+          </div>
+        )}
 
         {outputUrl && (
           <div className="wb-field">
@@ -103,20 +126,89 @@ export function RightPreviewPanel({ job, events }: Props) {
           </div>
         )}
 
-        {anchorUrl && (
+        {showRefAndAnchorTabs ? (
           <div className="wb-field">
-            <span className="wb-label">当前人物定妆首帧</span>
-            {failedUrls[anchorUrl] ? (
-              renderMediaError(anchorUrl, '定妆首帧')
-            ) : (
-              <img
-                className="wb-media-frame"
-                src={anchorUrl}
-                alt="人物定妆照"
-                onError={() => markMediaFailed(anchorUrl)}
-              />
+            <div className="wb-media-tabs" role="tablist" aria-label="预览素材切换">
+              {anchorUrl && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'anchor'}
+                  className={`wb-media-tab ${activeTab === 'anchor' ? 'active' : ''}`}
+                  onClick={() => setMediaTab('anchor')}
+                >
+                  定妆首帧
+                </button>
+              )}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'ref'}
+                className={`wb-media-tab ${activeTab === 'ref' ? 'active' : ''}`}
+                onClick={() => setMediaTab('ref')}
+              >
+                参考视频
+              </button>
+            </div>
+            {activeTab === 'anchor' && anchorUrl && (
+              failedUrls[anchorUrl] ? (
+                renderMediaError(anchorUrl, '定妆首帧')
+              ) : (
+                <img
+                  className="wb-media-frame"
+                  src={anchorUrl}
+                  alt="人物定妆照"
+                  onError={() => markMediaFailed(anchorUrl)}
+                />
+              )
+            )}
+            {activeTab === 'ref' && refVideoUrl && (
+              failedUrls[refVideoUrl] ? (
+                renderMediaError(refVideoUrl, '参考视频')
+              ) : (
+                <video
+                  className="wb-media-frame"
+                  controls
+                  src={refVideoUrl}
+                  onError={() => markMediaFailed(refVideoUrl)}
+                />
+              )
             )}
           </div>
+        ) : (
+          <>
+            {anchorUrl && (
+              <div className="wb-field">
+                <span className="wb-label">当前人物定妆首帧</span>
+                {failedUrls[anchorUrl] ? (
+                  renderMediaError(anchorUrl, '定妆首帧')
+                ) : (
+                  <img
+                    className="wb-media-frame"
+                    src={anchorUrl}
+                    alt="人物定妆照"
+                    onError={() => markMediaFailed(anchorUrl)}
+                  />
+                )}
+              </div>
+            )}
+
+            {!outputUrl && !anchorUrl && refVideoUrl && (
+              <div className="wb-field">
+                <span className="wb-label">已上传参考视频</span>
+                {failedUrls[refVideoUrl] ? (
+                  renderMediaError(refVideoUrl, '参考视频')
+                ) : (
+                  <video
+                    className="wb-media-frame"
+                    controls
+                    src={refVideoUrl}
+                    onError={() => markMediaFailed(refVideoUrl)}
+                  />
+                )}
+              </div>
+            )}
+          </>
         )}
 
         {reviewSheetUrl && (
@@ -130,22 +222,6 @@ export function RightPreviewPanel({ job, events }: Props) {
                 src={reviewSheetUrl}
                 alt="成片抽帧质检"
                 onError={() => markMediaFailed(reviewSheetUrl)}
-              />
-            )}
-          </div>
-        )}
-
-        {!outputUrl && !anchorUrl && refVideoUrl && (
-          <div className="wb-field">
-            <span className="wb-label">已上传参考视频</span>
-            {failedUrls[refVideoUrl] ? (
-              renderMediaError(refVideoUrl, '参考视频')
-            ) : (
-              <video
-                className="wb-media-frame"
-                controls
-                src={refVideoUrl}
-                onError={() => markMediaFailed(refVideoUrl)}
               />
             )}
           </div>
@@ -166,23 +242,26 @@ export function RightPreviewPanel({ job, events }: Props) {
         {logsOpen && (
           <div id="wb-logs-body" className="wb-logs-body" ref={logsBodyRef} onScroll={handleLogsScroll}>
             {events.length === 0 && <span className="wb-muted">暂无日志</span>}
-            {events.map((ev) => (
-              <div
-                key={ev.id}
-                style={{
-                  color:
-                    ev.level === 'error'
-                      ? 'var(--err)'
-                      : ev.level === 'warn'
-                        ? 'var(--warn)'
-                        : ev.level === 'progress'
-                          ? 'var(--accent)'
-                          : 'var(--text-1)',
-                }}
-              >
-                [{ev.stage}] {ev.message}
-              </div>
-            ))}
+            {events.map((ev) => {
+              const ts = formatLogTime(ev.createdAt);
+              return (
+                <div
+                  key={ev.id}
+                  style={{
+                    color:
+                      ev.level === 'error'
+                        ? 'var(--err)'
+                        : ev.level === 'warn'
+                          ? 'var(--warn)'
+                          : ev.level === 'progress'
+                            ? 'var(--accent)'
+                            : 'var(--text-1)',
+                  }}
+                >
+                  {ts && <span className="wb-log-time">{ts} </span>}[{ev.stage}] {ev.message}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

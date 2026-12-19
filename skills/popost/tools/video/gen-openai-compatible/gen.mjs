@@ -9,36 +9,58 @@
  *   MAAS_IMAGE_MODEL             Image model id for `image` requests
  *   MAAS_VIDEO_MODEL             Video model id for `video` requests
  *   MAAS_VIDEO_RESOLUTION        Optional resolution tier (default: 720P)
- *   MAAS_VIDEO_REF_IMAGES_FIELD  Field name for reference images (default: reference_images)
+ *   MAAS_VIDEO_REF_IMAGES_FIELD  Field name for reference images (default: reference_images; cannot combine first_frame_image with videos/audios)
  *   MAAS_VIDEO_REF_VIDEOS_FIELD  Field name for reference videos (default: reference_videos)
  *   MAAS_VIDEO_REF_AUDIOS_FIELD  Field name for reference audios (default: reference_audios)
  *   MAAS_REQUEST_TIMEOUT_MS      Per-HTTP-call timeout in ms (default: 120000)
  *   MAAS_POLL_INTERVAL_MS        Video poll interval in ms (default: 5000)
  *   MAAS_POLL_TIMEOUT_MS         Total video poll budget in ms (default: 900000)
+ *   MAAS_404_GRACE_MS            Grace window in ms to retry poll 404s before deleting sidecar (default: 30000, max: 300000)
  *   MAAS_RETRY_MAX_ATTEMPTS      Max attempts for transient poll/download retries (default: 4)
  *   MAAS_RETRY_BASE_DELAY_MS     Base backoff delay in ms for transient retries (default: min(500, pollIntervalMs))
+ *   MAAS_MAX_JSON_BYTES          Max bytes for JSON/error responses (default: 2097152)
+ *   MAAS_SEND_IDEMPOTENCY_KEY    When "1", send Idempotency-Key: <reqHash> on POST submits
+ *   POPOST_MEDIA_MAX_TOTAL_UPLOAD_BYTES  Combined encoded ref upload cap in bytes (default: 125829120)
  *   POPOST_GEN_NO_WAIT           When "1", submit/poll once and exit 4 with {"pending": ...}
  */
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import {
   DEFAULT_MAX_DOWNLOAD_BYTES,
+  DEFAULT_MAX_JSON_BYTES,
+  DEFAULT_MAX_TOTAL_UPLOAD_BYTES,
   DEFAULT_MAX_UPLOAD_BYTES,
   MIME_BY_EXT,
+  TERMINAL_FAIL_STATES,
+  TERMINAL_SUCCESS_STATES,
+  acquireJobLock,
   createHttpError,
+  decodeBase64MediaLimited,
+  extractCredits,
+  extractJobId,
+  extractMediaUrl,
+  fetchWithSafeRedirects,
   fingerprintMediaRef,
+  isContentRejected,
   isMainModule,
+  isPrivateOrMetadataHost,
   isSameOrigin,
   isTransientHttpStatus,
   isTransientNetworkError,
+  makeMediaTooLargeError,
   nonNegativeInt,
   normalizeBaseUrl,
   parseRetryAfterMs,
   positiveInt,
   readResponseBytesLimited,
+  readResponseTextLimited,
   redactSecret,
+  registerSignalCleanup,
   removeIfExists,
+  resolve404GraceMs,
+  resolveDownloadUrl,
   safeSnippet,
+  safeSnippetFromBuffer,
   sha256File,
   stripDataUriBase64,
   toDataUri,
@@ -49,14 +71,25 @@ import {
 
 export {
   MIME_BY_EXT,
+  acquireJobLock,
+  decodeBase64MediaLimited,
+  extractCredits,
+  extractJobId,
+  extractMediaUrl,
+  fetchWithSafeRedirects,
   isMainModule,
+  isPrivateOrMetadataHost,
   isSameOrigin,
   isTransientHttpStatus,
   isTransientNetworkError,
   normalizeBaseUrl,
   parseRetryAfterMs,
   readResponseBytesLimited,
+  readResponseTextLimited,
   redactSecret,
+  registerSignalCleanup,
+  resolveDownloadUrl,
+  safeSnippetFromBuffer,
   sha256File,
   stripDataUriBase64,
   toDataUri,
@@ -75,8 +108,16 @@ const SIZE_MAP = {
   '3:2': '2496x1664',
 };
 
-const TERMINAL_FAIL_STATES = new Set(['failed', 'error', 'cancelled', 'canceled']);
-const TERMINAL_SUCCESS_STATES = new Set(['succeeded', 'completed', 'done', 'success']);
+const MAX_OUTAGE_ERROR_STREAK = 60;
+const MAX_OUTAGE_DELAY_MS = 30_000;
+
+function normalizeRefList(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((item) => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
 
 function errorResult(code, reason, retryable, secret) {
   const safeReason = redactSecret(reason, secret);
@@ -114,10 +155,15 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
   const reqTimeoutMs = positiveInt(env.MAAS_REQUEST_TIMEOUT_MS, 120_000);
   const pollIntervalMs = positiveInt(env.MAAS_POLL_INTERVAL_MS, 5_000);
   const pollTimeoutMs = positiveInt(env.MAAS_POLL_TIMEOUT_MS, 900_000);
+  const poll404GraceMs = resolve404GraceMs(env.MAAS_404_GRACE_MS);
   const retryMaxAttempts = positiveInt(env.MAAS_RETRY_MAX_ATTEMPTS, 4);
   const retryBaseDelayMs = nonNegativeInt(env.MAAS_RETRY_BASE_DELAY_MS, Math.min(500, pollIntervalMs));
   const uploadMaxBytes = positiveInt(env.POPOST_MEDIA_MAX_UPLOAD_BYTES, DEFAULT_MAX_UPLOAD_BYTES);
+  const totalUploadMaxBytes = positiveInt(env.POPOST_MEDIA_MAX_TOTAL_UPLOAD_BYTES, DEFAULT_MAX_TOTAL_UPLOAD_BYTES);
   const downloadMaxBytes = positiveInt(env.POPOST_MEDIA_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_DOWNLOAD_BYTES);
+  const jsonMaxBytes = positiveInt(env.MAAS_MAX_JSON_BYTES, DEFAULT_MAX_JSON_BYTES);
+  const b64EnvelopeMaxBytes = Math.ceil((downloadMaxBytes * 4) / 3) + 65_536;
+  const sendIdempotencyKey = env.MAAS_SEND_IDEMPOTENCY_KEY === '1';
   const noWait = env.POPOST_GEN_NO_WAIT === '1';
 
   let req;
@@ -130,28 +176,48 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
     return errorResult('BAD_REQUEST', 'request.json must contain a non-empty string "prompt"', false, apiKey);
   }
 
+  const refImages = normalizeRefList(req.images);
+  const refVideos = normalizeRefList(req.videos);
+  const refAudios = normalizeRefList(req.audios);
+
   const jsonHeaders = {
     Authorization: `Bearer ${apiKey}`,
     'Content-Type': 'application/json',
     Accept: 'application/json',
   };
 
-  const fetchWithTimeout = async (url, init = {}) => {
-    const signal = AbortSignal.timeout(reqTimeoutMs);
-    return fetchImpl(url, { ...init, signal });
+  let encodedUploadBytes = 0;
+  const encodeRefWithTotalCap = (refPath) => {
+    const uri = toDataUri(refPath, 'application/octet-stream', { maxBytes: uploadMaxBytes });
+    encodedUploadBytes += Buffer.byteLength(uri, 'utf8');
+    if (encodedUploadBytes > totalUploadMaxBytes) {
+      throw makeMediaTooLargeError(encodedUploadBytes, totalUploadMaxBytes, 'total upload');
+    }
+    return uri;
   };
 
-  const downloadTo = async (url, target, mediaKind, deadline) => {
-    const headers = isSameOrigin(url, baseUrl) ? { Authorization: `Bearer ${apiKey}` } : {};
+  const fetchSafe = (url, init = {}, opts = {}) =>
+    fetchWithSafeRedirects(fetchImpl, url, init, {
+      baseUrl,
+      apiKey,
+      timeoutMs: reqTimeoutMs,
+      deadline: opts.deadline,
+      nowImpl,
+      isDownload: Boolean(opts.isDownload),
+    });
+
+  const downloadTo = async (rawUrl, target, mediaKind, deadline) => {
+    const resolvedUrl = resolveDownloadUrl(rawUrl, baseUrl);
     const effectiveDeadline =
       typeof deadline === 'number' && Number.isFinite(deadline)
         ? deadline
         : nowImpl() + reqTimeoutMs;
     await withTransientRetry(
       async () => {
-        const res = await fetchWithTimeout(url, { method: 'GET', headers });
+        const res = await fetchSafe(resolvedUrl, { method: 'GET' }, { deadline: effectiveDeadline, isDownload: true });
         if (!res.ok) {
-          const snippet = safeSnippet(await res.text().catch(() => ''), 200, apiKey);
+          const errText = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
+          const snippet = safeSnippet(errText, 200, apiKey);
           const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), nowImpl());
           throw createHttpError(
             res.status,
@@ -173,6 +239,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
     );
   };
 
+  let releaseLock = null;
   try {
     if (kind === 'image') {
       const imageModel = String(env.MAAS_IMAGE_MODEL || '').trim();
@@ -185,24 +252,25 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         n: 1,
         size: SIZE_MAP[req.aspect || '1:1'] || '2048x2048',
       };
-      if (Array.isArray(req.images) && req.images.length > 0) {
-        body.image = req.images.map((p) => toDataUri(p, 'application/octet-stream', { maxBytes: uploadMaxBytes }));
+      if (refImages.length > 0) {
+        body.image = refImages.map(encodeRefWithTotalCap);
       }
 
-      const res = await fetchWithTimeout(`${baseUrl}/v1/images/generations`, {
+      const res = await fetchSafe(`${baseUrl}/v1/images/generations`, {
         method: 'POST',
         headers: jsonHeaders,
         body: JSON.stringify(body),
       });
-      const text = await res.text();
       if (!res.ok) {
+        const errText = await readResponseTextLimited(res, jsonMaxBytes);
         return errorResult(
           `HTTP_${res.status}`,
-          `Image generation failed (${res.status}): ${safeSnippet(text, 300, apiKey)}`,
+          `Image generation failed (${res.status}): ${safeSnippet(errText, 300, apiKey)}`,
           isTransientHttpStatus(res.status),
           apiKey,
         );
       }
+      const text = await readResponseTextLimited(res, b64EnvelopeMaxBytes);
 
       let data;
       try {
@@ -211,15 +279,19 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         return errorResult('BAD_RESPONSE', `Image response is not valid JSON: ${safeSnippet(text, 200, apiKey)}`, false, apiKey);
       }
 
-      const item = Array.isArray(data.data) ? data.data[0] : null;
-      if (item && typeof item.url === 'string' && item.url) {
-        await downloadTo(item.url, outFile, 'image', nowImpl() + reqTimeoutMs);
+      const item = Array.isArray(data?.data) ? data.data[0] : null;
+      const imageUrl =
+        item && typeof item.url === 'string' && item.url.trim()
+          ? item.url.trim()
+          : extractMediaUrl(data, 'image_url');
+      if (imageUrl) {
+        await downloadTo(imageUrl, outFile, 'image', nowImpl() + reqTimeoutMs);
       } else if (item && typeof item.b64_json === 'string' && item.b64_json) {
         const compactB64 = item.b64_json.replace(/\s+/g, '');
         if (!compactB64 || /^=+$/.test(compactB64)) {
           return errorResult('NO_RESULT', 'Image response decoded to an empty buffer', false, apiKey);
         }
-        const buf = Buffer.from(stripDataUriBase64(item.b64_json), 'base64');
+        const buf = decodeBase64MediaLimited(item.b64_json, downloadMaxBytes);
         if (buf.length === 0) {
           return errorResult('NO_RESULT', 'Image response decoded to an empty buffer', false, apiKey);
         }
@@ -229,9 +301,14 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         return errorResult('NO_RESULT', `Image response contained neither url nor b64_json: ${safeSnippet(text, 200, apiKey)}`, false, apiKey);
       }
 
+      const credits = extractCredits(data);
+      const taskId = extractJobId(data);
       return {
         exitCode: 0,
-        stdout: JSON.stringify({ credits: 0, ...(data.id ? { task: String(data.id) } : {}) }),
+        stdout: JSON.stringify({
+          ...(credits !== undefined ? { credits } : {}),
+          ...(taskId ? { task: taskId } : {}),
+        }),
         stderr: '',
       };
     }
@@ -251,10 +328,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
     const trimmedLastFrame = typeof req.lastFrame === 'string' ? req.lastFrame.trim() : '';
     const hasFirstFrame = trimmedFirstFrame.length > 0;
     const hasLastFrame = trimmedLastFrame.length > 0;
-    const hasRefs =
-      (Array.isArray(req.images) && req.images.length > 0) ||
-      (Array.isArray(req.videos) && req.videos.length > 0) ||
-      (Array.isArray(req.audios) && req.audios.length > 0);
+    const hasRefs = refImages.length > 0 || refVideos.length > 0 || refAudios.length > 0;
 
     if (hasLastFrame && !hasFirstFrame) {
       return errorResult('VIDEO_REQUEST_REJECTED', 'lastFrame requires firstFrame', false, apiKey);
@@ -264,6 +338,19 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
     }
     if ((hasFirstFrame || hasLastFrame) && env.POPOST_GEN_FRAMES === 'false') {
       return errorResult('VIDEO_REQUEST_REJECTED', 'Exact frame locking is disabled (POPOST_GEN_FRAMES=false)', false, apiKey);
+    }
+    if (
+      refImages.length > 0 &&
+      !hasFirstFrame &&
+      refImagesField === 'first_frame_image' &&
+      (refVideos.length > 0 || refAudios.length > 0)
+    ) {
+      return errorResult(
+        'VIDEO_REQUEST_REJECTED',
+        'MAAS_VIDEO_REF_IMAGES_FIELD=first_frame_image cannot be combined with reference_videos or reference_audios',
+        false,
+        apiKey,
+      );
     }
 
     const rawSeconds = Number(req.seconds);
@@ -285,26 +372,52 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       refAudiosField,
       firstFrame: hasFirstFrame ? fingerprintMediaRef(trimmedFirstFrame) : null,
       lastFrame: hasLastFrame ? fingerprintMediaRef(trimmedLastFrame) : null,
-      images: Array.isArray(req.images) && req.images.length > 0 ? req.images.map(fingerprintMediaRef) : null,
-      videos: Array.isArray(req.videos) && req.videos.length > 0 ? req.videos.map(fingerprintMediaRef) : null,
-      audios: Array.isArray(req.audios) && req.audios.length > 0 ? req.audios.map(fingerprintMediaRef) : null,
+      images: refImages.length > 0 ? refImages.map(fingerprintMediaRef) : null,
+      videos: refVideos.length > 0 ? refVideos.map(fingerprintMediaRef) : null,
+      audios: refAudios.length > 0 ? refAudios.map(fingerprintMediaRef) : null,
     };
     const reqHash = createHash('sha256')
       .update(JSON.stringify(fingerprintPayload))
       .digest('hex')
       .slice(0, 16);
 
+    releaseLock = acquireJobLock(`${jobFile}.lock`, { nowImpl });
+
     let jobId = null;
+    let jobState = null;
     if (existsSync(jobFile)) {
       try {
         const saved = JSON.parse(readFileSync(jobFile, 'utf8'));
-        if (saved && saved.reqHash === reqHash && typeof saved.jobId === 'string' && saved.jobId) {
-          jobId = saved.jobId;
+        const savedJobId = extractJobId({ job_id: saved?.jobId });
+        if (saved && saved.reqHash === reqHash && savedJobId) {
+          jobId = savedJobId;
+          const savedCreatedAtMs = Date.parse(saved.createdAt);
+          jobState = {
+            jobId,
+            reqHash,
+            model: typeof saved.model === 'string' && saved.model ? saved.model : videoModel,
+            createdAt: Number.isFinite(savedCreatedAtMs) ? saved.createdAt : new Date(nowImpl()).toISOString(),
+            hasSeenJob: Boolean(saved.hasSeenJob),
+            pollMisses: nonNegativeInt(saved.pollMisses, 0),
+          };
         }
       } catch {
         // ignore corrupted job file and submit fresh
       }
     }
+
+    const persistJobState = (strict) => {
+      try {
+        writeFileAtomic(jobFile, Buffer.from(JSON.stringify(jobState, null, 2)));
+      } catch (writeErr) {
+        if (!strict) return;
+        const msg = writeErr instanceof Error ? writeErr.message : String(writeErr);
+        const err = new Error(`Upstream video job ${jobId} was submitted, but failed to persist ${jobFile}: ${msg}`);
+        err.code = 'JOB_PERSIST_FAILED';
+        err.retryable = false;
+        throw err;
+      }
+    };
 
     let freshSubmit = false;
     let initialState = null;
@@ -320,37 +433,34 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         body.ratio = ratio;
       }
       if (hasFirstFrame) {
-        body.first_frame_image = toDataUri(trimmedFirstFrame, 'application/octet-stream', { maxBytes: uploadMaxBytes });
+        body.first_frame_image = encodeRefWithTotalCap(trimmedFirstFrame);
       }
       if (hasLastFrame) {
-        body.last_frame_image = toDataUri(trimmedLastFrame, 'application/octet-stream', { maxBytes: uploadMaxBytes });
+        body.last_frame_image = encodeRefWithTotalCap(trimmedLastFrame);
       }
-      if (Array.isArray(req.images) && req.images.length > 0 && !hasFirstFrame) {
-        if (req.images.length === 1 && refImagesField === 'first_frame_image') {
-          body.first_frame_image = toDataUri(req.images[0], 'application/octet-stream', { maxBytes: uploadMaxBytes });
+      if (refImages.length > 0 && !hasFirstFrame) {
+        if (refImages.length === 1 && refImagesField === 'first_frame_image') {
+          body.first_frame_image = encodeRefWithTotalCap(refImages[0]);
         } else {
-          body[refImagesField] = req.images.map((p) =>
-            toDataUri(p, 'application/octet-stream', { maxBytes: uploadMaxBytes }),
-          );
+          body[refImagesField] = refImages.map(encodeRefWithTotalCap);
         }
       }
-      if (Array.isArray(req.videos) && req.videos.length > 0) {
-        body[refVideosField] = req.videos.map((p) =>
-          toDataUri(p, 'application/octet-stream', { maxBytes: uploadMaxBytes }),
-        );
+      if (refVideos.length > 0) {
+        body[refVideosField] = refVideos.map(encodeRefWithTotalCap);
       }
-      if (Array.isArray(req.audios) && req.audios.length > 0) {
-        body[refAudiosField] = req.audios.map((p) =>
-          toDataUri(p, 'application/octet-stream', { maxBytes: uploadMaxBytes }),
-        );
+      if (refAudios.length > 0) {
+        body[refAudiosField] = refAudios.map(encodeRefWithTotalCap);
       }
 
-      const res = await fetchWithTimeout(`${baseUrl}/v1/videos/generations`, {
+      const submitHeaders = sendIdempotencyKey
+        ? { ...jsonHeaders, 'Idempotency-Key': reqHash }
+        : jsonHeaders;
+      const res = await fetchSafe(`${baseUrl}/v1/videos/generations`, {
         method: 'POST',
-        headers: jsonHeaders,
+        headers: submitHeaders,
         body: JSON.stringify(body),
       });
-      const text = await res.text();
+      const text = await readResponseTextLimited(res, jsonMaxBytes);
       if (!res.ok) {
         return errorResult(
           `HTTP_${res.status}`,
@@ -366,52 +476,76 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       } catch {
         return errorResult('BAD_RESPONSE', `Video submit response is not valid JSON: ${safeSnippet(text, 200, apiKey)}`, false, apiKey);
       }
-      jobId = String(created.job_id || created.id || '').trim();
+      jobId = extractJobId(created);
       if (!jobId) {
         return errorResult('NO_JOB_ID', `Missing job_id in video submit response: ${safeSnippet(text, 200, apiKey)}`, false, apiKey);
       }
 
-      writeFileAtomic(
-        jobFile,
-        Buffer.from(JSON.stringify({ jobId, reqHash, model: videoModel, createdAt: new Date(nowImpl()).toISOString() }, null, 2)),
-      );
+      jobState = {
+        jobId,
+        reqHash,
+        model: videoModel,
+        createdAt: new Date(nowImpl()).toISOString(),
+        hasSeenJob: false,
+        pollMisses: 0,
+      };
+      persistJobState(true);
       freshSubmit = true;
       initialState = created;
     }
 
-    let allowFresh404Retry = freshSubmit;
-
     const pollOnce = async (deadline) =>
       withTransientRetry(
         async () => {
-          const res = await fetchWithTimeout(`${baseUrl}/v1/videos/generations/${encodeURIComponent(jobId)}`, {
-            method: 'GET',
-            headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
-          });
-          const text = await res.text();
-          if (res.status === 404 && allowFresh404Retry) {
-            allowFresh404Retry = false;
-            const snippet = safeSnippet(text, 200, apiKey);
-            const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), nowImpl());
-            const err = createHttpError(
-              404,
-              `Video job ${jobId} not yet visible after submit (HTTP 404)${snippet ? `: ${snippet}` : ''}`,
-              retryAfterMs,
-            );
-            err.retryable = true;
-            throw err;
-          }
-          allowFresh404Retry = false;
-          if (res.status === 404 || res.status === 410) {
+          const res = await fetchSafe(
+            `${baseUrl}/v1/videos/generations/${encodeURIComponent(jobId)}`,
+            {
+              method: 'GET',
+              headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+            },
+            { deadline },
+          );
+          const text = await readResponseTextLimited(res, jsonMaxBytes);
+          if (res.status === 410) {
             removeIfExists(jobFile);
             return {
               fatal: errorResult(
                 'JOB_NOT_FOUND',
-                `Video job ${jobId} is no longer available (HTTP ${res.status}): ${safeSnippet(text, 200, apiKey)}`,
+                `Video job ${jobId} is no longer available (HTTP 410): ${safeSnippet(text, 200, apiKey)}`,
                 false,
                 apiKey,
               ),
             };
+          }
+          if (res.status === 404) {
+            jobState.pollMisses = nonNegativeInt(jobState.pollMisses, 0) + 1;
+            const createdAtMs = Date.parse(jobState.createdAt);
+            const ageMs = Number.isFinite(createdAtMs) ? nowImpl() - createdAtMs : poll404GraceMs;
+            const shouldDelete = jobState.hasSeenJob
+              ? jobState.pollMisses >= 3
+              : ageMs >= poll404GraceMs;
+            if (shouldDelete) {
+              removeIfExists(jobFile);
+              return {
+                fatal: errorResult(
+                  'JOB_NOT_FOUND',
+                  `Video job ${jobId} is no longer available (HTTP 404): ${safeSnippet(text, 200, apiKey)}`,
+                  false,
+                  apiKey,
+                ),
+              };
+            }
+            persistJobState(false);
+            const snippet = safeSnippet(text, 200, apiKey);
+            const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), nowImpl());
+            const err = createHttpError(
+              404,
+              `Video job ${jobId} not yet visible (HTTP 404, miss ${jobState.pollMisses})${snippet ? `: ${snippet}` : ''}`,
+              retryAfterMs,
+            );
+            err.code = 'JOB_NOT_FOUND';
+            err.retryable = true;
+            throw err;
           }
           if (!res.ok) {
             const snippet = safeSnippet(text, 200, apiKey);
@@ -423,13 +557,20 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
             const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), nowImpl());
             throw createHttpError(res.status, `Poll HTTP ${res.status}: ${snippet}`, retryAfterMs);
           }
+          let parsed;
           try {
-            return { state: JSON.parse(text) };
+            parsed = JSON.parse(text);
           } catch {
             return {
               fatal: errorResult('BAD_RESPONSE', `Video poll response is not valid JSON: ${safeSnippet(text, 200, apiKey)}`, false, apiKey),
             };
           }
+          if (!jobState.hasSeenJob || jobState.pollMisses !== 0) {
+            jobState.hasSeenJob = true;
+            jobState.pollMisses = 0;
+            persistJobState(false);
+          }
+          return { state: parsed };
         },
         {
           maxAttempts: retryMaxAttempts,
@@ -451,19 +592,25 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       const rawStatus = typeof state?.status === 'string' ? state.status.trim().toLowerCase() : '';
       if (TERMINAL_FAIL_STATES.has(rawStatus)) {
         removeIfExists(jobFile);
+        const errPayload = JSON.stringify(state?.error || state);
+        const code = isContentRejected(rawStatus, errPayload) ? 'CONTENT_REJECTED' : 'VIDEO_FAILED';
         return {
           done: true,
-          result: errorResult('VIDEO_FAILED', `Video job ${jobId} failed: ${safeSnippet(JSON.stringify(state?.error || state), 300, apiKey)}`, false, apiKey),
+          result: errorResult(code, `Video job ${jobId} failed: ${safeSnippet(errPayload, 300, apiKey)}`, false, apiKey),
         };
       }
-      const rawVideoUrl = state?.video_url || state?.content?.video_url;
-      const videoUrl = typeof rawVideoUrl === 'string' ? rawVideoUrl.trim() : '';
+      const videoUrl = extractMediaUrl(state, 'video_url');
       if (videoUrl && (TERMINAL_SUCCESS_STATES.has(rawStatus) || rawStatus === '')) {
         await downloadTo(videoUrl, outFile, 'video', deadline);
         removeIfExists(jobFile);
+        const credits = extractCredits(state);
         return {
           done: true,
-          result: { exitCode: 0, stdout: JSON.stringify({ credits: 0, task: jobId }), stderr: '' },
+          result: {
+            exitCode: 0,
+            stdout: JSON.stringify({ ...(credits !== undefined ? { credits } : {}), task: jobId }),
+            stderr: '',
+          },
         };
       }
       if (TERMINAL_SUCCESS_STATES.has(rawStatus)) {
@@ -499,13 +646,44 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
     }
 
     const deadline = nowImpl() + pollTimeoutMs;
+    const allowOuterOutageRetry = retryMaxAttempts > 1;
+    let outageStreak = 0;
     while (nowImpl() <= deadline) {
-      const polled = await pollOnce(deadline);
+      let polled;
+      try {
+        polled = await pollOnce(deadline);
+        outageStreak = 0;
+      } catch (err) {
+        const retryable =
+          err && typeof err === 'object' && typeof err.retryable === 'boolean'
+            ? err.retryable
+            : isTransientNetworkError(err);
+        const remaining = deadline - nowImpl();
+        if (!allowOuterOutageRetry || !retryable || remaining <= 0 || outageStreak >= MAX_OUTAGE_ERROR_STREAK) {
+          throw err;
+        }
+        outageStreak += 1;
+        const expDelay =
+          retryBaseDelayMs === 0 ? 0 : Math.min(MAX_OUTAGE_DELAY_MS, retryBaseDelayMs * 2 ** (outageStreak - 1));
+        const retryAfter =
+          typeof err?.retryAfterMs === 'number' && Number.isFinite(err.retryAfterMs) && err.retryAfterMs >= 0
+            ? Math.floor(err.retryAfterMs)
+            : 0;
+        let delayMs = Math.min(MAX_OUTAGE_DELAY_MS, Math.max(expDelay, retryAfter));
+        if (delayMs > 0) {
+          delayMs = Math.min(MAX_OUTAGE_DELAY_MS, Math.round(delayMs * (1 + Math.random() * 0.25)));
+        }
+        delayMs = Math.min(delayMs, remaining);
+        if (delayMs > 0) {
+          await sleepImpl(delayMs);
+        }
+        continue;
+      }
       if (polled.fatal) return polled.fatal;
       const outcome = await handleState(polled.state, deadline);
       if (outcome.done) return outcome.result;
       if (nowImpl() >= deadline) break;
-      await sleepImpl(pollIntervalMs);
+      await sleepImpl(Math.min(pollIntervalMs, Math.max(0, deadline - nowImpl())));
     }
 
     return errorResult('TIMEOUT', `Video job ${jobId} timed out after ${Math.round(pollTimeoutMs / 1000)}s`, true, apiKey);
@@ -519,10 +697,13 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         ? err.code
         : 'ADAPTER_ERROR';
     return errorResult(code, err instanceof Error ? err.message : String(err), retryable, apiKey);
+  } finally {
+    if (releaseLock) releaseLock();
   }
 }
 
 if (isMainModule(import.meta.url, process.argv[1])) {
+  registerSignalCleanup();
   runGenerator(process.argv.slice(2), process.env).then((res) => {
     if (res.stderr) process.stderr.write(`${res.stderr}\n`);
     if (res.stdout) process.stdout.write(`${res.stdout}\n`);

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -33,12 +33,29 @@ async function startHarness(opts: {
   maxUploadBytes?: number;
   staticDir?: string;
   hub?: JobEventHub;
+  withReadyTools?: boolean;
   pipelineOverrides?: Partial<Pick<ReplicationPipeline, 'runVoiceClonePreview' | 'generateAnchorImage'>>;
 } = {}): Promise<TestHarness> {
   const dir = mkdtempSync(join(tmpdir(), 'wb-router-'));
+  let repoRoot: string | undefined;
+  let extraToolEnv: NodeJS.ProcessEnv | undefined;
+  if (opts.withReadyTools) {
+    repoRoot = join(dir, 'fake-repo');
+    mkdirSync(join(repoRoot, 'skills/popost/dist'), { recursive: true });
+    writeFileSync(join(repoRoot, 'skills/popost/dist/cli.js'), '// fake cli\n', 'utf8');
+    const fakeFfmpeg = join(dir, process.platform === 'win32' ? 'fake-ffmpeg.cmd' : 'fake-ffmpeg.sh');
+    writeFileSync(
+      fakeFfmpeg,
+      process.platform === 'win32' ? '@echo off\r\nexit /b 0\r\n' : '#!/bin/sh\nexit 0\n',
+      'utf8',
+    );
+    if (process.platform !== 'win32') chmodSync(fakeFfmpeg, 0o755);
+    extraToolEnv = { POPOST_FFMPEG: fakeFfmpeg };
+  }
   const configStore = new ConfigStore({
     workbenchHome: dir,
-    env: { HOME: dir, POPOST_FFMPEG: 'nonexistent-ffmpeg-test', ...opts.env },
+    ...(repoRoot ? { repoRoot } : {}),
+    env: { HOME: dir, POPOST_FFMPEG: 'nonexistent-ffmpeg-test', ...extraToolEnv, ...opts.env },
   });
   const db = new WorkbenchDb(':memory:');
   const hub = opts.hub ?? new JobEventHub();
@@ -367,10 +384,13 @@ describe('Workbench HTTP Router security & API invariants', () => {
 
   it('enforces isBusy 409 lock, trim/plan/JSON validation (400), and recomputes estimate on PATCH', async () => {
     const mockFetch: typeof fetch = async () =>
-      new Response(JSON.stringify({ data: { pricing_unit: 'video_second', unit_price: '0.5', output_price_per_m: '10' } }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
+      new Response(
+        JSON.stringify({ data: { currency: 'CNY', pricing_unit: 'video_second', unit_price: '0.5', output_price_per_m: '10' } }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      );
 
     const h = await startHarness({
       env: { MAAS_BASE_URL: 'https://maas.example', MAAS_API_KEY: 'sk-test-key-123456', MAAS_VIDEO_MODEL: 'demo-video' },
@@ -621,6 +641,7 @@ describe('Workbench HTTP Router security & API invariants', () => {
 
   it('sets stage on /analyze and /produce enqueue, cleans project/ cloned_preview on ref_video replace, and handles concurrent delete during upload stream with 404', async () => {
     const h = await startHarness({
+      withReadyTools: true,
       env: {
         MAAS_BASE_URL: 'https://maas.example',
         MAAS_API_KEY: 'sk-test-key',
@@ -971,7 +992,7 @@ describe('Workbench HTTP Router security & API invariants', () => {
 
   it('validates trim bounds & plan split/canvas dims, clears plan on real trim change, and protects stale estimate / error', async () => {
     const mockFetch: typeof fetch = async () =>
-      new Response(JSON.stringify({ data: { pricing_unit: 'video_second', unit_price: '1.0' } }), {
+      new Response(JSON.stringify({ data: { currency: 'CNY', pricing_unit: 'video_second', unit_price: '1.0' } }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });
@@ -1236,5 +1257,354 @@ describe('Workbench HTTP Router security & API invariants', () => {
     expect(encodedBackslash.status).toBe(403);
     const directDot = await fetch(`${h.baseUrl}/api/jobs/${job.id}/files/.popost-home/credentials.json`);
     expect(directDot.status).toBe(403);
+  });
+
+  it('closes Studio before analyze/produce/anchor, syncs Studio exports, and computes studioModifiedAt/studioExportAvailable', async () => {
+    const h = await startHarness({
+      withReadyTools: true,
+      env: {
+        MAAS_BASE_URL: 'https://maas.example',
+        MAAS_API_KEY: 'sk-test-key',
+        MAAS_VIDEO_MODEL: 'demo-video',
+      },
+      pipelineOverrides: {
+        generateAnchorImage: async (jobId) => ({
+          anchorUrl: `/api/jobs/${jobId}/files/project/assets/host-anchor.png`,
+          prompt: 'ok',
+        }),
+      },
+    });
+    const closeSpy = vi.spyOn(h.studioPool, 'closeJobAndWait');
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Studio Sync Test', language: 'en-US' }),
+      })
+    ).json()) as { job: { id: string; workDir: string; language?: string } };
+    expect(job.language).toBe('en-US');
+
+    await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_video&filename=ref.mp4`, {
+      method: 'POST',
+      body: Buffer.from('REF_MP4'),
+    });
+    h.db.updateJob(job.id, {
+      status: 'completed',
+      stage: 'done',
+      plan: {
+        referenceDurationSec: 5,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: 'p',
+        beats: [{ index: 0, startSec: 0, endSec: 5, originalText: 'a', newText: 'b' }],
+        shots: [{ id: 's1', kind: 'host_talk' as const, seconds: 5, aspect: '9:16', prompt: 'p' }],
+      },
+    });
+
+    closeSpy.mockClear();
+    expect((await fetch(`${h.baseUrl}/api/jobs/${job.id}/analyze`, { method: 'POST' })).status).toBe(202);
+    expect(closeSpy).toHaveBeenCalledWith(job.id);
+    await h.queue.cancelAndWait(job.id);
+
+    closeSpy.mockClear();
+    expect((await fetch(`${h.baseUrl}/api/jobs/${job.id}/produce`, { method: 'POST' })).status).toBe(202);
+    expect(closeSpy).toHaveBeenCalledWith(job.id);
+    await h.queue.cancelAndWait(job.id);
+
+    closeSpy.mockClear();
+    const anchorRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/anchor/regenerate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: 'new prompt' }),
+    });
+    expect(anchorRes.status).toBe(200);
+    expect(closeSpy).toHaveBeenCalledWith(job.id);
+
+    // Seed final.mp4, newer video.json, and newer .studio/exports/*.mp4
+    const exportsDir = join(job.workDir, 'project/.studio/exports');
+    const outDir = join(job.workDir, 'project/out');
+    mkdirSync(exportsDir, { recursive: true });
+    mkdirSync(outDir, { recursive: true });
+    const finalPath = join(outDir, 'final.mp4');
+    const vjPath = join(job.workDir, 'project/video.json');
+    const exportPath = join(exportsDir, '123-edit.mp4');
+    writeFileSync(finalPath, 'OLD_FINAL');
+    writeFileSync(vjPath, '{}');
+    writeFileSync(exportPath, 'NEW_STUDIO_EXPORT');
+
+    const oldTime = new Date(Date.now() - 20_000);
+    const newTime = new Date(Date.now() - 1_000);
+    utimesSync(finalPath, oldTime, oldTime);
+    utimesSync(vjPath, newTime, newTime);
+    utimesSync(exportPath, newTime, newTime);
+    h.db.upsertAsset({
+      id: 'final-old',
+      jobId: job.id,
+      role: 'final_mp4',
+      filename: 'final.mp4',
+      relPath: 'project/out/final.mp4',
+      mime: 'video/mp4',
+      sizeBytes: 9,
+    });
+    // Force created_at older than video.json/export by setting video.json/export 10s in the future
+    const futureTime = new Date(Date.now() + 10_000);
+    utimesSync(vjPath, futureTime, futureTime);
+    utimesSync(exportPath, futureTime, futureTime);
+
+    const getRes = (await (await fetch(`${h.baseUrl}/api/jobs/${job.id}`)).json()) as {
+      job: { result?: { studioModifiedAt?: string; studioExportAvailable?: boolean } };
+    };
+    expect(getRes.job.result?.studioModifiedAt).toBeTruthy();
+    expect(getRes.job.result?.studioExportAvailable).toBe(true);
+
+    const syncRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/studio/sync`, { method: 'POST' });
+    expect(syncRes.status).toBe(200);
+    const syncBody = (await syncRes.json()) as {
+      syncedFrom: string;
+      updatedAt: string;
+      job: { result?: { outputMp4Url?: string; studioExportAvailable?: boolean } };
+    };
+    expect(syncBody.syncedFrom).toBe('project/.studio/exports/123-edit.mp4');
+    expect(syncBody.job.result?.outputMp4Url).toContain('project/out/final.mp4');
+    expect(syncBody.job.result?.studioExportAvailable).toBe(false);
+    expect(readFileSync(finalPath, 'utf8')).toBe('NEW_STUDIO_EXPORT');
+  });
+
+  it('hardens invalidation, validation, preflight, uploads, DELETE resolveInside, pagination, CSRF, and SPA headers', async () => {
+    const staticDir = mkdtempSync(join(tmpdir(), 'wb-spa-hdr-'));
+    mkdirSync(join(staticDir, 'assets'), { recursive: true });
+    writeFileSync(join(staticDir, 'index.html'), '<html><body>SPA</body></html>', 'utf8');
+    writeFileSync(join(staticDir, 'assets/app-abc123.js'), 'console.log(1);', 'utf8');
+
+    try {
+      // Missing Host header and https Origin on HTTP server blocked
+      expect(checkLoopbackCsrf('GET', {}).ok).toBe(false);
+      expect(checkLoopbackCsrf('POST', { host: '127.0.0.1:4320', origin: 'https://127.0.0.1:4320' }).ok).toBe(false);
+
+      const h = await startHarness({
+        staticDir,
+        env: {
+          MAAS_BASE_URL: 'https://maas.example',
+          MAAS_API_KEY: 'sk-test-key',
+          MAAS_VIDEO_MODEL: 'demo-video',
+          POPOST_FFMPEG: 'nonexistent-ffmpeg-binary-xyz',
+        },
+      });
+
+      // SPA clickjacking headers & immutable Vite asset cache-control
+      const spaRes = await fetch(`${h.baseUrl}/`);
+      expect(spaRes.headers.get('x-frame-options')).toBe('DENY');
+      expect(spaRes.headers.get('content-security-policy')).toBe("frame-ancestors 'none'");
+      const assetRes = await fetch(`${h.baseUrl}/assets/app-abc123.js`);
+      expect(assetRes.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+
+      const { job } = (await (
+        await fetch(`${h.baseUrl}/api/jobs`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ title: 'X'.repeat(200), topic: 'T'.repeat(700) }),
+        })
+      ).json()) as { job: { id: string; title: string; topic: string; workDir: string } };
+      expect(job.title).toHaveLength(120);
+      expect(job.topic).toHaveLength(500);
+
+      // Clearing title via explicit empty string resets to default
+      const clearedTitle = (await (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ title: '' }),
+        })
+      ).json()) as { job: { title: string } };
+      expect(clearedTitle.job.title).toBe('新爆款视频复刻');
+
+      // 0-byte upload rejected with 400
+      const zeroRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=person_image&filename=empty.png`, {
+        method: 'POST',
+        body: Buffer.alloc(0),
+      });
+      expect(zeroRes.status).toBe(400);
+
+      // Long filename extension validated BEFORE truncating stem
+      const longSvg = await fetch(
+        `${h.baseUrl}/api/jobs/${job.id}/upload?role=person_image&filename=${'a'.repeat(125)}.svg`,
+        { method: 'POST', body: Buffer.from('DATA') },
+      );
+      expect(longSvg.status).toBe(400);
+      const longMov = await fetch(
+        `${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_video&filename=${'a'.repeat(125)}.mov`,
+        { method: 'POST', body: Buffer.from('MOV_DATA') },
+      );
+      expect(longMov.status).toBe(200);
+      const longMovBody = (await longMov.json()) as { asset: { filename: string; relPath: string } };
+      expect(longMovBody.asset.filename.endsWith('.mov')).toBe(true);
+      expect(longMovBody.asset.filename.length).toBeLessThanOrEqual(120);
+      expect(longMovBody.asset.relPath).toBe('inputs/ref_video.mov');
+
+      // Preflight 400 when cliBuilt or ffmpeg missing
+      const preflightAnalyze = await fetch(`${h.baseUrl}/api/jobs/${job.id}/analyze`, { method: 'POST' });
+      expect(preflightAnalyze.status).toBe(400);
+
+      // RFC 5987 Content-Disposition filename*
+      const dlRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/files/inputs/ref_video.mov?download=1`);
+      expect(dlRes.headers.get('content-disposition')).toContain("filename*=UTF-8''");
+
+      // Null probe on ref_video replacement resets trimStartSec=0, trimEndSec=10.7
+      h.db.updateJob(job.id, { trimStartSec: 2, trimEndSec: 6, refVideoDurationSec: 15 });
+      const nullProbeRes = (await (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_video&filename=broken.mp4`, {
+          method: 'POST',
+          body: Buffer.from('BROKEN'),
+        })
+      ).json()) as { job: { trimStartSec: number; trimEndSec: number; refVideoDurationSec: number | null } };
+      expect(nullProbeRes.job.trimStartSec).toBe(0);
+      expect(nullProbeRes.job.trimEndSec).toBe(10.7);
+      expect(nullProbeRes.job.refVideoDurationSec).toBeNull();
+
+      // Trim change on completed job resets status/stage/result and removes ref-clip.mp4 + project/
+      mkdirSync(join(job.workDir, 'project'), { recursive: true });
+      writeFileSync(join(job.workDir, 'inputs/ref-clip.mp4'), 'CLIP');
+      h.db.updateJob(job.id, {
+        status: 'completed',
+        stage: 'done',
+        result: { outputMp4Url: '/old.mp4', durationSec: 5 },
+      });
+      const closeSpy = vi.spyOn(h.studioPool, 'closeJobAndWait');
+      const trimmed = (await (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ trimEndSec: 8 }),
+        })
+      ).json()) as { job: { status: string; stage: string; result: unknown } };
+      expect(closeSpy).toHaveBeenCalledWith(job.id);
+      expect(trimmed.job.status).toBe('draft');
+      expect(trimmed.job.stage).toBe('upload');
+      expect(trimmed.job.result).toBeNull();
+      expect(existsSync(join(job.workDir, 'inputs/ref-clip.mp4'))).toBe(false);
+      expect(existsSync(join(job.workDir, 'project'))).toBe(false);
+
+      // person_image replace on completed job keeps previewWavUrl, clears final deliverables, sets awaiting_confirm
+      const samplePlan = {
+        referenceDurationSec: 5,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: 'ok',
+        beats: [{ index: 0, startSec: 0, endSec: 5, originalText: 'a', newText: 'b' }],
+        shots: [{ id: 's1', kind: 'host_talk' as const, seconds: 5, aspect: '9:16', prompt: 'p' }],
+      };
+      h.db.updateJob(job.id, {
+        status: 'completed',
+        stage: 'done',
+        plan: samplePlan,
+        result: {
+          outputMp4Url: '/old.mp4',
+          reviewSheetUrl: '/sheet.png',
+          speechShare: 0.8,
+          durationSec: 5,
+          limitations: ['x'],
+          previewWavUrl: '/preview.wav',
+        },
+      });
+      const replacePerson = (await (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=person_image&filename=new.png`, {
+          method: 'POST',
+          body: Buffer.from('PNG'),
+        })
+      ).json()) as {
+        job: { status: string; result: Record<string, unknown> | null };
+      };
+      expect(replacePerson.job.status).toBe('awaiting_confirm');
+      expect(replacePerson.job.result?.previewWavUrl).toBe('/preview.wav');
+      expect(replacePerson.job.result?.outputMp4Url).toBeUndefined();
+      expect(replacePerson.job.result?.reviewSheetUrl).toBeUndefined();
+
+      // ref_audio replace on completed job clears previewWavUrl too
+      h.db.updateJob(job.id, {
+        status: 'completed',
+        stage: 'done',
+        plan: samplePlan,
+        result: { outputMp4Url: '/old.mp4', previewWavUrl: '/preview.wav', clonedWavUrl: '/cloned.wav' },
+      });
+      const replaceAudio = (await (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_audio&filename=new.wav`, {
+          method: 'POST',
+          body: Buffer.from('WAV'),
+        })
+      ).json()) as { job: { status: string; result: Record<string, unknown> | null } };
+      expect(replaceAudio.job.status).toBe('awaiting_confirm');
+      expect(replaceAudio.job.result?.previewWavUrl).toBeUndefined();
+      expect(replaceAudio.job.result?.outputMp4Url).toBeUndefined();
+
+      // validateJobPlan: anchorPrompt > 2000 & duplicate/non-ascending beat.index rejected
+      expect(
+        (
+          await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ plan: { ...samplePlan, anchorPrompt: 'p'.repeat(2001) } }),
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              plan: {
+                ...samplePlan,
+                beats: [
+                  { index: 1, startSec: 0, endSec: 2, originalText: 'a', newText: 'b' },
+                  { index: 1, startSec: 2, endSec: 4, originalText: 'c', newText: 'd' },
+                ],
+              },
+            }),
+          })
+        ).status,
+      ).toBe(400);
+
+      // Pagination on GET /api/jobs
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Job 2' }),
+      });
+      const pageRes = (await (await fetch(`${h.baseUrl}/api/jobs?limit=1&offset=0`)).json()) as {
+        jobs: unknown[];
+        total: number;
+        limit: number;
+        offset: number;
+      };
+      expect(pageRes.jobs).toHaveLength(1);
+      expect(pageRes.total).toBe(2);
+      expect(pageRes.limit).toBe(1);
+      expect(pageRes.offset).toBe(0);
+
+      // DELETE refuses to delete directory outside jobsDir
+      const outsideDir = mkdtempSync(join(tmpdir(), 'wb-outside-keep-'));
+      try {
+        h.db.createJob({
+          id: 'job-outside',
+          title: 'Outside',
+          topic: '',
+          voiceMode: 'native_host',
+          autoRun: false,
+          trimStartSec: 0,
+          trimEndSec: 5,
+          anchorStrategy: 'faithful_bg',
+          refAudioText: '',
+          models: { llm: '', image: '', video: '', videoResolution: '480P', tts: '' },
+          workDir: outsideDir,
+        });
+        const delOut = await fetch(`${h.baseUrl}/api/jobs/job-outside`, { method: 'DELETE' });
+        expect(delOut.status).toBe(200);
+        expect(existsSync(outsideDir)).toBe(true);
+      } finally {
+        rmSync(outsideDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(staticDir, { recursive: true, force: true });
+    }
   });
 });

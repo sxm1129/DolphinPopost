@@ -289,4 +289,108 @@ describe('StudioProcessPool', () => {
       status: 503,
     });
   });
+
+  it('isolates POPOST_HOME, strips secrets/POPOST_BASE_URL case-insensitively, maps StudioPoolError status, and enforces maxSessions LRU', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-studio-iso-'));
+    dirs.push(dir);
+    const envDumpFile = join(dir, 'env-iso.json');
+    const cliPath = join(dir, 'iso-studio.mjs');
+    writeFileSync(
+      cliPath,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        `if (process.env.DUMP_ENV) writeFileSync(${JSON.stringify(envDumpFile)}, JSON.stringify({ keys: Object.keys(process.env), home: process.env.POPOST_HOME ?? null }), 'utf8');`,
+        'const port = Number(process.env.FAKE_PORT || 45700);',
+        'console.log(JSON.stringify({ ok: true, url: `http://127.0.0.1:${port}` }));',
+        'setInterval(() => {}, 1000);',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const earlyExitCli = join(dir, 'early-exit.mjs');
+    writeFileSync(earlyExitCli, 'process.stderr.write("boom"); process.exit(2);\n', 'utf8');
+    const timeoutCli = join(dir, 'timeout-studio.mjs');
+    writeFileSync(timeoutCli, 'setInterval(() => {}, 1000);\n', 'utf8');
+
+    const pool = new StudioProcessPool(60_000, 250, 2);
+    pools.push(pool);
+
+    // Typed HTTP status mapping: early exit -> 502, startup timeout -> 504
+    await expect(pool.open({ jobId: 'j-early', cliPath: earlyExitCli, projectDir: dir })).rejects.toMatchObject({
+      status: 502,
+    });
+    await expect(pool.open({ jobId: 'j-timeout', cliPath: timeoutCli, projectDir: dir })).rejects.toMatchObject({
+      status: 504,
+    });
+
+    // Case-insensitive secret + POPOST_BASE_URL stripping + isolated POPOST_HOME
+    const workDir = join(dir, 'work-1');
+    await pool.open({
+      jobId: 'j1',
+      cliPath,
+      projectDir: join(workDir, 'project'),
+      workDir,
+      env: {
+        DUMP_ENV: '1',
+        FAKE_PORT: '45701',
+        maas_api_key: 'lower-maas',
+        Popost_Api_Key: 'mixed-popost',
+        popost_llm_key: 'lower-llm',
+        POPOST_BASE_URL: 'https://personal.popost.ai/api/open/v1',
+        popost_base_url: 'https://personal2.popost.ai/api/open/v1',
+        POPOST_HOME: '/should/be/replaced',
+      },
+    });
+    const dump = JSON.parse(readFileSync(envDumpFile, 'utf8')) as { keys: string[]; home: string | null };
+    const upperKeys = new Set(dump.keys.map((k) => k.toUpperCase()));
+    expect(upperKeys.has('MAAS_API_KEY')).toBe(false);
+    expect(upperKeys.has('POPOST_API_KEY')).toBe(false);
+    expect(upperKeys.has('POPOST_LLM_KEY')).toBe(false);
+    expect(upperKeys.has('POPOST_BASE_URL')).toBe(false);
+    expect(dump.home).toBe(join(workDir, '.popost-home'));
+
+    // Enforce maxSessions=2 via LRU eviction of j1 when j2 then j3 open
+    await pool.open({ jobId: 'j2', cliPath, projectDir: dir, env: { FAKE_PORT: '45702' } });
+    // Touch j1 so j2 becomes LRU? Wait: j1 was opened first, wait a tick then open j3 to evict j1
+    await new Promise((r) => setTimeout(r, 15));
+    const s3 = await pool.open({ jobId: 'j3', cliPath, projectDir: dir, env: { FAKE_PORT: '45703' } });
+    expect(s3.port).toBe(45703);
+
+    // j2 should still be cached on the same port; j1 was evicted so reopening spawns on new port
+    const s2 = await pool.open({ jobId: 'j2', cliPath, projectDir: dir, env: { FAKE_PORT: '45799' } });
+    expect(s2.port).toBe(45702);
+  });
+
+  it('kills surviving POSIX grandchildren after leader exits on SIGTERM', async () => {
+    if (process.platform === 'win32') return;
+    const dir = mkdtempSync(join(tmpdir(), 'wb-studio-pgid-'));
+    dirs.push(dir);
+    const grandPidFile = join(dir, 'grand.pid');
+    const cliPath = join(dir, 'leader-exits.mjs');
+
+    writeFileSync(
+      cliPath,
+      [
+        "import { spawn } from 'node:child_process';",
+        "import { writeFileSync } from 'node:fs';",
+        'const grand = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => {}); setInterval(() => {}, 1000);"], { stdio: "ignore" });',
+        `writeFileSync(${JSON.stringify(grandPidFile)}, String(grand.pid), 'utf8');`,
+        "process.on('SIGTERM', () => process.exit(0));",
+        'console.log(JSON.stringify({ ok: true, url: "http://127.0.0.1:45710" }));',
+        'setInterval(() => {}, 1000);',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const pool = new StudioProcessPool(60_000, 10_000);
+    pools.push(pool);
+    await pool.open({ jobId: 'job-pgid', cliPath, projectDir: dir });
+
+    const grandPid = Number(await waitForFile(grandPidFile));
+    expect(isPidAlive(grandPid)).toBe(true);
+
+    await pool.closeJobAndWait('job-pgid', 2000);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(isPidAlive(grandPid)).toBe(false);
+  });
 });

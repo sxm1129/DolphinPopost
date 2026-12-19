@@ -93,9 +93,18 @@ export class ExportEntitlement {
     }
   }
 
-  pricingUrl(lang: CloudLang): string {
-    const base = this.client()?.baseUrl ?? DEFAULT_BASE_URL;
+  private pricingUrlFor(lang: CloudLang, rt: Runtime): string {
+    let base = DEFAULT_BASE_URL;
+    try {
+      base = new PopostClient(rt).baseUrl;
+    } catch {
+      // an unusable POPOST_BASE_URL: fall back to the default origin
+    }
     return `${new URL(base).origin}/${entitlementLang(lang)}/pricing`;
+  }
+
+  pricingUrl(lang: CloudLang): string {
+    return this.pricingUrlFor(lang, this.runtime);
   }
 
   private async read(client: PopostClient, scope: string): Promise<void> {
@@ -114,6 +123,19 @@ export class ExportEntitlement {
 
   /** The current entitlement; `fresh` asks the platform again instead of trusting an answer of the last minutes. */
   async status(lang: CloudLang, fresh = false): Promise<Entitlement> {
+    if (this.cloudMode() === 'off') {
+      this.known = undefined;
+      return {
+        ok: true,
+        state: 'unknown',
+        connected: false,
+        premium: false,
+        verified: false,
+        pricingUrl: this.pricingUrlFor(lang, this.rt),
+        canOpenExternal: Boolean(this.rt.openExternal),
+        canConnect: false,
+      };
+    }
     const runtime = this.runtime;
     const client = this.client();
     const connected = Boolean(client?.hasKey());

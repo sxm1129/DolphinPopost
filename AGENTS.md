@@ -14,6 +14,7 @@
 | 路径 | 内容 |
 |---|---|
 | `packages/canvas-editor/` | 画布编辑器源码、测试、`dev/` 调试页；`EMBEDDING.md` 是网页宿主嵌入编辑器的约定（参数、postMessage 消息、`store=host` 存储） |
+| `packages/workbench/` | 本地单机版视频复刻工作台（BYOK，自有 MaaS API Key，仅监听 `127.0.0.1`，不涉及 popost.ai 账号/云端/计费；见 `packages/workbench/README.md`） |
 | `skills/popost/` | Skill 与 `popost` 命令行（TypeScript，npm 包 `popost`）：`SKILL.md` 入口、`src/`（CLI 源码，构建到不提交的 `dist/`）、`references/`、`templates/`、`assets/`（字库清单、编辑器构建产物）、`tests/`（vitest）、`tools/`（仅维护者用的 Python 字库脚本，不属于 CLI） |
 | `skills/popost/src/video/` | 视频引擎（开发中，分支 `feat/video-skill`，还没有进入已发布的版本），命令是 `popost video …`：工程文件 → 可显示任意帧的页面 → MP4，以及视频文件 → 测量结果 → 分数。Agent 的做法见 `skills/popost/references/video.md`；测试在 `skills/popost/tests/video/`，本机读取器和配音工具的示例在 `skills/popost/tools/video/`（不随 npm 包发布）；开发规范见 `docs/video/DEVELOPMENT.zh.md` |
 | `scripts/` | 仓库级构建胶水：`publish-editor.mjs`；`scripts/release/`：Skill 发布检查（`npm run release:check`、`npm run release:smoke`），手册 `docs/release-skill.md` |
@@ -30,7 +31,7 @@
 - **禁止**在本仓库写入：任何密钥或 token、私有渠道/中转站/上游模型名、内部定价规则、私有服务地址、内部工具路径、真实用户数据。
 
 ## 硬性前提
-- 运行需要本机 **Node `^20.19.0 || >=22.12.0`**（Vite 8.2.2 engines）与可联网的 npm。无任何内部登录态要求。
+- 运行仓库根目录 `npm run check` 和 `@popost/workbench` 需要本机 **Node `>=22.13.0`**（`node:sqlite` 与 `--experimental-strip-types`）；`skills/popost` 独立包仍兼容 **Node `^20.19.0 || >=22.12.0`**（Vite 8.2.2 engines）。均需要可联网的 npm，无任何内部登录态要求。
 - 不要从别处复制 `node_modules`；在一个**干净目录**里 `npm ci` 重建。
 - 依赖只从官方 npm 源（registry.npmjs.org）安装：仓库**不提交** `.npmrc` 的 registry 配置，`package-lock.json` 的 `resolved` 必须是官方地址。需要镜像加速的人在个人 `~/.npmrc` 里配置即可（npm 会把 lockfile 里的官方地址换成你配置的源），不要写进仓库。
 
