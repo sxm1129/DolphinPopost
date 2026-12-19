@@ -1,3 +1,4 @@
+import { constants as bufferConstants } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -43,6 +44,7 @@ import {
   writeFileAtomic,
 } from '../../tools/video/gen-openai-compatible/gen.mjs';
 import { runTts, toAudioDataUri } from '../../tools/video/tts-openai-compatible/tts.mjs';
+import { failedProblem, failureKind, nextAfter } from '../../src/video/generate/failure';
 
 const VALID_PNG = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -210,8 +212,18 @@ describe('gen-openai-compatible adapter', () => {
     expect(savedAfterMiss.hasSeenJob).toBe(false);
     expect(savedAfterMiss.pollMisses).toBe(1);
 
-    // After grace window expires, 404 deletes sidecar
+    // After grace window expires, unseen jobs still require >=3 consecutive 404 misses before deleting sidecar
     now += 35_000;
+    const r404Miss2 = await runGenerator(
+      ['video', reqFile, outFile],
+      { ...baseEnv, POPOST_GEN_NO_WAIT: '1', MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
+      { fetchImpl: fetch404, nowImpl: () => now },
+    );
+    expect(r404Miss2.exitCode).toBe(1);
+    expect(JSON.parse(r404Miss2.stdout).error.code).toBe('JOB_NOT_FOUND');
+    expect(JSON.parse(r404Miss2.stdout).error.retryable).toBe(true);
+    expect(existsSync(`${outFile}.maas-job.json`)).toBe(true);
+
     const r404Expired = await runGenerator(
       ['video', reqFile, outFile],
       { ...baseEnv, POPOST_GEN_NO_WAIT: '1', MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
@@ -926,13 +938,23 @@ describe('gen-openai-compatible security, retry, content hashing, and media vali
     expect(existsSync(`${out404}.maas-job.json`)).toBe(true);
 
     now404 += 31_000;
+    const r404Miss2 = await runGenerator(
+      ['video', reqFile, out404],
+      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
+      { fetchImpl: fetch404, nowImpl: () => now404, sleepImpl: async () => undefined },
+    );
+    expect(r404Miss2.exitCode).toBe(1);
+    expect(poll404Calls).toBe(2);
+    expect(JSON.parse(r404Miss2.stdout).error.retryable).toBe(true);
+    expect(existsSync(`${out404}.maas-job.json`)).toBe(true);
+
     const r404Expired = await runGenerator(
       ['video', reqFile, out404],
       { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
       { fetchImpl: fetch404, nowImpl: () => now404, sleepImpl: async () => undefined },
     );
     expect(r404Expired.exitCode).toBe(1);
-    expect(poll404Calls).toBe(2);
+    expect(poll404Calls).toBe(3);
     expect(JSON.parse(r404Expired.stdout).error.retryable).toBe(false);
     expect(existsSync(`${out404}.maas-job.json`)).toBe(false);
   });
@@ -2376,5 +2398,212 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('[Batch1] prevents ambiguous paid submit retries, bounce SSRF/auth leaks, non-GET redirects, abort drop, V8 string overflow, and lock expiry', async () => {
+    const dir = makeTempDir();
+    const reqFile = join(dir, 'batch1-req.json');
+    const outVid = join(dir, 'batch1-vid.mp4');
+    const outImg = join(dir, 'batch1-img.png');
+    writeFileSync(reqFile, JSON.stringify({ prompt: 'a desk lamp', seconds: 4, aspect: '1:1' }));
+
+    // 1. Ambiguous POST 504 / TimeoutError / post-image-submit download error return OUTCOME_UNKNOWN (retryable: false)
+    const rVid504 = await runGenerator(['video', reqFile, outVid], baseEnv, {
+      fetchImpl: async () => new Response('gateway timeout', { status: 504 }),
+    });
+    expect(rVid504.exitCode).toBe(1);
+    expect(JSON.parse(rVid504.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
+
+    const rVidTimeout = await runGenerator(['video', reqFile, outVid], baseEnv, {
+      fetchImpl: async () => {
+        throw Object.assign(new Error('timed out'), { name: 'TimeoutError' });
+      },
+    });
+    expect(JSON.parse(rVidTimeout.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
+
+    let imgIdemKey: string | null = null;
+    const rImgDlFail = await runGenerator(
+      ['image', reqFile, outImg],
+      { ...baseEnv, MAAS_SEND_IDEMPOTENCY_KEY: '1', MAAS_RETRY_MAX_ATTEMPTS: '1' },
+      {
+        fetchImpl: async (input, init) => {
+          const u = String(input);
+          if (u.endsWith('/v1/images/generations')) {
+            imgIdemKey = new Headers(init?.headers).get('idempotency-key');
+            return jsonResponse({ data: [{ url: 'https://cdn.example/out.png' }] });
+          }
+          return new Response('temp down', { status: 503 });
+        },
+      },
+    );
+    expect(imgIdemKey).toMatch(/^[0-9a-f]{16}$/);
+    expect(JSON.parse(rImgDlFail.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
+
+    // failure.ts treats OUTCOME_UNKNOWN as non-auto-retryable and avoids claiming zero charge on generic errors
+    expect(failureKind({ code: 'OUTCOME_UNKNOWN', retryable: false })).toBe('unknown');
+    expect(nextAfter({ code: 'OUTCOME_UNKNOWN', retryable: false })).toMatch(/check the upstream task history/i);
+    expect(failedProblem({ error: 'network lost' }, false).fix).not.toMatch(/^Read the message; a request that was refused cost nothing\./);
+
+    // 2. Unseen job survives a single 404 after MAAS_404_GRACE_MS in BOTH gen.mjs and tts.mjs
+    let gNow = 1_000_000;
+    let gPolls = 0;
+    const gSidecarOut = join(dir, 'unseen-single-404.mp4');
+    const gFetch: typeof fetch = async (_input, init) => {
+      if (init?.method === 'POST') return jsonResponse({ job_id: 'vid-unseen-1', status: 'processing' }, 201);
+      gPolls += 1;
+      return new Response('not visible yet', { status: 404 });
+    };
+    await runGenerator(
+      ['video', reqFile, gSidecarOut],
+      { ...baseEnv, POPOST_GEN_NO_WAIT: '1', MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
+      { fetchImpl: gFetch, nowImpl: () => gNow },
+    );
+    gNow += 35_000;
+    const gFirst404 = await runGenerator(
+      ['video', reqFile, gSidecarOut],
+      { ...baseEnv, POPOST_GEN_NO_WAIT: '1', MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
+      { fetchImpl: gFetch, nowImpl: () => gNow },
+    );
+    expect(gPolls).toBe(1);
+    expect(JSON.parse(gFirst404.stdout).error.retryable).toBe(true);
+    expect(existsSync(`${gSidecarOut}.maas-job.json`)).toBe(true);
+
+    const ttsTxt = join(dir, 'unseen.txt');
+    const ttsOut = join(dir, 'unseen.wav');
+    writeFileSync(ttsTxt, 'Hello');
+    let tNow = 1_000_000;
+    let tPolls = 0;
+    const tFetch: typeof fetch = async (_input, init) => {
+      if (init?.method === 'POST') return jsonResponse({ id: 'tts-unseen-1', status: 'processing' });
+      tPolls += 1;
+      return new Response('not visible yet', { status: 404 });
+    };
+    writeFileSync(
+      `${ttsOut}.maas-job.json`,
+      JSON.stringify({
+        jobId: 'tts-unseen-1',
+        reqHash: createHash('sha256')
+          .update(
+            JSON.stringify({
+              baseUrl: baseEnv.MAAS_BASE_URL,
+              model: baseEnv.MAAS_TTS_MODEL,
+              text: 'Hello',
+              voice: 'alloy',
+              refAudio: null,
+              promptText: null,
+              responseFormat: 'wav',
+              speed: null,
+            }),
+          )
+          .digest('hex')
+          .slice(0, 16),
+        model: baseEnv.MAAS_TTS_MODEL,
+        createdAt: new Date(tNow).toISOString(),
+        hasSeenJob: false,
+        pollMisses: 0,
+      }),
+    );
+    tNow += 35_000;
+    await runTts(
+      [ttsTxt, ttsOut],
+      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_POLL_TIMEOUT_MS: '10', MAAS_404_GRACE_MS: '30000' },
+      { fetchImpl: tFetch, nowImpl: () => tNow, sleepImpl: async () => undefined },
+    );
+    expect(tPolls).toBe(1);
+    expect(existsSync(`${ttsOut}.maas-job.json`)).toBe(true);
+
+    // 3. Cross-origin bounce back to loopback baseUrl is blocked and never re-attaches Authorization; HEAD/PUT/DELETE strip Authorization and refuse redirects
+    let bouncedAuth: string | null = 'UNSET';
+    const localBaseServer = createServer((req, res) => {
+      bouncedAuth = req.headers.authorization ?? null;
+      res.writeHead(200);
+      res.end('internal');
+    });
+    await new Promise<void>((resolve) => localBaseServer.listen(0, '127.0.0.1', resolve));
+    const localBaseUrl = `http://127.0.0.1:${(localBaseServer.address() as AddressInfo).port}`;
+
+    try {
+      await expect(
+        fetchWithSafeRedirects(
+          async () => new Response('', { status: 302, headers: { Location: `${localBaseUrl}/internal-admin` } }),
+          'https://cdn.example/video.mp4',
+          { method: 'GET' },
+          { baseUrl: localBaseUrl, apiKey: 'sk-bounce-secret', isDownload: true },
+        ),
+      ).rejects.toMatchObject({ code: 'UNSAFE_MEDIA_URL', retryable: false });
+      expect(bouncedAuth).toBe('UNSET');
+
+      for (const method of ['HEAD', 'PUT', 'DELETE']) {
+        let seenAuth: string | null = 'UNSET';
+        await fetchWithSafeRedirects(
+          async (_u, init) => {
+            seenAuth = new Headers(init?.headers).get('authorization');
+            return new Response('', { status: 200 });
+          },
+          'https://other.example/resource',
+          { method, headers: { Authorization: 'Bearer sk-hdr' } },
+          { baseUrl: 'https://maas.example', apiKey: 'sk-hdr' },
+        );
+        expect(seenAuth, method).toBeNull();
+      }
+
+      for (const method of ['PUT', 'PATCH', 'DELETE']) {
+        await expect(
+          fetchWithSafeRedirects(
+            async () => new Response('', { status: 302, headers: { Location: 'https://other.example/next' } }),
+            'https://maas.example/v1/resource',
+            { method, body: '{}' },
+            { baseUrl: 'https://maas.example', apiKey: 'sk-hdr' },
+          ),
+        ).rejects.toMatchObject({ code: 'UNSUPPORTED_REDIRECT', retryable: false });
+      }
+
+      // 4. Real-path non-pinned AbortSignal propagation against live loopback HTTP server
+      const ac = new AbortController();
+      const slowServer = createServer(() => {
+        // intentionally leave response open to test abort
+      });
+      await new Promise<void>((resolve) => slowServer.listen(0, '127.0.0.1', resolve));
+      const slowUrl = `http://127.0.0.1:${(slowServer.address() as AddressInfo).port}/hang`;
+      try {
+        setTimeout(() => ac.abort(), 30);
+        await expect(
+          fetchWithSafeRedirects(
+            globalThis.fetch,
+            slowUrl,
+            { method: 'GET', signal: ac.signal },
+            { baseUrl: slowUrl.replace('/hang', ''), timeoutMs: 5_000 },
+          ),
+        ).rejects.toThrow();
+      } finally {
+        slowServer.close();
+      }
+    } finally {
+      localBaseServer.close();
+    }
+
+    // 5. readResponseTextLimited & gen.mjs b64EnvelopeMaxBytes clamp strictly below V8 MAX_STRING_LENGTH
+    await expect(
+      readResponseTextLimited(
+        new Response('', { headers: { 'content-length': String(bufferConstants.MAX_STRING_LENGTH + 10) } }),
+        bufferConstants.MAX_STRING_LENGTH + 100,
+      ),
+    ).rejects.toMatchObject({ code: 'MEDIA_TOO_LARGE', retryable: false });
+    const rImgTooBig = await runGenerator(['image', reqFile, outImg], baseEnv, {
+      fetchImpl: async () =>
+        new Response('', {
+          status: 200,
+          headers: { 'content-length': String(bufferConstants.MAX_STRING_LENGTH - 100) },
+        }),
+    });
+    expect(JSON.parse(rImgTooBig.stdout).error).toMatchObject({ code: 'MEDIA_TOO_LARGE', retryable: false });
+
+    // 6. acquireJobLock respects updatedAt heartbeat timestamp for active long-running locks
+    const hbLock = join(dir, 'heartbeat.lock');
+    writeFileSync(
+      hbLock,
+      JSON.stringify({ pid: process.pid, token: 'live-hb', createdAt: 1_000, updatedAt: Date.now() }),
+    );
+    expect(() => acquireJobLock(hbLock, { staleAgeMs: 60_000 })).toThrow(/locked by another process/i);
   });
 });

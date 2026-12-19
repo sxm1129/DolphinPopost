@@ -17,7 +17,7 @@ Optional zero-shot voice cloning and tuning:
 - `MAAS_TTS_REF_AUDIO`: local audio file path (encoded as a `data:` URI) or URL; sent as `ref_audio`
 - `MAAS_TTS_REF_TEXT`: optional transcript of `MAAS_TTS_REF_AUDIO`; when set, sends `prompt_audio` + `prompt_text` together
 - `MAAS_REQUEST_TIMEOUT_MS` (default `60000`), `MAAS_POLL_INTERVAL_MS` (default `1500`), `MAAS_POLL_TIMEOUT_MS` (default `180000`)
-- `MAAS_404_GRACE_MS` (default `30000`, max `300000`): grace window from `createdAt` to retry poll `404`s before removing `<out>.maas-job.json` (`410 Gone` deletes immediately; once seen with HTTP `200`, deleted after 3 consecutive `404`s)
+- `MAAS_404_GRACE_MS` (default `30000`, max `300000`): grace window from the first poll `404` (`firstMissAt`) — `<out>.maas-job.json` is deleted only after at least `3` consecutive `404`s AND `MAAS_404_GRACE_MS` has elapsed since `firstMissAt` (`410 Gone` deletes immediately)
 - `MAAS_SEND_IDEMPOTENCY_KEY`: set `"1"` to send `Idempotency-Key: <reqHash>` on `POST` submits
 - `MAAS_RETRY_MAX_ATTEMPTS` (default `4`), `MAAS_RETRY_BASE_DELAY_MS` (default `min(500, pollIntervalMs)`)
 - `MAAS_MAX_JSON_BYTES` (default `2097152`), `POPOST_MEDIA_MAX_TOTAL_UPLOAD_BYTES` (default `125829120`)

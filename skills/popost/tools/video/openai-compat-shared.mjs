@@ -2,6 +2,7 @@
  * Shared pure-ESM helpers for the OpenAI-compatible video/image generator and TTS adapters.
  * Uses only Node.js standard library modules (no external dependencies, no vendor-specific config).
  */
+import { constants as bufferConstants } from 'node:buffer';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   closeSync,
@@ -28,6 +29,7 @@ export const DEFAULT_MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 export const DEFAULT_MAX_TOTAL_UPLOAD_BYTES = 120 * 1024 * 1024;
 export const DEFAULT_MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024;
 export const DEFAULT_MAX_JSON_BYTES = 2 * 1024 * 1024;
+export const MAX_SAFE_TEXT_BYTES = bufferConstants.MAX_STRING_LENGTH - 1024;
 export const DEFAULT_404_GRACE_MS = 30_000;
 export const DEFAULT_MAX_404_GRACE_MS = 300_000;
 export const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -585,11 +587,13 @@ export async function fetchWithSafeRedirects(fetchImpl, rawUrl, init = {}, opts 
 
   let currentUrl = resolveDownloadUrl(rawUrl, baseUrl);
   const baseHeaders = new Headers(init.headers || undefined);
+  let staySameOrigin = Boolean(baseUrl && isSameOrigin(currentUrl, baseUrl));
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
-    const sameOrigin = Boolean(baseUrl && isSameOrigin(currentUrl, baseUrl));
+    const hopSameOrigin = Boolean(baseUrl && isSameOrigin(currentUrl, baseUrl));
+    staySameOrigin = staySameOrigin && hopSameOrigin;
     let validatedRecords = null;
-    if (!sameOrigin) {
+    if (!staySameOrigin) {
       const host = new URL(currentUrl).hostname;
       if (isPrivateOrMetadataHost(host)) {
         throw makeUnsafeUrlError(
@@ -634,16 +638,18 @@ export async function fetchWithSafeRedirects(fetchImpl, rawUrl, init = {}, opts 
 
     const reqHeaders = new Headers(baseHeaders);
     if (opts.isDownload) {
-      if (sameOrigin && apiKey) {
+      if (staySameOrigin && apiKey) {
         reqHeaders.set('Authorization', `Bearer ${apiKey}`);
       } else {
         reqHeaders.delete('Authorization');
       }
-    } else if (!sameOrigin && method === 'GET') {
+    } else if (!staySameOrigin) {
       reqHeaders.delete('Authorization');
     }
 
     const attemptTimeout = clampTimeoutMs(timeoutMs, deadline, nowImpl);
+    const timeoutSignal = AbortSignal.timeout(attemptTimeout);
+    const mergedSignal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
     const res =
       validatedRecords && fetchImpl === globalThis.fetch
         ? await pinnedHttpFetch(
@@ -660,7 +666,7 @@ export async function fetchWithSafeRedirects(fetchImpl, rawUrl, init = {}, opts 
             method,
             headers: reqHeaders,
             redirect: 'manual',
-            signal: AbortSignal.timeout(attemptTimeout),
+            signal: mergedSignal,
           });
 
     if (!REDIRECT_STATUSES.has(res.status)) {
@@ -695,18 +701,18 @@ export async function fetchWithSafeRedirects(fetchImpl, rawUrl, init = {}, opts 
         `Invalid redirect URL: ${String(location).trim().slice(0, 120)}`,
       );
     }
-    if (method === 'POST') {
+    if (method !== 'GET' && method !== 'HEAD') {
       if (res.status === 307 || res.status === 308) {
-        if (!baseUrl || !isSameOrigin(nextUrl, baseUrl)) {
+        if (!staySameOrigin || !baseUrl || !isSameOrigin(nextUrl, baseUrl)) {
           throw makeUnsafeUrlError(
             'UNSAFE_REDIRECT',
-            `Refusing cross-origin HTTP ${res.status} redirect on POST`,
+            `Refusing cross-origin HTTP ${res.status} redirect on ${method}`,
           );
         }
       } else {
         throw makeUnsafeUrlError(
           'UNSUPPORTED_REDIRECT',
-          `POST received HTTP ${res.status} redirect; update MAAS_BASE_URL to the canonical endpoint`,
+          `${method} received HTTP ${res.status} redirect; update MAAS_BASE_URL to the canonical endpoint`,
         );
       }
     }
@@ -1047,7 +1053,8 @@ export async function readResponseBytesLimited(
 }
 
 export async function readResponseTextLimited(res, maxBytes = DEFAULT_MAX_JSON_BYTES) {
-  const buf = await readResponseBytesLimited(res, positiveInt(maxBytes, DEFAULT_MAX_JSON_BYTES));
+  const limit = Math.min(positiveInt(maxBytes, DEFAULT_MAX_JSON_BYTES), MAX_SAFE_TEXT_BYTES);
+  const buf = await readResponseBytesLimited(res, limit);
   return buf.toString('utf8');
 }
 
@@ -1455,9 +1462,34 @@ export function acquireJobLock(lockPath, opts = {}) {
       fd = undefined;
 
       let released = false;
+      const heartbeatMs = Math.max(10_000, Math.floor(staleAgeMs / 3));
+      const heartbeatTimer =
+        opts.heartbeat === false
+          ? null
+          : setInterval(() => {
+              if (released) return;
+              try {
+                const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
+                if (cur?.token === token) {
+                  writeFileAtomic(
+                    lockPath,
+                    Buffer.from(JSON.stringify({ ...cur, updatedAt: nowImpl() }), 'utf8'),
+                  );
+                } else if (heartbeatTimer !== null) {
+                  clearInterval(heartbeatTimer);
+                }
+              } catch {
+                // ignore transient lock read/write errors while alive
+              }
+            }, heartbeatMs);
+      heartbeatTimer?.unref?.();
+
       const release = () => {
         if (released) return;
         released = true;
+        if (heartbeatTimer !== null) {
+          clearInterval(heartbeatTimer);
+        }
         activeLockCleanups.delete(release);
         try {
           if (existsSync(lockPath)) {
@@ -1501,9 +1533,13 @@ export function acquireJobLock(lockPath, opts = {}) {
         holder = null;
       }
 
-      const holderCreatedAt =
-        typeof holder?.createdAt === 'number' && Number.isFinite(holder.createdAt) ? holder.createdAt : null;
-      const ageMs = holderCreatedAt !== null ? nowImpl() - holderCreatedAt : fileAgeMs;
+      const holderRefAt =
+        typeof holder?.updatedAt === 'number' && Number.isFinite(holder.updatedAt)
+          ? holder.updatedAt
+          : typeof holder?.createdAt === 'number' && Number.isFinite(holder.createdAt)
+            ? holder.createdAt
+            : null;
+      const ageMs = holderRefAt !== null ? nowImpl() - holderRefAt : fileAgeMs;
       const holderPid = typeof holder?.pid === 'number' && Number.isInteger(holder.pid) ? holder.pid : null;
       const deadOnPosix =
         process.platform !== 'win32' && holderPid !== null && holderPid !== process.pid && !isPidAlive(holderPid);
@@ -1511,12 +1547,17 @@ export function acquireJobLock(lockPath, opts = {}) {
 
       if (isStale && attempt < 2) {
         const reclaimPath = `${lockPath}.reclaim`;
+        const reclaimToken = randomBytes(8).toString('hex');
         let reclaimFd;
         let ownsReclaim = false;
         try {
           reclaimFd = openSync(reclaimPath, 'wx');
           ownsReclaim = true;
-          writeFileSync(reclaimFd, JSON.stringify({ pid: process.pid, createdAt: nowImpl() }), 'utf8');
+          writeFileSync(
+            reclaimFd,
+            JSON.stringify({ pid: process.pid, token: reclaimToken, createdAt: nowImpl() }),
+            'utf8',
+          );
           closeSync(reclaimFd);
           reclaimFd = undefined;
           // Re-verify inside the reclaim lock so two reclaimers cannot unlink a newly acquired live lock.
@@ -1564,7 +1605,28 @@ export function acquireJobLock(lockPath, opts = {}) {
             try {
               const rSt = statSync(reclaimPath);
               if (nowImpl() - rSt.mtimeMs > 10_000) {
-                removeIfExists(reclaimPath);
+                let rHolder = null;
+                try {
+                  rHolder = JSON.parse(readFileSync(reclaimPath, 'utf8'));
+                } catch {
+                  rHolder = null;
+                }
+                const rStAfter = statSync(reclaimPath);
+                if (rStAfter.ino === rSt.ino && rStAfter.dev === rSt.dev && nowImpl() - rStAfter.mtimeMs > 10_000) {
+                  let curRHolder = null;
+                  try {
+                    curRHolder = JSON.parse(readFileSync(reclaimPath, 'utf8'));
+                  } catch {
+                    curRHolder = null;
+                  }
+                  const sameReclaimToken =
+                    typeof rHolder?.token === 'string' &&
+                    rHolder.token.length > 0 &&
+                    curRHolder?.token === rHolder.token;
+                  if (sameReclaimToken || (rHolder === null && curRHolder === null)) {
+                    removeIfExists(reclaimPath);
+                  }
+                }
               }
             } catch {
               // ignore
@@ -1572,7 +1634,14 @@ export function acquireJobLock(lockPath, opts = {}) {
           }
         } finally {
           if (ownsReclaim) {
-            removeIfExists(reclaimPath);
+            try {
+              if (existsSync(reclaimPath)) {
+                const curR = JSON.parse(readFileSync(reclaimPath, 'utf8'));
+                if (curR?.token === reclaimToken) removeIfExists(reclaimPath);
+              }
+            } catch {
+              // ignore
+            }
           }
         }
         continue;

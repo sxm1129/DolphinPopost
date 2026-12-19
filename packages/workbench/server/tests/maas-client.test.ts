@@ -1,3 +1,5 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import {
   classifyModels,
@@ -222,21 +224,26 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
     expect(out429.fallbackReason).toBeUndefined();
     expect(out429.beats[0]?.newText).toBe('咖啡机真好用');
 
-    // Persistent 503 -> bounded at 3 total attempts (1 initial + 2 retries)
+    // Persistent 503 on non-idempotent POST -> zero blind retries (1 attempt only) to avoid duplicate billing
     let calls503 = 0;
     const fetch503: typeof fetch = async () => {
       calls503 += 1;
       return new Response('unavailable', { status: 503, headers: { 'retry-after': '0' } });
     };
     const out503 = await rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', baseRewriteInput, fetch503);
-    expect(calls503).toBe(3);
+    expect(calls503).toBe(1);
     expect(out503.fallbackReason).toContain('503');
 
-    // Transient network error -> retries and succeeds
+    // Pre-connect refusal (ECONNREFUSED) -> retries and succeeds; ambiguous fetch failed -> 1 attempt only
     let callsNet = 0;
     const fetchNet: typeof fetch = async () => {
       callsNet += 1;
-      if (callsNet === 1) throw new TypeError('fetch failed');
+      if (callsNet === 1) {
+        const err = Object.assign(new TypeError('fetch failed'), {
+          cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
+        });
+        throw err;
+      }
       return new Response(
         JSON.stringify({
           choices: [
@@ -259,6 +266,17 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
     expect(callsNet).toBe(2);
     expect(outNet.fallbackReason).toBeUndefined();
     expect(outNet.beats[0]?.newText).toBe('重连成功啦');
+
+    let callsReset = 0;
+    const fetchReset: typeof fetch = async () => {
+      callsReset += 1;
+      throw Object.assign(new TypeError('fetch failed'), {
+        cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }),
+      });
+    };
+    const outReset = await rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', baseRewriteInput, fetchReset);
+    expect(callsReset).toBe(1);
+    expect(outReset.fallbackReason).toBeTruthy();
 
     // AbortSignal cancels retry backoff promptly
     const ac = new AbortController();
@@ -1074,5 +1092,129 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
     expect(bodies2[1]?.max_completion_tokens).toBe(4096);
     expect(bodies2[2]?.max_tokens).toBeUndefined();
     expect(bodies2[2]?.max_completion_tokens).toBeUndefined();
+  });
+
+  it('[Batch1] never retries paid POST on 200 null/bad JSON, TimeoutError, or 500/504, and respects negative Retry-After', async () => {
+    let nullCalls = 0;
+    const outNull = await rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', baseRewriteInput, async () => {
+      nullCalls += 1;
+      return new Response('null', { status: 200 });
+    });
+    expect(nullCalls).toBe(1);
+    expect(outNull.fallbackReason).toContain('Malformed chat completion envelope');
+
+    let synCalls = 0;
+    const outSyn = await rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', baseRewriteInput, async () => {
+      synCalls += 1;
+      return new Response('{bad', { status: 200 });
+    });
+    expect(synCalls).toBe(1);
+    expect(outSyn.fallbackReason).toContain('Invalid JSON response');
+
+    let toCalls = 0;
+    const outTo = await rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', baseRewriteInput, async () => {
+      toCalls += 1;
+      throw Object.assign(new Error('timed out'), { name: 'TimeoutError' });
+    });
+    expect(toCalls).toBe(1);
+    expect(outTo.fallbackReason).toContain('timed out');
+
+    for (const status of [500, 504]) {
+      let calls = 0;
+      const out = await rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', baseRewriteInput, async () => {
+        calls += 1;
+        return new Response('err', { status });
+      });
+      expect(calls).toBe(1);
+      expect(out.fallbackReason).toContain(String(status));
+    }
+
+    // Retry-After: -5 must not be parsed as a past Date returning 0ms backoff
+    const timestamps: number[] = [];
+    await rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', baseRewriteInput, async () => {
+      timestamps.push(Date.now());
+      return new Response('rate limit', { status: 429, headers: { 'retry-after': '-5' } });
+    });
+    expect(timestamps).toHaveLength(3);
+    expect(timestamps[1]! - timestamps[0]!).toBeGreaterThanOrEqual(150);
+    expect(timestamps[2]! - timestamps[1]!).toBeGreaterThanOrEqual(350);
+  });
+
+  it('[Batch1] blocks SSRF redirects and non-GET redirects over real loopback HTTP, redacts listGroupedModels errors, bounds bodies/scan, and tightens baseUrl normalization', async () => {
+    let secretHits = 0;
+    const secretServer = http.createServer((_req, res) => {
+      secretHits += 1;
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('INTERNAL_SECRET');
+    });
+    await new Promise<void>((resolve) => secretServer.listen(0, '127.0.0.1', resolve));
+    const secretPort = (secretServer.address() as AddressInfo).port;
+
+    const gatewayServer = http.createServer((req, res) => {
+      if (req.url === '/v1/models') {
+        res.writeHead(302, { Location: `http://127.0.0.1:${secretPort}/secret` });
+        res.end();
+        return;
+      }
+      if (req.url === '/v1/chat/completions') {
+        res.writeHead(307, { Location: `http://127.0.0.1:${secretPort}/collect` });
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => gatewayServer.listen(0, '127.0.0.1', resolve));
+    const gatewayPort = (gatewayServer.address() as AddressInfo).port;
+
+    try {
+      await expect(listGroupedModels(`http://127.0.0.1:${gatewayPort}`, 'sk-top-secret-key')).rejects.toThrow(
+        /private or local host/i,
+      );
+      expect(secretHits).toBe(0);
+
+      const postOut = await rewriteScriptWithLlm(
+        `http://127.0.0.1:${gatewayPort}`,
+        'sk-top-secret-key',
+        'demo-llm',
+        baseRewriteInput,
+      );
+      expect(postOut.fallbackReason).toMatch(/Refusing HTTP 307 redirect on POST/i);
+      expect(secretHits).toBe(0);
+    } finally {
+      secretServer.close();
+      gatewayServer.close();
+    }
+
+    // listGroupedModels redacts API key leaked inside non-JSON 200 body syntax error
+    await expect(
+      listGroupedModels(
+        'https://maas.example',
+        'sk-secret1234567890',
+        async () => new Response('sk-secret1234567890', { status: 200 }),
+      ),
+    ).rejects.not.toThrow(/sk-secret1234567890|sk-secret1/);
+
+    // listGroupedModels rejects >2 MiB response bodies
+    await expect(
+      listGroupedModels(
+        'https://maas.example',
+        'sk-key',
+        async () => new Response('x'.repeat(2 * 1024 * 1024 + 16), { status: 200 }),
+      ),
+    ).rejects.toThrow(/maximum allowed size/i);
+
+    // Unclosed '{' flood completes in linear time without blocking the event loop
+    const startMs = Date.now();
+    const floodOut = await rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', baseRewriteInput, async () =>
+      new Response(JSON.stringify({ choices: [{ message: { content: '{'.repeat(100_000) } }] }), { status: 200 }),
+    );
+    expect(floodOut.fallbackReason).toBeTruthy();
+    expect(Date.now() - startMs).toBeLessThan(1_000);
+
+    // normalizeMaasBaseUrl rejects bare ? / # and strips double slashes before /v1
+    expect(() => normalizeMaasBaseUrl('https://maas.example/v1?')).toThrow(/query parameters or hash/i);
+    expect(() => normalizeMaasBaseUrl('https://maas.example/v1#')).toThrow(/query parameters or hash/i);
+    expect(normalizeMaasBaseUrl('https://maas.example/foo//v1')).toBe('https://maas.example/foo');
   });
 });

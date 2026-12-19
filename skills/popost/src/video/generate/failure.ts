@@ -60,11 +60,12 @@ export const refusedSound = (f: Pick<Failure, 'code' | 'reason'>, hadSound: bool
 /** The failure with sound set when it is a refusal of the request's reference sound. */
 export const withSound = (f: Failure, hadSound: boolean): Failure => (refusedSound(f, hadSound) ? { ...f, sound: true } : f);
 
-/** What a failure asks of the agent: change the request, ask the user, change the prompt, or try again later. */
-export type FailureKind = 'request' | 'sound' | 'content' | 'later' | 'other';
+/** What a failure asks of the agent: change the request, ask the user, change the prompt, check upstream, or try again later. */
+export type FailureKind = 'request' | 'sound' | 'content' | 'unknown' | 'later' | 'other';
 
 export const failureKind = (f: Failure): FailureKind => {
   if (REFUSED_REQUEST.has(f.code)) return 'request';
+  if (f.code === 'OUTCOME_UNKNOWN') return 'unknown';
   if (f.code === 'CONTENT_REJECTED') return f.sound ? 'sound' : 'content';
   if (f.code === 'UPSTREAM_ERROR' || f.retryable === true) return 'later';
   return f.retryable === false ? 'request' : 'other';
@@ -78,6 +79,7 @@ const NEXT: Readonly<Record<FailureKind, string>> = {
   request: 'Running it again unchanged fails again. First change what the reason names: a reference picture or frame of a shape or size the model does not take, a reference sound or clip it does not take, or a setting it does not have (seconds, aspect ratio, resolution; popost video generate --models lists what the model takes). ' + KEEP_MODEL,
   sound: 'The model\'s content check refused the reference sound: the voice sample that keeps the speaker\'s voice the same in every clip. That changes how the video sounds, so stop and ask the user which they want: another voice sample (popost video voice sample with another stretch, or another recording of theirs) or another model (one they name). Do not leave the voice reference out or change the voice on your own: the clips would speak with different voices.',
   content: 'The same request would be refused again. Change the wording of the prompt (for example, leave out the names of brands, characters and well-known works); ask the user before changing or leaving out a picture of theirs.',
+  unknown: 'The outcome of this paid request is unknown: it may already have been accepted and billed. Do not run it again until you check the upstream task history (or recover its saved job state).',
   later: 'It was a failure of the service, not of the request: the same request may pass when it is run again later (a new attempt, priced again).',
   other: 'Read the reason; running the command again makes a new attempt, priced again.',
 };
@@ -118,5 +120,5 @@ export const failedProblem = (m: { error?: string; failure?: Failure }, hadSound
   const f = m.failure ?? (named ? withSound({ code: named }, hadSound) : undefined);
   const money = m.failure?.refundedCredits ? ' Its ' + m.failure.refundedCredits + ' credits were refunded.' : '';
   const message = m.failure?.reason ? 'It could not be made [' + m.failure.code + ']: ' + m.failure.reason + '.' + money : 'It could not be made: ' + m.error;
-  return { message, fix: f ? nextAfter(f) : 'Read the message; a request that was refused cost nothing. Run the command again to make only what is missing.' };
+  return { message, fix: f ? nextAfter(f) : 'Read the message; only a request refused before dispatch cost nothing. If it timed out or lost connection after dispatch, check upstream history before running again.' };
 };

@@ -26,10 +26,12 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import {
+  DEFAULT_LOCK_STALE_MS,
   DEFAULT_MAX_DOWNLOAD_BYTES,
   DEFAULT_MAX_JSON_BYTES,
   DEFAULT_MAX_TOTAL_UPLOAD_BYTES,
   DEFAULT_MAX_UPLOAD_BYTES,
+  MAX_SAFE_TEXT_BYTES,
   MIME_BY_EXT,
   TERMINAL_FAIL_STATES,
   TERMINAL_SUCCESS_STATES,
@@ -119,6 +121,20 @@ function normalizeRefList(list) {
     .filter(Boolean);
 }
 
+function isAmbiguousSubmitStatus(status) {
+  return status === 408 || (status >= 500 && status <= 599);
+}
+
+function isPreConnectError(err) {
+  let cur = err;
+  for (let depth = 0; cur && typeof cur === 'object' && depth < 4; depth += 1) {
+    if (cur.name === 'AbortError' || cur.name === 'TimeoutError') return false;
+    if (cur.code === 'ECONNREFUSED' || cur.code === 'ENOTFOUND' || cur.code === 'EAI_AGAIN') return true;
+    cur = cur.cause;
+  }
+  return false;
+}
+
 function errorResult(code, reason, retryable, secret) {
   const safeReason = redactSecret(reason, secret);
   return {
@@ -162,7 +178,10 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
   const totalUploadMaxBytes = positiveInt(env.POPOST_MEDIA_MAX_TOTAL_UPLOAD_BYTES, DEFAULT_MAX_TOTAL_UPLOAD_BYTES);
   const downloadMaxBytes = positiveInt(env.POPOST_MEDIA_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_DOWNLOAD_BYTES);
   const jsonMaxBytes = positiveInt(env.MAAS_MAX_JSON_BYTES, DEFAULT_MAX_JSON_BYTES);
-  const b64EnvelopeMaxBytes = Math.ceil((downloadMaxBytes * 4) / 3) + 65_536;
+  const b64EnvelopeMaxBytes = Math.min(
+    Math.ceil((downloadMaxBytes * 4) / 3) + 65_536,
+    MAX_SAFE_TEXT_BYTES,
+  );
   const sendIdempotencyKey = env.MAAS_SEND_IDEMPOTENCY_KEY === '1';
   const noWait = env.POPOST_GEN_NO_WAIT === '1';
 
@@ -256,21 +275,77 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         body.image = refImages.map(encodeRefWithTotalCap);
       }
 
-      const res = await fetchSafe(`${baseUrl}/v1/images/generations`, {
-        method: 'POST',
-        headers: jsonHeaders,
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        const errText = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
+      const imageHash = createHash('sha256')
+        .update(
+          JSON.stringify({
+            baseUrl,
+            model: imageModel,
+            prompt: req.prompt,
+            size: body.size,
+            images: refImages.length > 0 ? refImages.map(fingerprintMediaRef) : null,
+          }),
+        )
+        .digest('hex')
+        .slice(0, 16);
+      const submitHeaders = sendIdempotencyKey
+        ? { ...jsonHeaders, 'Idempotency-Key': imageHash }
+        : jsonHeaders;
+
+      let res;
+      try {
+        res = await fetchSafe(`${baseUrl}/v1/images/generations`, {
+          method: 'POST',
+          headers: submitHeaders,
+          body: JSON.stringify(body),
+        });
+      } catch (err) {
+        if (err && typeof err === 'object' && err.retryable === false) {
+          throw err;
+        }
+        if (isPreConnectError(err)) {
+          return errorResult(
+            err?.code || 'CONNECT_FAILED',
+            `Image submit could not connect: ${err instanceof Error ? err.message : String(err)}`,
+            true,
+            apiKey,
+          );
+        }
         return errorResult(
-          `HTTP_${res.status}`,
-          `Image generation failed (${res.status}): ${safeSnippet(errText, 300, apiKey)}`,
-          isTransientHttpStatus(res.status),
+          'OUTCOME_UNKNOWN',
+          `Image submit outcome unknown (not safe to retry automatically; check upstream history): ${err instanceof Error ? err.message : String(err)}`,
+          false,
           apiKey,
         );
       }
-      const text = await readResponseTextLimited(res, b64EnvelopeMaxBytes);
+      if (!res.ok) {
+        const errText = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
+        if (isAmbiguousSubmitStatus(res.status)) {
+          return errorResult(
+            'OUTCOME_UNKNOWN',
+            `Image generation failed with HTTP ${res.status} (outcome unknown — check upstream history before retrying): ${safeSnippet(errText, 300, apiKey)}`,
+            false,
+            apiKey,
+          );
+        }
+        return errorResult(
+          `HTTP_${res.status}`,
+          `Image generation failed (${res.status}): ${safeSnippet(errText, 300, apiKey)}`,
+          res.status === 429,
+          apiKey,
+        );
+      }
+      let text;
+      try {
+        text = await readResponseTextLimited(res, b64EnvelopeMaxBytes);
+      } catch (err) {
+        if (err && typeof err === 'object' && err.code === 'MEDIA_TOO_LARGE') throw err;
+        return errorResult(
+          'OUTCOME_UNKNOWN',
+          `Image submit returned HTTP ${res.status} but reading the body failed (check upstream history before retrying): ${err instanceof Error ? err.message : String(err)}`,
+          false,
+          apiKey,
+        );
+      }
 
       let data;
       try {
@@ -285,7 +360,19 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
           ? item.url.trim()
           : extractMediaUrl(data, 'image_url');
       if (imageUrl) {
-        await downloadTo(imageUrl, outFile, 'image', nowImpl() + reqTimeoutMs);
+        try {
+          await downloadTo(imageUrl, outFile, 'image', nowImpl() + reqTimeoutMs);
+        } catch (err) {
+          if (err && typeof err === 'object' && err.retryable === false) {
+            throw err;
+          }
+          return errorResult(
+            'OUTCOME_UNKNOWN',
+            `Image was generated but downloading the result failed (do not re-submit automatically): ${err instanceof Error ? err.message : String(err)}`,
+            false,
+            apiKey,
+          );
+        }
       } else if (item && typeof item.b64_json === 'string' && item.b64_json) {
         const compactB64 = item.b64_json.replace(/\s+/g, '');
         if (!compactB64 || /^=+$/.test(compactB64)) {
@@ -381,7 +468,8 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       .digest('hex')
       .slice(0, 16);
 
-    releaseLock = acquireJobLock(`${jobFile}.lock`, { nowImpl });
+    const lockStaleAgeMs = Math.max(DEFAULT_LOCK_STALE_MS, pollTimeoutMs + reqTimeoutMs + 60_000);
+    releaseLock = acquireJobLock(`${jobFile}.lock`, { nowImpl, staleAgeMs: lockStaleAgeMs });
 
     let jobId = null;
     let jobState = null;
@@ -457,21 +545,61 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       const submitHeaders = sendIdempotencyKey
         ? { ...jsonHeaders, 'Idempotency-Key': reqHash }
         : jsonHeaders;
-      const res = await fetchSafe(`${baseUrl}/v1/videos/generations`, {
-        method: 'POST',
-        headers: submitHeaders,
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        const errText = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
+      let res;
+      try {
+        res = await fetchSafe(`${baseUrl}/v1/videos/generations`, {
+          method: 'POST',
+          headers: submitHeaders,
+          body: JSON.stringify(body),
+        });
+      } catch (err) {
+        if (err && typeof err === 'object' && err.retryable === false) {
+          throw err;
+        }
+        if (isPreConnectError(err)) {
+          return errorResult(
+            err?.code || 'CONNECT_FAILED',
+            `Video submit could not connect: ${err instanceof Error ? err.message : String(err)}`,
+            true,
+            apiKey,
+          );
+        }
         return errorResult(
-          `HTTP_${res.status}`,
-          `Video submit failed (${res.status}): ${safeSnippet(errText, 300, apiKey)}`,
-          isTransientHttpStatus(res.status),
+          'OUTCOME_UNKNOWN',
+          `Video submit outcome unknown (not safe to retry automatically; check upstream history): ${err instanceof Error ? err.message : String(err)}`,
+          false,
           apiKey,
         );
       }
-      const text = await readResponseTextLimited(res, jsonMaxBytes);
+      if (!res.ok) {
+        const errText = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
+        if (isAmbiguousSubmitStatus(res.status)) {
+          return errorResult(
+            'OUTCOME_UNKNOWN',
+            `Video submit failed with HTTP ${res.status} (outcome unknown — check upstream history before retrying): ${safeSnippet(errText, 300, apiKey)}`,
+            false,
+            apiKey,
+          );
+        }
+        return errorResult(
+          `HTTP_${res.status}`,
+          `Video submit failed (${res.status}): ${safeSnippet(errText, 300, apiKey)}`,
+          res.status === 429,
+          apiKey,
+        );
+      }
+      let text;
+      try {
+        text = await readResponseTextLimited(res, jsonMaxBytes);
+      } catch (err) {
+        if (err && typeof err === 'object' && err.code === 'MEDIA_TOO_LARGE') throw err;
+        return errorResult(
+          'OUTCOME_UNKNOWN',
+          `Video submit returned HTTP ${res.status} but reading the body failed (check upstream history before retrying): ${err instanceof Error ? err.message : String(err)}`,
+          false,
+          apiKey,
+        );
+      }
 
       let created;
       try {
@@ -526,13 +654,10 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
             if (!jobState.firstMissAt) {
               jobState.firstMissAt = new Date(nowImpl()).toISOString();
             }
-            const createdAtMs = Date.parse(jobState.createdAt);
-            const ageMs = Number.isFinite(createdAtMs) ? nowImpl() - createdAtMs : poll404GraceMs;
             const firstMissAtMs = Date.parse(jobState.firstMissAt);
             const missAgeMs = Number.isFinite(firstMissAtMs) ? nowImpl() - firstMissAtMs : poll404GraceMs;
-            const shouldDelete = jobState.hasSeenJob
-              ? jobState.pollMisses >= 3 && missAgeMs >= poll404GraceMs
-              : ageMs >= poll404GraceMs;
+            // Require >=3 misses AND grace elapsed from first miss even before the first HTTP 200.
+            const shouldDelete = jobState.pollMisses >= 3 && missAgeMs >= poll404GraceMs;
             if (shouldDelete) {
               removeIfExists(jobFile);
               return {

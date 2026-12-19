@@ -23,8 +23,8 @@ Optional overrides:
 - `MAAS_VIDEO_REF_VIDEOS_FIELD` (default `reference_videos`)
 - `MAAS_VIDEO_REF_AUDIOS_FIELD` (default `reference_audios`)
 - `MAAS_REQUEST_TIMEOUT_MS` (default `120000`), `MAAS_POLL_INTERVAL_MS` (default `5000`), `MAAS_POLL_TIMEOUT_MS` (default `900000`)
-- `MAAS_404_GRACE_MS` (default `30000`, max `300000`): grace window from `createdAt` to retry poll `404`s before removing `<out>.maas-job.json` (`410 Gone` deletes immediately; once a job has been seen with HTTP `200`, it is deleted after 3 consecutive `404`s)
-- `MAAS_SEND_IDEMPOTENCY_KEY`: set `"1"` to send `Idempotency-Key: <reqHash>` on `POST` submits
+- `MAAS_404_GRACE_MS` (default `30000`, max `300000`): grace window from the first poll `404` (`firstMissAt`) — `<out>.maas-job.json` is deleted only after at least `3` consecutive `404`s AND `MAAS_404_GRACE_MS` has elapsed since `firstMissAt` (`410 Gone` deletes immediately)
+- `MAAS_SEND_IDEMPOTENCY_KEY`: set `"1"` to send `Idempotency-Key: <reqHash>` on both video and image `POST` submits
 - `MAAS_RETRY_MAX_ATTEMPTS` (default `4`), `MAAS_RETRY_BASE_DELAY_MS` (default `min(500, pollIntervalMs)`)
 - `MAAS_MAX_JSON_BYTES` (default `2097152`), `POPOST_MEDIA_MAX_TOTAL_UPLOAD_BYTES` (default `125829120` encoded bytes across all refs)
 

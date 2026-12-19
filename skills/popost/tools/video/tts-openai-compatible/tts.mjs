@@ -27,10 +27,12 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { extname } from 'node:path';
 import {
+  DEFAULT_LOCK_STALE_MS,
   DEFAULT_MAX_DOWNLOAD_BYTES,
   DEFAULT_MAX_JSON_BYTES,
   DEFAULT_MAX_TOTAL_UPLOAD_BYTES,
   DEFAULT_MAX_UPLOAD_BYTES,
+  MAX_SAFE_TEXT_BYTES,
   TERMINAL_FAIL_STATES,
   TERMINAL_SUCCESS_STATES,
   acquireJobLock,
@@ -141,7 +143,10 @@ export async function runTts(argv, env = process.env, deps = {}) {
   const totalUploadMaxBytes = positiveInt(env.POPOST_MEDIA_MAX_TOTAL_UPLOAD_BYTES, DEFAULT_MAX_TOTAL_UPLOAD_BYTES);
   const downloadMaxBytes = positiveInt(env.POPOST_MEDIA_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_DOWNLOAD_BYTES);
   const jsonMaxBytes = positiveInt(env.MAAS_MAX_JSON_BYTES, DEFAULT_MAX_JSON_BYTES);
-  const b64EnvelopeMaxBytes = Math.ceil((downloadMaxBytes * 4) / 3) + 65_536;
+  const b64EnvelopeMaxBytes = Math.min(
+    Math.ceil((downloadMaxBytes * 4) / 3) + 65_536,
+    MAX_SAFE_TEXT_BYTES,
+  );
   const sendIdempotencyKey = env.MAAS_SEND_IDEMPOTENCY_KEY === '1';
   const responseFormat = TTS_FORMAT_BY_EXT[extname(outWav).toLowerCase()] || 'wav';
 
@@ -229,7 +234,8 @@ export async function runTts(argv, env = process.env, deps = {}) {
 
   let releaseLock = null;
   try {
-    releaseLock = acquireJobLock(`${jobFile}.lock`, { nowImpl });
+    const lockStaleAgeMs = Math.max(DEFAULT_LOCK_STALE_MS, pollTimeoutMs + timeoutMs + 60_000);
+    releaseLock = acquireJobLock(`${jobFile}.lock`, { nowImpl, staleAgeMs: lockStaleAgeMs });
 
     let jobId = null;
     let jobState = null;
@@ -401,13 +407,10 @@ export async function runTts(argv, env = process.env, deps = {}) {
             if (!jobState.firstMissAt) {
               jobState.firstMissAt = new Date(nowImpl()).toISOString();
             }
-            const createdAtMs = Date.parse(jobState.createdAt);
-            const ageMs = Number.isFinite(createdAtMs) ? nowImpl() - createdAtMs : poll404GraceMs;
             const firstMissAtMs = Date.parse(jobState.firstMissAt);
             const missAgeMs = Number.isFinite(firstMissAtMs) ? nowImpl() - firstMissAtMs : poll404GraceMs;
-            const shouldDelete = jobState.hasSeenJob
-              ? jobState.pollMisses >= 3 && missAgeMs >= poll404GraceMs
-              : ageMs >= poll404GraceMs;
+            // Require >=3 misses AND grace elapsed from first miss even before the first HTTP 200.
+            const shouldDelete = jobState.pollMisses >= 3 && missAgeMs >= poll404GraceMs;
             if (shouldDelete) {
               removeIfExists(jobFile);
               return {
