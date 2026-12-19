@@ -3,12 +3,14 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ConfigStore } from './config.ts';
-import { WorkbenchDb } from './db.ts';
+import { assertSupportedNodeVersion, WorkbenchDb } from './db.ts';
 import { JobEventHub } from './event-hub.ts';
 import { ReplicationPipeline } from './pipeline.ts';
 import { JobQueue } from './queue.ts';
 import { createRequestHandler } from './router.ts';
 import { StudioProcessPool } from './studio-pool.ts';
+
+assertSupportedNodeVersion();
 
 const PORT = Number(process.env.WORKBENCH_PORT || 4320);
 const HOST = process.env.WORKBENCH_HOST || '127.0.0.1';

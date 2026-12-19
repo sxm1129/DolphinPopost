@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { WorkbenchDb } from '../db.ts';
+import { assertSupportedNodeVersion, WorkbenchDb } from '../db.ts';
 
 describe('WorkbenchDb (node:sqlite)', () => {
   const defaultModels = {
@@ -57,5 +57,12 @@ describe('WorkbenchDb (node:sqlite)', () => {
     expect(db.deleteJob('job-1')).toBe(true);
     expect(db.getJob('job-1')).toBeNull();
     db.close();
+  });
+
+  it('enforces Node.js >= 22.5.0 for built-in node:sqlite', () => {
+    expect(() => assertSupportedNodeVersion('20.19.0')).toThrow(/22\.5\.0/);
+    expect(() => assertSupportedNodeVersion('22.4.9')).toThrow(/22\.5\.0/);
+    expect(() => assertSupportedNodeVersion('22.5.0')).not.toThrow();
+    expect(() => assertSupportedNodeVersion('26.15.0')).not.toThrow();
   });
 });

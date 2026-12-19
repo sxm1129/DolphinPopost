@@ -12,7 +12,7 @@ import type {
   PlannedShot,
   ScriptBeat,
 } from '../shared/types.ts';
-import type { ConfigStore, ResolvedWorkbenchConfig } from './config.ts';
+import { ensureSpaceSafeCommand, type ConfigStore, type ResolvedWorkbenchConfig } from './config.ts';
 import type { WorkbenchDb } from './db.ts';
 import type { JobEventHub } from './event-hub.ts';
 import { estimateProductionCost, rewriteScriptWithLlm } from './maas-client.ts';
@@ -205,9 +205,9 @@ function buildToolEnv(
     POPOST_LLM_URL: resolved.baseUrl ? `${resolved.baseUrl}/v1` : '',
     POPOST_LLM_MODEL: models.llm,
     POPOST_LLM_KEY: resolved.apiKey,
-    POPOST_GEN_CMD: `node ${resolved.tools.genAdapterPath}`,
+    POPOST_GEN_CMD: ensureSpaceSafeCommand([process.execPath, resolved.tools.genAdapterPath]),
     POPOST_GEN_FRAMES: 'true',
-    POPOST_TTS_CMD: `node ${resolved.tools.ttsAdapterPath}`,
+    POPOST_TTS_CMD: ensureSpaceSafeCommand([process.execPath, resolved.tools.ttsAdapterPath]),
   };
   if (resolved.tools.asrCmd) env.POPOST_ASR_CMD = resolved.tools.asrCmd;
   if (resolved.tools.ocrCmd) env.POPOST_OCR_CMD = resolved.tools.ocrCmd;
@@ -472,8 +472,9 @@ export class ReplicationPipeline {
         this.log(jobId, 'info', 'describe', '复用已完成的视频拆解产物。');
       }
 
-      const cachedKind = existsSync(speechKindMarker) ? readFileSync(speechKindMarker, 'utf8').trim() : '';
-      if (needDescribe || !existsSync(templateFile) || cachedKind !== speechKind) {
+      const cachedKey = existsSync(speechKindMarker) ? readFileSync(speechKindMarker, 'utf8').trim() : '';
+      const expectedTemplateKey = `${trimKey}:${speechKind}`;
+      if (needDescribe || !existsSync(templateFile) || cachedKey !== expectedTemplateKey) {
         const kindRes = await this.runner(
           process.execPath,
           [resolved.tools.cliPath, 'video', 'speech-kind', 'confirm', 'ref', '--all', speechKind],
@@ -492,7 +493,7 @@ export class ReplicationPipeline {
           throw new Error(`模板保存失败: ${tplRes.stderr || tplRes.stdout.slice(-300)}`);
         }
         mkdirSync(join(job.workDir, 'template'), { recursive: true });
-        writeFileSync(speechKindMarker, speechKind, 'utf8');
+        writeFileSync(speechKindMarker, expectedTemplateKey, 'utf8');
       } else {
         this.log(jobId, 'info', 'describe', '复用已匹配的模板产物。');
       }

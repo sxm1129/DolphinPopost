@@ -217,6 +217,43 @@ function sanitizeFilename(name: string, fallback: string): string {
   return cleaned || fallback;
 }
 
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const ALLOWED_FETCH_SITES = new Set(['same-origin', 'same-site', 'none']);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+/**
+ * Defense-in-depth CSRF guard for the local loopback workbench API:
+ * blocks cross-site browser requests carrying foreign Origin or Sec-Fetch-Site headers
+ * while permitting same-origin/loopback UI requests and headerless local CLI/curl calls.
+ */
+export function checkLoopbackCsrf(
+  method: string,
+  headers: IncomingMessage['headers'],
+): { ok: true } | { ok: false; reason: string } {
+  if (!MUTATING_METHODS.has(method.toUpperCase())) return { ok: true };
+
+  const fetchSite = typeof headers['sec-fetch-site'] === 'string' ? headers['sec-fetch-site'].trim().toLowerCase() : '';
+  if (fetchSite && !ALLOWED_FETCH_SITES.has(fetchSite)) {
+    return { ok: false, reason: `Cross-site request blocked (Sec-Fetch-Site: ${fetchSite})` };
+  }
+
+  const origin = typeof headers.origin === 'string' ? headers.origin.trim() : '';
+  if (origin) {
+    try {
+      const parsed = new URL(origin);
+      const protoOk = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      const hostOk = LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+      if (!protoOk || !hostOk) {
+        return { ok: false, reason: `Cross-origin request blocked (Origin: ${origin})` };
+      }
+    } catch {
+      return { ok: false, reason: 'Cross-origin request blocked (invalid Origin header)' };
+    }
+  }
+
+  return { ok: true };
+}
+
 export function createRequestHandler(deps: RouterDeps) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
@@ -224,6 +261,11 @@ export function createRequestHandler(deps: RouterDeps) {
     const method = (req.method || 'GET').toUpperCase();
 
     try {
+      const csrf = checkLoopbackCsrf(method, req.headers);
+      if (!csrf.ok) {
+        sendJson(res, 403, { error: csrf.reason });
+        return;
+      }
       // --- Health & Config ---
       if (method === 'GET' && pathname === '/api/health') {
         sendJson(res, 200, { ok: true, queue: deps.queue.stats(), config: deps.configStore.getPublic() });

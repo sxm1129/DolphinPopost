@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -7,6 +7,7 @@ import { WorkbenchDb } from '../db.ts';
 import { JobEventHub } from '../event-hub.ts';
 import { classifyModels } from '../maas-client.ts';
 import { parseTimelineMd, ReplicationPipeline, type ChildRunner } from '../pipeline.ts';
+import { checkLoopbackCsrf } from '../router.ts';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -187,6 +188,8 @@ describe('ReplicationPipeline & helpers', () => {
     expect(afterAnalyze?.status).toBe('awaiting_confirm');
     expect(afterAnalyze?.plan?.beats[1]?.newText).toBe('新能源家庭SUV');
     expect(afterAnalyze?.estimate?.totalCny).toBeGreaterThan(0);
+    const marker = readFileSync(join(workDir, 'template/.speech-kind'), 'utf8').trim();
+    expect(marker).toMatch(/^[a-f0-9]{16}:on-camera$/);
 
     await pipeline.runProduceStage('job-test', ac.signal);
     const afterProduce = db.getJob('job-test');
@@ -196,5 +199,15 @@ describe('ReplicationPipeline & helpers', () => {
 
     hub.close();
     db.close();
+  });
+
+  it('blocks cross-site/foreign-origin mutating requests while allowing loopback and GET requests', () => {
+    expect(checkLoopbackCsrf('GET', { origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' }).ok).toBe(true);
+    expect(checkLoopbackCsrf('POST', {}).ok).toBe(true);
+    expect(checkLoopbackCsrf('POST', { origin: 'http://127.0.0.1:4320', 'sec-fetch-site': 'same-origin' }).ok).toBe(true);
+    expect(checkLoopbackCsrf('POST', { origin: 'http://localhost:5178', 'sec-fetch-site': 'same-site' }).ok).toBe(true);
+    expect(checkLoopbackCsrf('POST', { 'sec-fetch-site': 'cross-site' }).ok).toBe(false);
+    expect(checkLoopbackCsrf('DELETE', { origin: 'https://evil.example' }).ok).toBe(false);
+    expect(checkLoopbackCsrf('PATCH', { origin: 'null' }).ok).toBe(false);
   });
 });

@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { JobModels, WorkbenchPublicConfig } from '../shared/types.ts';
@@ -64,6 +65,31 @@ export function resolveRepoRoot(): string {
   return resolve(here, '../../..');
 }
 
+const posixQuote = (arg: string): string => `'${arg.replace(/'/g, `'\\''`)}'`;
+
+/**
+ * Popost's `toolCommand()` splits `POPOST_*_CMD` on whitespace (`/\s+/`).
+ * When any token in `argv` contains whitespace, generate a deterministic space-free wrapper
+ * that `exec`s the real binary and real script path directly — preserving ESM `isMain`,
+ * Python `abspath(__file__)/..`, and PEP 405 `pyvenv.cfg` discovery.
+ */
+export function ensureSpaceSafeCommand(argv: readonly string[], linkRoot?: string): string {
+  if (argv.every((part) => !/\s/.test(part))) return argv.join(' ');
+  const candidateRoot = linkRoot || (process.platform === 'win32' ? join(tmpdir(), 'popost-wb-links') : '/tmp/popost-wb-links');
+  if (/\s/.test(candidateRoot)) {
+    throw new Error(`Cannot create space-free wrapper directory for POPOST_*_CMD: "${candidateRoot}" contains whitespace`);
+  }
+  mkdirSync(candidateRoot, { recursive: true });
+  const hash = createHash('sha256').update(JSON.stringify(argv)).digest('hex').slice(0, 16);
+  const wrapperPath = join(candidateRoot, `cmd-${hash}.sh`);
+  const script = `#!/bin/sh\nexec ${argv.map(posixQuote).join(' ')} "$@"\n`;
+  if (!existsSync(wrapperPath) || readFileSync(wrapperPath, 'utf8') !== script) {
+    writeFileSync(wrapperPath, script, 'utf8');
+    chmodSync(wrapperPath, 0o755);
+  }
+  return wrapperPath;
+}
+
 export function detectTools(repoRoot: string, env: NodeJS.ProcessEnv = process.env): ResolvedToolPaths {
   const cliPath = join(repoRoot, 'skills/popost/dist/cli.js');
   const genAdapterPath = join(repoRoot, 'skills/popost/tools/video/gen-openai-compatible/gen.mjs');
@@ -74,13 +100,17 @@ export function detectTools(repoRoot: string, env: NodeJS.ProcessEnv = process.e
   const defaultAsrScript = join(repoRoot, 'skills/popost/tools/video/asr-faster-whisper/asr.py');
   const asrCmd =
     env.POPOST_ASR_CMD?.trim() ||
-    (existsSync(defaultAsrPy) && existsSync(defaultAsrScript) ? `${defaultAsrPy} -I ${defaultAsrScript}` : null);
+    (existsSync(defaultAsrPy) && existsSync(defaultAsrScript)
+      ? ensureSpaceSafeCommand([defaultAsrPy, '-I', defaultAsrScript])
+      : null);
 
   const defaultOcrPy = join(home, '.local/share/popost-ocr/venv/bin/python');
   const defaultOcrScript = join(repoRoot, 'skills/popost/tools/video/ocr-rapidocr/ocr.py');
   const ocrCmd =
     env.POPOST_OCR_CMD?.trim() ||
-    (existsSync(defaultOcrPy) && existsSync(defaultOcrScript) ? `${defaultOcrPy} -I ${defaultOcrScript}` : null);
+    (existsSync(defaultOcrPy) && existsSync(defaultOcrScript)
+      ? ensureSpaceSafeCommand([defaultOcrPy, '-I', defaultOcrScript])
+      : null);
 
   const ffmpegBin = env.POPOST_FFMPEG?.trim() || 'ffmpeg';
   const ffmpegAvailable = detectCommand(ffmpegBin, ['-version']);

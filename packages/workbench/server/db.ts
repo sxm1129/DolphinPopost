@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
 import type {
   AnchorStrategy,
   AssetRole,
@@ -146,13 +147,25 @@ const rowToJob = (row: RawJobRow, assets?: JobAsset[]): JobRecord => ({
   ...(assets ? { assets } : {}),
 });
 
+export function assertSupportedNodeVersion(version = process.versions.node): void {
+  const match = /^(\d+)\.(\d+)/.exec(version);
+  const major = Number(match?.[1] ?? 0);
+  const minor = Number(match?.[2] ?? 0);
+  if (major < 22 || (major === 22 && minor < 5)) {
+    throw new Error(`@popost/workbench requires Node.js >= 22.5.0 for built-in node:sqlite (current: v${version})`);
+  }
+}
+
 export class WorkbenchDb {
-  private readonly db: DatabaseSync;
+  private readonly db: DatabaseSyncType;
 
   constructor(dbPath: string) {
+    assertSupportedNodeVersion();
     if (dbPath !== ':memory:') {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
+    const req = createRequire(import.meta.url);
+    const { DatabaseSync } = req('node:sqlite') as typeof import('node:sqlite');
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
