@@ -27,6 +27,20 @@ export default tseslint.config(globalIgnores(['**/dist']), {
     '@typescript-eslint/no-unused-vars': ['warn', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
   },
 }, {
+  files: ['packages/workbench/**/*.{ts,tsx}'],
+  extends: [js.configs.recommended, ...tseslint.configs.recommended],
+  plugins: { 'react-hooks': reactHooks },
+  languageOptions: {
+    ecmaVersion: 2023,
+    globals: { ...globals.browser, ...globals.node },
+  },
+  rules: {
+    'react-hooks/rules-of-hooks': 'error',
+    'react-hooks/exhaustive-deps': 'warn',
+    '@typescript-eslint/no-explicit-any': 'error',
+    '@typescript-eslint/no-unused-vars': ['warn', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
+  },
+}, {
   // The popost CLI (skills/popost): command code is written against `Runtime`, so the same code runs on a real disk and
   // in the web host's in-process sandbox.
   files: ['skills/popost/**/*.ts'],

@@ -1,0 +1,171 @@
+export type JobStatus =
+  | 'draft'
+  | 'queued'
+  | 'analyzing'
+  | 'awaiting_confirm'
+  | 'generating'
+  | 'rendering'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export type JobStage =
+  | 'upload'
+  | 'trim'
+  | 'describe'
+  | 'plan'
+  | 'anchor'
+  | 'video_gen'
+  | 'speech_check'
+  | 'fill'
+  | 'render'
+  | 'done';
+
+export type VoiceMode = 'native_host' | 'clone_narration';
+
+export type AnchorStrategy = 'faithful_bg' | 'creative' | 'raw_original';
+
+export type AssetRole =
+  | 'ref_video'
+  | 'person_image'
+  | 'ref_audio'
+  | 'cloned_preview'
+  | 'anchor_image'
+  | 'generated_clip'
+  | 'final_mp4';
+
+export interface JobModels {
+  llm: string;
+  image: string;
+  video: string;
+  videoResolution: '480P' | '720P' | '1080P';
+  tts: string;
+}
+
+export interface ScriptBeat {
+  index: number;
+  startSec: number;
+  endSec: number;
+  originalText: string;
+  newText: string;
+}
+
+export interface PlannedShot {
+  id: string;
+  kind: 'host_talk' | 'broll' | 'split_screen';
+  seconds: number;
+  aspect: string;
+  prompt: string;
+  splitStartSec?: number;
+  splitEndSec?: number;
+}
+
+export interface JobPlan {
+  referenceDurationSec: number;
+  shotCount: number;
+  hasSplitScreen: boolean;
+  splitStartSec?: number;
+  splitEndSec?: number;
+  anchorPrompt: string;
+  beats: ScriptBeat[];
+  shots: PlannedShot[];
+}
+
+export interface CostEstimateItem {
+  label: string;
+  model: string;
+  detail: string;
+  estimatedCny: number | null;
+}
+
+export interface CostEstimate {
+  currency: 'CNY';
+  items: CostEstimateItem[];
+  totalCny: number | null;
+  note?: string;
+}
+
+export interface JobResult {
+  outputMp4Url?: string;
+  refClipMp4Url?: string;
+  anchorImageUrl?: string;
+  clonedWavUrl?: string;
+  reviewSheetUrl?: string;
+  speechShare?: number;
+  durationSec?: number;
+  limitations?: string[];
+}
+
+export interface JobAsset {
+  id: string;
+  jobId: string;
+  role: AssetRole;
+  filename: string;
+  relPath: string;
+  mime: string;
+  sizeBytes: number;
+  url: string;
+  createdAt: string;
+}
+
+export interface JobEvent {
+  id: number;
+  jobId: string;
+  level: 'info' | 'progress' | 'warn' | 'error';
+  stage: JobStage;
+  message: string;
+  createdAt: string;
+}
+
+export interface JobRecord {
+  id: string;
+  title: string;
+  status: JobStatus;
+  stage: JobStage;
+  autoRun: boolean;
+  voiceMode: VoiceMode;
+  topic: string;
+  trimStartSec: number;
+  trimEndSec: number;
+  refVideoDurationSec: number | null;
+  anchorStrategy: AnchorStrategy;
+  refAudioText: string;
+  models: JobModels;
+  plan: JobPlan | null;
+  estimate: CostEstimate | null;
+  result: JobResult | null;
+  errorMessage: string | null;
+  workDir: string;
+  createdAt: string;
+  updatedAt: string;
+  assets?: JobAsset[];
+}
+
+export interface WorkbenchPublicConfig {
+  baseUrl: string;
+  hasApiKey: boolean;
+  maskedApiKey: string;
+  defaults: JobModels;
+  tools: {
+    cliBuilt: boolean;
+    ffmpeg: boolean;
+    asr: boolean;
+    ocr: boolean;
+    genAdapter: boolean;
+    ttsAdapter: boolean;
+  };
+}
+
+export interface GroupedModels {
+  llm: string[];
+  image: string[];
+  video: string[];
+  tts: string[];
+  all: string[];
+}
+
+export interface StudioSessionInfo {
+  jobId: string;
+  url: string;
+  port: number;
+}

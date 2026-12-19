@@ -6,17 +6,21 @@
   "author": "CLIPCAT AI LTD",
   "type": "module",
   "workspaces": [
-    "skills/popost"
+    "skills/popost",
+    "packages/workbench"
   ],
   "scripts": {
     "dev": "vite --config packages/canvas-editor/vite.config.ts",
+    "dev:workbench": "npm run dev -w @popost/workbench",
     "build": "npm run build:editor && npm run publish:editor",
     "build:editor": "vite build --config packages/canvas-editor/vite.config.ts",
+    "build:workbench": "npm run build -w @popost/workbench",
     "publish:editor": "node scripts/publish-editor.mjs",
-    "typecheck": "tsc -p packages/canvas-editor/tsconfig.json && npm run typecheck -w popost",
-    "lint": "eslint packages/canvas-editor skills/popost/src skills/popost/tests",
-    "test": "vitest run --config packages/canvas-editor/vitest.config.ts && npm test -w popost",
+    "typecheck": "tsc -p packages/canvas-editor/tsconfig.json && npm run typecheck -w popost && npm run typecheck -w @popost/workbench",
+    "lint": "eslint packages/canvas-editor packages/workbench skills/popost/src skills/popost/tests",
+    "test": "vitest run --config packages/canvas-editor/vitest.config.ts && npm test -w popost && npm test -w @popost/workbench",
     "test:skill": "npm test -w popost",
+    "test:workbench": "npm test -w @popost/workbench",
     "check": "npm run typecheck && npm run lint && npm run test",
     "build:skill": "npm run build -w popost",
     "pack:skill": "npm run build -w popost && npm pack -w popost --pack-destination skills/popost",
