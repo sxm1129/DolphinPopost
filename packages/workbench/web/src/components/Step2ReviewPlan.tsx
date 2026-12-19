@@ -91,6 +91,7 @@ export interface ConfirmBlockersInput {
   videoModel: string;
   ttsModel: string;
   studioModifiedAt?: string | null;
+  anchorPromptStale?: boolean;
 }
 
 export function computeConfirmBlockers(input: ConfirmBlockersInput): {
@@ -100,6 +101,7 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
   emptyCloneBeats: boolean;
   missingCloneAudio: boolean;
   missingAnchor: boolean;
+  anchorPromptStale: boolean;
   requiresStudioOverwriteConfirm: boolean;
 } {
   const blockers: string[] = [];
@@ -114,9 +116,17 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
   const overLimitBeats = input.plan.beats.filter((b) => getBeatCapacityStatus(b).isOver);
   const missingAnchor =
     input.hasPersonImage && !input.hasAnchorAsset && input.anchorStrategy !== 'raw_original';
+  const anchorPromptStale =
+    input.hasPersonImage &&
+    input.hasAnchorAsset &&
+    input.anchorStrategy !== 'raw_original' &&
+    Boolean(input.anchorPromptStale);
 
   if (missingAnchor) {
     blockers.push('请先重新生成定妆照，或将定妆策略切换为原图直出');
+  }
+  if (anchorPromptStale) {
+    blockers.push('定妆提示词已修改，请先点击「重新生成定妆照」或恢复原提示词');
   }
   if (input.plan.rewriteWarning && !input.rewriteWarningAcked) {
     blockers.push('请先勾选确认已检查回退/拼凑文案');
@@ -159,6 +169,7 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
     emptyCloneBeats,
     missingCloneAudio,
     missingAnchor,
+    anchorPromptStale,
     requiresStudioOverwriteConfirm: Boolean(input.studioModifiedAt),
   };
 }
@@ -264,6 +275,7 @@ export function Step2ReviewPlan({
   const prevIsLockedRef = useRef(isLocked);
   const regenLoadingRef = useRef(regenLoading);
   const producingRef = useRef(producing);
+  const jobRef = useRef(job);
   const jobIdRef = useRef(job.id);
   const onJobUpdatedRef = useRef(onJobUpdated);
   const onErrorRef = useRef(onError);
@@ -276,6 +288,7 @@ export function Step2ReviewPlan({
   isLockedRef.current = isLocked;
   regenLoadingRef.current = regenLoading;
   producingRef.current = producing;
+  jobRef.current = job;
   jobIdRef.current = job.id;
   onJobUpdatedRef.current = onJobUpdated;
   onErrorRef.current = onError;
@@ -373,6 +386,7 @@ export function Step2ReviewPlan({
           if (isVoiceModeSave) pendingVoiceModeSavesRef.current += 1;
           setSaving(true);
           if (jobIdRef.current === jobIdAtStart) onErrorRef.current('');
+          let metaCommitted = false;
           try {
             // Persist anchorStrategy / imageModel edits via updateJob so they are never silently dropped
             if (sendAnchorStrategy || sendImageModel) {
@@ -381,6 +395,7 @@ export function Step2ReviewPlan({
               if (sendImageModel) metaPatch.models = { image: submittedImageModel };
               const metaRes = await api.updateJob(jobIdAtStart, metaPatch);
               if (jobIdRef.current !== jobIdAtStart) return false;
+              metaCommitted = true;
               if (sendAnchorStrategy && anchorStrategyRef.current === submittedStrategy) {
                 anchorStrategyDirtyRef.current = false;
               }
@@ -410,7 +425,10 @@ export function Step2ReviewPlan({
             return true;
           } catch (e) {
             if (jobIdRef.current === jobIdAtStart) {
-              onErrorRef.current(e instanceof Error ? e.message : String(e));
+              const rawMsg = e instanceof Error ? e.message : String(e);
+              onErrorRef.current(
+                metaCommitted ? `定妆策略/生图模型已保存，但脚本保存失败：${rawMsg}` : rawMsg,
+              );
             }
             return false;
           } finally {
@@ -465,6 +483,20 @@ export function Step2ReviewPlan({
   useEffect(() => {
     if (!registerDiscardChanges) return;
     registerDiscardChanges(() => {
+      const latestJob = jobRef.current;
+      const latestPlan = latestJob.plan as PlanWithMeta | null;
+      const nextFp = getPlanFingerprint(latestPlan);
+      const planChanged = nextFp !== lastServerFpRef.current || planRef.current !== latestPlan;
+      lastServerFpRef.current = nextFp;
+      planRef.current = latestPlan;
+      setPlan(latestPlan);
+      anchorStrategyRef.current = latestJob.anchorStrategy;
+      setAnchorStrategy(latestJob.anchorStrategy);
+      imageModelRef.current = latestJob.models.image;
+      setImageModel(latestJob.models.image);
+      voiceModeRef.current = latestJob.voiceMode;
+      setVoiceMode(latestJob.voiceMode);
+      lastSavedVoiceModeRef.current = latestJob.voiceMode;
       isDirtyRef.current = false;
       setIsDirty(false);
       anchorStrategyDirtyRef.current = false;
@@ -472,6 +504,9 @@ export function Step2ReviewPlan({
       voiceModeDirtyRef.current = false;
       setMetaDirty(false);
       setVoiceModeDirty(false);
+      if (planChanged) {
+        setRewriteWarningAcked(false);
+      }
     });
     return () => registerDiscardChanges(null);
   }, [registerDiscardChanges]);
@@ -565,9 +600,16 @@ export function Step2ReviewPlan({
 
   const maxClipSec = plan.maxClipSec ?? 15;
   const hostShot = plan.shots.find((s) => s.kind === 'host_talk');
+  const hasAnchorAsset = Boolean(anchorAsset);
+  const anchorPromptStale =
+    hasPersonImage &&
+    hasAnchorAsset &&
+    anchorStrategy !== 'raw_original' &&
+    (Boolean(job.result?.anchorPromptStale) ||
+      plan.anchorPrompt.trim() !== (serverPlan?.anchorPrompt?.trim() ?? ''));
   const gate = computeConfirmBlockers({
     hasPersonImage,
-    hasAnchorAsset: Boolean(anchorAsset),
+    hasAnchorAsset,
     anchorStrategy,
     voiceMode,
     hasRefAudio,
@@ -577,6 +619,7 @@ export function Step2ReviewPlan({
     videoModel: job.models.video,
     ttsModel: job.models.tts,
     studioModifiedAt: job.result?.studioModifiedAt,
+    anchorPromptStale,
   });
   const confirmBlocked = gate.blockers.length > 0;
   const confirmBlockedTitle = gate.blockers[0];
@@ -783,6 +826,7 @@ export function Step2ReviewPlan({
           <span>人物定妆照核对与重抽（确认满意后再生成视频）</span>
           {!hasPersonImage && <span className="wb-badge wb-badge-muted">未上传人物图</span>}
           {gate.missingAnchor && <span className="wb-badge wb-badge-err">待生成定妆照</span>}
+          {gate.anchorPromptStale && <span className="wb-badge wb-badge-warn">定妆提示词已修改，待重抽</span>}
         </div>
         <div className="wb-grid-2">
           <div className="wb-field">

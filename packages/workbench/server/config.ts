@@ -13,7 +13,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { JobModels, WorkbenchPublicConfig } from '../shared/types.ts';
@@ -196,7 +196,41 @@ export function resolveRepoRoot(): string {
 
 const posixQuote = (arg: string): string => `'${arg.replace(/'/g, `'\\''`)}'`;
 
-const WIN_UNSAFE_PATH_RE = /[\s&|<>^()%!"\r\n\0]/;
+const WIN_UNSAFE_PATH_RE = /[\s&|<>^()%!"\r\n\0;]/;
+const WIN_CMD_META_RE = /[&|<>^()%;!]/;
+
+/**
+ * Runtime assertion helper for dynamic arguments forwarded through a Windows `cmd.exe /d /c`
+ * wrapper via `%*`. Because `cmd.exe` interprets `& | < > ^ ( ) % ; !` in `%*` before the batch file's
+ * `setlocal DisableDelayedExpansion` executes, callers must reject those metacharacters (plus
+ * CR/LF/NUL and double quotes) before passing dynamic paths through `cmd.exe`.
+ */
+export function assertSafeWinWrapperArgs(args: readonly string[]): void {
+  for (const arg of args) {
+    if (/[\r\n\0]/.test(arg)) {
+      throw new Error('Windows wrapper arguments must not contain CR/LF/NUL characters');
+    }
+    if (arg.includes('"')) {
+      throw new Error('Windows wrapper arguments must not contain double-quote characters');
+    }
+    if (WIN_CMD_META_RE.test(arg)) {
+      throw new Error('Windows wrapper arguments must not contain cmd.exe metacharacters (&|<>^()%;!)');
+    }
+  }
+}
+
+function getWindowsUserHash(): string {
+  let identity = '';
+  try {
+    identity = userInfo().username;
+  } catch {
+    identity = '';
+  }
+  if (!identity) {
+    identity = asTrimmedString(process.env.USERPROFILE) || asTrimmedString(process.env.USERNAME) || 'user';
+  }
+  return createHash('sha256').update(identity).digest('hex').slice(0, 10);
+}
 
 const winCmdQuote = (arg: string): string => {
   if (/[\r\n\0]/.test(arg)) {
@@ -209,8 +243,10 @@ const winCmdQuote = (arg: string): string => {
 };
 
 export function formatWindowsCmdWrapper(argv: readonly string[]): string {
-  // Note: `cmd.exe /d /c` parses caller-supplied `%*` tokens before `DisableDelayedExpansion`
-  // executes inside the batch file, so callers must avoid passing untrusted shell metacharacters.
+  // Note: `argv` entries are double-quoted (so e.g. `Program Files (x86)` stays literal), and
+  // `winCmdQuote` rejects CR/LF/NUL/". However, `cmd.exe /d /c` parses caller-supplied `%*`
+  // tokens BEFORE `DisableDelayedExpansion` executes inside the batch file, so callers passing
+  // dynamic paths through `cmd.exe` must guard them with `assertSafeWinWrapperArgs()` first.
   return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n${argv.map(winCmdQuote).join(' ')} %*\r\n`;
 }
 
@@ -268,17 +304,40 @@ export function ensureSpaceSafeCommand(
     if (WIN_UNSAFE_PATH_RE.test(candidateRoot)) {
       if (!linkRoot) {
         const systemDrive = (asTrimmedString(process.env.SystemDrive) || 'C:').replace(/\\+$/, '');
-        const fallbackRoot = `${systemDrive}\\popost-wb-links`;
+        const fallbackRoot = `${systemDrive}\\popost-wb-links-${getWindowsUserHash()}`;
+        let fallbackRejectReason: string | null = null;
         if (!WIN_UNSAFE_PATH_RE.test(fallbackRoot)) {
           try {
-            mkdirSync(fallbackRoot, { recursive: true, mode: 0o700 });
-            const st = lstatSync(fallbackRoot);
-            if (!st.isSymbolicLink() && st.isDirectory()) {
-              candidateRoot = fallbackRoot;
+            let existed = false;
+            try {
+              const pre = lstatSync(fallbackRoot);
+              if (pre.isSymbolicLink() || !pre.isDirectory()) {
+                fallbackRejectReason = `Refusing to use symlink or non-directory as fallback wrapper root: "${fallbackRoot}"`;
+              } else {
+                existed = true;
+              }
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+                throw err;
+              }
+            }
+            if (!fallbackRejectReason) {
+              if (!existed) {
+                mkdirSync(fallbackRoot, { recursive: true, mode: 0o700 });
+              }
+              const st = lstatSync(fallbackRoot);
+              if (st.isSymbolicLink() || !st.isDirectory()) {
+                fallbackRejectReason = `Refusing to use symlink or non-directory as fallback wrapper root: "${fallbackRoot}"`;
+              } else {
+                candidateRoot = fallbackRoot;
+              }
             }
           } catch {
             // Fall through to explicit actionable error below
           }
+        }
+        if (fallbackRejectReason) {
+          throw new Error(fallbackRejectReason);
         }
       }
       if (WIN_UNSAFE_PATH_RE.test(candidateRoot)) {
@@ -287,7 +346,21 @@ export function ensureSpaceSafeCommand(
         );
       }
     }
-    mkdirSync(candidateRoot, { recursive: true, mode: 0o700 });
+    let rootExisted = false;
+    try {
+      const preRoot = lstatSync(candidateRoot);
+      if (preRoot.isSymbolicLink() || !preRoot.isDirectory()) {
+        throw new Error(`Refusing to use symlink or non-directory as wrapper root: "${candidateRoot}"`);
+      }
+      rootExisted = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+    if (!rootExisted) {
+      mkdirSync(candidateRoot, { recursive: true, mode: 0o700 });
+    }
     const rootStat = lstatSync(candidateRoot);
     if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
       throw new Error(`Refusing to use symlink or non-directory as wrapper root: "${candidateRoot}"`);
@@ -299,6 +372,7 @@ export function ensureSpaceSafeCommand(
         `Cannot create space-free wrapper path for POPOST_*_CMD: "${wrapperPath}" contains whitespace or cmd metacharacters`,
       );
     }
+    assertSafeWinWrapperArgs([wrapperPath]);
     const script = formatWindowsCmdWrapper(argv);
     let reuseExisting = false;
     try {

@@ -114,6 +114,7 @@ export interface JobResult {
   limitations?: string[];
   studioModifiedAt?: string;
   studioExportAvailable?: boolean;
+  anchorPromptStale?: boolean;
 }
 
 export interface JobAsset {

@@ -32,7 +32,11 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
   const [studioReloadKey, setStudioReloadKey] = useState(0);
   const [failedMedia, setFailedMedia] = useState<Record<string, true>>({});
   const jobIdRef = useRef(job.id);
+  const onJobUpdatedRef = useRef(onJobUpdated);
+  const onErrorRef = useRef(onError);
   jobIdRef.current = job.id;
+  onJobUpdatedRef.current = onJobUpdated;
+  onErrorRef.current = onError;
 
   const isLocked =
     propIsLocked ?? ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
@@ -61,6 +65,72 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
       setBlockedStudioUrl(null);
     }
   }, [isLocked]);
+
+  // Keep active Studio session alive (TTL/LRU heartbeat) and refresh export/modified status.
+  // In external-tab mode (!embedStudio), keep sending heartbeat even when the Workbench tab is
+  // hidden so an actively edited Studio tab is not LRU/TTL-evicted; only gate getJob() on visibility.
+  const hasStudioSession = Boolean(studio);
+  useEffect(() => {
+    if (!hasStudioSession || isLocked) return;
+    const targetJobId = job.id;
+    let disposed = false;
+    let touchInFlight = false;
+    let refreshing = false;
+
+    const sendHeartbeat = () => {
+      if (disposed || jobIdRef.current !== targetJobId || touchInFlight) return;
+      if (embedStudio && document.visibilityState !== 'visible') return;
+      touchInFlight = true;
+      void api
+        .touchStudioSession(targetJobId)
+        .then((res) => {
+          if (disposed || jobIdRef.current !== targetJobId) return;
+          if (!res.active) {
+            setStudio(null);
+            setEmbedStudio(false);
+            onErrorRef.current('Studio 会话已关闭或超时回收，如需继续编辑请重新打开。');
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          touchInFlight = false;
+        });
+    };
+
+    const refreshJob = () => {
+      if (disposed || jobIdRef.current !== targetJobId || refreshing) return;
+      if (document.visibilityState !== 'visible') return;
+      refreshing = true;
+      void api
+        .getJob(targetJobId)
+        .then((detail) => {
+          if (disposed || jobIdRef.current !== targetJobId) return;
+          if (detail.job) onJobUpdatedRef.current?.(detail.job);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          refreshing = false;
+        });
+    };
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        sendHeartbeat();
+        refreshJob();
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      sendHeartbeat();
+      refreshJob();
+    }, 5_000);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [hasStudioSession, embedStudio, job.id, isLocked]);
 
   const lockSync = (source: HTMLVideoElement | null, action: 'play' | 'pause' | 'seek', holdMs = 180) => {
     syncingRef.current = true;
@@ -296,6 +366,12 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
           </span>
         </div>
 
+        {job.result?.studioModifiedAt && !studioExportAvailable && (
+          <div className="wb-alert-warn" role="status">
+            检测到 Studio 中有未导出的工程修改，请在 Studio 中点击「导出」后再同步为成片
+          </div>
+        )}
+
         {syncNotice && (
           <div className="wb-badge wb-badge-ok" role="status" style={{ alignSelf: 'flex-start', padding: '6px 10px' }}>
             {syncNotice}
@@ -508,7 +584,14 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
         <div className="wb-card">
           <div className="wb-card-title">
             <span>Popost Video Studio ({safeStudioUrl})</span>
-            <button type="button" className="wb-btn wb-btn-sm" onClick={() => setEmbedStudio(false)}>
+            <button
+              type="button"
+              className="wb-btn wb-btn-sm"
+              onClick={() => {
+                setEmbedStudio(false);
+                setStudio(null);
+              }}
+            >
               收起内嵌视图
             </button>
           </div>

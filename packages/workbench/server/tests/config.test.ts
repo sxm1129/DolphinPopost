@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -9,10 +11,11 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  assertSafeWinWrapperArgs,
   clearDetectToolsCache,
   ConfigStore,
   ConfigValidationError,
@@ -201,10 +204,60 @@ describe('ConfigStore', () => {
     expect(() => formatWindowsCmdWrapper(['node', 'bad"quote'])).toThrow(/double-quote/);
 
     // Reject cmd metacharacters in linkRoot
-    for (const bad of ['&', '|', '<', '>', '^', '(', ')', '%', '!', '"']) {
+    for (const bad of ['&', '|', '<', '>', '^', '(', ')', '%', '!', '"', ';']) {
       expect(() =>
         ensureSpaceSafeCommand(['C:\\Program Files\\node.exe', 'a b.mjs'], join(linkRoot, `bad${bad}dir`), 'win32'),
       ).toThrow(/metacharacters/);
+    }
+
+    // Quoted argv permits Program Files (x86) while assertSafeWinWrapperArgs rejects cmd metacharacters for %*
+    expect(formatWindowsCmdWrapper(['C:\\Program Files (x86)\\nodejs\\node.exe', 'a b.mjs'])).toContain(
+      '"C:\\Program Files (x86)\\nodejs\\node.exe"',
+    );
+    expect(() => assertSafeWinWrapperArgs(['C:\\safe\\video.mp4'])).not.toThrow();
+    for (const bad of ['&', '|', '<', '>', '^', '(', ')', '\r', '\n', '\0', '"']) {
+      expect(() => assertSafeWinWrapperArgs([`C:\\bad${bad}arg`])).toThrow();
+    }
+
+    // Windows space-free fallback uses per-user hashed dir and rejects pre-existing symlink
+    const prevLocalAppData = process.env.LOCALAPPDATA;
+    const prevSystemDrive = process.env.SystemDrive;
+    const fakeDriveDir = mkdtempSync(join(tmpdir(), 'wb-windrv-'));
+    const targetDir = mkdtempSync(join(tmpdir(), 'wb-wintgt-'));
+    dirs.push(fakeDriveDir, targetDir);
+    const identity = (() => {
+      try {
+        return userInfo().username;
+      } catch {
+        return process.env.USERPROFILE || process.env.USERNAME || 'user';
+      }
+    })();
+    const expectedHash = createHash('sha256').update(identity).digest('hex').slice(0, 10);
+    const expectedFallback = `${fakeDriveDir}\\popost-wb-links-${expectedHash}`;
+    try {
+      process.env.LOCALAPPDATA = 'C:\\Users\\Alice Smith\\AppData\\Local';
+      process.env.SystemDrive = fakeDriveDir;
+      const fallbackCmd = ensureSpaceSafeCommand(
+        ['C:\\Program Files\\nodejs\\node.exe', 'C:\\My Scripts\\gen.mjs'],
+        undefined,
+        'win32',
+      );
+      expect(fallbackCmd).toContain(`popost-wb-links-${expectedHash}`);
+      expect(fallbackCmd).not.toMatch(/popost-wb-links\\/);
+      expect(existsSync(expectedFallback)).toBe(true);
+      rmSync(expectedFallback, { recursive: true, force: true });
+
+      // Pre-existing symlink at per-user fallback dir MUST be rejected
+      symlinkSync(targetDir, expectedFallback);
+      expect(() =>
+        ensureSpaceSafeCommand(['C:\\Program Files\\nodejs\\node.exe', 'C:\\My Scripts\\gen.mjs'], undefined, 'win32'),
+      ).toThrow(/symlink/i);
+    } finally {
+      rmSync(expectedFallback, { recursive: true, force: true });
+      if (prevLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+      else process.env.LOCALAPPDATA = prevLocalAppData;
+      if (prevSystemDrive === undefined) delete process.env.SystemDrive;
+      else process.env.SystemDrive = prevSystemDrive;
     }
 
     const winCmd = ensureSpaceSafeCommand(
@@ -218,6 +271,9 @@ describe('ConfigStore', () => {
     expect(readFileSync(wrapperPath, 'utf8')).toContain(
       '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"C:\\Program Files\\nodejs\\node.exe"',
     );
+    expect(() => assertSafeWinWrapperArgs(['%PATH%'])).toThrow(/metacharacters/);
+    expect(() => assertSafeWinWrapperArgs(['a;b'])).toThrow(/metacharacters/);
+    expect(() => assertSafeWinWrapperArgs(['!VAR!'])).toThrow(/metacharacters/);
   });
 
   it('normalizes MAAS Base URL (strips trailing /v1, rejects userinfo/query/hash) and protects corrupt config.json', () => {

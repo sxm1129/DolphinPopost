@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -34,7 +34,7 @@ async function startHarness(opts: {
   staticDir?: string;
   hub?: JobEventHub;
   withReadyTools?: boolean;
-  pipelineOverrides?: Partial<Pick<ReplicationPipeline, 'runVoiceClonePreview' | 'generateAnchorImage'>>;
+  pipelineOverrides?: Partial<Pick<ReplicationPipeline, 'runVoiceClonePreview' | 'generateAnchorImage' | 'setJobEnricher'>>;
 } = {}): Promise<TestHarness> {
   const dir = mkdtempSync(join(tmpdir(), 'wb-router-'));
   let repoRoot: string | undefined;
@@ -72,6 +72,9 @@ async function startHarness(opts: {
   }
   if (opts.pipelineOverrides?.generateAnchorImage) {
     pipeline.generateAnchorImage = opts.pipelineOverrides.generateAnchorImage;
+  }
+  if (opts.pipelineOverrides?.setJobEnricher) {
+    pipeline.setJobEnricher = opts.pipelineOverrides.setJobEnricher;
   }
 
   const server = createServer(
@@ -1417,16 +1420,35 @@ describe('Workbench HTTP Router security & API invariants', () => {
     );
     if (process.platform !== 'win32') chmodSync(fakeFfmpeg, 0o755);
 
+    h.db.updateJob(job.id, {
+      result: {
+        outputMp4Url: `/api/jobs/${job.id}/files/project/out/final.mp4`,
+        reviewSheetUrl: `/api/jobs/${job.id}/files/project/out/review.png`,
+        speechShare: 0.72,
+        limitations: ['old limitation'],
+      },
+    });
     const syncRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/studio/sync`, { method: 'POST' });
     expect(syncRes.status).toBe(200);
     const syncBody = (await syncRes.json()) as {
       syncedFrom: string;
       updatedAt: string;
-      job: { result?: { outputMp4Url?: string; studioExportAvailable?: boolean } };
+      job: {
+        result?: {
+          outputMp4Url?: string;
+          studioExportAvailable?: boolean;
+          reviewSheetUrl?: string;
+          speechShare?: number;
+          limitations?: string[];
+        };
+      };
     };
     expect(syncBody.syncedFrom).toBe('project/.studio/exports/123-edit.mp4');
     expect(syncBody.job.result?.outputMp4Url).toContain('project/out/final.mp4');
     expect(syncBody.job.result?.studioExportAvailable).toBe(false);
+    expect(syncBody.job.result?.reviewSheetUrl).toBeUndefined();
+    expect(syncBody.job.result?.speechShare).toBeUndefined();
+    expect(syncBody.job.result?.limitations).toBeUndefined();
     expect(readFileSync(finalPath, 'utf8')).toBe('NEW_STUDIO_EXPORT');
   });
 
@@ -1666,5 +1688,272 @@ describe('Workbench HTTP Router security & API invariants', () => {
     } finally {
       rmSync(staticDir, { recursive: true, force: true });
     }
+  });
+
+  it('handles stale Studio export cleanup on non-completed replace, video.json Studio close, anchorStrategy validation/switch, anchorPromptStale, setJobEnricher, and studio heartbeat', async () => {
+    let capturedEnricher:
+      | ((j: import('../../shared/types.ts').JobRecord) => import('../../shared/types.ts').JobRecord)
+      | null = null;
+    const h = await startHarness({
+      pipelineOverrides: {
+        setJobEnricher: (fn) => {
+          capturedEnricher = fn;
+        },
+      },
+    });
+    expect(capturedEnricher).toBeTypeOf('function');
+
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'P1 Fixes', anchorStrategy: 'faithful_bg' }),
+      })
+    ).json()) as { job: { id: string; workDir: string } };
+
+    // P1-15: heartbeat endpoint returns { ok: true, active }
+    const hbInactive = await fetch(`${h.baseUrl}/api/jobs/${job.id}/studio/heartbeat`, { method: 'POST' });
+    expect(hbInactive.status).toBe(200);
+    expect(await hbInactive.json()).toEqual({ ok: true, active: false });
+    const touchSpy = vi.spyOn(h.studioPool, 'touch').mockReturnValueOnce(true);
+    const hbActive = await fetch(`${h.baseUrl}/api/jobs/${job.id}/studio/heartbeat`, { method: 'POST' });
+    expect(hbActive.status).toBe(200);
+    expect(await hbActive.json()).toEqual({ ok: true, active: true });
+    expect(touchSpy).toHaveBeenCalledWith(job.id);
+    touchSpy.mockRestore();
+
+    // [R1] DELETE /studio closes session and returns { ok: true }
+    const delCloseSpy = vi.spyOn(h.studioPool, 'closeJobAndWait');
+    const delStudio = await fetch(`${h.baseUrl}/api/jobs/${job.id}/studio`, { method: 'DELETE' });
+    expect(delStudio.status).toBe(200);
+    expect(await delStudio.json()).toEqual({ ok: true });
+    expect(delCloseSpy).toHaveBeenCalledWith(job.id);
+    delCloseSpy.mockRestore();
+
+    // [R1/R2] POST /api/jobs rejects invalid anchorStrategy with 400 without leaking an orphan workDir
+    const jobsDir = h.configStore.jobsDir;
+    const beforeJobs = readdirSync(jobsDir);
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ title: 'Bad Strat', anchorStrategy: 'invalid_strategy' }),
+        })
+      ).status,
+    ).toBe(400);
+    expect(readdirSync(jobsDir)).toEqual(beforeJobs);
+
+    // P1-3: invalid anchorStrategy rejected with 400
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ anchorStrategy: 'invalid_strategy' }),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ anchorStrategy: 42 }),
+        })
+      ).status,
+    ).toBe(400);
+
+    const samplePlan = {
+      referenceDurationSec: 5,
+      shotCount: 1,
+      hasSplitScreen: false,
+      anchorPrompt: 'prompt v1',
+      beats: [{ index: 0, startSec: 0, endSec: 5, originalText: 'a', newText: 'b' }],
+      shots: [{ id: 's1', kind: 'host_talk' as const, seconds: 5, aspect: '9:16', prompt: 'p' }],
+    };
+
+    // P1-9: anchorPromptStale true when prompt marker differs, false when matching or raw_original
+    mkdirSync(join(job.workDir, 'project/assets'), { recursive: true });
+    mkdirSync(join(job.workDir, 'inputs'), { recursive: true });
+    writeFileSync(join(job.workDir, 'project/assets/host-anchor.png'), 'ANCHOR_PNG');
+    writeFileSync(join(job.workDir, 'inputs/host-anchor.key'), 'ANCHOR_KEY');
+    writeFileSync(join(job.workDir, 'inputs/host-anchor-prompt.txt'), 'prompt v1\n');
+    h.db.upsertAsset({
+      id: 'anchor-stale-1',
+      jobId: job.id,
+      role: 'anchor_image',
+      filename: 'host-anchor.png',
+      relPath: 'project/assets/host-anchor.png',
+      mime: 'image/png',
+      sizeBytes: 10,
+    });
+    h.db.updateJob(job.id, {
+      status: 'awaiting_confirm',
+      stage: 'anchor',
+      plan: samplePlan,
+      result: { anchorImageUrl: '/old-anchor', refClipMp4Url: '/keep-ref' },
+    });
+
+    const freshGet = (await (await fetch(`${h.baseUrl}/api/jobs/${job.id}`)).json()) as {
+      job: { result?: { anchorPromptStale?: boolean } };
+    };
+    expect(freshGet.job.result?.anchorPromptStale).toBeUndefined();
+
+    // Changing plan.anchorPrompt makes anchorPromptStale = true (and wired enricher sees it too)
+    const patchPlanRes = (await (
+      await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ plan: { ...samplePlan, anchorPrompt: 'prompt v2' } }),
+      })
+    ).json()) as { job: { result?: { anchorPromptStale?: boolean } } };
+    expect(patchPlanRes.job.result?.anchorPromptStale).toBe(true);
+    const enrichedByHook = capturedEnricher!(h.db.getJob(job.id)!);
+    expect(enrichedByHook.result?.anchorPromptStale).toBe(true);
+
+    // P1-3: switching faithful_bg -> creative does NOT invalidate anchor artifacts
+    const closeSpy = vi.spyOn(h.studioPool, 'closeJobAndWait');
+    const creativeRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ anchorStrategy: 'creative' }),
+    });
+    expect(creativeRes.status).toBe(200);
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(existsSync(join(job.workDir, 'project/assets/host-anchor.png'))).toBe(true);
+
+    // P1-3: switching creative -> raw_original closes Studio and invalidates anchor + prompt marker
+    const rawRes = (await (
+      await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ anchorStrategy: 'raw_original' }),
+      })
+    ).json()) as { job: { result?: { anchorImageUrl?: string; anchorPromptStale?: boolean; refClipMp4Url?: string } } };
+    expect(closeSpy).toHaveBeenCalledWith(job.id);
+    expect(h.db.getAssetByRole(job.id, 'anchor_image')).toBeNull();
+    expect(existsSync(join(job.workDir, 'project/assets/host-anchor.png'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'inputs/host-anchor.key'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'inputs/host-anchor-prompt.txt'))).toBe(false);
+    expect(rawRes.job.result?.anchorImageUrl).toBeUndefined();
+    expect(rawRes.job.result?.anchorPromptStale).toBeUndefined();
+    expect(rawRes.job.result?.refClipMp4Url).toBe('/keep-ref');
+
+    // Re-seed anchor + stale Studio export artifacts while status is NON-completed ('failed')
+    writeFileSync(join(job.workDir, 'project/assets/host-anchor.png'), 'ANCHOR_2');
+    writeFileSync(join(job.workDir, 'inputs/host-anchor-prompt.txt'), 'old');
+    mkdirSync(join(job.workDir, 'project/.studio/exports'), { recursive: true });
+    mkdirSync(join(job.workDir, 'project/out'), { recursive: true });
+    writeFileSync(join(job.workDir, 'project/video.json'), '{}');
+    writeFileSync(join(job.workDir, 'project/out.mp4'), 'STALE_OUT');
+    writeFileSync(join(job.workDir, 'project/out/final.mp4'), 'STALE_FINAL');
+    writeFileSync(join(job.workDir, 'project/.studio/exports/old.mp4'), 'STALE_EXPORT');
+    h.db.upsertAsset({
+      id: 'final-noncomp-1',
+      jobId: job.id,
+      role: 'final_mp4',
+      filename: 'final.mp4',
+      relPath: 'project/out/final.mp4',
+      mime: 'video/mp4',
+      sizeBytes: 11,
+    });
+    h.db.updateJob(job.id, {
+      status: 'failed',
+      stage: 'render',
+      anchorStrategy: 'faithful_bg',
+      result: {
+        outputMp4Url: '/old.mp4',
+        reviewSheetUrl: '/sheet.png',
+        speechShare: 0.5,
+        durationSec: 5,
+        limitations: ['old'],
+        studioExportAvailable: true,
+        anchorImageUrl: '/old-anchor',
+        anchorPromptStale: true,
+        refClipMp4Url: '/keep-ref',
+      },
+    });
+
+    // person_image replace on non-completed job cleans .studio/exports, out.mp4, final.mp4, final_mp4, prompt marker
+    const replacePerson = (await (
+      await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=person_image&filename=new.png`, {
+        method: 'POST',
+        body: Buffer.from('NEW_PNG'),
+      })
+    ).json()) as { job: { status: string; result?: Record<string, unknown> } };
+    expect(replacePerson.job.status).toBe('failed');
+    expect(existsSync(join(job.workDir, 'project/.studio/exports'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'project/out.mp4'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'project/out/final.mp4'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'inputs/host-anchor-prompt.txt'))).toBe(false);
+    expect(h.db.getAssetByRole(job.id, 'final_mp4')).toBeNull();
+    expect(replacePerson.job.result?.outputMp4Url).toBeUndefined();
+    expect(replacePerson.job.result?.studioExportAvailable).toBeUndefined();
+    expect(replacePerson.job.result?.anchorPromptStale).toBeUndefined();
+    expect(replacePerson.job.result?.refClipMp4Url).toBe('/keep-ref');
+
+    // Re-seed stale Studio export + voice_track on non-completed job with project/video.json
+    mkdirSync(join(job.workDir, 'project/.studio/exports'), { recursive: true });
+    writeFileSync(join(job.workDir, 'project/.studio/exports/old2.mp4'), 'STALE_EXPORT_2');
+    writeFileSync(join(job.workDir, 'project/out.mp4'), 'STALE_OUT_2');
+    writeFileSync(join(job.workDir, 'project/out/final.mp4'), 'STALE_FINAL_2');
+    writeFileSync(join(job.workDir, 'project/assets/voice.m4a'), 'OLD_VOICE');
+    h.db.upsertAsset({
+      id: 'voice-noncomp-1',
+      jobId: job.id,
+      role: 'voice_track',
+      filename: 'voice.m4a',
+      relPath: 'project/assets/voice.m4a',
+      mime: 'audio/mp4',
+      sizeBytes: 9,
+    });
+    h.db.upsertAsset({
+      id: 'final-noncomp-2',
+      jobId: job.id,
+      role: 'final_mp4',
+      filename: 'final.mp4',
+      relPath: 'project/out/final.mp4',
+      mime: 'video/mp4',
+      sizeBytes: 13,
+    });
+    h.db.updateJob(job.id, {
+      status: 'awaiting_confirm',
+      result: { outputMp4Url: '/old2.mp4', reviewSheetUrl: '/sheet2.png', previewWavUrl: '/prev.wav' },
+    });
+
+    // ref_audio replace on non-completed job WITH project/video.json MUST close Studio and clean exports + voice_track
+    closeSpy.mockClear();
+    const replaceAudio = (await (
+      await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_audio&filename=new.wav`, {
+        method: 'POST',
+        body: Buffer.from('NEW_WAV'),
+      })
+    ).json()) as { job: { status: string; result?: Record<string, unknown> } };
+    expect(closeSpy).toHaveBeenCalledWith(job.id);
+    expect(replaceAudio.job.status).toBe('awaiting_confirm');
+    expect(existsSync(join(job.workDir, 'project/.studio/exports'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'project/out.mp4'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'project/out/final.mp4'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'project/assets/voice.m4a'))).toBe(false);
+    expect(h.db.getAssetByRole(job.id, 'final_mp4')).toBeNull();
+    expect(h.db.getAssetByRole(job.id, 'voice_track')).toBeNull();
+    expect(replaceAudio.job.result?.outputMp4Url).toBeUndefined();
+    expect(replaceAudio.job.result?.reviewSheetUrl).toBeUndefined();
+    expect(replaceAudio.job.result?.previewWavUrl).toBeUndefined();
+
+    // [R1] Clearing plan.anchorPrompt to empty string still flags anchorPromptStale when marker is non-empty
+    mkdirSync(join(job.workDir, 'project/assets'), { recursive: true });
+    mkdirSync(join(job.workDir, 'inputs'), { recursive: true });
+    writeFileSync(join(job.workDir, 'project/assets/host-anchor.png'), 'ANCHOR_PNG');
+    writeFileSync(join(job.workDir, 'inputs/host-anchor-prompt.txt'), 'non-empty prompt');
+    h.db.updateJob(job.id, {
+      anchorStrategy: 'faithful_bg',
+      plan: { ...samplePlan, anchorPrompt: '' },
+    });
+    const emptyPromptDetail = (await (await fetch(`${h.baseUrl}/api/jobs/${job.id}`)).json()) as {
+      job: { result?: { anchorPromptStale?: boolean } };
+    };
+    expect(emptyPromptDetail.job.result?.anchorPromptStale).toBe(true);
   });
 });

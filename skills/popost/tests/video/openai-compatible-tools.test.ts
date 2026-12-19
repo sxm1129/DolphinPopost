@@ -11,11 +11,13 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { createServer } from 'node:http';
+import { EventEmitter } from 'node:events';
+import http, { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { PassThrough } from 'node:stream';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   acquireJobLock,
   decodeBase64MediaLimited,
@@ -2163,6 +2165,216 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
     } finally {
       primary.close();
       secondary.close();
+    }
+  });
+
+  it('[P1-19] blocks NAT64/SIIT/6to4/Teredo/discard IPv6, non-standard IPv4 forms, and cross-origin DNS SSRF', async () => {
+    for (const host of [
+      '[64:ff9b::127.0.0.1]',
+      '[64:ff9b::a9fe:a9fe]',
+      '[64:ff9b:1::127.0.0.1]',
+      '[::ffff:0:127.0.0.1]',
+      '[2002:7f00:0001::]',
+      '[2001::1]',
+      '[100::1]',
+      '2130706433',
+      '0x7f000001',
+      '0177.0.0.1',
+      '127.1',
+    ]) {
+      expect(isPrivateOrMetadataHost(host), host).toBe(true);
+    }
+    for (const host of ['[::93.184.216.34]', '::93.184.216.34', '1572395042', '2001:4860:4860::8888']) {
+      expect(isPrivateOrMetadataHost(host), host).toBe(false);
+    }
+
+    // End-to-end fetchWithSafeRedirects allows public ::a.b.c.d IPv6 literal and blocks NAT64 IPv6 literal
+    let nat64FetchCalled = false;
+    await expect(
+      fetchWithSafeRedirects(
+        async () => {
+          nat64FetchCalled = true;
+          return binaryResponse(VALID_WAV, 'audio/wav');
+        },
+        'http://[64:ff9b::127.0.0.1]/secret.wav',
+        { method: 'GET' },
+        { baseUrl: 'https://maas.example', apiKey: baseEnv.MAAS_API_KEY, isDownload: true },
+      ),
+    ).rejects.toMatchObject({ code: 'UNSAFE_MEDIA_URL', retryable: false });
+    expect(nat64FetchCalled).toBe(false);
+
+    let publicIpv6LookupCalled = false;
+    const publicIpv6Opts = {
+      baseUrl: 'https://maas.example',
+      apiKey: baseEnv.MAAS_API_KEY,
+      isDownload: true,
+      lookupImpl: async () => {
+        publicIpv6LookupCalled = true;
+        return [{ address: '127.0.0.1', family: 4 }];
+      },
+    };
+    const publicIpv6Res = await fetchWithSafeRedirects(
+      async () => binaryResponse(VALID_WAV, 'audio/wav'),
+      'http://[::93.184.216.34]/public.wav',
+      { method: 'GET' },
+      publicIpv6Opts,
+    );
+    expect(publicIpv6Res.status).toBe(200);
+    expect(publicIpv6LookupCalled).toBe(false);
+
+    // Cross-origin DNS lookup blocks hostnames resolving to loopback or metadata IPs (even mixed with public IPs)
+    for (const badRecords of [
+      [{ address: '127.0.0.1', family: 4 }],
+      [{ address: '93.184.216.34', family: 4 }, { address: '169.254.169.254', family: 4 }],
+    ]) {
+      let fetchCalled = false;
+      const lookedUp: string[] = [];
+      const opts = {
+        baseUrl: 'https://maas.example',
+        apiKey: baseEnv.MAAS_API_KEY,
+        isDownload: true,
+        lookupImpl: async (h: string) => {
+          lookedUp.push(h);
+          return badRecords;
+        },
+      };
+      await expect(
+        fetchWithSafeRedirects(
+          async () => {
+            fetchCalled = true;
+            return binaryResponse(VALID_WAV, 'audio/wav');
+          },
+          'https://rebind.example/media.wav',
+          { method: 'GET' },
+          opts,
+        ),
+      ).rejects.toMatchObject({ code: 'UNSAFE_MEDIA_URL', retryable: false });
+      expect(lookedUp).toEqual(['rebind.example']);
+      expect(fetchCalled).toBe(false);
+    }
+
+    // Same-origin bypasses DNS check; cross-origin hostname resolving solely to public IP succeeds
+    let sameOriginLookupCalled = false;
+    const sameOriginOpts = {
+      baseUrl: 'http://internal.local:8080',
+      apiKey: baseEnv.MAAS_API_KEY,
+      isDownload: true,
+      lookupImpl: async () => {
+        sameOriginLookupCalled = true;
+        return [{ address: '127.0.0.1', family: 4 }];
+      },
+    };
+    const sameOriginRes = await fetchWithSafeRedirects(
+      async () => binaryResponse(VALID_WAV, 'audio/wav'),
+      'http://internal.local:8080/v1/files/a.wav',
+      { method: 'GET' },
+      sameOriginOpts,
+    );
+    expect(sameOriginRes.status).toBe(200);
+    expect(sameOriginLookupCalled).toBe(false);
+
+    const publicDnsOpts = {
+      baseUrl: 'https://maas.example',
+      apiKey: baseEnv.MAAS_API_KEY,
+      isDownload: true,
+      lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+    };
+    const publicDnsRes = await fetchWithSafeRedirects(
+      async () => binaryResponse(VALID_WAV, 'audio/wav'),
+      'https://cdn.example/public.wav',
+      { method: 'GET' },
+      publicDnsOpts,
+    );
+    expect(publicDnsRes.status).toBe(200);
+
+    // [R1] DNS timeout honors clamped timeoutMs/deadline; empty DNS result fails closed
+    await expect(
+      fetchWithSafeRedirects(
+        async () => binaryResponse(VALID_WAV, 'audio/wav'),
+        'https://slow-dns.example/a.wav',
+        { method: 'GET' },
+        {
+          baseUrl: 'https://maas.example',
+          timeoutMs: 30,
+          lookupImpl: () => new Promise(() => {}),
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'TIMEOUT', retryable: true });
+
+    await expect(
+      fetchWithSafeRedirects(
+        async () => binaryResponse(VALID_WAV, 'audio/wav'),
+        'https://empty-dns.example/a.wav',
+        { method: 'GET' },
+        {
+          baseUrl: 'https://maas.example',
+          lookupImpl: async () => [],
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'UNSAFE_MEDIA_URL', retryable: false });
+  });
+
+  it('[R3-bugfix] pinnedHttpFetch attaches incoming error listener before fail(), uses agent:false, handles invalid headers/status, and enforces body timeout', async () => {
+    const makeFakeReq = () =>
+      Object.assign(new EventEmitter(), {
+        write() {},
+        end() {},
+        destroy() {},
+      });
+
+    const spy = vi.spyOn(http, 'request');
+    const seenAgents: unknown[] = [];
+    let mode: 'bad-status' | 'bad-header' | 'slow-body' = 'bad-status';
+    spy.mockImplementation((...args: unknown[]) => {
+      const opts = args[1] as { agent?: unknown };
+      const cb = args[2] as (incoming: PassThrough & { statusCode: number; statusMessage: string; headers: Record<string, string> }) => void;
+      seenAgents.push(opts?.agent);
+      const req = makeFakeReq();
+      queueMicrotask(() => {
+        const headers: Record<string, string> =
+          mode === 'bad-header' ? { 'bad\r\nheader': 'x' } : { 'content-type': 'audio/wav' };
+        const incoming = Object.assign(new PassThrough(), {
+          statusCode: mode === 'bad-status' ? 600 : mode === 'bad-header' ? 204 : 200,
+          statusMessage: mode === 'bad-status' ? 'Bogus' : 'OK',
+          headers,
+        });
+        cb(incoming);
+      });
+      return req as unknown as ReturnType<typeof http.request>;
+    });
+
+    try {
+      const pinOpts = {
+        baseUrl: 'https://maas.example',
+        timeoutMs: 40,
+        lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+      };
+
+      // 1. Status 600 must reject cleanly with INVALID_HTTP_STATUS (no ERR_UNHANDLED_ERROR crash)
+      mode = 'bad-status';
+      await expect(
+        fetchWithSafeRedirects(globalThis.fetch, 'http://pin-test.example/a.wav', { method: 'GET' }, pinOpts),
+      ).rejects.toMatchObject({ code: 'INVALID_HTTP_STATUS', retryable: false });
+
+      // 2. Invalid response header on noBody (204) must reject cleanly without ERR_UNHANDLED_ERROR
+      mode = 'bad-header';
+      await expect(
+        fetchWithSafeRedirects(globalThis.fetch, 'http://pin-test.example/b.wav', { method: 'GET' }, pinOpts),
+      ).rejects.toThrow();
+
+      // 3. Slow/stalled body after 200 headers must time out via pinnedHttpFetch timer
+      mode = 'slow-body';
+      const slowRes = await fetchWithSafeRedirects(
+        globalThis.fetch,
+        'http://pin-test.example/c.wav',
+        { method: 'GET' },
+        pinOpts,
+      );
+      await expect(slowRes.arrayBuffer()).rejects.toMatchObject({ code: 'TIMEOUT' });
+
+      expect(seenAgents).toEqual([false, false, false]);
+    } finally {
+      spy.mockRestore();
     }
   });
 });

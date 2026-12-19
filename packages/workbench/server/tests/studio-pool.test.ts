@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -312,7 +312,7 @@ describe('StudioProcessPool', () => {
     const timeoutCli = join(dir, 'timeout-studio.mjs');
     writeFileSync(timeoutCli, 'setInterval(() => {}, 1000);\n', 'utf8');
 
-    const pool = new StudioProcessPool(60_000, 250, 2);
+    const pool = new StudioProcessPool(60_000, 250, 2, 0);
     pools.push(pool);
 
     // Typed HTTP status mapping: early exit -> 502, startup timeout -> 504
@@ -392,5 +392,135 @@ describe('StudioProcessPool', () => {
     await pool.closeJobAndWait('job-pgid', 2000);
     await new Promise((r) => setTimeout(r, 80));
     expect(isPidAlive(grandPid)).toBe(false);
+  });
+
+  it('protects active and exporting (*.partial.mp4) sessions from TTL & LRU eviction and throws 429 when all slots are busy', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-studio-protect-'));
+    dirs.push(dir);
+    const cliPath = join(dir, 'protect-studio.mjs');
+    writeFileSync(
+      cliPath,
+      [
+        'const port = Number(process.env.FAKE_PORT || 45720);',
+        'console.log(JSON.stringify({ ok: true, url: `http://127.0.0.1:${port}` }));',
+        'setInterval(() => {}, 1000);',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const work1 = join(dir, 'job-1');
+    const exports1 = join(work1, 'project/.studio/exports');
+    mkdirSync(exports1, { recursive: true });
+    const partial1 = join(exports1, 'render-1.mp4.partial.mp4');
+    writeFileSync(partial1, 'IN_PROGRESS', 'utf8');
+
+    const work2 = join(dir, 'job-2');
+    mkdirSync(join(work2, 'project'), { recursive: true });
+
+    // idleTtlMs=50ms, startupTimeoutMs=5s, maxSessions=2, minActiveProtectMs=500ms
+    const pool = new StudioProcessPool(50, 5_000, 2, 500);
+    pools.push(pool);
+
+    expect(pool.touch('missing')).toBe(false);
+
+    const s1 = await pool.open({
+      jobId: 'j1',
+      cliPath,
+      projectDir: join(work1, 'project'),
+      workDir: work1,
+      env: { FAKE_PORT: '45721' },
+    });
+    const s2 = await pool.open({
+      jobId: 'j2',
+      cliPath,
+      projectDir: join(work2, 'project'),
+      workDir: work2,
+      env: { FAKE_PORT: '45722' },
+    });
+    expect(s1.port).toBe(45721);
+    expect(s2.port).toBe(45722);
+    expect(pool.touch('j1')).toBe(true);
+    expect(pool.touch('j2')).toBe(true);
+
+    // Both sessions are recently active -> open('j3') MUST throw 429 without killing j1/j2
+    await expect(
+      pool.open({ jobId: 'j3', cliPath, projectDir: dir, env: { FAKE_PORT: '45723' } }),
+    ).rejects.toMatchObject({
+      status: 429,
+      message: '所有 Studio 会话均处于活跃或导出状态，请先关闭其中一个再打开新会话',
+    });
+
+    // Wait past idleTtlMs (50ms) while keeping j2 heartbeated; j1 has *.partial.mp4 so BOTH survive evictIdleSessions()
+    await new Promise((r) => setTimeout(r, 80));
+    expect(pool.touch('j2')).toBe(true);
+    pool.evictIdleSessions();
+    expect(pool.touch('j1')).toBe(true);
+    expect(pool.touch('j2')).toBe(true);
+
+    // Remove .partial.mp4 from j1 and wait past idleTtlMs while j2 keeps receiving heartbeats -> only j1 is evicted
+    rmSync(partial1, { force: true });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(pool.touch('j2')).toBe(true);
+    await new Promise((r) => setTimeout(r, 35));
+    expect(pool.touch('j2')).toBe(true);
+    pool.evictIdleSessions();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(pool.touch('j1')).toBe(false);
+    expect(pool.touch('j2')).toBe(true);
+
+    // Now j1 can be reopened and j2 stays active on its original port
+    const s1b = await pool.open({
+      jobId: 'j1',
+      cliPath,
+      projectDir: join(work1, 'project'),
+      workDir: work1,
+      env: { FAKE_PORT: '45724' },
+    });
+    expect(s1b.port).toBe(45724);
+    expect((await pool.open({ jobId: 'j2', cliPath, projectDir: join(work2, 'project'), workDir: work2 })).port).toBe(
+      45722,
+    );
+
+    // Wait past minActiveProtectMs (500ms) while marking BOTH as exporting via *.partial.mp4 -> open('j3') still throws 429!
+    const exports2 = join(work2, 'project/.studio/exports');
+    mkdirSync(exports2, { recursive: true });
+    writeFileSync(partial1, 'EXPORTING_1', 'utf8');
+    writeFileSync(join(exports2, 'render-2.mp4.partial.mp4'), 'EXPORTING_2', 'utf8');
+    await new Promise((r) => setTimeout(r, 520));
+    await expect(
+      pool.open({ jobId: 'j3', cliPath, projectDir: dir, env: { FAKE_PORT: '45725' } }),
+    ).rejects.toMatchObject({
+      status: 429,
+      message: '所有 Studio 会话均处于活跃或导出状态，请先关闭其中一个再打开新会话',
+    });
+    expect(pool.touch('j1')).toBe(true);
+    expect(pool.touch('j2')).toBe(true);
+
+    // [R1] Stale *.partial.mp4 older than exportActiveStaleMs no longer blocks LRU/TTL eviction
+    const stalePool = new StudioProcessPool(50, 5_000, 1, 0, 100);
+    pools.push(stalePool);
+    const staleWork = join(dir, 'work-stale');
+    const staleExports = join(staleWork, 'project/.studio/exports');
+    mkdirSync(staleExports, { recursive: true });
+    const stalePartial = join(staleExports, 'crashed.mp4.partial.mp4');
+    writeFileSync(stalePartial, 'STALE', 'utf8');
+    const oldDate = new Date(Date.now() - 10_000);
+    const { utimesSync } = await import('node:fs');
+    utimesSync(stalePartial, oldDate, oldDate);
+    await stalePool.open({
+      jobId: 'stale-1',
+      cliPath,
+      projectDir: join(staleWork, 'project'),
+      workDir: staleWork,
+      env: { FAKE_PORT: '45726' },
+    });
+    const stale2 = await stalePool.open({
+      jobId: 'stale-2',
+      cliPath,
+      projectDir: dir,
+      env: { FAKE_PORT: '45727' },
+    });
+    expect(stale2.port).toBe(45727);
+    expect(stalePool.touch('stale-1')).toBe(false);
   });
 });

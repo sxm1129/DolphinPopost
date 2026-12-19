@@ -310,6 +310,58 @@ describe('computeConfirmBlockers', () => {
     });
     expect(res.requiresStudioOverwriteConfirm).toBe(true);
   });
+
+  it('blocks when anchorPromptStale for non-raw_original with person & anchor assets', () => {
+    const base = {
+      hasPersonImage: true,
+      hasAnchorAsset: true,
+      anchorStrategy: 'faithful_bg' as const,
+      voiceMode: 'native_host' as const,
+      hasRefAudio: false,
+      plan: makePlan(),
+      rewriteWarningAcked: true,
+      config: makeConfig(),
+      videoModel: 'veo-2',
+      ttsModel: 'tts-1',
+    };
+
+    const stale = computeConfirmBlockers({ ...base, anchorPromptStale: true });
+    expect(stale.anchorPromptStale).toBe(true);
+    expect(stale.blockers).toContain('定妆提示词已修改，请先点击「重新生成定妆照」或恢复原提示词');
+
+    const rawAllowed = computeConfirmBlockers({
+      ...base,
+      anchorStrategy: 'raw_original',
+      anchorPromptStale: true,
+    });
+    expect(rawAllowed.anchorPromptStale).toBe(false);
+    expect(rawAllowed.blockers).toEqual([]);
+
+    const noPerson = computeConfirmBlockers({
+      ...base,
+      hasPersonImage: false,
+      anchorPromptStale: true,
+    });
+    expect(noPerson.anchorPromptStale).toBe(false);
+    expect(noPerson.blockers).toEqual([]);
+
+    const noAnchor = computeConfirmBlockers({
+      ...base,
+      hasAnchorAsset: false,
+      anchorPromptStale: true,
+    });
+    expect(noAnchor.anchorPromptStale).toBe(false);
+    expect(noAnchor.missingAnchor).toBe(true);
+    expect(noAnchor.blockers).toEqual(['请先重新生成定妆照，或将定妆策略切换为原图直出']);
+
+    const fresh = computeConfirmBlockers({ ...base, anchorPromptStale: false });
+    expect(fresh.anchorPromptStale).toBe(false);
+    expect(fresh.blockers).toEqual([]);
+
+    const omitted = computeConfirmBlockers(base);
+    expect(omitted.anchorPromptStale).toBe(false);
+    expect(omitted.blockers).toEqual([]);
+  });
 });
 
 describe('isSafeHttpUrl', () => {

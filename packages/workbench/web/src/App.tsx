@@ -113,6 +113,7 @@ export function App() {
   const activeJobIdRef = useRef<string | null>(null);
   const beforeLeaveStepRef = useRef<(() => Promise<boolean>) | null>(null);
   const beforeLeaveDiscardRef = useRef<(() => void) | null>(null);
+  const leavingPromiseRef = useRef<Promise<boolean> | null>(null);
 
   activeJobRef.current = activeJob;
   activeJobIdRef.current = activeJob?.id ?? null;
@@ -328,31 +329,85 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [hasInactiveRunningJob, refreshJobList]);
 
+  // Refresh active job when returning to Step 4 tab/window (e.g. from Studio tab)
+  const activeJobId = activeJob?.id ?? null;
+  useEffect(() => {
+    if (step !== 4 || !activeJobId) return;
+    let disposed = false;
+    let lastFetchAt = 0;
+    let inFlight = false;
+    const refresh = () => {
+      if (disposed || inFlight) return;
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastFetchAt < 1500) return;
+      lastFetchAt = now;
+      inFlight = true;
+      void api
+        .getJob(activeJobId)
+        .then((detail) => {
+          if (disposed || activeJobIdRef.current !== activeJobId) return;
+          applyServerJob(detail.job);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+    const onFocus = () => refresh();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') refresh();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      disposed = true;
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [step, activeJobId, applyServerJob]);
+
   const confirmLeaveCurrentStep = async (): Promise<boolean> => {
-    if (!beforeLeaveStepRef.current) return true;
-    const ok = await beforeLeaveStepRef.current().catch(() => false);
-    if (ok) return true;
-    const discard = window.confirm('当前有未保存修改且保存失败，是否放弃修改并离开？');
-    if (discard) {
-      beforeLeaveDiscardRef.current?.();
-      setErrorMsg('');
+    if (leavingPromiseRef.current) return leavingPromiseRef.current;
+    const leaveFn = beforeLeaveStepRef.current;
+    if (!leaveFn) return true;
+    const promise = (async () => {
+      const ok = await leaveFn().catch(() => false);
+      if (ok) return true;
+      const discard = window.confirm('当前有未保存修改且保存失败，是否放弃修改并离开？');
+      if (discard) {
+        beforeLeaveDiscardRef.current?.();
+        setErrorMsg('');
+      }
+      return discard;
+    })();
+    leavingPromiseRef.current = promise;
+    try {
+      return await promise;
+    } finally {
+      if (leavingPromiseRef.current === promise) {
+        leavingPromiseRef.current = null;
+      }
     }
-    return discard;
   };
 
   const handleStepChange = async (nextStep: ActiveStep) => {
     if (nextStep === step) return;
+    const seq = ++selectSeqRef.current;
+    const jobIdAtStart = activeJobIdRef.current;
     const canLeave = await confirmLeaveCurrentStep();
-    if (!canLeave) return;
+    if (!canLeave || seq !== selectSeqRef.current || activeJobIdRef.current !== jobIdAtStart) {
+      return;
+    }
     setErrorMsg('');
     setStep(nextStep);
   };
 
   const handleSelectJob = async (jobId: string) => {
     const seq = ++selectSeqRef.current;
-    if (activeJobIdRef.current && jobId !== activeJobIdRef.current) {
+    if (activeJobIdRef.current) {
       const canLeave = await confirmLeaveCurrentStep();
-      if (!canLeave) return;
+      if (!canLeave || seq !== selectSeqRef.current) return;
     }
     if (seq !== selectSeqRef.current) return;
     setErrorMsg('');
@@ -373,8 +428,7 @@ export function App() {
   const handleCreateJob = async () => {
     const seq = ++selectSeqRef.current;
     const canLeave = await confirmLeaveCurrentStep();
-    if (!canLeave) return;
-    if (seq !== selectSeqRef.current) return;
+    if (!canLeave || seq !== selectSeqRef.current) return;
     setErrorMsg('');
     setSseDisconnected(false);
     try {

@@ -51,17 +51,42 @@ function combineSignals(signal: AbortSignal | undefined, timeoutMs: number): Abo
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildCaseInsensitivePctRegex(encoded: string): RegExp {
+  const parts = encoded.split(/(%[0-9A-Fa-f]{2})/g);
+  const pattern = parts
+    .map((part) => {
+      if (/^%[0-9A-Fa-f]{2}$/.test(part)) {
+        const hex = part.slice(1);
+        const chars = [...hex].map((ch) => (/[A-Fa-f]/.test(ch) ? `[${ch.toLowerCase()}${ch.toUpperCase()}]` : ch));
+        return `%${chars.join('')}`;
+      }
+      return escapeRegExp(part);
+    })
+    .join('');
+  return new RegExp(pattern, 'g');
+}
+
 export function redactSecret(text: string, secret?: string): string {
-  if (!secret || secret.length < 4) return text;
-  const encodedUpper = encodeURIComponent(secret);
-  const encodedLower = encodedUpper.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+  const s = String(text);
+  if (!secret || secret.length < 4) return s;
+  let out = s.split(secret).join('[REDACTED]');
+  const encoded = encodeURIComponent(secret);
+  if (encoded && encoded !== secret) {
+    out = out.replace(buildCaseInsensitivePctRegex(encoded), '[REDACTED]');
+  }
   const jsonEscaped = JSON.stringify(secret).slice(1, -1);
-  const variants = [...new Set([secret, encodedUpper, encodedLower, jsonEscaped])]
-    .filter((v) => v.length >= 4)
-    .sort((a, b) => b.length - a.length);
-  let out = text;
-  for (const variant of variants) {
-    out = out.split(variant).join('[REDACTED]');
+  if (jsonEscaped && jsonEscaped !== secret) {
+    out = out.split(jsonEscaped).join('[REDACTED]');
+  }
+  if (jsonEscaped && jsonEscaped.includes('/')) {
+    const slashEscaped = jsonEscaped.replace(/\//g, '\\/');
+    if (slashEscaped !== jsonEscaped && slashEscaped !== secret) {
+      out = out.split(slashEscaped).join('[REDACTED]');
+    }
   }
   return out;
 }
@@ -185,7 +210,10 @@ function extractOutputModalitiesFromArrow(raw: string): string[] {
 const EXCLUDED_META_TOKEN_RE =
   /(?:^|[^a-z])(?:embedding|embeddings|embed|rerank|reranker|moderation|ocr|asr|stt|transcrib(?:e|ed|ing|er)?|transcription|translations|3d|upscal(?:e|ed|er|ing)?)(?:$|[^a-z])|speech[-_ ]?to[-_ ]?text|audio[-_ ]?to[-_ ]?text|audio\/transcriptions|audio\/translations/;
 
-function matchGroupsFromMetadata(meta: Record<string, unknown>): {
+function matchGroupsFromMetadata(
+  id: string,
+  meta: Record<string, unknown>,
+): {
   groups: Set<ModelGroup>;
   hasMetadataSignal: boolean;
 } {
@@ -253,19 +281,25 @@ function matchGroupsFromMetadata(meta: Record<string, unknown>): {
     }
   }
 
-  const tokens = [...primaryTokens, ...secondaryTokens];
+  const tokenEntries: Array<{ tok: string; isSecondary: boolean }> = [
+    ...primaryTokens.map((tok) => ({ tok, isSecondary: false })),
+    ...secondaryTokens.map((tok) => ({ tok, isSecondary: true })),
+  ];
   let hasSecondaryExclusion = false;
   let hasExplicitGenSignal = false;
+  let hasSecondaryBareAudio = false;
 
-  for (const tok of tokens) {
+  for (const { tok, isSecondary } of tokenEntries) {
     if (EXCLUDED_META_TOKEN_RE.test(tok)) {
       hasMetadataSignal = true;
       hasSecondaryExclusion = true;
       continue;
     }
 
-    const isVideoToText = /(?:video[-_ ]?(?:text[-_ ]?)?to[-_ ]?text|video[-_ ]?understand)/.test(tok);
-    const isImageToText = /(?:image[-_ ]?(?:text[-_ ]?)?to[-_ ]?text|image[-_ ]?understand)/.test(tok);
+    const isVideoToText =
+      /(?:video[-_ ]?(?:text[-_ ]?)?to[-_ ]?text|video[-_ ]?understand|video[-_ ]?(?:v?qa|caption(?:ing)?))/.test(tok);
+    const isImageToText =
+      /(?:image[-_ ]?(?:text[-_ ]?)?to[-_ ]?text|image[-_ ]?understand|image[-_ ]?(?:v?qa|caption(?:ing)?))/.test(tok);
     const isImageToVideo = /image[-_ ]?to[-_ ]?video|image2video|img2vid|i2v/.test(tok);
     const isTextToVideo = /text[-_ ]?to[-_ ]?video|text2video|t2v/.test(tok);
     const isVideoToVideo = /video[-_ ]?to[-_ ]?video/.test(tok);
@@ -317,14 +351,16 @@ function matchGroupsFromMetadata(meta: Record<string, unknown>): {
       if (!isBareModality) hasExplicitGenSignal = true;
     }
 
-    if (
+    if (isSecondary && tok === 'audio') {
+      hasSecondaryBareAudio = true;
+    } else if (
       tok === 'audio' ||
       tok === 'speech' ||
       tok === 'tts' ||
       tok === 'voice' ||
       isTextToSpeech ||
       isTextToAudio ||
-      /(?:^|[^a-z])(?:tts|voice[-_ ]?clone|voice[-_ ]?cloning|voice[-_ ]?synth|speech[-_ ]?(?:gen|synthesis|second|char)|audio[-_ ]?(?:gen|second|char)|audio\/speech)(?:$|[^a-z])/.test(
+      /(?:^|[^a-z])(?:tts|voice[-_ ]?clone|voice[-_ ]?cloning|voice[-_ ]?synth|speech[-_ ]?(?:gen|synthesis|second|char)|audio[-_ ]?(?:gen|second|char)|audio\/speech|per[-_ ]?(?:1k|1m|1000|1000000)[-_ ]?chars?|(?:1k|1m|1000|1000000)[-_ ]?chars?|char[-_ ]?(?:1k|1m)|per[-_ ]?char)(?:$|[^a-z])/.test(
         tok,
       )
     ) {
@@ -359,6 +395,13 @@ function matchGroupsFromMetadata(meta: Record<string, unknown>): {
     return { groups: new Set(), hasMetadataSignal: true };
   }
 
+  if (hasSecondaryBareAudio && !groups.has('video')) {
+    if (!classifyByIdFallback(id).includes('video')) {
+      groups.add('tts');
+      hasMetadataSignal = true;
+    }
+  }
+
   return { groups, hasMetadataSignal };
 }
 
@@ -371,12 +414,17 @@ function classifyByIdFallback(id: string): ModelGroup[] {
     return [];
   }
 
-  if (/(?:image[-_ ]?(?:text[-_ ]?)?to[-_ ]?text|video[-_ ]?(?:text[-_ ]?)?to[-_ ]?text)/.test(lower)) {
+  if (
+    /(?:image[-_ ]?(?:text[-_ ]?)?to[-_ ]?text|video[-_ ]?(?:text[-_ ]?)?to[-_ ]?text)/.test(lower) ||
+    /(?:^|[^a-z])(?:(?:video|image)[-_ ]?(?:v?qa|caption(?:ing)?|understand(?:ing)?|describe|description)|vqa)(?:$|[^a-z])/.test(
+      lower,
+    )
+  ) {
     return ['llm'];
   }
 
   const isExplicitLlm =
-    /(?:^|[^a-z])(?:chat|instruct|coder|reasoner|llm)(?:$|[^a-z])/.test(lower) ||
+    /(?:^|[^a-z])(?:chat|instruct|coder|reasoner|llm|qa|caption|captioning)(?:$|[^a-z])/.test(lower) ||
     /(?:^|[^a-z])(?:gpt[-_ ]?\d*[a-z]*[-_ ]?audio|qwen[\d._-]*audio|minicpm[-_ ]?v)(?:$|[^a-z0-9])/.test(lower);
 
   // Prioritize i2v/image-to-video/image2video/img2vid before image checks so they classify as video.
@@ -384,19 +432,19 @@ function classifyByIdFallback(id: string): ModelGroup[] {
   if (isI2V && !isExplicitLlm) return ['video'];
 
   const isVideo =
-    /(?:video|t2v|r2v|(?:^|[^a-z])(?:vid|sora|veo|kling|runway|luma|pika|vidu)(?:$|[^a-z]))/.test(lower) &&
+    /(?:video|(?:^|[^a-z])(?:t2v|r2v|vid|sora|veo|kling|runway|luma|pika|vidu)(?:$|[^a-z]))/.test(lower) &&
     !/(?:tts|image|img|t2i|i2i)/.test(lower) &&
     !isExplicitLlm;
   if (isVideo) return ['video'];
 
   const isImage =
-    /(?:image|t2i|i2i|paint|draw|(?:^|[^a-z])(?:img|flux|sdxl|dall[-_ ]?e)(?:$|[^a-z]))/.test(lower) &&
+    /(?:image|(?:^|[^a-z])(?:t2i|i2i|paint|draw|img|flux|sdxl|dall[-_ ]?e)(?:$|[^a-z]))/.test(lower) &&
     !/(?:tts)/.test(lower) &&
     !isExplicitLlm;
   if (isImage) return ['image'];
 
   const isTts =
-    /(?:tts|speech|voice|clone|(?:^|[^a-z])(?:elevenlabs|chatterbox)(?:$|[^a-z])|(?:^|[^a-z])audio[-_ ]?(?:gen|synth|tts|clone|speech)(?:$|[^a-z])|(?:^|[^a-z])cpm[-_ ]?(?:tts|voice|speech|clone)(?:$|[^a-z]))/.test(
+    /(?:tts|speech|(?:cosy|open)voice|voice(?:clone|box|gen|synth)|(?:^|[^a-z])(?:voice|clone|elevenlabs|chatterbox)(?:$|[^a-z])|(?:^|[^a-z])audio[-_ ]?(?:gen|synth|tts|clone|speech)(?:$|[^a-z])|(?:^|[^a-z])cpm[-_ ]?(?:tts|voice|speech|clone)(?:$|[^a-z]))/.test(
       lower,
     ) && !isExplicitLlm;
   if (isTts) return ['tts'];
@@ -430,7 +478,7 @@ export function classifyModels(entries: readonly (string | Record<string, unknow
   for (const id of unique) {
     const meta = byId.get(id);
     if (meta) {
-      const { groups, hasMetadataSignal } = matchGroupsFromMetadata(meta);
+      const { groups, hasMetadataSignal } = matchGroupsFromMetadata(id, meta);
       if (hasMetadataSignal) {
         if (groups.has('llm')) llm.push(id);
         if (groups.has('image')) image.push(id);
@@ -967,18 +1015,37 @@ function parseRetryAfterMs(headerVal: string | null | undefined): number | null 
 }
 
 const CJK_SCRIPT_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+const JA_KANA_RE = /[\u3040-\u30ff]/;
 
-function detectPromptLanguage(explicitLang: string | undefined, beats: readonly ScriptBeat[]): string {
-  const raw = explicitLang?.trim().toLowerCase() ?? '';
-  if (raw && raw !== 'auto') {
-    if (raw === 'zh' || raw.startsWith('zh-')) return 'zh';
-    if (raw === 'unknown') return 'unknown';
-    return raw.split('-')[0] ?? raw;
-  }
-  const joined = beats.map((b) => b.originalText).join('').replace(/[\s\p{P}\p{S}]/gu, '');
+export function normalizeLanguageTag(raw: string | undefined | null): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === 'auto') return undefined;
+  if (trimmed === 'unknown' || trimmed === 'other') return 'unknown';
+  if (trimmed === 'zh' || trimmed.startsWith('zh-')) return 'zh';
+  return trimmed.split('-')[0] ?? trimmed;
+}
+
+export function detectScriptLanguage(
+  explicitLang: string | undefined,
+  beats: readonly Pick<ScriptBeat, 'originalText' | 'newText'>[],
+  transcriptLang?: string | null,
+): string {
+  const explicit = normalizeLanguageTag(explicitLang);
+  if (explicit) return explicit;
+
+  const normalizedTranscript = normalizeLanguageTag(transcriptLang);
+  if (normalizedTranscript && normalizedTranscript !== 'unknown') return normalizedTranscript;
+
+  const joined = beats
+    .map((b) => (b.originalText || b.newText || '').trim())
+    .join('')
+    .replace(/[\s\p{P}\p{S}]/gu, '');
   const chars = Array.from(joined);
   if (chars.length === 0) return 'unknown';
+  const kana = chars.filter((c) => JA_KANA_RE.test(c)).length;
   const cjk = chars.filter((c) => CJK_SCRIPT_RE.test(c)).length;
+  if (kana > 0 && (cjk === 0 || kana / (kana + cjk) >= 0.15)) return 'ja';
   return cjk / chars.length >= 0.3 ? 'zh' : 'unknown';
 }
 
@@ -1037,7 +1104,7 @@ export async function rewriteScriptWithLlm(
     return { ...fallback, fallbackReason: '未配置 MaaS 地址、API Key 或文本改写模型' };
   }
 
-  const promptLang = detectPromptLanguage(input.language, input.beats);
+  const promptLang = detectScriptLanguage(input.language, input.beats);
   const beatLines = input.beats
     .map((b) => {
       const unmarkedLen = countTtsChars(b.originalText);
@@ -1066,12 +1133,15 @@ export async function rewriteScriptWithLlm(
 
   const userPrompt = `新主题：${input.topic}\n目标画幅：${describeOrientation(input.aspect)}\n目标语言：${promptLang}\n${strategyHint}\n是否有分屏B-roll：${input.hasSplitScreen ? '是' : '否'}\n原视频逐句节拍：\n${beatLines}`;
 
+  type TokenLimitParam = 'max_tokens' | 'max_completion_tokens' | 'none';
   const MAX_TRANSIENT_RETRIES = 2;
   let activeJsonMode = true;
+  let activeTokenParam: TokenLimitParam = 'max_tokens';
 
   const callChatOnce = async (
     messages: ChatMessage[],
     jsonMode: boolean,
+    tokenParam: TokenLimitParam,
   ): Promise<
     | { ok: true; content: string; finishReason?: string }
     | { ok: false; status: number; detail: string; retryAfterMs: number | null; transient: boolean }
@@ -1087,7 +1157,11 @@ export async function rewriteScriptWithLlm(
       body: JSON.stringify({
         model,
         temperature: 0.4,
-        max_tokens: 4096,
+        ...(tokenParam === 'max_tokens'
+          ? { max_tokens: 4096 }
+          : tokenParam === 'max_completion_tokens'
+            ? { max_completion_tokens: 4096 }
+            : {}),
         ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
         messages,
       }),
@@ -1131,10 +1205,12 @@ export async function rewriteScriptWithLlm(
   > => {
     let transientAttempt = 0;
     let triedWithoutJsonMode = false;
+    let triedMaxCompletion = false;
+    let triedWithoutTokenLimit = false;
     while (true) {
       let res: Awaited<ReturnType<typeof callChatOnce>>;
       try {
-        res = await callChatOnce(messages, activeJsonMode);
+        res = await callChatOnce(messages, activeJsonMode, activeTokenParam);
       } catch (err) {
         if (input.signal?.aborted) throw createCancelledError();
         if (transientAttempt < MAX_TRANSIENT_RETRIES) {
@@ -1147,10 +1223,24 @@ export async function rewriteScriptWithLlm(
       }
 
       if (res.ok) return res;
-      if (!triedWithoutJsonMode && activeJsonMode && (res.status === 400 || res.status === 422)) {
-        triedWithoutJsonMode = true;
-        activeJsonMode = false;
-        continue;
+      if (res.status === 400 || res.status === 422) {
+        const mentionsMaxTokens = /\bmax_tokens\b/i.test(res.detail);
+        const mentionsMaxCompletion = /\bmax_completion_tokens\b/i.test(res.detail);
+        if (!triedMaxCompletion && activeTokenParam === 'max_tokens' && (mentionsMaxTokens || mentionsMaxCompletion)) {
+          triedMaxCompletion = true;
+          activeTokenParam = 'max_completion_tokens';
+          continue;
+        }
+        if (!triedWithoutTokenLimit && activeTokenParam === 'max_completion_tokens' && mentionsMaxCompletion) {
+          triedWithoutTokenLimit = true;
+          activeTokenParam = 'none';
+          continue;
+        }
+        if (!triedWithoutJsonMode && activeJsonMode) {
+          triedWithoutJsonMode = true;
+          activeJsonMode = false;
+          continue;
+        }
       }
       if (res.transient && transientAttempt < MAX_TRANSIENT_RETRIES) {
         const delayMs = res.retryAfterMs ?? 200 * 2 ** transientAttempt + Math.floor(Math.random() * 100);

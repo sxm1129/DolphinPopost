@@ -1,13 +1,18 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
+  closeSync,
+  constants as fsConstants,
   copyFileSync,
   createReadStream,
   createWriteStream,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -585,6 +590,66 @@ function safeRmPath(absPath: string | null): void {
   }
 }
 
+function invalidateAnchorArtifacts(job: JobRecord, db: WorkbenchDb): void {
+  const anchorAsset = db.getAssetByRole(job.id, 'anchor_image');
+  if (anchorAsset) {
+    safeRmPath(resolveInside(job.workDir, anchorAsset.relPath));
+  }
+  for (const rel of [
+    'inputs/host-anchor.png',
+    'inputs/host-anchor.key',
+    'inputs/host-anchor-prompt.txt',
+    'project/assets/host-anchor.png',
+    'project/assets/host-anchor.key',
+  ]) {
+    safeRmPath(resolveInside(job.workDir, rel));
+  }
+  db.deleteAssetsByRoles(job.id, ['anchor_image']);
+}
+
+function clearFinalDeliverables(
+  job: JobRecord,
+  db: WorkbenchDb,
+  nextResult: JobResult,
+  options: { removeVoiceTrack?: boolean; resetStatusStage?: 'anchor' | 'plan' } = {},
+): { hadFinalArtifacts: boolean; statusReset: boolean } {
+  const finalMp4Abs = resolveInside(job.workDir, 'project/out/final.mp4');
+  const studioExportsAbs = resolveInside(job.workDir, 'project/.studio/exports');
+  const outMp4Abs = resolveInside(job.workDir, 'project/out.mp4');
+  const finalAsset = db.getAssetByRole(job.id, 'final_mp4');
+  const voiceTrackAsset = options.removeVoiceTrack ? db.getAssetByRole(job.id, 'voice_track') : null;
+  const hasFinalOnDisk =
+    Boolean(finalMp4Abs && existsSync(finalMp4Abs)) ||
+    Boolean(studioExportsAbs && existsSync(studioExportsAbs)) ||
+    Boolean(outMp4Abs && existsSync(outMp4Abs));
+  const hadFinalArtifacts =
+    job.status === 'completed' || Boolean(finalAsset) || hasFinalOnDisk || Boolean(voiceTrackAsset);
+
+  if (hadFinalArtifacts) {
+    safeRmPath(finalMp4Abs);
+    safeRmPath(studioExportsAbs);
+    safeRmPath(outMp4Abs);
+    const rolesToDelete: AssetRole[] = ['final_mp4'];
+    if (voiceTrackAsset) {
+      safeRmPath(resolveInside(job.workDir, voiceTrackAsset.relPath));
+      rolesToDelete.push('voice_track');
+    }
+    db.deleteAssetsByRoles(job.id, rolesToDelete);
+    delete nextResult.outputMp4Url;
+    delete nextResult.reviewSheetUrl;
+    delete nextResult.speechShare;
+    delete nextResult.durationSec;
+    delete nextResult.limitations;
+    delete nextResult.studioExportAvailable;
+    delete nextResult.studioModifiedAt;
+  }
+
+  return {
+    hadFinalArtifacts,
+    statusReset: job.status === 'completed' && options.resetStatusStage !== undefined,
+  };
+}
+
 export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim', db: WorkbenchDb): void {
   if (role === 'ref_video' || role === 'trim') {
     for (const rel of ['inputs/ref-clip.mp4', 'inputs/ref-clip.key', 'ref', 'template', 'generated', 'project']) {
@@ -596,6 +661,7 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim'
     const rolesToDelete: AssetRole[] = ['ref_clip', 'generated_clip', 'final_mp4'];
     if (anchorAsset && anchorAsset.relPath.startsWith('project/')) {
       rolesToDelete.push('anchor_image');
+      safeRmPath(resolveInside(job.workDir, 'inputs/host-anchor-prompt.txt'));
     }
     if (clonedPreviewAsset && clonedPreviewAsset.relPath.startsWith('project/')) {
       rolesToDelete.push('cloned_preview');
@@ -619,38 +685,22 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim'
   }
 
   if (role === 'person_image') {
-    const anchorAsset = db.getAssetByRole(job.id, 'anchor_image');
-    if (anchorAsset) {
-      safeRmPath(resolveInside(job.workDir, anchorAsset.relPath));
-    }
-    for (const rel of [
-      'inputs/host-anchor.png',
-      'inputs/host-anchor.key',
-      'project/assets/host-anchor.png',
-      'project/assets/host-anchor.key',
-    ]) {
-      safeRmPath(resolveInside(job.workDir, rel));
-    }
-    db.deleteAssetsByRoles(job.id, ['anchor_image']);
+    invalidateAnchorArtifacts(job, db);
     const latest = db.getJob(job.id);
     if (latest) {
       const nextResult: JobResult = latest.result ? { ...latest.result } : {};
       delete nextResult.anchorImageUrl;
+      delete nextResult.anchorPromptStale;
       const patch: UpdateJobPatch = {};
-      if (latest.status === 'completed') {
-        safeRmPath(resolveInside(job.workDir, 'project/out/final.mp4'));
-        db.deleteAssetsByRoles(job.id, ['final_mp4']);
-        delete nextResult.outputMp4Url;
-        delete nextResult.reviewSheetUrl;
-        delete nextResult.speechShare;
-        delete nextResult.durationSec;
-        delete nextResult.limitations;
-        delete nextResult.studioExportAvailable;
+      const { hadFinalArtifacts, statusReset } = clearFinalDeliverables(latest, db, nextResult, {
+        resetStatusStage: 'anchor',
+      });
+      if (statusReset) {
         patch.status = latest.plan ? 'awaiting_confirm' : 'draft';
         patch.stage = latest.plan ? 'anchor' : 'upload';
         patch.errorMessage = null;
       }
-      if (latest.result || patch.status !== undefined) {
+      if (latest.result || hadFinalArtifacts || patch.status !== undefined) {
         patch.result = Object.keys(nextResult).length > 0 ? nextResult : null;
         db.updateJob(job.id, patch);
       }
@@ -673,20 +723,16 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim'
       delete nextResult.clonedWavUrl;
       delete nextResult.previewWavUrl;
       const patch: UpdateJobPatch = {};
-      if (latest.status === 'completed') {
-        safeRmPath(resolveInside(job.workDir, 'project/out/final.mp4'));
-        db.deleteAssetsByRoles(job.id, ['final_mp4', 'voice_track']);
-        delete nextResult.outputMp4Url;
-        delete nextResult.reviewSheetUrl;
-        delete nextResult.speechShare;
-        delete nextResult.durationSec;
-        delete nextResult.limitations;
-        delete nextResult.studioExportAvailable;
+      const { hadFinalArtifacts, statusReset } = clearFinalDeliverables(latest, db, nextResult, {
+        removeVoiceTrack: true,
+        resetStatusStage: 'plan',
+      });
+      if (statusReset) {
         patch.status = latest.plan ? 'awaiting_confirm' : 'draft';
         patch.stage = latest.plan ? 'plan' : 'upload';
         patch.errorMessage = null;
       }
-      if (latest.result || patch.status !== undefined) {
+      if (latest.result || hadFinalArtifacts || patch.status !== undefined) {
         patch.result = Object.keys(nextResult).length > 0 ? nextResult : null;
         db.updateJob(job.id, patch);
       }
@@ -792,7 +838,40 @@ function enrichJobWithStudioState(job: JobRecord, db: WorkbenchDb): JobRecord {
       newestExport && newestExport.mtimeMs > (hasFinalFile ? finalMtimeMs : baselineMs) + STUDIO_SYNC_MTIME_SKEW_MS,
     );
 
-    if (!job.result && !studioModifiedAt && !studioExportAvailable) {
+    let anchorPromptStale = false;
+    const planAnchorPrompt = typeof job.plan?.anchorPrompt === 'string' ? job.plan.anchorPrompt.trim() : '';
+    if (job.anchorStrategy !== 'raw_original' && job.plan) {
+      const hostAnchorAbs = resolveInside(job.workDir, 'project/assets/host-anchor.png');
+      const promptFileAbs = resolveInside(job.workDir, 'inputs/host-anchor-prompt.txt');
+      if (hostAnchorAbs && promptFileAbs && existsSync(hostAnchorAbs) && existsSync(promptFileAbs)) {
+        let fd: number | null = null;
+        try {
+          const preStat = lstatSync(promptFileAbs);
+          if (preStat.isFile() && !preStat.isSymbolicLink() && preStat.size <= 64 * 1024) {
+            fd = openSync(promptFileAbs, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+            const st = fstatSync(fd);
+            if (st.isFile() && st.size <= 64 * 1024) {
+              const savedPrompt = readFileSync(fd, 'utf8').trim();
+              if (savedPrompt !== planAnchorPrompt) {
+                anchorPromptStale = true;
+              }
+            }
+          }
+        } catch {
+          // ignore unreadable/symlink prompt marker
+        } finally {
+          if (fd !== null) {
+            try {
+              closeSync(fd);
+            } catch {
+              // ignore close error
+            }
+          }
+        }
+      }
+    }
+
+    if (!job.result && !studioModifiedAt && !studioExportAvailable && !anchorPromptStale) {
       return job;
     }
 
@@ -804,6 +883,11 @@ function enrichJobWithStudioState(job: JobRecord, db: WorkbenchDb): JobRecord {
     }
     if (studioExportAvailable || job.result?.studioExportAvailable !== undefined) {
       nextResult.studioExportAvailable = studioExportAvailable;
+    }
+    if (anchorPromptStale) {
+      nextResult.anchorPromptStale = true;
+    } else {
+      delete nextResult.anchorPromptStale;
     }
     return { ...job, result: nextResult };
   } catch {
@@ -1228,6 +1312,10 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
   const deletingJobs = new Set<string>();
   const maxUploadBytes = deps.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
 
+  (deps.pipeline as { setJobEnricher?: (fn: (j: JobRecord) => JobRecord) => void }).setJobEnricher?.((j) =>
+    enrichJobWithStudioState(j, deps.db),
+  );
+
   const assertJobNotDeleting = (jobId: string): void => {
     if (deletingJobs.has(jobId)) {
       throw new HttpError(404, 'Job not found');
@@ -1370,6 +1458,12 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           throw new HttpError(400, '裁切结束时间必须大于开始时间 (trimEndSec > trimStartSec)');
         }
         const language = parseOptionalLanguage(body.language);
+        if (body.anchorStrategy !== undefined) {
+          if (typeof body.anchorStrategy !== 'string' || !VALID_ANCHOR_STRATEGIES.has(body.anchorStrategy)) {
+            throw new HttpError(400, 'Invalid anchorStrategy (faithful_bg | creative | raw_original)');
+          }
+        }
+        const anchorStrategy = (body.anchorStrategy ?? 'faithful_bg') as AnchorStrategy;
 
         const resolved = deps.configStore.getResolved();
         let mergedModels: JobModels = { ...resolved.defaults };
@@ -1410,10 +1504,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             autoRun: Boolean(body.autoRun),
             trimStartSec,
             trimEndSec,
-            anchorStrategy:
-              body.anchorStrategy === 'creative' || body.anchorStrategy === 'raw_original'
-                ? body.anchorStrategy
-                : 'faithful_bg',
+            anchorStrategy,
             refAudioText: refAudioTextStr,
             ...(language !== undefined ? { language } : {}),
             models: mergedModels,
@@ -1509,13 +1600,15 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                 safePatch.stage = 'upload';
               }
             }
-            if (
-              raw.anchorStrategy === 'faithful_bg' ||
-              raw.anchorStrategy === 'creative' ||
-              raw.anchorStrategy === 'raw_original'
-            ) {
-              safePatch.anchorStrategy = raw.anchorStrategy;
+            if (raw.anchorStrategy !== undefined) {
+              if (typeof raw.anchorStrategy !== 'string' || !VALID_ANCHOR_STRATEGIES.has(raw.anchorStrategy)) {
+                throw new HttpError(400, 'Invalid anchorStrategy (faithful_bg | creative | raw_original)');
+              }
+              safePatch.anchorStrategy = raw.anchorStrategy as AnchorStrategy;
             }
+            const anchorStrategyCrossedRaw =
+              safePatch.anchorStrategy !== undefined &&
+              (currentJob.anchorStrategy === 'raw_original') !== (safePatch.anchorStrategy === 'raw_original');
             if (typeof raw.refAudioText === 'string') {
               safePatch.refAudioText = raw.refAudioText.slice(0, MAX_REF_AUDIO_TEXT_LEN);
             }
@@ -1541,6 +1634,16 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               await deps.studioPool.closeJobAndWait(jobId);
               currentJob = requireLiveEditableJob(jobId, op);
               invalidateJobArtifacts(currentJob, 'trim', deps.db);
+            } else if (anchorStrategyCrossedRaw) {
+              await deps.studioPool.closeJobAndWait(jobId);
+              currentJob = requireLiveEditableJob(jobId, op);
+              invalidateAnchorArtifacts(currentJob, deps.db);
+              if (currentJob.result) {
+                const nextResult: JobResult = { ...currentJob.result };
+                delete nextResult.anchorImageUrl;
+                delete nextResult.anchorPromptStale;
+                safePatch.result = Object.keys(nextResult).length > 0 ? nextResult : null;
+              }
             }
 
             let updated: JobRecord | null = deps.db.updateJob(jobId, safePatch);
@@ -1664,10 +1767,12 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             }
 
             // Close Studio session BEFORE removing project/ artifacts or replacing active inputs
+            const projectVideoJson = resolveInside(currentJob.workDir, 'project/video.json');
             if (
               role === 'ref_video' ||
               role === 'person_image' ||
-              (role === 'ref_audio' && currentJob.status === 'completed')
+              (role === 'ref_audio' &&
+                (currentJob.status === 'completed' || Boolean(projectVideoJson && existsSync(projectVideoJson))))
             ) {
               await deps.studioPool.closeJobAndWait(jobId);
               if (deletingJobs.has(jobId)) {
@@ -1883,8 +1988,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               run: (signal) => deps.pipeline.runAnalyzeStage(jobId, signal),
             });
             const latest = deps.db.getJob(jobId);
-            if (latest) deps.hub.emit(jobId, 'job', latest);
-            sendJson(res, 202, { ok: true, position: queued.position, job: latest });
+            const enrichedLatest = latest ? enrichJobWithStudioState(latest, deps.db) : null;
+            if (enrichedLatest) deps.hub.emit(jobId, 'job', enrichedLatest);
+            sendJson(res, 202, { ok: true, position: queued.position, job: enrichedLatest });
           });
           return;
         }
@@ -2011,8 +2117,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               run: (signal) => deps.pipeline.runProduceStage(jobId, signal),
             });
             const latest = deps.db.getJob(jobId);
-            if (latest) deps.hub.emit(jobId, 'job', latest);
-            sendJson(res, 202, { ok: true, position: queued.position, job: latest });
+            const enrichedLatest = latest ? enrichJobWithStudioState(latest, deps.db) : null;
+            if (enrichedLatest) deps.hub.emit(jobId, 'job', enrichedLatest);
+            sendJson(res, 202, { ok: true, position: queued.position, job: enrichedLatest });
           });
           return;
         }
@@ -2028,7 +2135,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           const cancelled = queueCancelled || opCancelled;
           if (queueCancelled) {
             const updated = deps.db.cancelJobIfActive(jobId, '任务已取消');
-            if (updated) deps.hub.emit(jobId, 'job', updated);
+            if (updated) deps.hub.emit(jobId, 'job', enrichJobWithStudioState(updated, deps.db));
           }
           sendJson(res, 200, { ok: true, cancelled });
           return;
@@ -2062,6 +2169,18 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             throw new HttpError(409, '任务状态已变更，请重试打开 Studio');
           }
           sendJson(res, 200, session);
+          return;
+        }
+
+        if (method === 'POST' && sub === 'studio/heartbeat') {
+          const active = deps.studioPool.touch(jobId);
+          sendJson(res, 200, { ok: true, active });
+          return;
+        }
+
+        if (method === 'DELETE' && sub === 'studio') {
+          await deps.studioPool.closeJobAndWait(jobId);
+          sendJson(res, 200, { ok: true });
           return;
         }
 
@@ -2143,6 +2262,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               outputMp4Url: asset.url,
               studioExportAvailable: false,
             };
+            delete nextResult.reviewSheetUrl;
+            delete nextResult.speechShare;
+            delete nextResult.limitations;
             if (probedDuration !== null && probedDuration > 0) {
               nextResult.durationSec = probedDuration;
             } else if (resolved.tools.ffmpegAvailable) {

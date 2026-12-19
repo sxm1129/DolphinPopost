@@ -2,8 +2,11 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
+  constants as fsConstants,
   copyFileSync,
   existsSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -31,7 +34,9 @@ import type { JobEventHub } from './event-hub.ts';
 import {
   captionUsageOf,
   countTtsChars,
+  detectScriptLanguage,
   estimateProductionCost,
+  normalizeLanguageTag,
   redactSecret,
   rewriteScriptWithLlm,
   unmarkCaptionText,
@@ -41,7 +46,6 @@ import {
 export const MAX_SINGLE_CLIP_SEC = 15;
 const MAX_STDOUT_CHARS = 2 * 1024 * 1024;
 const STDERR_SOFT_LINE_LIMIT = 65_536;
-const CJK_SCRIPT_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 
 export interface ChildRunOptions {
   cwd?: string;
@@ -71,36 +75,9 @@ function stripApiSecrets(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return next;
 }
 
-function normalizeLanguageTag(raw: string | undefined | null): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim().toLowerCase();
-  if (!trimmed || trimmed === 'auto') return undefined;
-  if (trimmed === 'unknown' || trimmed === 'other') return 'unknown';
-  if (trimmed === 'zh' || trimmed.startsWith('zh-')) return 'zh';
-  return trimmed.split('-')[0] ?? trimmed;
-}
-
-function detectScriptLanguage(
-  jobLanguage: string | undefined,
-  workDir: string,
-  beats: readonly ScriptBeat[],
-): string {
-  const explicit = normalizeLanguageTag(jobLanguage);
-  if (explicit) return explicit;
-
+function readTranscriptLanguage(workDir: string): string | undefined {
   const transcript = readOptionalJson<{ language?: unknown }>(join(workDir, 'ref/transcript.json'));
-  const transcriptLang =
-    typeof transcript?.language === 'string' ? normalizeLanguageTag(transcript.language) : undefined;
-  if (transcriptLang && transcriptLang !== 'unknown') return transcriptLang;
-
-  const joined = beats
-    .map((b) => (b.originalText || b.newText || '').trim())
-    .join('')
-    .replace(/[\s\p{P}\p{S}]/gu, '');
-  const chars = Array.from(joined);
-  if (chars.length === 0) return 'unknown';
-  const cjkCount = chars.filter((c) => CJK_SCRIPT_RE.test(c)).length;
-  return cjkCount / chars.length >= 0.3 ? 'zh' : 'unknown';
+  return typeof transcript?.language === 'string' ? transcript.language : undefined;
 }
 
 function safeFpsFromProbe(fps: number | null | undefined): number {
@@ -214,7 +191,18 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
     let stderr = '';
     let stderrPending = '';
     let killTimer: ReturnType<typeof setTimeout> | null = null;
-    const holdTail = Math.max((opts.redact?.length ?? 0) * 4, 256);
+    const secret = opts.redact;
+    const holdTail = Math.max(
+      256,
+      secret
+        ? Math.max(
+            secret.length,
+            encodeURIComponent(secret).length,
+            Buffer.byteLength(secret, 'utf8') * 3,
+            JSON.stringify(secret).length,
+          ) + 32
+        : 0,
+    );
 
     const emitSafeStderr = (rawText: string, emitLines: boolean) => {
       if (!rawText) return;
@@ -1088,6 +1076,7 @@ export class ReplicationPipeline {
   private readonly hub: JobEventHub;
   private readonly runner: ChildRunner;
   private readonly fetchImpl: typeof fetch;
+  private jobEnricher: (job: JobRecord) => JobRecord = (j) => j;
 
   constructor(deps: {
     db: WorkbenchDb;
@@ -1095,12 +1084,22 @@ export class ReplicationPipeline {
     hub: JobEventHub;
     runner?: ChildRunner;
     fetchImpl?: typeof fetch;
+    enrichJob?: (job: JobRecord) => JobRecord;
   }) {
     this.db = deps.db;
     this.configStore = deps.configStore;
     this.hub = deps.hub;
     this.runner = deps.runner ?? defaultChildRunner;
     this.fetchImpl = deps.fetchImpl ?? globalThis.fetch;
+    if (deps.enrichJob) this.jobEnricher = deps.enrichJob;
+  }
+
+  setJobEnricher(fn: (job: JobRecord) => JobRecord): void {
+    this.jobEnricher = fn;
+  }
+
+  private emitJob(jobId: string, job: JobRecord): void {
+    this.hub.emit(jobId, 'job', this.jobEnricher(job));
   }
 
   private log(jobId: string, level: 'info' | 'progress' | 'warn' | 'error', stage: JobStage, message: string): void {
@@ -1117,7 +1116,7 @@ export class ReplicationPipeline {
   ): JobRecord | null {
     assertNotAborted(signal);
     const updated = this.db.updateJob(jobId, { status, stage, errorMessage: null });
-    if (updated) this.hub.emit(jobId, 'job', updated);
+    if (updated) this.emitJob(jobId, updated);
     return updated;
   }
 
@@ -1131,7 +1130,7 @@ export class ReplicationPipeline {
       errorMessage: cancelled ? '任务已取消' : msg,
     });
     this.log(jobId, cancelled ? 'warn' : 'error', latest.stage, cancelled ? '任务已取消' : msg);
-    if (updated) this.hub.emit(jobId, 'job', updated);
+    if (updated) this.emitJob(jobId, updated);
   }
 
   private assertCloneNarrationRefAudio(jobId: string, workDir: string): string {
@@ -1240,7 +1239,7 @@ export class ReplicationPipeline {
         const updated = this.db.updateJob(job.id, {
           result: { ...(latest.result ?? {}), previewWavUrl },
         });
-        if (updated) this.hub.emit(job.id, 'job', updated);
+        if (updated) this.emitJob(job.id, updated);
       }
       return { url: asset.url, relPath: outRel, sizeBytes };
     } finally {
@@ -1273,7 +1272,8 @@ export class ReplicationPipeline {
 
     const strategy = opts.strategy ?? job.anchorStrategy;
     const imageModel = opts.imageModel?.trim() || job.models.image || resolved.defaults.image;
-    const prompt = opts.prompt?.trim() || job.plan?.anchorPrompt || '';
+    const hasExplicitPrompt = opts.prompt !== undefined;
+    const effectivePrompt = hasExplicitPrompt ? opts.prompt!.trim() : (job.plan?.anchorPrompt ?? '').trim();
     const aspect = job.plan?.aspect || '9:16';
 
     const anchorRel = 'project/assets/host-anchor.png';
@@ -1295,7 +1295,9 @@ export class ReplicationPipeline {
         writeFileSync(
           reqPath,
           JSON.stringify({
-            prompt: prompt || `保持参考图人物五官与服装一致，室内温暖书房书架背景，${aspect} 写实口播风格，无文字。`,
+            prompt:
+              effectivePrompt ||
+              `保持参考图人物五官与服装一致，室内温暖书房书架背景，${aspect} 写实口播风格，无文字。`,
             aspect,
             images: [personAbs],
           }),
@@ -1324,7 +1326,6 @@ export class ReplicationPipeline {
       if (!this.db.getJob(jobId)) {
         throw new Error('Job not found');
       }
-      const effectivePrompt = prompt || job.plan?.anchorPrompt || '';
       const anchorKey = sha256Json({
         baseUrl: resolved.baseUrl,
         personSha256: sha256File(personAbs),
@@ -1333,7 +1334,13 @@ export class ReplicationPipeline {
         imageModel,
         aspect,
       });
+      const anchorPromptFile = join(job.workDir, 'inputs/host-anchor-prompt.txt');
       renameSync(tmpAnchor, anchorAbs);
+      if (strategy === 'raw_original') {
+        rmSync(anchorPromptFile, { force: true });
+      } else {
+        writeFileSync(anchorPromptFile, effectivePrompt, 'utf8');
+      }
       writeFileSync(join(job.workDir, 'inputs/host-anchor.key'), anchorKey, 'utf8');
 
       assertNotAborted(opts.signal);
@@ -1352,7 +1359,7 @@ export class ReplicationPipeline {
 
       const latest = this.db.getJob(jobId);
       const nextPlan: JobPlan | null = latest?.plan
-        ? { ...latest.plan, anchorPrompt: effectivePrompt || latest.plan.anchorPrompt }
+        ? { ...latest.plan, anchorPrompt: hasExplicitPrompt ? effectivePrompt : latest.plan.anchorPrompt }
         : null;
       const anchorUrl = `${asset.url}?v=${Date.now()}`;
       if (latest) {
@@ -1363,7 +1370,7 @@ export class ReplicationPipeline {
           plan: nextPlan,
           result: { ...(latest.result ?? {}), anchorImageUrl: anchorUrl },
         });
-        if (updated && !opts.skipJobEmit) this.hub.emit(jobId, 'job', updated);
+        if (updated && !opts.skipJobEmit) this.emitJob(jobId, updated);
       }
       this.log(jobId, 'info', 'anchor', '人物定妆照已更新。');
       return { anchorUrl, prompt: effectivePrompt };
@@ -1609,7 +1616,11 @@ export class ReplicationPipeline {
         `拆解完成（${canvasWidth}×${canvasHeight} ${targetAspect} · ${structured.shotCount} 镜头 / ${structured.beats.length} 条字幕${structured.hasSplitScreen ? ' · 检测到分屏/画中画' : ''}），正在生成新主题卡点脚本...`,
       );
 
-      const detectedLanguage = detectScriptLanguage(job.language, job.workDir, structured.beats);
+      const detectedLanguage = detectScriptLanguage(
+        job.language,
+        structured.beats,
+        readTranscriptLanguage(job.workDir),
+      );
       const rewritten = await rewriteScriptWithLlm(
         resolved.baseUrl,
         resolved.apiKey,
@@ -1724,7 +1735,7 @@ export class ReplicationPipeline {
         estimate,
         result: nextAnalyzeResult,
       });
-      if (updatedAfterPlan) this.hub.emit(jobId, 'job', updatedAfterPlan);
+      if (updatedAfterPlan) this.emitJob(jobId, updatedAfterPlan);
 
       // Pause autoRun BEFORE paid anchor generation when LLM script rewrite fell back.
       const preAnchorAutoCheck = this.db.getJob(jobId);
@@ -1771,6 +1782,12 @@ export class ReplicationPipeline {
           });
           assertNotAborted(signal);
         } else {
+          const anchorPromptFile = join(job.workDir, 'inputs/host-anchor-prompt.txt');
+          if (job.anchorStrategy === 'raw_original') {
+            rmSync(anchorPromptFile, { force: true });
+          } else if (!existsSync(anchorPromptFile)) {
+            writeFileSync(anchorPromptFile, rewritten.anchorPrompt.trim(), 'utf8');
+          }
           this.log(jobId, 'info', 'anchor', '复用内容哈希一致的已生成人物定妆照。');
         }
       }
@@ -1947,6 +1964,51 @@ export class ReplicationPipeline {
       if (personAsset && !anchorAsset && job.anchorStrategy !== 'raw_original') {
         throw new Error('定妆照缺失，请返回第 2 步重新生成定妆照，或将定妆策略切换为原图直出');
       }
+      if (personAsset && anchorAsset && job.anchorStrategy !== 'raw_original') {
+        const anchorPromptFile = join(job.workDir, 'inputs/host-anchor-prompt.txt');
+        let preStat: ReturnType<typeof lstatSync> | null = null;
+        try {
+          preStat = lstatSync(anchorPromptFile);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            throw new Error('定妆提示词标记文件异常，请返回第 2 步重新生成定妆照');
+          }
+        }
+        if (preStat) {
+          let generatedPrompt: string | null = null;
+          let fd: number | null = null;
+          try {
+            if (!preStat.isFile() || preStat.isSymbolicLink() || preStat.size > 64 * 1024) {
+              throw new Error('定妆提示词标记文件异常，请返回第 2 步重新生成定妆照');
+            }
+            fd = openSync(anchorPromptFile, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+            const st = fstatSync(fd);
+            if (!st.isFile() || st.size > 64 * 1024) {
+              throw new Error('定妆提示词标记文件异常，请返回第 2 步重新生成定妆照');
+            }
+            generatedPrompt = readFileSync(fd, 'utf8').trim();
+          } catch (err) {
+            if (err instanceof Error && err.message.includes('定妆提示词标记文件异常')) {
+              throw err;
+            }
+            throw new Error('定妆提示词标记文件异常，请返回第 2 步重新生成定妆照');
+          } finally {
+            if (fd !== null) {
+              try {
+                closeSync(fd);
+              } catch {
+                // ignore close error
+              }
+            }
+          }
+          const currentPrompt = job.plan.anchorPrompt.trim();
+          if (generatedPrompt !== currentPrompt) {
+            throw new Error(
+              '定妆提示词已修改但未重新生成定妆照，请先返回第 2 步点击「重新生成定妆照」或恢复原提示词',
+            );
+          }
+        }
+      }
       const firstFramePath = anchorAsset
         ? join(job.workDir, anchorAsset.relPath)
         : personAsset
@@ -1962,7 +2024,7 @@ export class ReplicationPipeline {
         (job.plan.detectedLanguage && job.plan.detectedLanguage !== 'unknown'
           ? normalizeLanguageTag(job.plan.detectedLanguage)
           : undefined) ??
-        detectScriptLanguage(job.language, job.workDir, job.plan.beats);
+        detectScriptLanguage(job.language, job.plan.beats, readTranscriptLanguage(job.workDir));
       const hasSpokenBeats = job.plan.beats.some((b) => b.newText.trim().length > 0);
       const fullScript = job.plan.beats.map((b) => b.newText).join('，');
       const hostOut = join(assetsDir, 'host-talk.mp4');
@@ -2509,6 +2571,9 @@ export class ReplicationPipeline {
       delete prevResult.reviewSheetUrl;
       delete prevResult.limitations;
       delete prevResult.speechShare;
+      delete prevResult.studioModifiedAt;
+      delete prevResult.studioExportAvailable;
+      delete prevResult.anchorPromptStale;
       if (job.voiceMode === 'native_host') {
         delete prevResult.clonedWavUrl;
       }
@@ -2523,7 +2588,7 @@ export class ReplicationPipeline {
       };
 
       const completed = this.db.updateJob(jobId, { status: 'completed', stage: 'done', result, errorMessage: null });
-      if (completed) this.hub.emit(jobId, 'job', completed);
+      if (completed) this.emitJob(jobId, completed);
       this.log(jobId, 'info', 'done', '复刻成片渲染完成！可并排对比预览或跳转 Popost Video Studio 精修。');
     } catch (err) {
       this.recordFailure(jobId, signal, err);

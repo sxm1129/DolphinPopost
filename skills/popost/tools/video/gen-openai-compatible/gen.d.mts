@@ -35,6 +35,8 @@ export interface SafeRedirectOptions {
   nowImpl?: () => number;
   maxRedirects?: number;
   isDownload?: boolean;
+  resolveDns?: boolean;
+  lookupImpl?: (host: string) => Promise<Array<string | { address?: string; family?: number }>>;
 }
 
 export const MIME_BY_EXT: Readonly<Record<string, string>>;

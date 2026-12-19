@@ -16,8 +16,12 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { promises as dnsPromises } from 'node:dns';
+import http from 'node:http';
+import https from 'node:https';
 import { isIP } from 'node:net';
 import { dirname, extname, resolve } from 'node:path';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 export const DEFAULT_MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
@@ -233,6 +237,44 @@ function isPrivateIpv4Octets(a, b) {
   return false;
 }
 
+function normalizeHostForIpCheck(rawHost) {
+  return String(rawHost || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .split('%')[0]
+    .replace(/\.+$/, '');
+}
+
+function parseIpv4Part(part) {
+  if (/^0x[0-9a-f]+$/.test(part)) return BigInt(part);
+  if (/^0[0-7]+$/.test(part)) return BigInt(`0o${part.slice(1)}`);
+  if (/^(?:0|[1-9][0-9]*)$/.test(part)) return BigInt(part);
+  return null;
+}
+
+function parseNonStandardIpv4Octets(host) {
+  const parts = host.split('.');
+  if (parts.length < 1 || parts.length > 4) return null;
+  const values = [];
+  for (const part of parts) {
+    const val = parseIpv4Part(part);
+    if (val === null) return null;
+    values.push(val);
+  }
+  const lastIdx = values.length - 1;
+  for (let i = 0; i < lastIdx; i += 1) {
+    if (values[i] > 255n) return null;
+  }
+  const maxLast = 1n << BigInt(8 * (5 - values.length));
+  if (values[lastIdx] >= maxLast) return null;
+  let addr = values[lastIdx];
+  for (let i = 0; i < lastIdx; i += 1) {
+    addr += values[i] * 256n ** BigInt(3 - i);
+  }
+  return [Number((addr >> 24n) & 0xffn), Number((addr >> 16n) & 0xffn)];
+}
+
 function expandIpv6Groups(host) {
   let normalized = host;
   let ipv4Tail = null;
@@ -243,7 +285,10 @@ function expandIpv6Groups(host) {
       return null;
     }
     ipv4Tail = [(tailParts[0] << 8) | tailParts[1], (tailParts[2] << 8) | tailParts[3]];
-    normalized = normalized.slice(0, lastColon);
+    normalized =
+      lastColon > 0 && normalized[lastColon - 1] === ':'
+        ? normalized.slice(0, lastColon + 1)
+        : normalized.slice(0, lastColon);
   }
   const halves = normalized.split('::');
   if (halves.length > 2) return null;
@@ -263,12 +308,7 @@ function expandIpv6Groups(host) {
 }
 
 export function isPrivateOrMetadataHost(rawHost) {
-  const host = String(rawHost || '')
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, '')
-    .split('%')[0]
-    .replace(/\.+$/, '');
+  const host = normalizeHostForIpCheck(rawHost);
   if (!host) return true;
   if (
     host === 'localhost' ||
@@ -295,9 +335,32 @@ export function isPrivateOrMetadataHost(rawHost) {
       const b = g[6] & 0xff;
       return isPrivateIpv4Octets(a, b); // ::ffff:a.b.c.d or ::a.b.c.d
     }
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+      return true; // ::ffff:0:0:0/96 (IPv4-translated / SIIT)
+    }
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      return true; // 64:ff9b::/96 (NAT64 well-known prefix)
+    }
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) {
+      return true; // 64:ff9b:1::/48 (NAT64 local-use prefix)
+    }
+    if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) {
+      return true; // 100::/64 (discard-only)
+    }
+    if (g[0] === 0x2001 && g[1] === 0x0000) {
+      return true; // 2001::/32 (Teredo)
+    }
+    if (g[0] === 0x2002) {
+      return true; // 2002::/16 (6to4)
+    }
     if ((g[0] & 0xfe00) === 0xfc00) return true; // fc00::/7
     if ((g[0] & 0xffc0) === 0xfe80) return true; // fe80::/10
     if ((g[0] & 0xff00) === 0xff00) return true; // ff00::/8
+    return false;
+  }
+  const altIpv4 = parseNonStandardIpv4Octets(host);
+  if (altIpv4) {
+    return isPrivateIpv4Octets(altIpv4[0], altIpv4[1]);
   }
   return false;
 }
@@ -326,6 +389,186 @@ function makeUnsafeUrlError(code, message) {
   return err;
 }
 
+function lookupWithTimeout(lookupFn, host, timeoutMs) {
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`DNS lookup timed out after ${timeoutMs}ms for host: ${host}`);
+      err.code = 'TIMEOUT';
+      err.retryable = true;
+      reject(err);
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  return Promise.race([Promise.resolve().then(() => lookupFn(host)), timeoutPromise]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
+function normalizeRequestBodyBytes(body) {
+  if (body === undefined || body === null) return null;
+  if (typeof body === 'string') return Buffer.from(body, 'utf8');
+  if (Buffer.isBuffer(body)) return body;
+  if (body instanceof ArrayBuffer) return Buffer.from(body);
+  if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  throw makeUnsafeUrlError(
+    'UNSUPPORTED_BODY',
+    'Unsupported request body type for DNS-pinned cross-origin request',
+  );
+}
+
+function pinnedHttpFetch(rawUrl, method, headers, body, validatedRecords, timeoutMs, externalSignal) {
+  const parsed = new URL(rawUrl);
+  const isHttps = parsed.protocol === 'https:';
+  const transport = isHttps ? https : http;
+  const bareHost = normalizeHostForIpCheck(parsed.hostname);
+  const bodyBytes = normalizeRequestBodyBytes(body);
+  const headerObj = {};
+  headers.forEach((value, key) => {
+    headerObj[key] = value;
+  });
+  if (bodyBytes && !headers.has('content-length')) {
+    headerObj['content-length'] = String(bodyBytes.byteLength);
+  }
+
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let req = null;
+    let activeIncoming = null;
+    let timer = null;
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      externalSignal?.removeEventListener('abort', onAbort);
+    };
+    const fail = (err) => {
+      cleanup();
+      if (activeIncoming && !activeIncoming.destroyed) {
+        activeIncoming.destroy(err);
+      }
+      req?.destroy(err);
+      if (settled) return;
+      settled = true;
+      rejectPromise(err);
+    };
+    const onAbort = () => {
+      const reason = externalSignal?.reason;
+      fail(reason instanceof Error ? reason : Object.assign(new Error('Request aborted'), { name: 'AbortError' }));
+    };
+
+    if (externalSignal?.aborted) {
+      onAbort();
+      return;
+    }
+    externalSignal?.addEventListener('abort', onAbort, { once: true });
+
+    timer = setTimeout(() => {
+      const err = new Error(`Request timed out after ${timeoutMs}ms`);
+      err.name = 'TimeoutError';
+      err.code = 'TIMEOUT';
+      fail(err);
+    }, timeoutMs);
+    timer.unref?.();
+
+    const pinnedLookup = (_hostname, options, callback) => {
+      const wantAll = Boolean(options && typeof options === 'object' && options.all);
+      const wantFamily =
+        options && typeof options === 'object' && (options.family === 4 || options.family === 6)
+          ? options.family
+          : 0;
+      const matches = wantFamily
+        ? validatedRecords.filter((rec) => rec.family === wantFamily)
+        : validatedRecords;
+      if (matches.length === 0) {
+        const err = new Error(`No validated IP record for host ${bareHost}`);
+        err.code = 'ENOTFOUND';
+        callback(err);
+        return;
+      }
+      if (wantAll) {
+        callback(
+          null,
+          matches.map((rec) => ({ address: rec.address, family: rec.family })),
+        );
+      } else {
+        callback(null, matches[0].address, matches[0].family);
+      }
+    };
+
+    try {
+      req = transport.request(
+        parsed,
+        {
+          method,
+          headers: headerObj,
+          agent: false,
+          lookup: pinnedLookup,
+          ...(isHttps && isIP(bareHost) === 0 ? { servername: bareHost } : {}),
+        },
+        (incoming) => {
+          if (settled) {
+            incoming.once('error', () => {});
+            incoming.resume();
+            return;
+          }
+          activeIncoming = incoming;
+          incoming.once('error', cleanup);
+          const status = incoming.statusCode ?? 0;
+          if (!Number.isInteger(status) || status < 200 || status > 599) {
+            incoming.resume();
+            const err = new Error(`Invalid HTTP status code: ${status}`);
+            err.code = 'INVALID_HTTP_STATUS';
+            err.retryable = false;
+            fail(err);
+            return;
+          }
+          const noBody = status === 204 || status === 205 || status === 304 || method === 'HEAD';
+          let response;
+          try {
+            const resHeaders = new Headers();
+            for (const [k, v] of Object.entries(incoming.headers)) {
+              if (v === undefined) continue;
+              if (Array.isArray(v)) {
+                for (const item of v) resHeaders.append(k, item);
+              } else {
+                resHeaders.append(k, v);
+              }
+            }
+            response = new Response(noBody ? null : Readable.toWeb(incoming), {
+              status,
+              statusText: incoming.statusMessage || '',
+              headers: resHeaders,
+            });
+          } catch (err) {
+            incoming.resume();
+            fail(err);
+            return;
+          }
+          settled = true;
+          if (noBody) {
+            incoming.resume();
+            cleanup();
+          } else {
+            incoming.once('end', cleanup);
+            incoming.once('close', cleanup);
+          }
+          resolvePromise(response);
+        },
+      );
+
+      req.on('error', fail);
+      if (bodyBytes) {
+        req.write(bodyBytes);
+      }
+      req.end();
+    } catch (err) {
+      fail(err);
+    }
+  });
+}
+
 /**
  * Perform HTTP fetch with `redirect: 'manual'`, clamped AbortSignal.timeout, strict same-origin
  * Authorization handling, and cross-origin private/loopback/metadata IP blocking (while keeping the
@@ -345,6 +588,7 @@ export async function fetchWithSafeRedirects(fetchImpl, rawUrl, init = {}, opts 
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     const sameOrigin = Boolean(baseUrl && isSameOrigin(currentUrl, baseUrl));
+    let validatedRecords = null;
     if (!sameOrigin) {
       const host = new URL(currentUrl).hostname;
       if (isPrivateOrMetadataHost(host)) {
@@ -352,6 +596,39 @@ export async function fetchWithSafeRedirects(fetchImpl, rawUrl, init = {}, opts 
           'UNSAFE_MEDIA_URL',
           `Blocked cross-origin request to private or local host: ${host}`,
         );
+      }
+      const bareHost = normalizeHostForIpCheck(host);
+      const shouldResolveDns =
+        isIP(bareHost) === 0 &&
+        (typeof opts.lookupImpl === 'function' ||
+          (opts.resolveDns !== false && fetchImpl === globalThis.fetch));
+      if (shouldResolveDns) {
+        const lookupFn =
+          opts.lookupImpl || ((h) => dnsPromises.lookup(h, { all: true, verbatim: true }));
+        const dnsTimeoutMs = clampTimeoutMs(timeoutMs, deadline, nowImpl);
+        const records = await lookupWithTimeout(lookupFn, bareHost, dnsTimeoutMs);
+        const addresses = Array.isArray(records) ? records : records ? [records] : [];
+        validatedRecords = [];
+        for (const entry of addresses) {
+          const ip = typeof entry === 'string' ? entry : entry?.address;
+          if (!ip) continue;
+          if (isPrivateOrMetadataHost(ip)) {
+            throw makeUnsafeUrlError(
+              'UNSAFE_MEDIA_URL',
+              `Blocked cross-origin request to host ${host} resolving to private or local IP: ${ip}`,
+            );
+          }
+          const family = isIP(ip);
+          if (family === 4 || family === 6) {
+            validatedRecords.push({ address: ip, family });
+          }
+        }
+        if (validatedRecords.length === 0) {
+          throw makeUnsafeUrlError(
+            'UNSAFE_MEDIA_URL',
+            `Blocked cross-origin request to host ${host}: no safe IP addresses resolved`,
+          );
+        }
       }
     }
 
@@ -367,13 +644,24 @@ export async function fetchWithSafeRedirects(fetchImpl, rawUrl, init = {}, opts 
     }
 
     const attemptTimeout = clampTimeoutMs(timeoutMs, deadline, nowImpl);
-    const res = await fetchImpl(currentUrl, {
-      ...init,
-      method,
-      headers: reqHeaders,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(attemptTimeout),
-    });
+    const res =
+      validatedRecords && fetchImpl === globalThis.fetch
+        ? await pinnedHttpFetch(
+            currentUrl,
+            method,
+            reqHeaders,
+            init.body,
+            validatedRecords,
+            attemptTimeout,
+            init.signal,
+          )
+        : await fetchImpl(currentUrl, {
+            ...init,
+            method,
+            headers: reqHeaders,
+            redirect: 'manual',
+            signal: AbortSignal.timeout(attemptTimeout),
+          });
 
     if (!REDIRECT_STATUSES.has(res.status)) {
       return res;

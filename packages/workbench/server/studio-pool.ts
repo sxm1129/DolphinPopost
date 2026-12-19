@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { StudioSessionInfo } from '../shared/types.ts';
 
@@ -15,11 +15,14 @@ export class StudioPoolError extends Error {
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const STRIPPED_ENV_KEYS = new Set(['MAAS_API_KEY', 'POPOST_API_KEY', 'POPOST_LLM_KEY', 'POPOST_BASE_URL', 'POPOST_HOME']);
 const DEFAULT_MAX_SESSIONS = 4;
+const DEFAULT_MIN_ACTIVE_PROTECT_MS = 2 * 60_000;
+const DEFAULT_EXPORT_ACTIVE_STALE_MS = 15 * 60_000;
 
 interface ManagedStudio {
   jobId: string;
   url: string;
   port: number;
+  workDir?: string;
   proc: ChildProcess;
   lastUsedAt: number;
   done: Promise<void>;
@@ -220,15 +223,65 @@ export class StudioProcessPool {
   private readonly idleTtlMs: number;
   private readonly startupTimeoutMs: number;
   private readonly maxSessions: number;
+  private readonly minActiveProtectMs: number;
+  private readonly exportActiveStaleMs: number;
   private closed = false;
 
-  constructor(idleTtlMs = 30 * 60 * 1000, startupTimeoutMs = 15_000, maxSessions = DEFAULT_MAX_SESSIONS) {
+  constructor(
+    idleTtlMs = 30 * 60 * 1000,
+    startupTimeoutMs = 15_000,
+    maxSessions = DEFAULT_MAX_SESSIONS,
+    minActiveProtectMs = DEFAULT_MIN_ACTIVE_PROTECT_MS,
+    exportActiveStaleMs = DEFAULT_EXPORT_ACTIVE_STALE_MS,
+  ) {
     this.idleTtlMs = idleTtlMs;
     this.startupTimeoutMs = startupTimeoutMs;
     this.maxSessions =
       Number.isFinite(maxSessions) && maxSessions >= 1 ? Math.floor(maxSessions) : DEFAULT_MAX_SESSIONS;
-    this.sweeper = setInterval(() => this.sweepIdle(), 60_000);
+    this.minActiveProtectMs =
+      Number.isFinite(minActiveProtectMs) && minActiveProtectMs >= 0
+        ? minActiveProtectMs
+        : DEFAULT_MIN_ACTIVE_PROTECT_MS;
+    this.exportActiveStaleMs =
+      Number.isFinite(exportActiveStaleMs) && exportActiveStaleMs >= 0
+        ? exportActiveStaleMs
+        : DEFAULT_EXPORT_ACTIVE_STALE_MS;
+    this.sweeper = setInterval(() => this.evictIdleSessions(), 60_000);
     this.sweeper.unref();
+  }
+
+  touch(jobId: string): boolean {
+    if (this.closing.has(jobId)) return false;
+    const entry = this.sessions.get(jobId);
+    if (!entry || !isProcessAlive(entry.proc) || entry.proc.killed) {
+      return false;
+    }
+    entry.lastUsedAt = Date.now();
+    return true;
+  }
+
+  private isExporting(session: ManagedStudio): boolean {
+    if (!session.workDir) return false;
+    const exportsDir = join(session.workDir, 'project/.studio/exports');
+    try {
+      const dirStat = lstatSync(exportsDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
+      const now = Date.now();
+      for (const name of readdirSync(exportsDir)) {
+        if (!name.toLowerCase().endsWith('.partial.mp4')) continue;
+        try {
+          const st = lstatSync(join(exportsDir, name));
+          if (!st.isSymbolicLink() && st.isFile() && now - st.mtimeMs <= this.exportActiveStaleMs) {
+            return true;
+          }
+        } catch {
+          continue;
+        }
+      }
+      return false;
+    } catch {
+      return false;
+    }
   }
 
   private countActiveSlots(excludingJobId?: string): number {
@@ -242,11 +295,14 @@ export class StudioProcessPool {
   }
 
   private pickLruEvictionCandidate(excludingJobId: string): string | null {
+    const now = Date.now();
     let oldestId: string | null = null;
     let oldestTs = Infinity;
     for (const [id, entry] of this.sessions.entries()) {
       if (id === excludingJobId) continue;
       if (this.openingProcs.has(id) || this.closing.has(id)) continue;
+      if (this.isExporting(entry)) continue;
+      if (now - entry.lastUsedAt < this.minActiveProtectMs) continue;
       if (entry.lastUsedAt < oldestTs) {
         oldestTs = entry.lastUsedAt;
         oldestId = id;
@@ -288,7 +344,7 @@ export class StudioProcessPool {
       if (!victimId) {
         throw new StudioPoolError(
           429,
-          `Studio session limit reached (${this.maxSessions}). Close an active Studio session and retry.`,
+          '所有 Studio 会话均处于活跃或导出状态，请先关闭其中一个再打开新会话',
         );
       }
       await this.closeJobAndWait(victimId, 3500);
@@ -492,10 +548,13 @@ export class StudioProcessPool {
             clearOpeningProc();
             stdoutBuf = '';
             const port = Number(parsedUrl.port) || (parsedUrl.protocol === 'https:' ? 443 : 80);
+            const resolvedWorkDir =
+              options.workDir || (basename(options.projectDir) === 'project' ? dirname(options.projectDir) : undefined);
             const entry: ManagedStudio = {
               jobId: options.jobId,
               url: parsed.url,
               port,
+              workDir: resolvedWorkDir,
               proc,
               lastUsedAt: Date.now(),
               done,
@@ -586,9 +645,10 @@ export class StudioProcessPool {
     }
   }
 
-  private sweepIdle(): void {
+  evictIdleSessions(): void {
     const now = Date.now();
     for (const [jobId, entry] of this.sessions.entries()) {
+      if (this.isExporting(entry)) continue;
       if (now - entry.lastUsedAt > this.idleTtlMs) {
         this.closeJob(jobId);
       }

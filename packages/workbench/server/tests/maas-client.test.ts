@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   classifyModels,
+  detectScriptLanguage,
   estimateProductionCost,
   listGroupedModels,
   normalizeMaasBaseUrl,
@@ -880,5 +881,198 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
     );
     expect(dupOut.beats[0]?.newText).toBe('第一句保留');
     expect(dupOut.fallbackReason).toContain('重复节拍索引');
+  });
+
+  it('[P1-10] detects Japanese Kanji+Kana scripts as ja instead of zh in detectScriptLanguage and rewriteScriptWithLlm', async () => {
+    const jaText = '今日の動画では新しいコーヒーマシンを紹介します';
+    const jaBeats = [{ index: 0, startSec: 0, endSec: 4, originalText: jaText, newText: jaText }];
+    expect(detectScriptLanguage(undefined, jaBeats)).toBe('ja');
+    expect(detectScriptLanguage('auto', jaBeats)).toBe('ja');
+    expect(detectScriptLanguage(undefined, jaBeats, 'unknown')).toBe('ja');
+
+    // [R1] Single decorative Kana particle in a Chinese script must stay 'zh'
+    const zhWithNo = '我今天买了一杯超级好喝の咖啡推荐给大家';
+    expect(detectScriptLanguage(undefined, [{ originalText: zhWithNo, newText: zhWithNo }])).toBe('zh');
+    const jaMixed = '今日の新作コーヒーを紹介します';
+    expect(detectScriptLanguage(undefined, [{ originalText: jaMixed, newText: jaMixed }])).toBe('ja');
+
+    let sentBody = '';
+    const out = await rewriteScriptWithLlm(
+      'https://maas.example',
+      'sk-key',
+      'demo-llm',
+      {
+        topic: '新コーヒーマシン',
+        beats: jaBeats,
+        hasSplitScreen: false,
+        anchorStrategy: 'faithful_bg',
+        hasPersonImage: false,
+        aspect: '9:16',
+      },
+      async (_input, init) => {
+        sentBody = String(init?.body ?? '');
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ beats: [{ index: 0, newText: '新しいコーヒーマシン紹介' }] }) } }],
+          }),
+          { status: 200 },
+        );
+      },
+    );
+    expect(out.fallbackReason).toBeUndefined();
+    expect(sentBody).toContain('in language \\"ja\\"');
+    expect(sentBody).not.toContain('适合中文短视频口播');
+    expect(sentBody).toContain('目标语言：ja');
+  });
+
+  it('[P1-11] redacts mixed-case percent-encoded UTF-8 and \\/-escaped JSON secrets', () => {
+    const secret = 'sk-a/b+中🔑=1';
+    const encoded = encodeURIComponent(secret);
+    const mixedEncoded = encoded
+      .replace(/%2F/g, '%2f')
+      .replace(/%2B/g, '%2B')
+      .replace(/%E4/g, '%e4')
+      .replace(/%B8/g, '%B8')
+      .replace(/%AD/g, '%ad')
+      .replace(/%F0/g, '%f0')
+      .replace(/%9F/g, '%9F')
+      .replace(/%94/g, '%94')
+      .replace(/%91/g, '%91');
+    const slashEscaped = JSON.stringify(secret).slice(1, -1).replace(/\//g, '\\/');
+    expect(mixedEncoded).not.toBe(encoded);
+    expect(slashEscaped).toContain('\\/');
+
+    const redacted = redactSecret(`raw=${secret} mix=${mixedEncoded} slash=${slashEscaped}`, secret);
+    expect(redacted).toBe('raw=[REDACTED] mix=[REDACTED] slash=[REDACTED]');
+  });
+
+  it('[P1-12] avoids classifyModels false positives, keeps i2v+audio as video, and classifies per_1k_chars/1k_chars/per_1m_chars as tts', () => {
+    const grouped = classifyModels([
+      'org/withdrawal-v2',
+      'org/cyclone-7b',
+      'org/invoice-7b',
+      'org/video-qa-7b',
+      'org/image-caption-7b',
+      { id: 'org/i2v-with-audio-meta', task: 'image-to-video', capabilities: { audio: true } },
+      { id: 'org/i2v-only-audio-cap', capabilities: { audio: true } },
+      { id: 'opaque/tts-unit-a', pricing_unit: 'per_1k_chars' },
+      { id: 'opaque/tts-unit-b', pricing_unit: '1k_chars' },
+      { id: 'opaque/tts-unit-c', pricing_unit: 'per_1m_chars' },
+    ]);
+
+    expect(grouped.image).toEqual([]);
+    expect(grouped.video).toEqual(['org/i2v-only-audio-cap', 'org/i2v-with-audio-meta']);
+    expect(grouped.tts).toEqual(['opaque/tts-unit-a', 'opaque/tts-unit-b', 'opaque/tts-unit-c']);
+    expect(grouped.llm).toEqual([
+      'org/cyclone-7b',
+      'org/image-caption-7b',
+      'org/invoice-7b',
+      'org/video-qa-7b',
+      'org/withdrawal-v2',
+    ]);
+
+    // [R1] Concatenated well-known TTS model IDs still classify as tts without metadata
+    const ttsGrouped = classifyModels([
+      'org/cosyvoice',
+      'org/cosyvoice-v2',
+      'org/openvoice-v2',
+      'org/voiceclone-pro',
+      'org/voicebox-1',
+    ]);
+    expect(ttsGrouped.tts).toEqual([
+      'org/cosyvoice',
+      'org/cosyvoice-v2',
+      'org/openvoice-v2',
+      'org/voicebox-1',
+      'org/voiceclone-pro',
+    ]);
+  });
+
+  it('[P1-13] falls back max_tokens -> max_completion_tokens -> omit on 400/422 and composes with response_format fallback', async () => {
+    const bodies1: Array<Record<string, unknown>> = [];
+    const out1 = await rewriteScriptWithLlm(
+      'https://maas.example',
+      'sk-key',
+      'demo-llm',
+      baseRewriteInput,
+      async (_input, init) => {
+        bodies1.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        if (bodies1.length === 1) {
+          return new Response("Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead.", { status: 400 });
+        }
+        if (bodies1.length === 2) {
+          return new Response('response_format json_object is not supported', { status: 422 });
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    beats: [
+                      { index: 0, newText: '咖啡机推荐' },
+                      { index: 1, newText: '便携又好用' },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    );
+    expect(out1.fallbackReason).toBeUndefined();
+    expect(bodies1).toHaveLength(3);
+    expect(bodies1[0]?.max_tokens).toBe(4096);
+    expect(bodies1[0]?.max_completion_tokens).toBeUndefined();
+    expect(bodies1[0]?.response_format).toEqual({ type: 'json_object' });
+    expect(bodies1[1]?.max_tokens).toBeUndefined();
+    expect(bodies1[1]?.max_completion_tokens).toBe(4096);
+    expect(bodies1[1]?.response_format).toEqual({ type: 'json_object' });
+    expect(bodies1[2]?.max_tokens).toBeUndefined();
+    expect(bodies1[2]?.max_completion_tokens).toBe(4096);
+    expect(bodies1[2]?.response_format).toBeUndefined();
+
+    // Reject both max_tokens and max_completion_tokens -> omits both cleanly without infinite retry
+    const bodies2: Array<Record<string, unknown>> = [];
+    const out2 = await rewriteScriptWithLlm(
+      'https://maas.example',
+      'sk-key',
+      'demo-llm',
+      baseRewriteInput,
+      async (_input, init) => {
+        bodies2.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        if (bodies2.length === 1) {
+          return new Response('max_tokens unsupported', { status: 400 });
+        }
+        if (bodies2.length === 2) {
+          return new Response('max_completion_tokens unsupported', { status: 422 });
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    beats: [
+                      { index: 0, newText: '省略上限成功' },
+                      { index: 1, newText: '随时喝咖啡' },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    );
+    expect(out2.fallbackReason).toBeUndefined();
+    expect(bodies2).toHaveLength(3);
+    expect(bodies2[0]?.max_tokens).toBe(4096);
+    expect(bodies2[1]?.max_completion_tokens).toBe(4096);
+    expect(bodies2[2]?.max_tokens).toBeUndefined();
+    expect(bodies2[2]?.max_completion_tokens).toBeUndefined();
   });
 });

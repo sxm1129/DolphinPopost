@@ -2386,4 +2386,237 @@ describe('ReplicationPipeline & helpers', () => {
     h.hub.close();
     h.db.close();
   });
+
+  it('[P1-10] uses ja (not Mandarin/zh-CN) in host_talk prompt and .speech.json for Japanese Kanji+Kana scripts', async () => {
+    const jaLine = '今日の動画では新しいコーヒーマシンを紹介します';
+    const h = createTestHarness({ voiceMode: 'native_host', withPerson: false });
+    mkdirSync(join(h.workDir, 'template'), { recursive: true });
+    writeFileSync(join(h.workDir, 'inputs/ref-clip.key'), 'k-ja');
+    writeFileSync(join(h.workDir, 'template/.speech-kind'), 'k-ja:on-camera');
+    h.db.updateJob('job-test', {
+      plan: {
+        referenceDurationSec: 6,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: '',
+        beats: [{ index: 0, startSec: 0, endSec: 4, originalText: jaLine, newText: jaLine }],
+        shots: [{ id: 'host-talk', kind: 'host_talk', seconds: 6, aspect: '9:16', prompt: 'Show coffee machine' }],
+      },
+    });
+    let hostPrompt = '';
+    const pipe = new ReplicationPipeline({
+      db: h.db,
+      configStore: h.configStore,
+      hub: h.hub,
+      runner: async (cmd, args) => {
+        const joined = args.join(' ');
+        if (joined.includes('gen.mjs video')) {
+          hostPrompt = (JSON.parse(readFileSync(args[2]!, 'utf8')) as { prompt: string }).prompt;
+          writeFileSync(args[3]!, 'JA_MP4');
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        if (cmd === 'ffmpeg' && joined.includes('.speech.wav')) {
+          writeFileSync(args[args.length - 1]!, 'JA_WAV');
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'ffmpeg' && args[0] === '-i') {
+          return { code: 1, stdout: '', stderr: 'Duration: 00:00:06.00, Video: h264, 1080x1920, 30 fps' };
+        }
+        if (joined.includes('video render')) {
+          mkdirSync(join(h.workDir, 'project/out'), { recursive: true });
+          writeFileSync(join(h.workDir, 'project/out/final.mp4'), 'FINAL');
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        return { code: 0, stdout: '{}', stderr: '' };
+      },
+    });
+
+    await pipe.runProduceStage('job-test', new AbortController().signal);
+    expect(h.db.getJob('job-test')?.status).toBe('completed');
+    expect(hostPrompt).toContain('ja 台词');
+    expect(hostPrompt).not.toContain('普通话');
+    const speechJson = JSON.parse(
+      readFileSync(join(h.workDir, 'project/assets/host-talk.mp4.speech.json'), 'utf8'),
+    ) as { language?: string };
+    expect(speechJson.language).toBe('ja');
+
+    h.hub.close();
+    h.db.close();
+  });
+
+  it('[P1-11] expands holdTail in defaultChildRunner so percent-encoded multi-byte UTF-8 secrets never split across flush boundaries', async () => {
+    const secret = `sk-${'🔑'.repeat(2000)}/end`;
+    const mixedEncoded = encodeURIComponent(secret).replace(/%2F/g, '%2f').replace(/%F0/g, '%f0');
+    const script = `
+      const enc = process.env.TEST_ENC;
+      const splitAt = Math.floor(enc.length * 0.7);
+      process.stderr.write('a'.repeat(100000) + enc.slice(0, splitAt));
+      setTimeout(() => {
+        process.stderr.write(enc.slice(splitAt) + 'TAIL');
+      }, 20);
+    `;
+    const res = await defaultChildRunner(process.execPath, ['-e', script], {
+      env: { ...process.env, TEST_ENC: mixedEncoded },
+      redact: secret,
+    });
+    expect(res.code).toBe(0);
+    expect(res.stderr).toContain('[REDACTED]TAIL');
+    expect(res.stderr).not.toContain(mixedEncoded.slice(0, 24));
+    expect(res.stderr).not.toContain(mixedEncoded.slice(-24));
+  });
+
+  it('[P1-4] applies setJobEnricher to every emitted job event and strips studio* & anchorPromptStale on re-produce', async () => {
+    const h = createTestHarness({ withPerson: false });
+    mkdirSync(join(h.workDir, 'template'), { recursive: true });
+    writeFileSync(join(h.workDir, 'inputs/ref-clip.key'), 'k-p14');
+    writeFileSync(join(h.workDir, 'template/.speech-kind'), 'k-p14:on-camera');
+    h.db.updateJob('job-test', {
+      plan: {
+        referenceDurationSec: 6,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: '',
+        beats: [{ index: 0, startSec: 0, endSec: 3, originalText: 'hi', newText: '你好' }],
+        shots: [{ id: 'host-talk', kind: 'host_talk', seconds: 6, aspect: '9:16', prompt: 'p' }],
+      },
+      result: {
+        studioModifiedAt: '2026-12-19T00:00:00.000Z',
+        studioExportAvailable: true,
+        anchorPromptStale: true,
+      },
+    });
+
+    const emitted: Array<{ result?: { anchorPromptStale?: boolean; studioModifiedAt?: string; studioExportAvailable?: boolean } | null }> = [];
+    const emitSpy = vi.spyOn(h.hub, 'emit');
+
+    const pipe = new ReplicationPipeline({
+      db: h.db,
+      configStore: h.configStore,
+      hub: h.hub,
+      runner: async (cmd, args) => {
+        const joined = args.join(' ');
+        if (joined.includes('gen.mjs video')) {
+          writeFileSync(args[3]!, 'MP4');
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        if (cmd === 'ffmpeg' && joined.includes('.speech.wav')) {
+          writeFileSync(args[args.length - 1]!, 'WAV');
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'ffmpeg' && args[0] === '-i') {
+          return { code: 1, stdout: '', stderr: 'Duration: 00:00:06.00' };
+        }
+        if (joined.includes('video render')) {
+          mkdirSync(join(h.workDir, 'project/out'), { recursive: true });
+          writeFileSync(join(h.workDir, 'project/out/final.mp4'), 'FINAL');
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        return { code: 0, stdout: '{}', stderr: '' };
+      },
+    });
+    pipe.setJobEnricher((job) => ({
+      ...job,
+      result: { ...(job.result ?? {}), anchorPromptStale: job.status !== 'completed' },
+    }));
+
+    await pipe.runProduceStage('job-test', new AbortController().signal);
+    for (const call of emitSpy.mock.calls) {
+      if (call[1] === 'job') {
+        emitted.push(call[2] as { result?: { anchorPromptStale?: boolean; studioModifiedAt?: string; studioExportAvailable?: boolean } | null });
+      }
+    }
+    expect(emitted.length).toBeGreaterThan(0);
+    expect(emitted[0]?.result?.anchorPromptStale).toBe(true);
+    expect(emitted[emitted.length - 1]?.result?.anchorPromptStale).toBe(false);
+
+    const done = h.db.getJob('job-test');
+    expect(done?.status).toBe('completed');
+    expect(done?.result?.studioModifiedAt).toBeUndefined();
+    expect(done?.result?.studioExportAvailable).toBeUndefined();
+    expect(done?.result?.anchorPromptStale).toBeUndefined();
+
+    h.hub.close();
+    h.db.close();
+  });
+
+  it('[P1-9] persists host-anchor-prompt.txt, removes it in raw_original, backfills on reuse, and blocks stale prompt before paid video gen', async () => {
+    const h = createTestHarness({ withPerson: true });
+    let videoGenCalls = 0;
+    const runner: ChildRunner = async (cmd, args) => {
+      const joined = args.join(' ');
+      if (cmd === 'ffmpeg' && joined.includes('ref-clip.mp4.tmp')) {
+        writeFileSync(args[args.length - 1]!, 'TRIMMED');
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (cmd === 'ffmpeg' && args[0] === '-i') {
+        return { code: 1, stdout: '', stderr: 'Duration: 00:00:08.00, Video: h264, 1080x1920, 30 fps' };
+      }
+      if (joined.includes('video describe')) {
+        mkdirSync(join(h.workDir, 'ref'), { recursive: true });
+        writeFileSync(join(h.workDir, 'ref/timeline.md'), '0 0.00-3.00 "你好"\n#01 0.00-8.00\n');
+        return { code: 0, stdout: '{}', stderr: '' };
+      }
+      if (joined.includes('gen.mjs image')) {
+        writeFileSync(args[3]!, 'ANCHOR_BYTES');
+        return { code: 0, stdout: '{}', stderr: '' };
+      }
+      if (joined.includes('gen.mjs video')) {
+        videoGenCalls += 1;
+        return { code: 0, stdout: '{}', stderr: '' };
+      }
+      return { code: 0, stdout: '{}', stderr: '' };
+    };
+    const pipe = new ReplicationPipeline({
+      db: h.db,
+      configStore: h.configStore,
+      hub: h.hub,
+      runner,
+      fetchImpl: makeStandardFetch([{ index: 0, newText: '你好' }]),
+    });
+
+    // 1. Analyze writes host-anchor-prompt.txt matching rewritten anchorPrompt
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    const promptFile = join(h.workDir, 'inputs/host-anchor-prompt.txt');
+    expect(readFileSync(promptFile, 'utf8')).toBe('室内书房定妆照');
+
+    // 2. Delete prompt file & re-analyze with matching anchor key -> reuseAnchor backfills it
+    rmSync(promptFile);
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    expect(readFileSync(promptFile, 'utf8')).toBe('室内书房定妆照');
+
+    // 3. Edit job.plan.anchorPrompt without regenerating anchor -> runProduceStage fails BEFORE paid video gen
+    const job = h.db.getJob('job-test')!;
+    h.db.updateJob('job-test', {
+      plan: { ...job.plan!, anchorPrompt: '改成了户外咖啡厅背景' },
+    });
+    await pipe.runProduceStage('job-test', new AbortController().signal);
+    expect(h.db.getJob('job-test')?.status).toBe('failed');
+    expect(h.db.getJob('job-test')?.errorMessage).toBe(
+      '定妆提示词已修改但未重新生成定妆照，请先返回第 2 步点击「重新生成定妆照」或恢复原提示词',
+    );
+    expect(videoGenCalls).toBe(0);
+
+    // 4. [R2] Explicit empty prompt clears marker & plan.anchorPrompt instead of falling back
+    const emptyAnchorRes = await pipe.generateAnchorImage('job-test', { prompt: '' });
+    expect(emptyAnchorRes.prompt).toBe('');
+    expect(readFileSync(promptFile, 'utf8')).toBe('');
+    expect(h.db.getJob('job-test')?.plan?.anchorPrompt).toBe('');
+
+    // 5. [R2] Dangling symlink at host-anchor-prompt.txt is rejected in runProduceStage
+    rmSync(promptFile, { force: true });
+    const { symlinkSync } = await import('node:fs');
+    symlinkSync(join(h.workDir, 'nonexistent-target.txt'), promptFile);
+    await pipe.runProduceStage('job-test', new AbortController().signal);
+    expect(h.db.getJob('job-test')?.status).toBe('failed');
+    expect(h.db.getJob('job-test')?.errorMessage).toContain('定妆提示词标记文件异常');
+    expect(videoGenCalls).toBe(0);
+    rmSync(promptFile, { force: true });
+
+    // 6. raw_original mode removes host-anchor-prompt.txt
+    await pipe.generateAnchorImage('job-test', { strategy: 'raw_original' });
+    expect(existsSync(promptFile)).toBe(false);
+
+    h.hub.close();
+    h.db.close();
+  });
 });

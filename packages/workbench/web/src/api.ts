@@ -354,6 +354,12 @@ export const api = {
   openStudio: (jobId: string) =>
     requestJson<StudioSessionInfo>(`/api/jobs/${encodeURIComponent(jobId)}/studio`, { method: 'POST' }),
 
+  touchStudioSession: (jobId: string) =>
+    requestJson<{ ok: boolean; active: boolean }>(
+      `/api/jobs/${encodeURIComponent(jobId)}/studio/heartbeat`,
+      { method: 'POST' },
+    ),
+
   syncStudioExport: (jobId: string) =>
     requestJson<{ job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}/studio/sync`, { method: 'POST' }),
 };
