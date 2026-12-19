@@ -30,7 +30,7 @@ import type {
 import { ConfigValidationError, type ConfigStore, type ConfigUpdatePatch } from './config.ts';
 import type { UpdateJobPatch, WorkbenchDb } from './db.ts';
 import type { JobEventHub } from './event-hub.ts';
-import { estimateProductionCost, listGroupedModels } from './maas-client.ts';
+import { countTtsChars, estimateProductionCost, listGroupedModels } from './maas-client.ts';
 import { probeMediaDuration, type ChildRunner, type ReplicationPipeline } from './pipeline.ts';
 import type { JobQueue } from './queue.ts';
 import { StudioPoolError, type StudioProcessPool } from './studio-pool.ts';
@@ -733,7 +733,8 @@ function findNewestStudioExport(projectDir: string): StudioExportCandidate | nul
       const exportsReal = realpathSync(exportsDir);
       if (isRelInside(relative(projectReal, exportsReal))) {
         for (const name of readdirSync(exportsReal)) {
-          if (!name.toLowerCase().endsWith('.mp4')) continue;
+          const lower = name.toLowerCase();
+          if (!lower.endsWith('.mp4') || lower.endsWith('.partial.mp4')) continue;
           const candidate = inspectCandidateExport(
             projectReal,
             join(exportsReal, name),
@@ -1015,11 +1016,11 @@ async function recomputeJobEstimate(
 ): Promise<JobRecord | null> {
   if (!job.plan) return job;
   const resolved = deps.configStore.getResolved();
-  if (!resolved.baseUrl || !resolved.apiKey) return job;
 
   const snapshot = {
     updatedAt: job.updatedAt,
     voiceMode: job.voiceMode,
+    anchorStrategy: job.anchorStrategy,
     trimStartSec: job.trimStartSec,
     trimEndSec: job.trimEndSec,
     modelsJson: JSON.stringify(job.models),
@@ -1035,12 +1036,22 @@ async function recomputeJobEstimate(
     const sameSnapshot =
       latest.updatedAt === snapshot.updatedAt &&
       latest.voiceMode === snapshot.voiceMode &&
+      latest.anchorStrategy === snapshot.anchorStrategy &&
       latest.trimStartSec === snapshot.trimStartSec &&
       latest.trimEndSec === snapshot.trimEndSec &&
       JSON.stringify(latest.models) === snapshot.modelsJson &&
       (latest.plan?.planVersion ?? null) === snapshot.planVersion;
     return sameSnapshot ? latest : null;
   };
+
+  if (!resolved.baseUrl || !resolved.apiKey) {
+    const current = canApplySnapshot();
+    if (!current) {
+      if (options.guard?.deletingJobs.has(job.id)) return null;
+      return deps.db.getJob(job.id);
+    }
+    return deps.db.updateJob(job.id, { estimate: null });
+  }
 
   const effectiveModels: JobModels = {
     llm: job.models.llm || resolved.defaults.llm,
@@ -1054,7 +1065,12 @@ async function recomputeJobEstimate(
   const shotsForEstimate = options.useTrimSpan
     ? job.plan.shots.map((s) => (s.kind === 'host_talk' ? { ...s, seconds: spanSec } : s))
     : job.plan.shots;
-  const totalChars = job.plan.beats.reduce((sum, b) => sum + b.newText.length, 0);
+  const totalChars = job.plan.beats.reduce((sum, b) => sum + countTtsChars(b.newText), 0);
+  const personAsset = deps.db.getAssetByRole(job.id, 'person_image');
+  const maxClipSec = job.plan.maxClipSec ?? 15;
+  const anchorSpanSec = Math.max(3, job.trimEndSec - job.trimStartSec);
+  const includeAnchorImage =
+    Boolean(personAsset) && job.anchorStrategy !== 'raw_original' && anchorSpanSec <= maxClipSec;
 
   try {
     const estimate = await estimateProductionCost(
@@ -1066,6 +1082,7 @@ async function recomputeJobEstimate(
       totalChars,
       deps.fetchImpl,
       options.guard?.signal,
+      { includeAnchorImage },
     );
     const current = canApplySnapshot();
     if (!current) {
@@ -1074,12 +1091,13 @@ async function recomputeJobEstimate(
     }
     return deps.db.updateJob(job.id, { estimate });
   } catch {
+    // Preserve the prior estimate on transient fetch failure instead of silently wiping it.
     const current = canApplySnapshot();
     if (!current) {
       if (options.guard?.deletingJobs.has(job.id)) return null;
       return deps.db.getJob(job.id);
     }
-    return deps.db.updateJob(job.id, { estimate: null });
+    return current;
   }
 }
 
@@ -1531,7 +1549,10 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               return;
             }
             const affectsEstimate =
-              !trimReallyChanged && (safePatch.models !== undefined || safePatch.voiceMode !== undefined);
+              !trimReallyChanged &&
+              (safePatch.models !== undefined ||
+                safePatch.voiceMode !== undefined ||
+                safePatch.anchorStrategy !== undefined);
             if (affectsEstimate && updated.plan) {
               updated = await recomputeJobEstimate(deps, updated, {
                 guard: { deletingJobs, signal: op.signal },
@@ -2082,6 +2103,10 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               if (op.signal.aborted) {
                 safeRmPath(tmpCopy);
                 throw new HttpError(409, '任务操作已取消');
+              }
+              if (resolved.tools.ffmpegAvailable && (probedDuration === null || probedDuration <= 0)) {
+                safeRmPath(tmpCopy);
+                throw new HttpError(400, 'Studio 导出文件未完成或无法读取，请等待导出完成后重试');
               }
               renameSync(tmpCopy, finalAbs);
               finalStat = statSync(finalAbs);

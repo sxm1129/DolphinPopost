@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConfigStore } from '../config.ts';
 import { WorkbenchDb } from '../db.ts';
 import { JobEventHub } from '../event-hub.ts';
@@ -1677,7 +1677,7 @@ describe('ReplicationPipeline & helpers', () => {
     expect(db.getJob('job-test')?.result?.clonedWavUrl).toBeUndefined();
     expect(db.getAssetByRole('job-test', 'cloned_preview')?.relPath).toMatch(/^inputs\/cloned-preview-[a-f0-9]{16}\.wav$/);
 
-    // Explicit cancel MUST remove .maas-job.json
+    // Cancel/abort MUST preserve .maas-job.json so retrying identical inputs resumes instead of double-billing (P0-1)
     const cancelAc = new AbortController();
     const cancelPipe = new ReplicationPipeline({
       db,
@@ -1697,7 +1697,10 @@ describe('ReplicationPipeline & helpers', () => {
         signal: cancelAc.signal,
       }),
     ).rejects.toThrow(/cancelled/i);
-    expect(readdirSync(join(workDir, 'inputs')).filter((f) => f.endsWith('.maas-job.json'))).toEqual([]);
+    expect(readdirSync(join(workDir, 'inputs')).filter((f) => f.endsWith('.maas-job.json'))).toHaveLength(1);
+    for (const f of readdirSync(join(workDir, 'inputs'))) {
+      if (f.endsWith('.maas-job.json')) rmSync(join(workDir, 'inputs', f), { force: true });
+    }
 
     // Zero-byte output rejected and empty wav removed
     const emptyOutPipe = new ReplicationPipeline({
@@ -2336,6 +2339,49 @@ describe('ReplicationPipeline & helpers', () => {
     const mdatIdx = bytes.indexOf(Buffer.from('mdat'));
     expect(moovIdx).toBeGreaterThan(0);
     expect(mdatIdx).toBeGreaterThan(moovIdx);
+
+    h.hub.close();
+  });
+
+  it('[P1-14] autoRun pauses BEFORE paid generateAnchorImage when LLM rewrite falls back', async () => {
+    const h = createTestHarness({ autoRun: true, withPerson: true });
+
+    const pipe = new ReplicationPipeline({
+      db: h.db,
+      configStore: h.configStore,
+      hub: h.hub,
+      runner: async (cmd, args) => {
+        const joined = args.join(' ');
+        if (cmd === 'ffmpeg' && joined.includes('ref-clip.mp4.tmp')) {
+          writeFileSync(args[args.length - 1]!, 'TRIMMED');
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'ffmpeg' && args[0] === '-i') {
+          return { code: 1, stdout: '', stderr: 'Duration: 00:00:08.00, Video: h264, 1080x1920, 30 fps' };
+        }
+        if (joined.includes('video describe')) {
+          mkdirSync(join(h.workDir, 'ref'), { recursive: true });
+          writeFileSync(join(h.workDir, 'ref/timeline.md'), '0 0.00-3.00 "原台词"\n#01 0.00-4.00\n');
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        return { code: 0, stdout: '{}', stderr: '' };
+      },
+      fetchImpl: async (input) => {
+        if (String(input).endsWith('/v1/chat/completions')) {
+          return new Response('rate limit', { status: 429 });
+        }
+        return new Response(JSON.stringify({ data: { pricing_tiers: { '480P': { cny_per_sec: 1, currency: 'CNY' } } } }), {
+          status: 200,
+        });
+      },
+    });
+    const anchorSpy = vi.spyOn(pipe, 'generateAnchorImage');
+    const produceSpy = vi.spyOn(pipe, 'runProduceStage');
+
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    expect(anchorSpy).not.toHaveBeenCalled();
+    expect(produceSpy).not.toHaveBeenCalled();
+    expect(h.db.getJob('job-test')?.status).toBe('awaiting_confirm');
 
     h.hub.close();
     h.db.close();

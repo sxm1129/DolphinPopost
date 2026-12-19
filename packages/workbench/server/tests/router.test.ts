@@ -1056,7 +1056,7 @@ describe('Workbench HTTP Router security & API invariants', () => {
     expect(okPlan.status).toBe(200);
     expect(((await okPlan.json()) as { job: { estimate: { totalCny: number | null } | null } }).job.estimate?.totalCny).toBe(8);
 
-    // Failed estimate recompute clears stale estimate rather than retaining old value
+    // Transient failed estimate recompute preserves prior estimate rather than wiping it (P1-2)
     const estSpy = vi.spyOn(maasClient, 'estimateProductionCost').mockRejectedValueOnce(new Error('estimate boom'));
     const failedEst = await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
       method: 'PATCH',
@@ -1065,7 +1065,7 @@ describe('Workbench HTTP Router security & API invariants', () => {
     });
     expect(failedEst.status).toBe(200);
     expect(estSpy).toHaveBeenCalledTimes(1);
-    expect(((await failedEst.json()) as { job: { estimate: unknown } }).job.estimate).toBeNull();
+    expect(((await failedEst.json()) as { job: { estimate: { totalCny: number | null } | null } }).job.estimate?.totalCny).toBe(8);
 
     // Stale estimate must NOT overwrite a newer snapshot update
     let releaseEstimate!: (v: Awaited<ReturnType<typeof maasClient.estimateProductionCost>>) => void;
@@ -1096,6 +1096,44 @@ describe('Workbench HTTP Router security & API invariants', () => {
     expect(staleRes.status).toBe(200);
     expect(h.db.getJob(job.id)?.estimate?.totalCny).toBe(99);
     estSpy.mockRestore();
+
+    // Recompute honors includeAnchorImage, countTtsChars (strips *markup*), and anchorStrategy changes (P1-2)
+    h.db.upsertAsset({
+      id: 'person-est-1',
+      jobId: job.id,
+      role: 'person_image',
+      filename: 'person.png',
+      relPath: 'inputs/person.png',
+      mime: 'image/png',
+      sizeBytes: 100,
+    });
+    const estSpy2 = vi.spyOn(maasClient, 'estimateProductionCost');
+    const stratPatch = await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ anchorStrategy: 'faithful_bg' }),
+    });
+    expect(stratPatch.status).toBe(200);
+    expect(estSpy2).toHaveBeenCalledTimes(1);
+    expect(estSpy2.mock.calls[0]?.[8]).toEqual({ includeAnchorImage: true });
+
+    estSpy2.mockClear();
+    const markedPlan = {
+      ...basePlan,
+      canvasWidth: 720,
+      canvasHeight: 1280,
+      maxClipSec: 15,
+      beats: [{ index: 0, startSec: 0, endSec: 4, originalText: '原句', newText: '*高亮*口播' }],
+    };
+    const markedRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ plan: markedPlan }),
+    });
+    expect(markedRes.status).toBe(200);
+    expect(estSpy2.mock.calls[0]?.[5]).toBe(4);
+    expect(estSpy2.mock.calls[0]?.[8]).toEqual({ includeAnchorImage: true });
+    estSpy2.mockRestore();
 
     // Actual trim change > 0.01s clears plan & estimate
     const trimRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
@@ -1351,11 +1389,33 @@ describe('Workbench HTTP Router security & API invariants', () => {
     utimesSync(vjPath, futureTime, futureTime);
     utimesSync(exportPath, futureTime, futureTime);
 
+    // Partial in-progress export (*.mp4.partial.mp4) MUST be ignored (P1-1)
+    const partialPath = join(exportsDir, '999-live.mp4.partial.mp4');
+    writeFileSync(partialPath, 'PARTIAL_BYTES');
+    const partialTime = new Date(Date.now() + 20_000);
+    utimesSync(partialPath, partialTime, partialTime);
+
     const getRes = (await (await fetch(`${h.baseUrl}/api/jobs/${job.id}`)).json()) as {
       job: { result?: { studioModifiedAt?: string; studioExportAvailable?: boolean } };
     };
     expect(getRes.job.result?.studioModifiedAt).toBeTruthy();
     expect(getRes.job.result?.studioExportAvailable).toBe(true);
+
+    // Unreadable/unprobeable export MUST fail 400 and keep OLD_FINAL intact (P1-1)
+    const badSyncRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/studio/sync`, { method: 'POST' });
+    expect(badSyncRes.status).toBe(400);
+    expect(readFileSync(finalPath, 'utf8')).toBe('OLD_FINAL');
+
+    // Make fake ffmpeg report a valid duration on -i probes for readable exports
+    const fakeFfmpeg = join(h.dir, process.platform === 'win32' ? 'fake-ffmpeg.cmd' : 'fake-ffmpeg.sh');
+    writeFileSync(
+      fakeFfmpeg,
+      process.platform === 'win32'
+        ? '@echo off\r\nif "%1"=="-i" echo Duration: 00:00:05.00 1>&2\r\nexit /b 0\r\n'
+        : '#!/bin/sh\nif [ "$1" = "-i" ]; then echo "Duration: 00:00:05.00" >&2; fi\nexit 0\n',
+      'utf8',
+    );
+    if (process.platform !== 'win32') chmodSync(fakeFfmpeg, 0o755);
 
     const syncRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/studio/sync`, { method: 'POST' });
     expect(syncRes.status).toBe(200);

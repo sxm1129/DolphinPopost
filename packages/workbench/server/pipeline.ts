@@ -1203,11 +1203,11 @@ export class ReplicationPipeline {
         signal: input.signal,
         redact: resolved.apiKey,
       });
-      if (input.signal?.aborted) {
-        removeJobFile = true;
-        throw createCancelledError();
-      }
       if (res.code !== 0 || !existsSync(outAbs)) {
+        if (input.signal?.aborted) {
+          // Keep .maas-job.json on cancel/abort so retrying identical inputs resumes instead of double-billing.
+          throw createCancelledError();
+        }
         // Keep .maas-job.json on timeout/retryable failures so the next attempt resumes instead of double-billing.
         throw new Error(res.stderr.trim() || `声音克隆试听失败 (exit ${res.code})`);
       }
@@ -1218,8 +1218,8 @@ export class ReplicationPipeline {
         throw new Error('声音克隆试听输出文件为空');
       }
 
+      // tts.mjs already deleted .maas-job.json on exit 0; persist the paid WAV even if abort raced right at completion.
       removeJobFile = true;
-      assertNotAborted(input.signal);
       if (!this.db.getJob(job.id)) {
         throw new Error('Job not found');
       }
@@ -1237,18 +1237,12 @@ export class ReplicationPipeline {
       const previewWavUrl = `${asset.url}?v=${Date.now()}`;
       const latest = this.db.getJob(job.id);
       if (latest) {
-        assertNotAborted(input.signal);
         const updated = this.db.updateJob(job.id, {
           result: { ...(latest.result ?? {}), previewWavUrl },
         });
         if (updated) this.hub.emit(job.id, 'job', updated);
       }
       return { url: asset.url, relPath: outRel, sizeBytes };
-    } catch (err) {
-      if (input.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
-        removeJobFile = true;
-      }
-      throw err;
     } finally {
       rmSync(txtAbs, { force: true });
       if (removeJobFile) {
@@ -1731,6 +1725,20 @@ export class ReplicationPipeline {
         result: nextAnalyzeResult,
       });
       if (updatedAfterPlan) this.hub.emit(jobId, 'job', updatedAfterPlan);
+
+      // Pause autoRun BEFORE paid anchor generation when LLM script rewrite fell back.
+      const preAnchorAutoCheck = this.db.getJob(jobId);
+      if (!preAnchorAutoCheck || preAnchorAutoCheck.status === 'cancelled') return;
+      if (preAnchorAutoCheck.autoRun && rewritten.fallbackReason) {
+        this.setStage(jobId, 'awaiting_confirm', 'plan', signal);
+        this.log(
+          jobId,
+          'warn',
+          'plan',
+          `全自动模式已暂停于确认页：LLM 文案改写失败 (${rewritten.fallbackReason})，已阻止自动生成付费定妆照与拍摄未改写的原台词，请核对脚本后手动点击生成。`,
+        );
+        return;
+      }
 
       // 4. Generate anchor portrait if person image was uploaded (content-hash cache check)
       if (personAsset && spanSec <= MAX_SINGLE_CLIP_SEC) {

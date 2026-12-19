@@ -1660,7 +1660,8 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
     const outSeen = join(dir, 'seen.mp4');
     writeFileSync(reqFile, JSON.stringify({ prompt: 'replica flap', seconds: 4 }));
 
-    // 1. After seeing HTTP 200 (hasSeenJob=true), sidecar survives 1st & 2nd 404 and deletes on 3rd 404
+    // 1. After seeing HTTP 200 (hasSeenJob=true), sidecar survives 3+ 404 misses inside MAAS_404_GRACE_MS and deletes only once both >=3 misses AND grace elapsed (P1-20)
+    let seenNow = 1_000_000;
     let seenMode: 'processing' | '404' = 'processing';
     let seenPolls = 0;
     const seenFetch: typeof fetch = async (_input, init) => {
@@ -1669,22 +1670,58 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
       if (seenMode === 'processing') return jsonResponse({ job_id: 'vid-seen-1', status: 'processing' });
       return new Response('replica lag', { status: 404 });
     };
-    const envNoWait1 = { ...baseEnv, POPOST_GEN_NO_WAIT: '1', MAAS_RETRY_MAX_ATTEMPTS: '1' };
-    expect((await runGenerator(['video', reqFile, outSeen], envNoWait1, { fetchImpl: seenFetch })).exitCode).toBe(4);
-    expect((await runGenerator(['video', reqFile, outSeen], envNoWait1, { fetchImpl: seenFetch })).exitCode).toBe(4);
+    const envNoWait1 = { ...baseEnv, POPOST_GEN_NO_WAIT: '1', MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' };
+    expect((await runGenerator(['video', reqFile, outSeen], envNoWait1, { fetchImpl: seenFetch, nowImpl: () => seenNow })).exitCode).toBe(4);
+    expect((await runGenerator(['video', reqFile, outSeen], envNoWait1, { fetchImpl: seenFetch, nowImpl: () => seenNow })).exitCode).toBe(4);
     expect(JSON.parse(readFileSync(`${outSeen}.maas-job.json`, 'utf8')).hasSeenJob).toBe(true);
 
     seenMode = '404';
-    const m1 = await runGenerator(['video', reqFile, outSeen], envNoWait1, { fetchImpl: seenFetch });
+    const m1 = await runGenerator(['video', reqFile, outSeen], envNoWait1, { fetchImpl: seenFetch, nowImpl: () => seenNow });
     expect(JSON.parse(m1.stdout).error.retryable).toBe(true);
     expect(existsSync(`${outSeen}.maas-job.json`)).toBe(true);
-    const m2 = await runGenerator(['video', reqFile, outSeen], envNoWait1, { fetchImpl: seenFetch });
+    seenNow += 500;
+    const m2 = await runGenerator(['video', reqFile, outSeen], envNoWait1, { fetchImpl: seenFetch, nowImpl: () => seenNow });
     expect(JSON.parse(m2.stdout).error.retryable).toBe(true);
     expect(existsSync(`${outSeen}.maas-job.json`)).toBe(true);
-    const m3 = await runGenerator(['video', reqFile, outSeen], envNoWait1, { fetchImpl: seenFetch });
-    expect(JSON.parse(m3.stdout).error.retryable).toBe(false);
+    seenNow += 500;
+    const m3InGrace = await runGenerator(['video', reqFile, outSeen], envNoWait1, { fetchImpl: seenFetch, nowImpl: () => seenNow });
+    expect(JSON.parse(m3InGrace.stdout).error.retryable).toBe(true);
+    expect(existsSync(`${outSeen}.maas-job.json`)).toBe(true);
+    seenNow += 30_000;
+    const m4PastGrace = await runGenerator(['video', reqFile, outSeen], envNoWait1, { fetchImpl: seenFetch, nowImpl: () => seenNow });
+    expect(JSON.parse(m4PastGrace.stdout).error.retryable).toBe(false);
     expect(existsSync(`${outSeen}.maas-job.json`)).toBe(false);
-    expect(seenPolls).toBe(4);
+    expect(seenPolls).toBe(5);
+
+    // 1b. Oversized 503/410 error bodies do NOT throw non-retryable MEDIA_TOO_LARGE (P1-18)
+    const outBigErr = join(dir, 'bigerr.mp4');
+    let bigErrMode: '503' | '410' = '503';
+    const bigErrFetch: typeof fetch = async (_input, init) => {
+      if (init?.method === 'POST') return jsonResponse({ job_id: 'vid-bigerr-1', status: 'processing' }, 201);
+      if (bigErrMode === '503') return new Response('X'.repeat(512), { status: 503 });
+      return new Response('G'.repeat(512), { status: 410 });
+    };
+    const envSmallJson = { ...baseEnv, POPOST_GEN_NO_WAIT: '1', MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_MAX_JSON_BYTES: '128' };
+    await runGenerator(['video', reqFile, outBigErr], envSmallJson, { fetchImpl: bigErrFetch });
+    const big503 = await runGenerator(['video', reqFile, outBigErr], envSmallJson, { fetchImpl: bigErrFetch });
+    expect(JSON.parse(big503.stdout).error.code).toBe('HTTP_503');
+    expect(JSON.parse(big503.stdout).error.retryable).toBe(true);
+    expect(existsSync(`${outBigErr}.maas-job.json`)).toBe(true);
+    bigErrMode = '410';
+    const big410 = await runGenerator(['video', reqFile, outBigErr], envSmallJson, { fetchImpl: bigErrFetch });
+    expect(JSON.parse(big410.stdout).error.code).toBe('JOB_NOT_FOUND');
+    expect(existsSync(`${outBigErr}.maas-job.json`)).toBe(false);
+
+    // 1c. Active .reclaim lock is NOT deleted by a contending acquireJobLock (P1-17)
+    const contendLock = join(dir, 'reclaim-contend.lock');
+    const contendReclaim = `${contendLock}.reclaim`;
+    writeFileSync(contendLock, JSON.stringify({ pid: process.pid, token: 'old-tok', createdAt: 1_000 }));
+    writeFileSync(contendReclaim, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+    expect(() => acquireJobLock(contendLock, { staleAgeMs: 60_000 })).toThrow(/locked by another process/i);
+    expect(existsSync(contendReclaim)).toBe(true);
+    expect(existsSync(contendLock)).toBe(true);
+    rmSync(contendReclaim, { force: true });
+    rmSync(contendLock, { force: true });
 
     // 2. Concurrent lock rejects active PID, recovers stale lock and dead PID on POSIX
     const lockPath = join(dir, 'test.maas-job.json.lock');

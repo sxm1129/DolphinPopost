@@ -262,7 +262,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         body: JSON.stringify(body),
       });
       if (!res.ok) {
-        const errText = await readResponseTextLimited(res, jsonMaxBytes);
+        const errText = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
         return errorResult(
           `HTTP_${res.status}`,
           `Image generation failed (${res.status}): ${safeSnippet(errText, 300, apiKey)}`,
@@ -392,6 +392,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         if (saved && saved.reqHash === reqHash && savedJobId) {
           jobId = savedJobId;
           const savedCreatedAtMs = Date.parse(saved.createdAt);
+          const savedFirstMissAtMs = Date.parse(saved.firstMissAt);
           jobState = {
             jobId,
             reqHash,
@@ -399,6 +400,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
             createdAt: Number.isFinite(savedCreatedAtMs) ? saved.createdAt : new Date(nowImpl()).toISOString(),
             hasSeenJob: Boolean(saved.hasSeenJob),
             pollMisses: nonNegativeInt(saved.pollMisses, 0),
+            ...(Number.isFinite(savedFirstMissAtMs) ? { firstMissAt: saved.firstMissAt } : {}),
           };
         }
       } catch {
@@ -460,15 +462,16 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         headers: submitHeaders,
         body: JSON.stringify(body),
       });
-      const text = await readResponseTextLimited(res, jsonMaxBytes);
       if (!res.ok) {
+        const errText = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
         return errorResult(
           `HTTP_${res.status}`,
-          `Video submit failed (${res.status}): ${safeSnippet(text, 300, apiKey)}`,
+          `Video submit failed (${res.status}): ${safeSnippet(errText, 300, apiKey)}`,
           isTransientHttpStatus(res.status),
           apiKey,
         );
       }
+      const text = await readResponseTextLimited(res, jsonMaxBytes);
 
       let created;
       try {
@@ -505,8 +508,8 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
             },
             { deadline },
           );
-          const text = await readResponseTextLimited(res, jsonMaxBytes);
           if (res.status === 410) {
+            const text = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
             removeIfExists(jobFile);
             return {
               fatal: errorResult(
@@ -518,11 +521,17 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
             };
           }
           if (res.status === 404) {
+            const text = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
             jobState.pollMisses = nonNegativeInt(jobState.pollMisses, 0) + 1;
+            if (!jobState.firstMissAt) {
+              jobState.firstMissAt = new Date(nowImpl()).toISOString();
+            }
             const createdAtMs = Date.parse(jobState.createdAt);
             const ageMs = Number.isFinite(createdAtMs) ? nowImpl() - createdAtMs : poll404GraceMs;
+            const firstMissAtMs = Date.parse(jobState.firstMissAt);
+            const missAgeMs = Number.isFinite(firstMissAtMs) ? nowImpl() - firstMissAtMs : poll404GraceMs;
             const shouldDelete = jobState.hasSeenJob
-              ? jobState.pollMisses >= 3
+              ? jobState.pollMisses >= 3 && missAgeMs >= poll404GraceMs
               : ageMs >= poll404GraceMs;
             if (shouldDelete) {
               removeIfExists(jobFile);
@@ -548,6 +557,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
             throw err;
           }
           if (!res.ok) {
+            const text = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
             const snippet = safeSnippet(text, 200, apiKey);
             if (!isTransientHttpStatus(res.status)) {
               return {
@@ -557,6 +567,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
             const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), nowImpl());
             throw createHttpError(res.status, `Poll HTTP ${res.status}: ${snippet}`, retryAfterMs);
           }
+          const text = await readResponseTextLimited(res, jsonMaxBytes);
           let parsed;
           try {
             parsed = JSON.parse(text);
@@ -565,9 +576,10 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
               fatal: errorResult('BAD_RESPONSE', `Video poll response is not valid JSON: ${safeSnippet(text, 200, apiKey)}`, false, apiKey),
             };
           }
-          if (!jobState.hasSeenJob || jobState.pollMisses !== 0) {
+          if (!jobState.hasSeenJob || jobState.pollMisses !== 0 || jobState.firstMissAt) {
             jobState.hasSeenJob = true;
             jobState.pollMisses = 0;
+            delete jobState.firstMissAt;
             persistJobState(false);
           }
           return { state: parsed };

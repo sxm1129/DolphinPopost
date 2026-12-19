@@ -1191,13 +1191,22 @@ export function acquireJobLock(lockPath, opts = {}) {
         } catch {
           // ignore
         }
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          // best-effort cleanup on write failure (e.g. ENOSPC) so no 0-byte orphan lock blocks retries
+        }
       }
       if (err?.code !== 'EEXIST') throw err;
 
       let holder = null;
+      let origIno = null;
+      let origDev = null;
       let fileAgeMs = 0;
       try {
         const st = statSync(lockPath);
+        origIno = st.ino;
+        origDev = st.dev;
         fileAgeMs = nowImpl() - st.mtimeMs;
         holder = JSON.parse(readFileSync(lockPath, 'utf8'));
       } catch {
@@ -1213,7 +1222,71 @@ export function acquireJobLock(lockPath, opts = {}) {
       const isStale = ageMs > staleAgeMs || deadOnPosix || (holder === null && fileAgeMs > 5_000);
 
       if (isStale && attempt < 2) {
-        removeIfExists(lockPath);
+        const reclaimPath = `${lockPath}.reclaim`;
+        let reclaimFd;
+        let ownsReclaim = false;
+        try {
+          reclaimFd = openSync(reclaimPath, 'wx');
+          ownsReclaim = true;
+          writeFileSync(reclaimFd, JSON.stringify({ pid: process.pid, createdAt: nowImpl() }), 'utf8');
+          closeSync(reclaimFd);
+          reclaimFd = undefined;
+          // Re-verify inside the reclaim lock so two reclaimers cannot unlink a newly acquired live lock.
+          let curHolder = null;
+          let curIno = null;
+          let curDev = null;
+          let curAgeMs = 0;
+          let exists = false;
+          try {
+            const curSt = statSync(lockPath);
+            exists = true;
+            curIno = curSt.ino;
+            curDev = curSt.dev;
+            curAgeMs = nowImpl() - curSt.mtimeMs;
+            curHolder = JSON.parse(readFileSync(lockPath, 'utf8'));
+          } catch {
+            curHolder = null;
+          }
+          if (exists) {
+            const sameToken =
+              typeof holder?.token === 'string' &&
+              holder.token.length > 0 &&
+              curHolder?.token === holder.token;
+            const sameUnreadable =
+              holder === null &&
+              curHolder === null &&
+              origIno !== null &&
+              curIno === origIno &&
+              curDev === origDev &&
+              curAgeMs > 5_000;
+            if (sameToken || sameUnreadable) {
+              removeIfExists(lockPath);
+            }
+          }
+        } catch (reclaimErr) {
+          if (reclaimFd !== undefined) {
+            try {
+              closeSync(reclaimFd);
+            } catch {
+              // ignore
+            }
+            reclaimFd = undefined;
+          }
+          if (reclaimErr?.code === 'EEXIST') {
+            try {
+              const rSt = statSync(reclaimPath);
+              if (nowImpl() - rSt.mtimeMs > 10_000) {
+                removeIfExists(reclaimPath);
+              }
+            } catch {
+              // ignore
+            }
+          }
+        } finally {
+          if (ownsReclaim) {
+            removeIfExists(reclaimPath);
+          }
+        }
         continue;
       }
       const lockErr = new Error(

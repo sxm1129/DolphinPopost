@@ -257,7 +257,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
         }
       }
       const patch: Parameters<typeof api.updateConfig>[0] = {
-        ...(baseUrlDirtyRef.current || configLoadFailed || trimmedUrl !== config.baseUrl
+        ...(baseUrlDirtyRef.current || (!configLoadFailed && trimmedUrl !== config.baseUrl)
           ? { baseUrl: trimmedUrl }
           : {}),
         ...(trimmedKey ? { apiKey: trimmedKey } : {}),
