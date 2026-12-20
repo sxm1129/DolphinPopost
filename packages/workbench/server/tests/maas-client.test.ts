@@ -1212,6 +1212,62 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
     expect(floodOut.fallbackReason).toBeTruthy();
     expect(Date.now() - startMs).toBeLessThan(1_000);
 
+    // 200-beat JSON inside surrounding prose parses outer object first without exhausting attempt cap
+    const manyBeats = Array.from({ length: 205 }, (_, i) => ({
+      index: i,
+      startSec: i,
+      endSec: i + 1,
+      originalText: `原句${i}`,
+      newText: `原句${i}`,
+      maxChars: 12,
+    }));
+    const manyBeatsJson = JSON.stringify({
+      beats: manyBeats.map((b) => ({ index: b.index, newText: `新句${b.index}` })),
+    });
+    const manyOut = await rewriteScriptWithLlm(
+      'https://maas.example',
+      'sk-key',
+      'demo-llm',
+      { ...baseRewriteInput, beats: manyBeats },
+      async () =>
+        new Response(JSON.stringify({ choices: [{ message: { content: `Sure:\n${manyBeatsJson}\nDone.` } }] }), {
+          status: 200,
+        }),
+    );
+    expect(manyOut.fallbackReason).toBeUndefined();
+    expect(manyOut.beats[204]?.newText).toBe('新句204');
+
+    // Leading stray '{' with an unclosed quote does not hide a valid trailing JSON object
+    const quoteDesyncOut = await rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', baseRewriteInput, async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content:
+                  'Note {draft "x} {"beats":[{"index":0,"newText":"第一句改写"},{"index":1,"newText":"第二句改写"}]}',
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+    expect(quoteDesyncOut.fallbackReason).toBeUndefined();
+    expect(quoteDesyncOut.beats[0]?.newText).toBe('第一句改写');
+    expect(quoteDesyncOut.beats[1]?.newText).toBe('第二句改写');
+
+    // Deeply nested non-JSON stays fast with bounded slice budget
+    const nestedStart = Date.now();
+    const nestedOut = await rewriteScriptWithLlm('https://maas.example', 'sk-key', 'demo-llm', baseRewriteInput, async () =>
+      new Response(
+        JSON.stringify({ choices: [{ message: { content: `${'{'.repeat(200)}${'x'.repeat(500_000)}${'}'.repeat(200)}` } }] }),
+        { status: 200 },
+      ),
+    );
+    expect(nestedOut.fallbackReason).toBeTruthy();
+    expect(Date.now() - nestedStart).toBeLessThan(1_000);
+
     // normalizeMaasBaseUrl rejects bare ? / # and strips double slashes before /v1
     expect(() => normalizeMaasBaseUrl('https://maas.example/v1?')).toThrow(/query parameters or hash/i);
     expect(() => normalizeMaasBaseUrl('https://maas.example/v1#')).toThrow(/query parameters or hash/i);

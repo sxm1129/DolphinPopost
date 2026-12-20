@@ -2598,12 +2598,24 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
     });
     expect(JSON.parse(rImgTooBig.stdout).error).toMatchObject({ code: 'MEDIA_TOO_LARGE', retryable: false });
 
-    // 6. acquireJobLock respects updatedAt heartbeat timestamp for active long-running locks
+    // 6. acquireJobLock respects updatedAt heartbeat timestamp and recovers stale legacy token-less .reclaim files
     const hbLock = join(dir, 'heartbeat.lock');
     writeFileSync(
       hbLock,
       JSON.stringify({ pid: process.pid, token: 'live-hb', createdAt: 1_000, updatedAt: Date.now() }),
     );
     expect(() => acquireJobLock(hbLock, { staleAgeMs: 60_000 })).toThrow(/locked by another process/i);
+
+    const legacyLock = join(dir, 'legacy-reclaim.lock');
+    const legacyReclaim = `${legacyLock}.reclaim`;
+    const pastTime = new Date(Date.now() - 120_000);
+    writeFileSync(legacyLock, JSON.stringify({ pid: process.pid, token: 'old-tok', createdAt: 1_000 }));
+    utimesSync(legacyLock, pastTime, pastTime);
+    writeFileSync(legacyReclaim, JSON.stringify({ pid: 999_999, createdAt: 1_000 }));
+    utimesSync(legacyReclaim, pastTime, pastTime);
+    const releaseLegacy = acquireJobLock(legacyLock, { staleAgeMs: 60_000 });
+    expect(existsSync(legacyReclaim)).toBe(false);
+    releaseLegacy();
+    expect(existsSync(legacyLock)).toBe(false);
   });
 });

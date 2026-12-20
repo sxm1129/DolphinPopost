@@ -1330,12 +1330,12 @@ function collectBalancedJsonObjects(text: string): Record<string, unknown>[] {
     // scan for balanced JSON objects inside surrounding prose
   }
 
-  // Single O(N) stack scan avoids O(N^2) rescanning on runs of unclosed '{'.
+  // Pass 1: single O(N) string-aware stack scan collects matched [start, end] spans,
+  // then parses outer-first with bounded parse attempts and slice bytes.
+  const spans: Array<[number, number]> = [];
   const openStack: number[] = [];
   let inString = false;
   let escaped = false;
-  let parseAttempts = 0;
-  const MAX_PARSE_ATTEMPTS = 200;
   for (let i = 0; i < trimmed.length; i++) {
     const ch = trimmed[i];
     if (inString) {
@@ -1350,16 +1350,87 @@ function collectBalancedJsonObjects(text: string): Record<string, unknown>[] {
       openStack.push(i);
     } else if (ch === '}' && openStack.length > 0) {
       const start = openStack.pop()!;
-      if (parseAttempts >= MAX_PARSE_ATTEMPTS) continue;
-      parseAttempts += 1;
-      const candidate = trimmed.slice(start, i + 1);
-      try {
-        const parsed = JSON.parse(candidate) as unknown;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          results.push(parsed as Record<string, unknown>);
+      spans.push([start, i]);
+    }
+  }
+
+  spans.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+
+  let parseAttempts = 0;
+  let sliceBytesUsed = 0;
+  let coveredUntil = -1;
+  const MAX_PARSE_ATTEMPTS = 200;
+  const MAX_SLICE_BYTES = 4 * MAX_JSON_BYTES;
+  const tryParseSpan = (start: number, end: number): Record<string, unknown> | null => {
+    const spanLen = end - start + 1;
+    if (parseAttempts >= MAX_PARSE_ATTEMPTS || sliceBytesUsed + spanLen > MAX_SLICE_BYTES) return null;
+    parseAttempts += 1;
+    sliceBytesUsed += spanLen;
+    try {
+      const parsed = JSON.parse(trimmed.slice(start, end + 1)) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // ignore invalid candidate span
+    }
+    return null;
+  };
+
+  for (const [start, end] of spans) {
+    if (start <= coveredUntil) continue;
+    const parsed = tryParseSpan(start, end);
+    if (parsed) {
+      results.push(parsed);
+      coveredUntil = Math.max(coveredUntil, end);
+    }
+  }
+
+  // Pass 2 (only if Pass 1 hit an unclosed '{'/stray quote and found no object with `beats`):
+  // retry strictly from `{"` / `{ "` starts after the first unclosed '{', with bounded scan budget.
+  const hasBeats = results.some((obj) => Array.isArray(obj.beats));
+  if (!hasBeats && (inString || openStack.length > 0)) {
+    const objectStartRe = /\{\s*"/g;
+    let scannedBytes = 0;
+    let match: RegExpExecArray | null;
+    let fallbackTries = 0;
+    while ((match = objectStartRe.exec(trimmed)) !== null) {
+      if (fallbackTries >= 50 || scannedBytes >= MAX_SLICE_BYTES) break;
+      const start = match.index;
+      if (start <= coveredUntil) continue;
+      fallbackTries += 1;
+      let depth = 0;
+      let sInStr = false;
+      let sEsc = false;
+      let matchedEnd = -1;
+      for (let i = start; i < trimmed.length; i++) {
+        scannedBytes += 1;
+        if (scannedBytes > MAX_SLICE_BYTES) break;
+        const ch = trimmed[i];
+        if (sInStr) {
+          if (sEsc) sEsc = false;
+          else if (ch === '\\') sEsc = true;
+          else if (ch === '"') sInStr = false;
+          continue;
         }
-      } catch {
-        // keep scanning for next candidate object
+        if (ch === '"') sInStr = true;
+        else if (ch === '{') depth += 1;
+        else if (ch === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            matchedEnd = i;
+            break;
+          }
+        }
+      }
+      if (matchedEnd !== -1) {
+        const parsed = tryParseSpan(start, matchedEnd);
+        if (parsed) {
+          results.push(parsed);
+          coveredUntil = Math.max(coveredUntil, matchedEnd);
+          objectStartRe.lastIndex = matchedEnd + 1;
+          if (Array.isArray(parsed.beats)) break;
+        }
       }
     }
   }

@@ -1619,11 +1619,23 @@ export function acquireJobLock(lockPath, opts = {}) {
                   } catch {
                     curRHolder = null;
                   }
+                  const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
                   const sameReclaimToken =
-                    typeof rHolder?.token === 'string' &&
+                    isObj(rHolder) &&
+                    isObj(curRHolder) &&
+                    typeof rHolder.token === 'string' &&
                     rHolder.token.length > 0 &&
-                    curRHolder?.token === rHolder.token;
-                  if (sameReclaimToken || (rHolder === null && curRHolder === null)) {
+                    curRHolder.token === rHolder.token;
+                  const sameLegacyReclaim =
+                    isObj(rHolder) &&
+                    isObj(curRHolder) &&
+                    rHolder.token === undefined &&
+                    curRHolder.token === undefined &&
+                    typeof rHolder.pid === 'number' &&
+                    typeof rHolder.createdAt === 'number' &&
+                    rHolder.pid === curRHolder.pid &&
+                    rHolder.createdAt === curRHolder.createdAt;
+                  if (sameReclaimToken || sameLegacyReclaim || (rHolder === null && curRHolder === null)) {
                     removeIfExists(reclaimPath);
                   }
                 }
