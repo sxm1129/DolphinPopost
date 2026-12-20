@@ -106,6 +106,8 @@ export function App() {
   const [dismissedStatusKey, setDismissedStatusKey] = useState('');
 
   const selectSeqRef = useRef(0);
+  const refreshSeqRef = useRef(0);
+  const deletedJobIdsRef = useRef<Set<string>>(new Set());
   const maasFetchSeqRef = useRef(0);
   const jobsCountRef = useRef(JOBS_PAGE_SIZE);
   const prevStatusRef = useRef<JobRecord['status'] | null>(null);
@@ -127,20 +129,34 @@ export function App() {
     beforeLeaveDiscardRef.current = fn;
   }, []);
 
-  const refreshJobList = useCallback(async () => {
+  const refreshJobList = useCallback(async (): Promise<JobRecord[] | null> => {
+    const seq = ++refreshSeqRef.current;
     const page = await api.listJobs({ limit: Math.max(JOBS_PAGE_SIZE, jobsCountRef.current), offset: 0 });
-    setJobs(page.jobs);
-    setJobsTotal(page.total);
-    return page.jobs;
+    if (seq !== refreshSeqRef.current) return null;
+    const filtered = page.jobs.filter((j) => !deletedJobIdsRef.current.has(j.id));
+    const removedCount = page.jobs.length - filtered.length;
+    setJobs((prev) => {
+      const prevById = new Map(prev.map((j) => [j.id, j]));
+      return filtered.map((incoming) => {
+        const existing = prevById.get(incoming.id);
+        return existing && !shouldApplyServerJob(existing, incoming) ? existing : incoming;
+      });
+    });
+    setJobsTotal(Math.max(0, page.total - removedCount));
+    return filtered;
   }, []);
 
   const handleLoadMoreJobs = useCallback(async () => {
     if (loadingMoreJobs) return;
+    const seq = refreshSeqRef.current;
     setLoadingMoreJobs(true);
     try {
       const page = await api.listJobs({ limit: JOBS_PAGE_SIZE, offset: jobs.length });
-      setJobs((prev) => mergeJobsById(prev, page.jobs));
-      setJobsTotal(page.total);
+      if (seq !== refreshSeqRef.current) return;
+      const filtered = page.jobs.filter((j) => !deletedJobIdsRef.current.has(j.id));
+      const removedCount = page.jobs.length - filtered.length;
+      setJobs((prev) => mergeJobsById(prev, filtered));
+      setJobsTotal(Math.max(0, page.total - removedCount));
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
     } finally {
@@ -149,6 +165,7 @@ export function App() {
   }, [loadingMoreJobs, jobs.length]);
 
   const applyServerJob = useCallback((updated: JobRecord) => {
+    if (deletedJobIdsRef.current.has(updated.id)) return false;
     setJobs((prev) =>
       prev.map((j) => (j.id === updated.id && shouldApplyServerJob(j, updated) ? updated : j)),
     );
@@ -173,6 +190,7 @@ export function App() {
 
   useEffect(() => {
     let cancelled = false;
+    const initRefreshSeq = refreshSeqRef.current;
     void (async () => {
       const [cfgRes, listRes] = await Promise.allSettled([
         api.getConfig(),
@@ -220,21 +238,27 @@ export function App() {
       }
 
       if (listRes.status === 'fulfilled') {
-        setJobs(listRes.value.jobs);
-        setJobsTotal(listRes.value.total);
-        const first = listRes.value.jobs[0];
-        if (first && selectSeqRef.current === 0) {
-          try {
-            const detail = await api.getJob(first.id);
-            if (cancelled || selectSeqRef.current !== 0) return;
-            prevStatusRef.current = detail.job.status;
-            activeJobRef.current = detail.job;
-            setActiveJob(detail.job);
-            setEvents(detail.events);
-            setStep(inferStep(detail.job));
-          } catch (e) {
-            if (!cancelled && selectSeqRef.current === 0) {
-              setErrorMsg(e instanceof Error ? e.message : String(e));
+        if (refreshSeqRef.current === initRefreshSeq) {
+          const filtered = listRes.value.jobs.filter((j) => !deletedJobIdsRef.current.has(j.id));
+          const removedCount = listRes.value.jobs.length - filtered.length;
+          setJobs(filtered);
+          setJobsTotal(Math.max(0, listRes.value.total - removedCount));
+          const first = filtered[0];
+          if (first && selectSeqRef.current === 0) {
+            try {
+              const detail = await api.getJob(first.id);
+              if (cancelled || selectSeqRef.current !== 0 || deletedJobIdsRef.current.has(detail.job.id)) return;
+              if (!shouldApplyServerJob(activeJobRef.current, detail.job)) return;
+              prevStatusRef.current = detail.job.status;
+              activeJobRef.current = detail.job;
+              activeJobIdRef.current = detail.job.id;
+              setActiveJob(detail.job);
+              setEvents(detail.events);
+              setStep(inferStep(detail.job));
+            } catch (e) {
+              if (!cancelled && selectSeqRef.current === 0) {
+                setErrorMsg(e instanceof Error ? e.message : String(e));
+              }
             }
           }
         }
@@ -404,19 +428,22 @@ export function App() {
   };
 
   const handleSelectJob = async (jobId: string) => {
+    if (deletedJobIdsRef.current.has(jobId)) return;
     const seq = ++selectSeqRef.current;
     if (activeJobIdRef.current) {
       const canLeave = await confirmLeaveCurrentStep();
-      if (!canLeave || seq !== selectSeqRef.current) return;
+      if (!canLeave || seq !== selectSeqRef.current || deletedJobIdsRef.current.has(jobId)) return;
     }
-    if (seq !== selectSeqRef.current) return;
+    if (seq !== selectSeqRef.current || deletedJobIdsRef.current.has(jobId)) return;
     setErrorMsg('');
     setSseDisconnected(false);
     try {
       const detail = await api.getJob(jobId);
-      if (seq !== selectSeqRef.current) return;
+      if (seq !== selectSeqRef.current || deletedJobIdsRef.current.has(detail.job.id)) return;
+      if (!shouldApplyServerJob(activeJobRef.current, detail.job)) return;
       prevStatusRef.current = detail.job.status;
       activeJobRef.current = detail.job;
+      activeJobIdRef.current = detail.job.id;
       setActiveJob(detail.job);
       setEvents(detail.events);
       setStep(inferStep(detail.job));
@@ -437,6 +464,7 @@ export function App() {
       if (seq !== selectSeqRef.current) return;
       prevStatusRef.current = job.status;
       activeJobRef.current = job;
+      activeJobIdRef.current = job.id;
       setActiveJob(job);
       setEvents([]);
       setStep(1);
@@ -449,20 +477,34 @@ export function App() {
     setErrorMsg('');
     try {
       await api.deleteJob(jobId);
-      const list = await refreshJobList();
-      if (activeJobIdRef.current === jobId) {
+      const firstDelete = !deletedJobIdsRef.current.has(jobId);
+      deletedJobIdsRef.current.add(jobId);
+      refreshSeqRef.current += 1;
+      setJobs((prev) => prev.filter((j) => j.id !== jobId));
+      if (firstDelete) {
+        setJobsTotal((prev) => Math.max(0, prev - 1));
+      }
+      const wasActive = activeJobIdRef.current === jobId;
+      let deleteSelectSeq = selectSeqRef.current;
+      if (wasActive) {
         selectSeqRef.current += 1;
+        deleteSelectSeq = selectSeqRef.current;
         beforeLeaveStepRef.current = null;
         beforeLeaveDiscardRef.current = null;
+        setSseReconnecting(false);
         setSseDisconnected(false);
+        prevStatusRef.current = null;
+        activeJobRef.current = null;
+        activeJobIdRef.current = null;
+        setActiveJob(null);
+        setEvents([]);
+        setStep(1);
+      }
+      const list = await refreshJobList();
+      if (wasActive && list && selectSeqRef.current === deleteSelectSeq) {
         const next = list[0];
         if (next) {
           await handleSelectJob(next.id);
-        } else {
-          prevStatusRef.current = null;
-          activeJobRef.current = null;
-          setActiveJob(null);
-          setEvents([]);
         }
       }
     } catch (e) {

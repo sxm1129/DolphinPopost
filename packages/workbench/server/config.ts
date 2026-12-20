@@ -310,6 +310,19 @@ export function ensureSpaceSafeCommand(
         const fallbackRoot = `${systemDrive}\\popost-wb-links-${getWindowsUserHash()}`;
         let fallbackRejectReason: string | null = null;
         if (!WIN_UNSAFE_PATH_RE.test(fallbackRoot)) {
+          let createdFallback = false;
+          let fallbackAccepted = false;
+          const cleanupCreatedFallback = () => {
+            if (!createdFallback) return;
+            try {
+              const cur = lstatSync(fallbackRoot);
+              if (!cur.isSymbolicLink() && cur.isDirectory()) {
+                rmSync(fallbackRoot, { recursive: true, force: true });
+              }
+            } catch {
+              // best-effort cleanup so retries do not wedge on a weak-ACL empty dir
+            }
+          };
           try {
             let existed = false;
             try {
@@ -326,7 +339,8 @@ export function ensureSpaceSafeCommand(
             }
             if (!fallbackRejectReason) {
               if (!existed) {
-                mkdirSync(fallbackRoot, { recursive: true, mode: 0o700 });
+                const created = mkdirSync(fallbackRoot, { recursive: true, mode: 0o700 });
+                createdFallback = created !== undefined;
               }
               const st = lstatSync(fallbackRoot);
               if (st.isSymbolicLink() || !st.isDirectory()) {
@@ -337,6 +351,7 @@ export function ensureSpaceSafeCommand(
                 const whoami = execFileSync('whoami', [], { encoding: 'utf8', timeout: 5_000 }).trim().toLowerCase();
                 if (!existed && whoami) {
                   // Newly created dirs inherit %SystemDrive% ACEs (Authenticated Users Modify); tighten immediately.
+                  // icacls consumes only one Sid:perm per /grant:r switch.
                   execFileSync(
                     'icacls',
                     [
@@ -344,7 +359,9 @@ export function ensureSpaceSafeCommand(
                       '/inheritance:r',
                       '/grant:r',
                       '*S-1-5-18:(OI)(CI)F',
+                      '/grant:r',
                       '*S-1-5-32-544:(OI)(CI)F',
+                      '/grant:r',
                       `${whoami}:(OI)(CI)F`,
                     ],
                     { encoding: 'utf8', timeout: 5_000 },
@@ -370,13 +387,19 @@ export function ensureSpaceSafeCommand(
                   fallbackRejectReason = `Refusing to reuse shared or untrusted Windows fallback wrapper root: "${fallbackRoot}"`;
                 } else {
                   candidateRoot = fallbackRoot;
+                  fallbackAccepted = true;
                 }
               } else {
                 candidateRoot = fallbackRoot;
+                fallbackAccepted = true;
               }
             }
           } catch {
             // Fall through to explicit actionable error below
+          } finally {
+            if (!fallbackAccepted) {
+              cleanupCreatedFallback();
+            }
           }
         }
         if (fallbackRejectReason) {

@@ -36,6 +36,8 @@ export function ModelPicker({
   onChange,
 }: ModelPickerProps) {
   const customInputRef = useRef<HTMLInputElement>(null);
+  const prevValueRef = useRef(value);
+  const userTypedInCustomRef = useRef<string | null>(null);
   const dedupedPrimary = useMemo(() => buildModelOptions(primaryOptions, []), [primaryOptions]);
   const mergedOptions = useMemo(() => buildModelOptions(primaryOptions, allOptions), [primaryOptions, allOptions]);
   const fallbackOptions = useMemo(() => {
@@ -48,8 +50,15 @@ export function ModelPicker({
   const showCustomInput = manualCustom || normalized.isCustom;
 
   useEffect(() => {
-    if (normalized.hasCurrentInOptions) {
+    const valueChanged = value !== prevValueRef.current;
+    prevValueRef.current = value;
+    if (!valueChanged || !normalized.hasCurrentInOptions) return;
+    const isFocused = document.activeElement === customInputRef.current;
+    const matchesTyped =
+      userTypedInCustomRef.current !== null && value.trim() === userTypedInCustomRef.current.trim();
+    if (!isFocused && !matchesTyped) {
       setManualCustom(false);
+      userTypedInCustomRef.current = null;
     }
   }, [normalized.hasCurrentInOptions, value]);
 
@@ -67,10 +76,12 @@ export function ModelPicker({
         onChange={(e) => {
           const next = e.target.value;
           if (next === CUSTOM_MODEL_OPTION) {
+            userTypedInCustomRef.current = value;
             setManualCustom(true);
             window.setTimeout(() => customInputRef.current?.focus(), 0);
             return;
           }
+          userTypedInCustomRef.current = null;
           setManualCustom(false);
           onChange(next);
         }}
@@ -106,7 +117,11 @@ export function ModelPicker({
           disabled={disabled}
           onFocus={onFocus}
           onBlur={onBlur}
-          onChange={(e) => onChange(e.target.value)}
+          onChange={(e) => {
+            const nextValue = e.target.value;
+            userTypedInCustomRef.current = nextValue;
+            onChange(nextValue);
+          }}
           placeholder={customPlaceholder}
         />
       )}
@@ -270,6 +285,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
       setDirtyDefaultsCount(0);
       setBaseUrl(updated.baseUrl);
       setDefaults(updated.defaults);
+      setApiKey('');
 
       if (updated.baseUrl && updated.hasApiKey) {
         try {
@@ -278,11 +294,10 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
           if (nextModels.unconfigured) {
             setCatalog(EMPTY_MODELS);
             onSaved(updated, EMPTY_MODELS, 'unconfigured', '');
-            setErr('服务端提示 MaaS 尚未完成配置，请核对 Base URL 与 API Key。');
+            setErr('配置已保存，但服务端提示 MaaS 尚未完成配置，请核对 Base URL 与 API Key。');
             return;
           }
           setCatalog(nextModels);
-          setApiKey('');
           onSaved(updated, nextModels, 'connected', '');
           const missingDefault =
             !updated.defaults.llm.trim() ||
@@ -306,7 +321,6 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
       }
 
       setCatalog(EMPTY_MODELS);
-      setApiKey('');
       onSaved(updated, EMPTY_MODELS, 'unconfigured', '');
       if (willClearKeyOnOriginChange || updated.apiKeyCleared) {
         setNotice('已切换或清空 MaaS 网关并出于安全考虑自动清除旧 API Key，请填写新网关的 API Key 后再次保存。');
@@ -450,6 +464,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
             id="settings-base-url"
             className="wb-input"
             value={baseUrl}
+            disabled={busy}
             onChange={(e) => {
               baseUrlDirtyRef.current = true;
               setBaseUrl(e.target.value);
@@ -487,6 +502,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
             type="password"
             autoComplete="off"
             value={apiKey}
+            disabled={busy}
             onChange={(e) => setApiKey(e.target.value)}
             placeholder="仅存本机受限配置，永不回传浏览器"
           />

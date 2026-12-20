@@ -440,6 +440,7 @@ describe('ReplicationPipeline & helpers', () => {
     const afterProduce = db.getJob('job-test');
     expect(afterProduce?.status).toBe('completed');
     expect(afterProduce?.result?.outputMp4Url).toContain('final.mp4');
+    expect(afterProduce?.result?.renderedVoiceMode).toBe('native_host');
     // Without local POPOST_ASR_CMD, speech-check is skipped gracefully (never crashing exit 2 after video gen)
     expect(recordedCalls.some((c) => c.args.includes('speech-check'))).toBe(false);
     expect(afterProduce?.result?.speechShare).toBeUndefined();
@@ -577,6 +578,7 @@ describe('ReplicationPipeline & helpers', () => {
     // voice.m4a registered under voice_track & stale reviewSheetUrl explicitly cleared
     const done = db.getJob('job-test');
     expect(done?.status).toBe('completed');
+    expect(done?.result?.renderedVoiceMode).toBe('clone_narration');
     expect(done?.result?.clonedWavUrl).toContain('project/assets/voice.m4a');
     expect(done?.result?.reviewSheetUrl).toBeUndefined();
     const audioAsset = db.getAssetByRole('job-test', 'voice_track');
@@ -2848,6 +2850,54 @@ describe('ReplicationPipeline & helpers', () => {
     }
   });
 
+  it('[Batch2][P2-1] parseLastJsonObject prefers top-level describe JSON after unbalanced prefix and escaped quotes', async () => {
+    const h = createTestHarness({ withPerson: false });
+    try {
+      const asrCfg = {
+        getResolved: () => ({
+          ...h.configStore.getResolved(),
+          tools: { ...h.configStore.getResolved().tools, asrCmd: 'fake-asr' },
+        }),
+      } as unknown as typeof h.configStore;
+      let describeStdout =
+        'warn: unclosed { "err\n{"speechKind":{"status":"failed","kinds":"unconfirmed","phrases":0},"soundReading":{"analysis":"failed","why":"bad \\"fmt\\""},"pictures":{"shots":1,"transitions":[],"note":"open"},"leftOut":[{"part":"speech","because":"asr crash"}]}';
+      const asrPipe = new ReplicationPipeline({
+        db: h.db,
+        configStore: asrCfg,
+        hub: h.hub,
+        runner: async (cmd, args) => {
+          const joined = args.join(' ');
+          if (cmd.includes('ffmpeg')) {
+            mkdirSync(join(h.workDir, 'inputs'), { recursive: true });
+            writeFileSync(String(args[args.length - 1]), 'CLIP', 'utf8');
+            return { code: 0, stdout: '', stderr: 'Duration: 00:00:06.00' };
+          }
+          if (joined.includes('video describe')) {
+            return { code: 0, stdout: describeStdout, stderr: '' };
+          }
+          return { code: 0, stdout: '{}', stderr: '' };
+        },
+      });
+      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      expect(existsSync(join(h.workDir, 'ref/.describe-key'))).toBe(false);
+      expect(h.db.getJob('job-test')?.status).toBe('failed');
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('语音转写失败');
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('asr crash');
+
+      // Also confirm top-level speechKind.status === 'failed' alone (no leftOut) triggers failure.
+      h.db.updateJob('job-test', { status: 'queued', errorMessage: null });
+      describeStdout =
+        'warn: unclosed { "err\n{"speechKind":{"status":"failed","kinds":"unconfirmed","phrases":0},"soundReading":{"analysis":"failed","why":"bad \\"fmt\\""},"pictures":{"shots":1,"transitions":[],"note":"open"},"leftOut":[]}';
+      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      expect(existsSync(join(h.workDir, 'ref/.describe-key'))).toBe(false);
+      expect(h.db.getJob('job-test')?.status).toBe('failed');
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('语音转写失败');
+    } finally {
+      h.hub.close();
+      h.db.close();
+    }
+  });
+
   it.skipIf(process.platform === 'win32')('[Batch2][P1-14] defaultChildRunner reaps orphan descendant left in aborted process group', async () => {
     const dir = makeTempDir('wb-pgid-');
     const pidFile = join(dir, 'orphan.pid');
@@ -3006,23 +3056,25 @@ describe('ReplicationPipeline & helpers', () => {
     // Delete job right after hostShot spawns, before brollShot runs its db.getJob guard.
     const originalGetJob = h.db.getJob.bind(h.db);
     let sawReqHost = false;
-    vi.spyOn(h.db, 'getJob').mockImplementation((id) => {
-      if (existsSync(join(h.workDir, 'inputs/req-broll.json'))) {
-        sawReqHost = true;
-        return null;
-      }
-      return originalGetJob(id);
-    });
-    const runPromise = pipe.runProduceStage('job-test', new AbortController().signal);
-    await hostStarted;
-    await runPromise;
+    try {
+      vi.spyOn(h.db, 'getJob').mockImplementation((id) => {
+        if (existsSync(join(h.workDir, 'inputs/req-broll.json'))) {
+          sawReqHost = true;
+          return null;
+        }
+        return originalGetJob(id);
+      });
+      const runPromise = pipe.runProduceStage('job-test', new AbortController().signal);
+      await hostStarted;
+      await runPromise;
 
-    expect(sawReqHost).toBe(true);
-    expect(hostAborted).toBe(true);
-    expect(hostSettled).toBe(true);
-
-    vi.restoreAllMocks();
-    h.hub.close();
-    h.db.close();
+      expect(sawReqHost).toBe(true);
+      expect(hostAborted).toBe(true);
+      expect(hostSettled).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+      h.hub.close();
+      h.db.close();
+    }
   });
 });

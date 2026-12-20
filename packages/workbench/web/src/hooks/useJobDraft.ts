@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { JobModels, JobRecord } from '../../../shared/types.ts';
+import { MAX_TITLE_LEN, type JobModels, type JobRecord } from '../../../shared/types.ts';
 import { api, DEFAULT_JOB_TITLE } from '../api.ts';
 
 export type DraftField =
@@ -299,7 +299,7 @@ export function useJobDraft({
 
         if (fieldsToSend.has('topic')) {
           patch.topic = snap.topic;
-          patch.title = snap.topic.trim() || DEFAULT_JOB_TITLE;
+          patch.title = snap.topic.trim().slice(0, MAX_TITLE_LEN) || DEFAULT_JOB_TITLE;
         }
         if (fieldsToSend.has('refAudioText')) {
           patch.refAudioText = snap.refAudioText;
@@ -311,14 +311,24 @@ export function useJobDraft({
           patch.trimStartSec = snap.trimStartSec;
           patch.trimEndSec = snap.trimEndSec;
         }
-        if (
-          fieldsToSend.has('models.llm') ||
-          fieldsToSend.has('models.image') ||
-          fieldsToSend.has('models.video') ||
-          fieldsToSend.has('models.videoResolution') ||
-          fieldsToSend.has('models.tts')
-        ) {
-          patch.models = { ...snap.models };
+        const modelPatch: Partial<JobModels> = {};
+        if (fieldsToSend.has('models.llm')) {
+          modelPatch.llm = snap.models.llm;
+        }
+        if (fieldsToSend.has('models.image')) {
+          modelPatch.image = snap.models.image;
+        }
+        if (fieldsToSend.has('models.video')) {
+          modelPatch.video = snap.models.video;
+        }
+        if (fieldsToSend.has('models.videoResolution')) {
+          modelPatch.videoResolution = snap.models.videoResolution;
+        }
+        if (fieldsToSend.has('models.tts')) {
+          modelPatch.tts = snap.models.tts;
+        }
+        if (Object.keys(modelPatch).length > 0) {
+          patch.models = modelPatch;
         }
 
         if (Object.keys(patch).length === 0) return;

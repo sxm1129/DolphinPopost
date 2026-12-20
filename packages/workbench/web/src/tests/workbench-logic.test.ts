@@ -7,7 +7,9 @@ import {
   normalizeModelPickerState,
   type PlanWithMeta,
 } from '../api.ts';
+import { getAssetReplaceConfirmMessage } from '../components/Step1Inputs.tsx';
 import { computeConfirmBlockers, MAX_ANCHOR_PROMPT_LEN } from '../components/Step2ReviewPlan.tsx';
+import { resolveDeliveredVoiceInfo } from '../components/Step4Deliver.tsx';
 import {
   computeUploadPreflight,
   getTrimInvalidationWarning,
@@ -361,6 +363,208 @@ describe('computeConfirmBlockers', () => {
     const omitted = computeConfirmBlockers(base);
     expect(omitted.anchorPromptStale).toBe(false);
     expect(omitted.blockers).toEqual([]);
+  });
+
+  it('blocks when switching savedAnchorStrategy from raw_original to non-raw even if old anchor asset exists', () => {
+    const base = {
+      hasPersonImage: true,
+      hasAnchorAsset: true,
+      savedAnchorStrategy: 'raw_original' as const,
+      anchorStrategy: 'faithful_bg' as const,
+      voiceMode: 'native_host' as const,
+      hasRefAudio: false,
+      plan: makePlan(),
+      rewriteWarningAcked: true,
+      config: makeConfig(),
+      videoModel: 'veo-2',
+      ttsModel: 'tts-1',
+    };
+
+    const switchedFaithful = computeConfirmBlockers({ ...base, anchorPromptStale: true });
+    expect(switchedFaithful.missingAnchor).toBe(true);
+    expect(switchedFaithful.anchorPromptStale).toBe(false);
+    expect(switchedFaithful.blockers).toEqual(['请先重新生成定妆照，或将定妆策略切换为原图直出']);
+
+    const switchedCreative = computeConfirmBlockers({ ...base, anchorStrategy: 'creative' });
+    expect(switchedCreative.missingAnchor).toBe(true);
+    expect(switchedCreative.blockers).toEqual(['请先重新生成定妆照，或将定妆策略切换为原图直出']);
+
+    const stayedRaw = computeConfirmBlockers({ ...base, anchorStrategy: 'raw_original' });
+    expect(stayedRaw.missingAnchor).toBe(false);
+    expect(stayedRaw.blockers).toEqual([]);
+
+    const noPerson = computeConfirmBlockers({ ...base, hasPersonImage: false });
+    expect(noPerson.missingAnchor).toBe(false);
+    expect(noPerson.blockers).toEqual([]);
+
+    const alreadyFaithful = computeConfirmBlockers({ ...base, savedAnchorStrategy: 'faithful_bg' });
+    expect(alreadyFaithful.missingAnchor).toBe(false);
+    expect(alreadyFaithful.blockers).toEqual([]);
+  });
+});
+
+describe('getAssetReplaceConfirmMessage', () => {
+  const personAsset = {
+    id: 'a-person',
+    jobId: 'job-1',
+    role: 'person_image' as const,
+    filename: 'host.png',
+    relPath: 'inputs/person.png',
+    mime: 'image/png',
+    sizeBytes: 123,
+    url: '/api/jobs/job-1/files/inputs/person.png',
+    createdAt: '2026-12-19T10:00:00.000Z',
+  };
+  const audioAsset = {
+    id: 'a-audio',
+    jobId: 'job-1',
+    role: 'ref_audio' as const,
+    filename: 'voice.wav',
+    relPath: 'inputs/ref-audio.wav',
+    mime: 'audio/wav',
+    sizeBytes: 456,
+    url: '/api/jobs/job-1/files/inputs/ref-audio.wav',
+    createdAt: '2026-12-19T10:00:00.000Z',
+  };
+  const anchorAsset = {
+    id: 'a-anchor',
+    jobId: 'job-1',
+    role: 'anchor_image' as const,
+    filename: 'anchor.png',
+    relPath: 'inputs/host-anchor.png',
+    mime: 'image/png',
+    sizeBytes: 789,
+    url: '/api/jobs/job-1/files/inputs/host-anchor.png',
+    createdAt: '2026-12-19T10:00:00.000Z',
+  };
+
+  it('warns about permanent deletion of final.mp4 and Studio exports and status reset when replacing person_image or ref_audio on completed jobs', () => {
+    const completedPerson = makeJob({
+      status: 'completed',
+      plan: makePlan(),
+      assets: [personAsset, audioAsset],
+      result: { outputMp4Url: '/api/jobs/job-1/files/final.mp4' },
+    });
+
+    const personMsg = getAssetReplaceConfirmMessage(completedPerson, 'person_image');
+    expect(personMsg).toContain('永久删除');
+    expect(personMsg).toContain('final.mp4');
+    expect(personMsg).toContain('project/.studio/exports');
+    expect(personMsg).toContain('project/out.mp4');
+    expect(personMsg).toContain('Studio');
+    expect(personMsg).toContain('步骤②');
+
+    const audioMsg = getAssetReplaceConfirmMessage(completedPerson, 'ref_audio');
+    expect(audioMsg).toContain('永久删除');
+    expect(audioMsg).toContain('final.mp4');
+    expect(audioMsg).toContain('project/.studio/exports');
+    expect(audioMsg).toContain('project/out.mp4');
+    expect(audioMsg).toContain('Studio');
+    expect(audioMsg).toContain('步骤②');
+
+    const completedNoPlan = makeJob({
+      status: 'completed',
+      plan: null,
+      assets: [personAsset],
+      result: { studioModifiedAt: '2026-12-19T11:00:00.000Z' },
+    });
+    expect(getAssetReplaceConfirmMessage(completedNoPlan, 'person_image')).toContain('草稿');
+
+    const studioOnly = makeJob({
+      status: 'awaiting_confirm',
+      plan: makePlan(),
+      assets: [audioAsset],
+      result: { studioExportAvailable: true },
+    });
+    const studioOnlyMsg = getAssetReplaceConfirmMessage(studioOnly, 'ref_audio');
+    expect(studioOnlyMsg).toContain('project/.studio/exports');
+    expect(studioOnlyMsg).not.toContain('回退至');
+  });
+
+  it('keeps standard warning without final.mp4 deletion when no deliverables exist', () => {
+    const preDeliver = makeJob({
+      status: 'awaiting_confirm',
+      plan: makePlan(),
+      assets: [personAsset, anchorAsset, audioAsset],
+    });
+    const personMsg = getAssetReplaceConfirmMessage(preDeliver, 'person_image');
+    expect(personMsg).toContain('定妆照');
+    expect(personMsg).not.toContain('final.mp4');
+
+    const audioMsg = getAssetReplaceConfirmMessage(preDeliver, 'ref_audio');
+    expect(audioMsg).toContain('试听音频');
+    expect(audioMsg).not.toContain('final.mp4');
+  });
+});
+
+describe('resolveDeliveredVoiceInfo', () => {
+  it('derives deliveredIsClone from renderedVoiceMode rather than live voiceMode and emits mismatch notice', () => {
+    const toggledToNative = resolveDeliveredVoiceInfo({
+      voiceMode: 'native_host',
+      result: {
+        renderedVoiceMode: 'clone_narration',
+        clonedWavUrl: '/api/jobs/job-1/files/cloned.wav',
+      },
+    });
+    expect(toggledToNative.deliveredIsClone).toBe(true);
+    expect(toggledToNative.deliveredVoiceUrl).toBe('/api/jobs/job-1/files/cloned.wav');
+    expect(toggledToNative.previewVoiceUrl).toBeUndefined();
+    expect(toggledToNative.showSeparatePreviewWav).toBe(false);
+    expect(toggledToNative.voiceModeMismatchNotice).toContain('真人口播模式');
+    expect(toggledToNative.voiceModeMismatchNotice).toContain('克隆旁白模式');
+    expect(toggledToNative.voiceModeMismatchNotice).toContain('重新生成成片');
+
+    const toggledToClone = resolveDeliveredVoiceInfo({
+      voiceMode: 'clone_narration',
+      result: {
+        renderedVoiceMode: 'native_host',
+        clonedWavUrl: '/api/jobs/job-1/files/stale.wav',
+        previewWavUrl: '/api/jobs/job-1/files/preview.wav',
+      },
+    });
+    expect(toggledToClone.deliveredIsClone).toBe(false);
+    expect(toggledToClone.deliveredVoiceUrl).toBeUndefined();
+    expect(toggledToClone.previewVoiceUrl).toBe('/api/jobs/job-1/files/preview.wav');
+    expect(toggledToClone.showSeparatePreviewWav).toBe(true);
+    expect(toggledToClone.voiceModeMismatchNotice).toContain('克隆旁白模式');
+    expect(toggledToClone.voiceModeMismatchNotice).toContain('真人口播模式');
+
+    const matched = resolveDeliveredVoiceInfo({
+      voiceMode: 'clone_narration',
+      result: {
+        renderedVoiceMode: 'clone_narration',
+        clonedWavUrl: '/api/jobs/job-1/files/cloned.wav',
+        previewWavUrl: '/api/jobs/job-1/files/cloned.wav?v=2',
+      },
+    });
+    expect(matched.deliveredIsClone).toBe(true);
+    expect(matched.showSeparatePreviewWav).toBe(false);
+    expect(matched.voiceModeMismatchNotice).toBeNull();
+  });
+
+  it('falls back to clonedWavUrl presence only when renderedVoiceMode is absent and never leaks it into previewVoiceUrl', () => {
+    const legacy = resolveDeliveredVoiceInfo({
+      voiceMode: 'native_host',
+      result: {
+        clonedWavUrl: '/api/jobs/job-1/files/cloned.wav',
+      },
+    });
+    expect(legacy.deliveredIsClone).toBe(true);
+    expect(legacy.deliveredVoiceUrl).toBe('/api/jobs/job-1/files/cloned.wav');
+    expect(legacy.previewVoiceUrl).toBeUndefined();
+    expect(legacy.showSeparatePreviewWav).toBe(false);
+    expect(legacy.voiceModeMismatchNotice).toBeNull();
+
+    const noAudio = resolveDeliveredVoiceInfo({
+      voiceMode: 'native_host',
+      result: {
+        previewWavUrl: '/api/jobs/job-1/files/preview.wav',
+      },
+    });
+    expect(noAudio.deliveredIsClone).toBe(false);
+    expect(noAudio.deliveredVoiceUrl).toBeUndefined();
+    expect(noAudio.showSeparatePreviewWav).toBe(true);
+    expect(noAudio.voiceModeMismatchNotice).toBeNull();
   });
 });
 

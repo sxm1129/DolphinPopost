@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import type {
-  AnchorStrategy,
-  GroupedModels,
-  JobRecord,
-  VoiceMode,
-  WorkbenchPublicConfig,
+import {
+  type AnchorStrategy,
+  type GroupedModels,
+  type JobRecord,
+  MAX_REF_AUDIO_TEXT_LEN,
+  MAX_TITLE_LEN,
+  MAX_TOPIC_LEN,
+  type VoiceMode,
+  type WorkbenchPublicConfig,
 } from '../../../shared/types.ts';
 import { api, isAbortError, type PlanWithMeta, withCacheBuster } from '../api.ts';
 import {
@@ -29,6 +32,62 @@ const VIDEO_ACCEPT =
 const AUDIO_ACCEPT =
   '.wav,.mp3,.m4a,.ogg,.flac,.aac,audio/wav,audio/mpeg,audio/mp4,audio/ogg,audio/flac,audio/aac';
 const DEFAULT_PREVIEW_TEXT = '你好，这是一段声音克隆效果试听文本，用于确认音色和语速是否自然。';
+
+export function getAssetReplaceConfirmMessage(
+  job: JobRecord,
+  role: 'ref_video' | 'person_image' | 'ref_audio',
+): string | null {
+  const refVideo = job.assets?.find((a) => a.role === 'ref_video');
+  const personImage = job.assets?.find((a) => a.role === 'person_image');
+  const refAudio = job.assets?.find((a) => a.role === 'ref_audio');
+  const hasAnchor = Boolean(job.assets?.some((a) => a.role === 'anchor_image'));
+  const hasFinalAsset = Boolean(job.assets?.some((a) => a.role === 'final_mp4'));
+  const hasVoiceTrack = Boolean(job.assets?.some((a) => a.role === 'voice_track'));
+  const hasDeliverables = Boolean(
+    job.status === 'completed' ||
+      job.result?.outputMp4Url ||
+      job.result?.studioExportAvailable ||
+      job.result?.studioModifiedAt ||
+      hasFinalAsset,
+  );
+  const hasExistingPlanOrResult = Boolean(
+    job.plan || job.status === 'completed' || job.result?.outputMp4Url || hasDeliverables,
+  );
+  const hasAudioDeriv = Boolean(
+    job.assets?.some((a) => a.role === 'cloned_preview' || a.role === 'voice_track') ||
+      job.result?.previewWavUrl ||
+      job.result?.clonedWavUrl,
+  );
+
+  if (role === 'ref_video' && refVideo && hasExistingPlanOrResult) {
+    return '替换参考视频将清空当前的拆解结果、脚本方案、预估费用、定妆照及已有成片，需重新执行拆解。确定继续替换吗？';
+  }
+  if (role === 'person_image' && personImage && (hasExistingPlanOrResult || hasAnchor)) {
+    if (hasDeliverables) {
+      const resetHint =
+        job.status === 'completed'
+          ? job.plan
+            ? '，任务状态将回退至步骤②待确认定妆照'
+            : '，任务状态将回退至草稿'
+          : '';
+      return `替换人物参考图将清除已生成的旧定妆照，并永久删除 final.mp4、project/.studio/exports 与 project/out.mp4（含 Studio 精修导出）${resetHint}；若要继续生成视频，需在步骤②重新生成定妆照或切换为「原图直出」。确定继续替换吗？`;
+    }
+    return '替换人物参考图将清除已生成的旧定妆照；若要继续生成视频，需在步骤②重新生成定妆照或切换为「原图直出」。确定继续替换吗？';
+  }
+  if (role === 'ref_audio' && refAudio && (hasExistingPlanOrResult || hasAudioDeriv)) {
+    if (hasDeliverables || hasVoiceTrack) {
+      const resetHint =
+        job.status === 'completed'
+          ? job.plan
+            ? '，任务状态将回退至步骤②待确认方案'
+            : '，任务状态将回退至草稿'
+          : '';
+      return `替换参考干声将清除旧的克隆试听音频与克隆音轨，并永久删除 final.mp4、project/.studio/exports 与 project/out.mp4（含 Studio 精修导出）${resetHint}；建议重新试听后再生成成片。确定继续替换吗？`;
+    }
+    return '替换参考干声将清除旧的克隆试听音频或克隆音轨，建议重新试听后再生成成片。确定继续替换吗？';
+  }
+  return null;
+}
 
 export function Step1Inputs({
   job,
@@ -152,24 +211,8 @@ export function Step1Inputs({
 
   const effectiveClonedAudioUrl = previewResultUrl ?? serverClonedAudioUrl ?? null;
 
-  const getReplaceConfirmMessage = (role: 'ref_video' | 'person_image' | 'ref_audio'): string | null => {
-    const hasAnchor = Boolean(job.assets?.some((a) => a.role === 'anchor_image'));
-    const hasAudioDeriv = Boolean(
-      job.assets?.some((a) => a.role === 'cloned_preview' || a.role === 'voice_track') ||
-        job.result?.previewWavUrl ||
-        job.result?.clonedWavUrl,
-    );
-    if (role === 'ref_video' && refVideo && hasExistingPlanOrResult) {
-      return '替换参考视频将清空当前的拆解结果、脚本方案、预估费用、定妆照及已有成片，需重新执行拆解。确定继续替换吗？';
-    }
-    if (role === 'person_image' && personImage && (hasExistingPlanOrResult || hasAnchor)) {
-      return '替换人物参考图将清除已生成的旧定妆照；若要继续生成视频，需在步骤②重新生成定妆照或切换为「原图直出」。确定继续替换吗？';
-    }
-    if (role === 'ref_audio' && refAudio && (hasExistingPlanOrResult || hasAudioDeriv)) {
-      return '替换参考干声将清除旧的克隆试听音频或克隆音轨，建议重新试听后再生成成片。确定继续替换吗？';
-    }
-    return null;
-  };
+  const getReplaceConfirmMessage = (role: 'ref_video' | 'person_image' | 'ref_audio'): string | null =>
+    getAssetReplaceConfirmMessage(job, role);
 
   const handleUpload = async (role: 'ref_video' | 'person_image' | 'ref_audio', file: File | undefined) => {
     if (!file || isLocked || uploading || cloning || starting) return;
@@ -240,6 +283,7 @@ export function Step1Inputs({
   };
 
   const handleConfirmApplyTrim = async () => {
+    if (controlsDisabled) return;
     const warning = getTrimInvalidationWarning(job, draft.trimStartSec, draft.trimEndSec);
     if (warning && !window.confirm(warning)) return;
     await flushDraft(0, { includeTrim: true });
@@ -340,9 +384,10 @@ export function Step1Inputs({
   const missingCloneAudio = job.voiceMode === 'clone_narration' && !refAudio;
 
   const uploadBusy = Boolean(uploading);
-  const videoUploadDisabled = isLocked || uploadBusy || cloning || starting;
-  const personUploadDisabled = isLocked || uploadBusy || cloning || starting;
-  const audioUploadDisabled = isLocked || uploadBusy || cloning || starting;
+  const controlsDisabled = isLocked || uploadBusy || cloning || starting;
+  const videoUploadDisabled = controlsDisabled;
+  const personUploadDisabled = controlsDisabled;
+  const audioUploadDisabled = controlsDisabled;
   const personThumbSrc = personImage ? withCacheBuster(personImage.url, personImage.createdAt) : undefined;
   const refAudioSrc = refAudio ? withCacheBuster(refAudio.url, refAudio.createdAt) : undefined;
   const trimPendingConfirm = trimDirty && hasExistingPlanOrResult;
@@ -496,12 +541,18 @@ export function Step1Inputs({
               当前任务已有拆解方案或成片，修改裁切区间将清空方案与预估费用并需重新拆解。
             </span>
             <div className="wb-row">
-              <button type="button" className="wb-btn wb-btn-sm" onClick={resetTrimFromCurrentJob}>
+              <button
+                type="button"
+                className="wb-btn wb-btn-sm"
+                disabled={controlsDisabled}
+                onClick={resetTrimFromCurrentJob}
+              >
                 恢复原区间
               </button>
               <button
                 type="button"
                 className="wb-btn wb-btn-sm wb-btn-primary"
+                disabled={controlsDisabled}
                 onClick={() => void handleConfirmApplyTrim()}
               >
                 确认应用新区间
@@ -528,19 +579,33 @@ export function Step1Inputs({
         </div>
         <div className="wb-grid-2">
           <div className="wb-field">
-            <label className="wb-label" htmlFor="step1-topic">
-              改编新主题 / 产品卖点（将由 MaaS LLM 自动生成等字数卡点新文案）
-            </label>
+            <div className="wb-row" style={{ justifyContent: 'space-between' }}>
+              <label className="wb-label" htmlFor="step1-topic">
+                改编新主题 / 产品卖点（将由 MaaS LLM 自动生成等字数卡点新文案）
+              </label>
+              <span
+                className={draft.topic.length > MAX_TOPIC_LEN ? 'wb-char-over' : 'wb-muted'}
+                style={{ fontSize: 11, fontFamily: 'var(--font-mono)' }}
+              >
+                {draft.topic.length} / {MAX_TOPIC_LEN}
+              </span>
+            </div>
             <input
               id="step1-topic"
-              className="wb-input"
+              className={`wb-input ${draft.topic.length > MAX_TOPIC_LEN ? 'wb-input-err' : ''}`}
+              maxLength={MAX_TOPIC_LEN}
               value={draft.topic}
-              disabled={isLocked}
+              disabled={controlsDisabled}
               onFocus={() => onFieldFocus('topic')}
               onBlur={() => onFieldBlur('topic')}
               onChange={(e) => setTextField('topic', e.target.value)}
               placeholder="例如：新能源家庭 SUV / 家用全自动咖啡机 / AI 智能眼镜"
             />
+            {draft.topic.trim().length > MAX_TITLE_LEN && (
+              <span className="wb-muted" style={{ fontSize: 11 }}>
+                任务标题自动取自主题前 {MAX_TITLE_LEN} 字，主题正文完整保留（上限 {MAX_TOPIC_LEN} 字）。
+              </span>
+            )}
           </div>
           <div className="wb-field">
             <label className="wb-label" htmlFor="step1-language">
@@ -550,7 +615,7 @@ export function Step1Inputs({
               id="step1-language"
               className="wb-select"
               value={draft.language}
-              disabled={isLocked}
+              disabled={controlsDisabled}
               onFocus={() => onFieldFocus('language')}
               onBlur={() => onFieldBlur('language')}
               onChange={(e) => setLanguage(e.target.value)}
@@ -608,7 +673,7 @@ export function Step1Inputs({
               id="step1-anchor-strategy"
               className="wb-select"
               value={job.anchorStrategy}
-              disabled={isLocked}
+              disabled={controlsDisabled}
               onChange={(e) => void commitImmediate({ anchorStrategy: e.target.value as AnchorStrategy })}
             >
               <option value="faithful_bg">高保真换背景（推荐：锁死五官/墨镜/服装）</option>
@@ -665,7 +730,7 @@ export function Step1Inputs({
               id="step1-voice-mode"
               className="wb-select"
               value={job.voiceMode}
-              disabled={isLocked}
+              disabled={controlsDisabled}
               onChange={(e) => void commitImmediate({ voiceMode: e.target.value as VoiceMode })}
             >
               <option value="native_host">真人口播模式（视频模型原生音画同步）</option>
@@ -688,7 +753,7 @@ export function Step1Inputs({
             <button
               type="button"
               className="wb-btn wb-btn-sm"
-              disabled={isLocked}
+              disabled={controlsDisabled}
               onClick={() => void commitImmediate({ voiceMode: 'clone_narration' })}
             >
               切换为克隆旁白模式
@@ -705,14 +770,23 @@ export function Step1Inputs({
               </div>
             )}
             <div className="wb-field">
-              <label className="wb-label" htmlFor="step1-ref-audio-text">
-                参考干声对应的原话（可选，填写后走 prompt_audio + prompt_text 还原度更高）
-              </label>
+              <div className="wb-row" style={{ justifyContent: 'space-between' }}>
+                <label className="wb-label" htmlFor="step1-ref-audio-text">
+                  参考干声对应的原话（可选，填写后走 prompt_audio + prompt_text 还原度更高）
+                </label>
+                <span
+                  className={draft.refAudioText.length > MAX_REF_AUDIO_TEXT_LEN ? 'wb-char-over' : 'wb-muted'}
+                  style={{ fontSize: 11, fontFamily: 'var(--font-mono)' }}
+                >
+                  {draft.refAudioText.length} / {MAX_REF_AUDIO_TEXT_LEN}
+                </span>
+              </div>
               <input
                 id="step1-ref-audio-text"
-                className="wb-input"
+                className={`wb-input ${draft.refAudioText.length > MAX_REF_AUDIO_TEXT_LEN ? 'wb-input-err' : ''}`}
+                maxLength={MAX_REF_AUDIO_TEXT_LEN}
                 value={draft.refAudioText}
-                disabled={isLocked}
+                disabled={controlsDisabled}
                 onFocus={() => onFieldFocus('refAudioText')}
                 onBlur={() => onFieldBlur('refAudioText')}
                 onChange={(e) => setTextField('refAudioText', e.target.value)}
@@ -725,7 +799,7 @@ export function Step1Inputs({
                 aria-label="克隆试听文本"
                 style={{ flex: 1 }}
                 value={previewText}
-                disabled={isLocked || cloning}
+                disabled={controlsDisabled}
                 onChange={(e) => setPreviewText(e.target.value)}
                 placeholder="请输入自定义试听文本（留空无法发起试听）"
               />
@@ -766,7 +840,7 @@ export function Step1Inputs({
               value={draft.models.video}
               primaryOptions={models.video}
               allOptions={models.all}
-              disabled={isLocked}
+              disabled={controlsDisabled}
               onFocus={() => onFieldFocus('models.video')}
               onBlur={() => onFieldBlur('models.video')}
               onChange={(nextValue) => setModelField('video', nextValue)}
@@ -780,7 +854,7 @@ export function Step1Inputs({
               id="step1-video-resolution"
               className="wb-select"
               value={draft.models.videoResolution}
-              disabled={isLocked}
+              disabled={controlsDisabled}
               onChange={(e) =>
                 setVideoResolution(e.target.value as JobRecord['models']['videoResolution'])
               }
@@ -799,7 +873,7 @@ export function Step1Inputs({
               value={draft.models.llm}
               primaryOptions={models.llm}
               allOptions={models.all}
-              disabled={isLocked}
+              disabled={controlsDisabled}
               onFocus={() => onFieldFocus('models.llm')}
               onBlur={() => onFieldBlur('models.llm')}
               onChange={(nextValue) => setModelField('llm', nextValue)}
@@ -814,7 +888,7 @@ export function Step1Inputs({
               value={draft.models.image}
               primaryOptions={models.image}
               allOptions={models.all}
-              disabled={isLocked}
+              disabled={controlsDisabled}
               onFocus={() => onFieldFocus('models.image')}
               onBlur={() => onFieldBlur('models.image')}
               onChange={(nextValue) => setModelField('image', nextValue)}
@@ -829,7 +903,7 @@ export function Step1Inputs({
               value={draft.models.tts}
               primaryOptions={models.tts}
               allOptions={models.all}
-              disabled={isLocked}
+              disabled={controlsDisabled}
               onFocus={() => onFieldFocus('models.tts')}
               onBlur={() => onFieldBlur('models.tts')}
               onChange={(nextValue) => setModelField('tts', nextValue)}
@@ -838,11 +912,11 @@ export function Step1Inputs({
         </div>
 
         <div className="wb-row" style={{ justifyContent: 'space-between', marginTop: 4 }}>
-          <label className="wb-row" style={{ cursor: isLocked ? 'not-allowed' : 'pointer' }}>
+          <label className="wb-row" style={{ cursor: controlsDisabled ? 'not-allowed' : 'pointer' }}>
             <input
               type="checkbox"
               checked={job.autoRun}
-              disabled={isLocked}
+              disabled={controlsDisabled}
               onChange={(e) => void commitImmediate({ autoRun: e.target.checked })}
             />
             <span className="wb-label">跳过人工确认，拆解后直接全自动生视频并渲染</span>

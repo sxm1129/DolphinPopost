@@ -83,6 +83,7 @@ export interface ConfirmBlockersInput {
   hasPersonImage: boolean;
   hasAnchorAsset: boolean;
   anchorStrategy: AnchorStrategy;
+  savedAnchorStrategy?: AnchorStrategy;
   voiceMode: VoiceMode;
   hasRefAudio: boolean;
   plan: PlanWithMeta;
@@ -114,11 +115,16 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
   const emptyCloneBeats =
     input.voiceMode === 'clone_narration' && !input.plan.beats.some((b) => b.newText.trim().length > 0);
   const overLimitBeats = input.plan.beats.filter((b) => getBeatCapacityStatus(b).isOver);
+  const switchingFromRawOriginal =
+    input.savedAnchorStrategy === 'raw_original' && input.anchorStrategy !== 'raw_original';
   const missingAnchor =
-    input.hasPersonImage && !input.hasAnchorAsset && input.anchorStrategy !== 'raw_original';
+    input.hasPersonImage &&
+    input.anchorStrategy !== 'raw_original' &&
+    (!input.hasAnchorAsset || switchingFromRawOriginal);
   const anchorPromptStale =
     input.hasPersonImage &&
     input.hasAnchorAsset &&
+    !switchingFromRawOriginal &&
     input.anchorStrategy !== 'raw_original' &&
     Boolean(input.anchorPromptStale);
 
@@ -250,6 +256,7 @@ export function Step2ReviewPlan({
   const [producing, setProducing] = useState(false);
 
   const isLocked = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
+  const editDisabled = isLocked || producing;
   const hasPersonImage = Boolean(job.assets?.some((a) => a.role === 'person_image'));
   const hasRefAudio = Boolean(job.assets?.some((a) => a.role === 'ref_audio'));
   const anchorAsset = job.assets?.find((a) => a.role === 'anchor_image');
@@ -520,6 +527,7 @@ export function Step2ReviewPlan({
   }
 
   const applyPlanUpdate = (updater: (prev: PlanWithMeta) => PlanWithMeta) => {
+    if (isLockedRef.current || producingRef.current) return;
     const prev = planRef.current;
     if (!prev) return;
     const next = updater(prev);
@@ -605,12 +613,14 @@ export function Step2ReviewPlan({
     hasPersonImage &&
     hasAnchorAsset &&
     anchorStrategy !== 'raw_original' &&
+    job.anchorStrategy !== 'raw_original' &&
     (Boolean(job.result?.anchorPromptStale) ||
       plan.anchorPrompt.trim() !== (serverPlan?.anchorPrompt?.trim() ?? ''));
   const gate = computeConfirmBlockers({
     hasPersonImage,
     hasAnchorAsset,
     anchorStrategy,
+    savedAnchorStrategy: job.anchorStrategy,
     voiceMode,
     hasRefAudio,
     plan,
@@ -662,12 +672,15 @@ export function Step2ReviewPlan({
             <strong>文案自动改编回退提示{plan.partialRewrite ? '（部分句回退拼凑）' : ''}：</strong>
             {plan.rewriteWarning}
           </div>
-          <label className="wb-row" style={{ cursor: isLocked ? 'not-allowed' : 'pointer' }}>
+          <label className="wb-row" style={{ cursor: editDisabled ? 'not-allowed' : 'pointer' }}>
             <input
               type="checkbox"
               checked={rewriteWarningAcked}
-              disabled={isLocked}
-              onChange={(e) => setRewriteWarningAcked(e.target.checked)}
+              disabled={editDisabled}
+              onChange={(e) => {
+                if (isLockedRef.current || producingRef.current) return;
+                setRewriteWarningAcked(e.target.checked);
+              }}
             />
             <span>我已检查回退/拼凑文案，确认继续付费生成</span>
           </label>
@@ -767,7 +780,7 @@ export function Step2ReviewPlan({
                       aria-label={`第 ${b.index + 1} 句新文案（${b.startSec.toFixed(1)}-${b.endSec.toFixed(1)}s）`}
                       rows={2}
                       value={b.newText}
-                      disabled={isLocked}
+                      disabled={editDisabled}
                       onChange={(e) => updateBeat(b.index, e.target.value)}
                     />
                     <div className="wb-char-meta">
@@ -811,7 +824,7 @@ export function Step2ReviewPlan({
                   id={inputId}
                   className="wb-textarea"
                   value={shot.prompt}
-                  disabled={isLocked}
+                  disabled={editDisabled}
                   onChange={(e) => updateShotPrompt(shot.id, e.target.value)}
                   placeholder={`编辑该${shotLabel}的画面生成提示词`}
                 />
@@ -838,8 +851,9 @@ export function Step2ReviewPlan({
               value={imageModel}
               primaryOptions={models.image}
               allOptions={models.all}
-              disabled={isLocked}
+              disabled={editDisabled}
               onChange={(nextValue) => {
+                if (isLockedRef.current || producingRef.current) return;
                 imageModelDirtyRef.current = true;
                 imageModelRef.current = nextValue;
                 setImageModel(nextValue);
@@ -855,8 +869,9 @@ export function Step2ReviewPlan({
               id="step2-anchor-strategy"
               className="wb-select"
               value={anchorStrategy}
-              disabled={isLocked}
+              disabled={editDisabled}
               onChange={(e) => {
+                if (isLockedRef.current || producingRef.current) return;
                 const nextStrategy = e.target.value as AnchorStrategy;
                 anchorStrategyDirtyRef.current = true;
                 anchorStrategyRef.current = nextStrategy;
@@ -890,7 +905,7 @@ export function Step2ReviewPlan({
             className={`wb-textarea ${plan.anchorPrompt.length > MAX_ANCHOR_PROMPT_LEN ? 'wb-input-err' : ''}`}
             maxLength={MAX_ANCHOR_PROMPT_LEN}
             value={plan.anchorPrompt}
-            disabled={isLocked}
+            disabled={editDisabled}
             onChange={(e) => {
               const nextVal = e.target.value;
               applyPlanUpdate((prev) => ({ ...prev, anchorPrompt: nextVal }));

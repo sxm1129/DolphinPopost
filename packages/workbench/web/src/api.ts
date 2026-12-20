@@ -354,6 +354,9 @@ export const api = {
   openStudio: (jobId: string) =>
     requestJson<StudioSessionInfo>(`/api/jobs/${encodeURIComponent(jobId)}/studio`, { method: 'POST' }),
 
+  closeStudio: (jobId: string) =>
+    requestJson<{ ok: boolean }>(`/api/jobs/${encodeURIComponent(jobId)}/studio`, { method: 'DELETE' }),
+
   touchStudioSession: (jobId: string) =>
     requestJson<{ ok: boolean; active: boolean }>(
       `/api/jobs/${encodeURIComponent(jobId)}/studio/heartbeat`,

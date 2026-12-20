@@ -115,6 +115,7 @@ export interface JobResult {
   studioModifiedAt?: string;
   studioExportAvailable?: boolean;
   anchorPromptStale?: boolean;
+  renderedVoiceMode?: VoiceMode;
 }
 
 export interface JobAsset {
@@ -191,6 +192,10 @@ export interface StudioSessionInfo {
   url: string;
   port: number;
 }
+
+export const MAX_TITLE_LEN = 120;
+export const MAX_TOPIC_LEN = 500;
+export const MAX_REF_AUDIO_TEXT_LEN = 1000;
 
 export interface JobsPageResponse {
   jobs: JobRecord[];

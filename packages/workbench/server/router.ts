@@ -21,16 +21,19 @@ import {
 } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import type {
-  AnchorStrategy,
-  AssetRole,
-  JobModels,
-  JobPlan,
-  JobRecord,
-  JobResult,
-  PlannedShot,
-  ScriptBeat,
-  VoiceMode,
+import {
+  MAX_REF_AUDIO_TEXT_LEN,
+  MAX_TITLE_LEN,
+  MAX_TOPIC_LEN,
+  type AnchorStrategy,
+  type AssetRole,
+  type JobModels,
+  type JobPlan,
+  type JobRecord,
+  type JobResult,
+  type PlannedShot,
+  type ScriptBeat,
+  type VoiceMode,
 } from '../shared/types.ts';
 import { ConfigValidationError, type ConfigStore, type ConfigUpdatePatch } from './config.ts';
 import type { UpdateJobPatch, WorkbenchDb } from './db.ts';
@@ -132,10 +135,7 @@ function isUploadRole(role: string | null): role is UploadRole {
 
 const VALID_ANCHOR_STRATEGIES = new Set<string>(['faithful_bg', 'creative', 'raw_original']);
 const DEFAULT_MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
-const MAX_TITLE_LEN = 120;
-const MAX_TOPIC_LEN = 500;
 const MAX_PREVIEW_TEXT_LEN = 1000;
-const MAX_REF_AUDIO_TEXT_LEN = 1000;
 const MAX_MODEL_NAME_LEN = 200;
 const MAX_ANCHOR_PROMPT_LEN = 2000;
 const MAX_SHOT_COUNT = 100;
@@ -646,6 +646,7 @@ function clearFinalDeliverables(
     delete nextResult.limitations;
     delete nextResult.studioExportAvailable;
     delete nextResult.studioModifiedAt;
+    delete nextResult.renderedVoiceMode;
   }
 
   return {
@@ -1554,14 +1555,14 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           };
         }
 
+        const titleStr = validateOptionalBoundedString(body.title, 'title', MAX_TITLE_LEN)?.trim() ?? '';
+        const topicStr = validateOptionalBoundedString(body.topic, 'topic', MAX_TOPIC_LEN)?.trim() ?? '';
+        const refAudioTextStr =
+          validateOptionalBoundedString(body.refAudioText, 'refAudioText', MAX_REF_AUDIO_TEXT_LEN)?.trim() ?? '';
+
         const id = `job-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`;
         const workDir = join(resolved.jobsDir, id);
         mkdirSync(join(workDir, 'inputs'), { recursive: true });
-
-        const titleStr = typeof body.title === 'string' ? body.title.trim().slice(0, MAX_TITLE_LEN) : '';
-        const topicStr = typeof body.topic === 'string' ? body.topic.trim().slice(0, MAX_TOPIC_LEN) : '';
-        const refAudioTextStr =
-          typeof body.refAudioText === 'string' ? body.refAudioText.trim().slice(0, MAX_REF_AUDIO_TEXT_LEN) : '';
 
         let job: JobRecord;
         try {
@@ -1612,10 +1613,12 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             const raw = await readJsonBody<Record<string, unknown>>(req);
             let currentJob = requireLiveEditableJob(jobId, op);
             const safePatch: UpdateJobPatch = {};
-            if (typeof raw.title === 'string') {
-              safePatch.title = raw.title.trim().slice(0, MAX_TITLE_LEN) || DEFAULT_JOB_TITLE;
+            const rawTitle = validateOptionalBoundedString(raw.title, 'title', MAX_TITLE_LEN);
+            if (rawTitle !== undefined) {
+              safePatch.title = rawTitle.trim() || DEFAULT_JOB_TITLE;
             }
-            if (typeof raw.topic === 'string') safePatch.topic = raw.topic.slice(0, MAX_TOPIC_LEN);
+            const rawTopic = validateOptionalBoundedString(raw.topic, 'topic', MAX_TOPIC_LEN);
+            if (rawTopic !== undefined) safePatch.topic = rawTopic;
             if (raw.language !== undefined) {
               safePatch.language = parseOptionalLanguage(raw.language);
             }
@@ -1678,8 +1681,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             const anchorStrategyCrossedRaw =
               safePatch.anchorStrategy !== undefined &&
               (currentJob.anchorStrategy === 'raw_original') !== (safePatch.anchorStrategy === 'raw_original');
-            if (typeof raw.refAudioText === 'string') {
-              safePatch.refAudioText = raw.refAudioText.slice(0, MAX_REF_AUDIO_TEXT_LEN);
+            const rawRefAudioText = validateOptionalBoundedString(raw.refAudioText, 'refAudioText', MAX_REF_AUDIO_TEXT_LEN);
+            if (rawRefAudioText !== undefined) {
+              safePatch.refAudioText = rawRefAudioText;
             }
             if (raw.models !== undefined) {
               if (!isPlainObject(raw.models)) {

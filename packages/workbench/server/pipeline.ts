@@ -133,6 +133,8 @@ function parseLastJsonObject<T = Record<string, unknown>>(stdout: string): T | n
   let sliceBytes = 0;
   const MAX_PARSE_ATTEMPTS = 200;
   const MAX_SLICE_BYTES = 8 * 1024 * 1024;
+  let sawUnclosedOrFailed = openStack.length > 0;
+  let best: { parsed: T; start: number; end: number } | null = null;
   for (const [start, end] of spans) {
     const len = end - start + 1;
     if (attempts >= MAX_PARSE_ATTEMPTS || sliceBytes + len > MAX_SLICE_BYTES) break;
@@ -141,13 +143,19 @@ function parseLastJsonObject<T = Record<string, unknown>>(stdout: string): T | n
     try {
       const parsed = JSON.parse(trimmed.slice(start, end + 1)) as unknown;
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as T;
+        best = { parsed: parsed as T, start, end };
+        break;
       }
+      sawUnclosedOrFailed = true;
     } catch {
+      sawUnclosedOrFailed = true;
       // keep scanning earlier balanced spans
     }
   }
-  // Fallback when an unbalanced '{' + '"' prefix desynced the global inString state.
+  if (best && !sawUnclosedOrFailed && best.end === trimmed.length - 1) {
+    return best.parsed;
+  }
+  // Fallback when primary scan is incomplete, failed, or ended early (e.g. unbalanced '{' + '"' prefix desynced inString).
   let searchFrom = trimmed.length;
   for (let tries = 0; tries < 20 && searchFrom >= 0; tries++) {
     const nlIdx = trimmed.lastIndexOf('\n{', searchFrom);
@@ -156,6 +164,7 @@ function parseLastJsonObject<T = Record<string, unknown>>(stdout: string): T | n
     let depth = 0;
     let localInString = false;
     let localEscaped = false;
+    let reachedEnd = false;
     for (let i = start; i < trimmed.length; i++) {
       const ch = trimmed[i];
       if (localInString) {
@@ -175,7 +184,10 @@ function parseLastJsonObject<T = Record<string, unknown>>(stdout: string): T | n
             try {
               const parsed = JSON.parse(trimmed.slice(start, i + 1)) as unknown;
               if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                return parsed as T;
+                if (!best || i > best.end || (i === best.end && start < best.start)) {
+                  best = { parsed: parsed as T, start, end: i };
+                }
+                reachedEnd = i === trimmed.length - 1;
               }
             } catch {
               // keep trying earlier line-anchored objects
@@ -185,10 +197,11 @@ function parseLastJsonObject<T = Record<string, unknown>>(stdout: string): T | n
         }
       }
     }
+    if (reachedEnd) break;
     if (nlIdx < 0) break;
     searchFrom = nlIdx - 1;
   }
-  return null;
+  return best?.parsed ?? null;
 }
 
 function cleanupVoiceArtifactsForNativeHost(workDir: string): number {
@@ -2792,6 +2805,7 @@ export class ReplicationPipeline {
       const result: JobResult = {
         ...prevResult,
         outputMp4Url: `${finalAsset.url}?v=${Date.now()}`,
+        renderedVoiceMode: job.voiceMode,
         ...(producedNarrationUrl ? { clonedWavUrl: producedNarrationUrl } : {}),
         reviewSheetUrl,
         ...(speechShare !== undefined ? { speechShare } : {}),

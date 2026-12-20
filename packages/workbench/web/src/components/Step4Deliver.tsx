@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { JobRecord, StudioSessionInfo } from '../../../shared/types.ts';
+import type { JobRecord, StudioSessionInfo, VoiceMode } from '../../../shared/types.ts';
 import { api, isSafeHttpUrl, withCacheBuster } from '../api.ts';
 
 interface Props {
@@ -14,6 +14,39 @@ function getAudioExtension(url: string | undefined): string {
   const cleanPath = url.split('?')[0] ?? '';
   const match = /\.([a-z0-9]+)$/i.exec(cleanPath);
   return match?.[1]?.toLowerCase() || 'wav';
+}
+
+function formatVoiceModeLabel(mode: VoiceMode): string {
+  return mode === 'clone_narration' ? '克隆旁白模式' : '真人口播模式';
+}
+
+export function resolveDeliveredVoiceInfo(job: Pick<JobRecord, 'voiceMode' | 'result'>): {
+  deliveredIsClone: boolean;
+  deliveredVoiceUrl: string | undefined;
+  previewVoiceUrl: string | undefined;
+  showSeparatePreviewWav: boolean;
+  voiceModeMismatchNotice: string | null;
+} {
+  const renderedVoiceMode = job.result?.renderedVoiceMode;
+  const deliveredIsClone = renderedVoiceMode
+    ? renderedVoiceMode === 'clone_narration'
+    : Boolean(job.result?.clonedWavUrl);
+  const deliveredVoiceUrl = deliveredIsClone ? job.result?.clonedWavUrl : undefined;
+  const previewVoiceUrl = job.result?.previewWavUrl;
+  const showSeparatePreviewWav =
+    Boolean(previewVoiceUrl) && previewVoiceUrl?.split('?')[0] !== deliveredVoiceUrl?.split('?')[0];
+  const voiceModeMismatchNotice =
+    renderedVoiceMode && renderedVoiceMode !== job.voiceMode
+      ? `当前声音模式设置已改为「${formatVoiceModeLabel(job.voiceMode)}」，但已渲染成片仍为「${formatVoiceModeLabel(renderedVoiceMode)}」；如需生效请重新生成成片。`
+      : null;
+
+  return {
+    deliveredIsClone,
+    deliveredVoiceUrl,
+    previewVoiceUrl,
+    showSeparatePreviewWav,
+    voiceModeMismatchNotice,
+  };
 }
 
 export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onError }: Props) {
@@ -226,17 +259,17 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
   const outputSrc = withCacheBuster(job.result?.outputMp4Url, finalAsset?.createdAt);
   const reviewSheetSrc = withCacheBuster(job.result?.reviewSheetUrl, finalAsset?.createdAt);
 
-  const isCloneMode = job.voiceMode === 'clone_narration';
-  const deliveredVoiceUrl = isCloneMode ? job.result?.clonedWavUrl : undefined;
+  const {
+    deliveredIsClone,
+    deliveredVoiceUrl,
+    previewVoiceUrl,
+    showSeparatePreviewWav,
+    voiceModeMismatchNotice,
+  } = resolveDeliveredVoiceInfo(job);
   const deliveredVoiceExt = getAudioExtension(deliveredVoiceUrl);
   const deliveredVoiceDownloadHref = deliveredVoiceUrl
     ? `${deliveredVoiceUrl.split('?')[0]}?download=1`
     : undefined;
-
-  const previewVoiceUrl =
-    job.result?.previewWavUrl ?? (!isCloneMode ? job.result?.clonedWavUrl : undefined);
-  const showSeparatePreviewWav =
-    Boolean(previewVoiceUrl) && previewVoiceUrl?.split('?')[0] !== deliveredVoiceUrl?.split('?')[0];
   const previewVoiceExt = getAudioExtension(previewVoiceUrl);
   const previewVoiceDownloadHref =
     showSeparatePreviewWav && previewVoiceUrl
@@ -366,6 +399,12 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
           </span>
         </div>
 
+        {voiceModeMismatchNotice && (
+          <div className="wb-alert-warn" role="status">
+            {voiceModeMismatchNotice}
+          </div>
+        )}
+
         {job.result?.studioModifiedAt && !studioExportAvailable && (
           <div className="wb-alert-warn" role="status">
             检测到 Studio 中有未导出的工程修改，请在 Studio 中点击「导出」后再同步为成片
@@ -455,12 +494,13 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
                 下载成片 MP4
               </button>
             )}
-            {deliveredVoiceDownloadHref && (
+            {deliveredIsClone && deliveredVoiceDownloadHref && (
               <a
                 className="wb-btn"
                 href={deliveredVoiceDownloadHref}
                 download={`cloned-voice.${deliveredVoiceExt}`}
                 style={{ textDecoration: 'none' }}
+                title="当前成片使用克隆旁白模式渲染的音轨"
               >
                 下载克隆音频 ({deliveredVoiceExt.toUpperCase()})
               </a>
@@ -588,8 +628,10 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
               type="button"
               className="wb-btn wb-btn-sm"
               onClick={() => {
+                const targetJobId = job.id;
                 setEmbedStudio(false);
                 setStudio(null);
+                void api.closeStudio(targetJobId).catch(() => undefined);
               }}
             >
               收起内嵌视图

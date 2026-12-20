@@ -1427,6 +1427,7 @@ describe('Workbench HTTP Router security & API invariants', () => {
         reviewSheetUrl: `/api/jobs/${job.id}/files/project/out/review.png`,
         speechShare: 0.72,
         limitations: ['old limitation'],
+        renderedVoiceMode: 'clone_narration',
       },
     });
     const syncRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/studio/sync`, { method: 'POST' });
@@ -1441,12 +1442,14 @@ describe('Workbench HTTP Router security & API invariants', () => {
           reviewSheetUrl?: string;
           speechShare?: number;
           limitations?: string[];
+          renderedVoiceMode?: string;
         };
       };
     };
     expect(syncBody.syncedFrom).toBe('project/.studio/exports/123-edit.mp4');
     expect(syncBody.job.result?.outputMp4Url).toContain('project/out/final.mp4');
     expect(syncBody.job.result?.studioExportAvailable).toBe(false);
+    expect(syncBody.job.result?.renderedVoiceMode).toBe('clone_narration');
     expect(syncBody.job.result?.reviewSheetUrl).toBeUndefined();
     expect(syncBody.job.result?.speechShare).toBeUndefined();
     expect(syncBody.job.result?.limitations).toBeUndefined();
@@ -1481,15 +1484,43 @@ describe('Workbench HTTP Router security & API invariants', () => {
       const assetRes = await fetch(`${h.baseUrl}/assets/app-abc123.js`);
       expect(assetRes.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
 
+      // Oversized title/topic/refAudioText are rejected with 400 (no silent truncation)
+      for (const badBody of [
+        { title: 'X'.repeat(121) },
+        { topic: 'T'.repeat(501) },
+        { refAudioText: 'R'.repeat(1001) },
+      ]) {
+        const badRes = await fetch(`${h.baseUrl}/api/jobs`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(badBody),
+        });
+        expect(badRes.status).toBe(400);
+      }
+
       const { job } = (await (
         await fetch(`${h.baseUrl}/api/jobs`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ title: 'X'.repeat(200), topic: 'T'.repeat(700) }),
+          body: JSON.stringify({ title: 'X'.repeat(120), topic: 'T'.repeat(500), refAudioText: 'R'.repeat(1000) }),
         })
-      ).json()) as { job: { id: string; title: string; topic: string; workDir: string } };
+      ).json()) as { job: { id: string; title: string; topic: string; refAudioText: string; workDir: string } };
       expect(job.title).toHaveLength(120);
       expect(job.topic).toHaveLength(500);
+      expect(job.refAudioText).toHaveLength(1000);
+
+      for (const badPatch of [
+        { title: 'X'.repeat(121) },
+        { topic: 'T'.repeat(501) },
+        { refAudioText: 'R'.repeat(1001) },
+      ]) {
+        const badPatchRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(badPatch),
+        });
+        expect(badPatchRes.status).toBe(400);
+      }
 
       // Clearing title via explicit empty string resets to default
       const clearedTitle = (await (
@@ -1587,6 +1618,7 @@ describe('Workbench HTTP Router security & API invariants', () => {
           durationSec: 5,
           limitations: ['x'],
           previewWavUrl: '/preview.wav',
+          renderedVoiceMode: 'native_host',
         },
       });
       const replacePerson = (await (
@@ -1601,13 +1633,19 @@ describe('Workbench HTTP Router security & API invariants', () => {
       expect(replacePerson.job.result?.previewWavUrl).toBe('/preview.wav');
       expect(replacePerson.job.result?.outputMp4Url).toBeUndefined();
       expect(replacePerson.job.result?.reviewSheetUrl).toBeUndefined();
+      expect(replacePerson.job.result?.renderedVoiceMode).toBeUndefined();
 
       // ref_audio replace on completed job clears previewWavUrl too
       h.db.updateJob(job.id, {
         status: 'completed',
         stage: 'done',
         plan: samplePlan,
-        result: { outputMp4Url: '/old.mp4', previewWavUrl: '/preview.wav', clonedWavUrl: '/cloned.wav' },
+        result: {
+          outputMp4Url: '/old.mp4',
+          previewWavUrl: '/preview.wav',
+          clonedWavUrl: '/cloned.wav',
+          renderedVoiceMode: 'clone_narration',
+        },
       });
       const replaceAudio = (await (
         await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_audio&filename=new.wav`, {
@@ -1618,6 +1656,7 @@ describe('Workbench HTTP Router security & API invariants', () => {
       expect(replaceAudio.job.status).toBe('awaiting_confirm');
       expect(replaceAudio.job.result?.previewWavUrl).toBeUndefined();
       expect(replaceAudio.job.result?.outputMp4Url).toBeUndefined();
+      expect(replaceAudio.job.result?.renderedVoiceMode).toBeUndefined();
 
       // validateJobPlan: anchorPrompt > 2000 & duplicate/non-ascending beat.index rejected
       expect(
