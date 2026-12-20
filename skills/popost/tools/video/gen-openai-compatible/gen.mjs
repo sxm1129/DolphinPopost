@@ -135,6 +135,15 @@ function isPreConnectError(err) {
   return false;
 }
 
+function formatErrorDetail(err) {
+  const message = err instanceof Error ? err.message : String(err);
+  const code =
+    err && typeof err === 'object' && typeof err.code === 'string' && err.code.trim()
+      ? err.code.trim()
+      : '';
+  return code ? `${code}: ${message}` : message;
+}
+
 function errorResult(code, reason, retryable, secret) {
   const safeReason = redactSecret(reason, secret);
   return {
@@ -338,10 +347,9 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       try {
         text = await readResponseTextLimited(res, b64EnvelopeMaxBytes);
       } catch (err) {
-        if (err && typeof err === 'object' && err.code === 'MEDIA_TOO_LARGE') throw err;
         return errorResult(
           'OUTCOME_UNKNOWN',
-          `Image submit returned HTTP ${res.status} but reading the body failed (check upstream history before retrying): ${err instanceof Error ? err.message : String(err)}`,
+          `Image submit returned HTTP ${res.status} but reading the body failed (check upstream history before retrying): ${formatErrorDetail(err)}`,
           false,
           apiKey,
         );
@@ -351,7 +359,12 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       try {
         data = JSON.parse(text);
       } catch {
-        return errorResult('BAD_RESPONSE', `Image response is not valid JSON: ${safeSnippet(text, 200, apiKey)}`, false, apiKey);
+        return errorResult(
+          'OUTCOME_UNKNOWN',
+          `Image submit returned HTTP ${res.status} with non-JSON body (BAD_RESPONSE; check upstream history before retrying): ${safeSnippet(text, 200, apiKey)}`,
+          false,
+          apiKey,
+        );
       }
 
       const item = Array.isArray(data?.data) ? data.data[0] : null;
@@ -363,12 +376,9 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         try {
           await downloadTo(imageUrl, outFile, 'image', nowImpl() + reqTimeoutMs);
         } catch (err) {
-          if (err && typeof err === 'object' && err.retryable === false) {
-            throw err;
-          }
           return errorResult(
             'OUTCOME_UNKNOWN',
-            `Image was generated but downloading the result failed (do not re-submit automatically): ${err instanceof Error ? err.message : String(err)}`,
+            `Image was generated but downloading the result failed (do not re-submit automatically): ${formatErrorDetail(err)}`,
             false,
             apiKey,
           );
@@ -378,12 +388,31 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         if (!compactB64 || /^=+$/.test(compactB64)) {
           return errorResult('NO_RESULT', 'Image response decoded to an empty buffer', false, apiKey);
         }
-        const buf = decodeBase64MediaLimited(item.b64_json, downloadMaxBytes);
+        let buf;
+        try {
+          buf = decodeBase64MediaLimited(item.b64_json, downloadMaxBytes);
+        } catch (err) {
+          return errorResult(
+            'OUTCOME_UNKNOWN',
+            `Image was generated but decoding b64_json failed (do not re-submit automatically): ${formatErrorDetail(err)}`,
+            false,
+            apiKey,
+          );
+        }
         if (buf.length === 0) {
           return errorResult('NO_RESULT', 'Image response decoded to an empty buffer', false, apiKey);
         }
-        validateMediaResponse(null, buf, 'image', apiKey);
-        writeFileAtomic(outFile, buf);
+        try {
+          validateMediaResponse(null, buf, 'image', apiKey);
+          writeFileAtomic(outFile, buf);
+        } catch (err) {
+          return errorResult(
+            'OUTCOME_UNKNOWN',
+            `Image was generated but saving the result failed (do not re-submit automatically): ${formatErrorDetail(err)}`,
+            false,
+            apiKey,
+          );
+        }
       } else {
         return errorResult('NO_RESULT', `Image response contained neither url nor b64_json: ${safeSnippet(text, 200, apiKey)}`, false, apiKey);
       }
@@ -592,10 +621,9 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       try {
         text = await readResponseTextLimited(res, jsonMaxBytes);
       } catch (err) {
-        if (err && typeof err === 'object' && err.code === 'MEDIA_TOO_LARGE') throw err;
         return errorResult(
           'OUTCOME_UNKNOWN',
-          `Video submit returned HTTP ${res.status} but reading the body failed (check upstream history before retrying): ${err instanceof Error ? err.message : String(err)}`,
+          `Video submit returned HTTP ${res.status} but reading the body failed (check upstream history before retrying): ${formatErrorDetail(err)}`,
           false,
           apiKey,
         );
@@ -605,7 +633,12 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       try {
         created = JSON.parse(text);
       } catch {
-        return errorResult('BAD_RESPONSE', `Video submit response is not valid JSON: ${safeSnippet(text, 200, apiKey)}`, false, apiKey);
+        return errorResult(
+          'OUTCOME_UNKNOWN',
+          `Video submit returned HTTP ${res.status} with non-JSON body (BAD_RESPONSE; check upstream history before retrying): ${safeSnippet(text, 200, apiKey)}`,
+          false,
+          apiKey,
+        );
       }
       jobId = extractJobId(created);
       if (!jobId) {
@@ -738,7 +771,19 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       }
       const videoUrl = extractMediaUrl(state, 'video_url');
       if (videoUrl && (TERMINAL_SUCCESS_STATES.has(rawStatus) || rawStatus === '')) {
-        await downloadTo(videoUrl, outFile, 'video', deadline);
+        try {
+          await downloadTo(videoUrl, outFile, 'video', deadline);
+        } catch (err) {
+          return {
+            done: true,
+            result: errorResult(
+              'OUTCOME_UNKNOWN',
+              `Video job ${jobId} succeeded but downloading the result failed (job state preserved; do not re-submit automatically): ${formatErrorDetail(err)}`,
+              false,
+              apiKey,
+            ),
+          };
+        }
         removeIfExists(jobFile);
         const credits = extractCredits(state);
         return {

@@ -283,6 +283,177 @@ function ensurePrivatePosixDir(dirPath: string): void {
   chmodSync(dirPath, 0o700);
 }
 
+class WrapperDirRejectError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WrapperDirRejectError';
+  }
+}
+
+export interface Win32WrapperDirDeps {
+  runtimePlatform?: NodeJS.Platform;
+  runCmd?: (file: string, args: string[]) => string;
+}
+
+export interface PrepareWin32WrapperDirOptions {
+  label?: string;
+  verifyAcl?: boolean;
+  deps?: Win32WrapperDirDeps;
+}
+
+export function shouldVerifyWin32WrapperAcl(options: {
+  linkRoot?: string;
+  localAppData?: string;
+  isFallback: boolean;
+}): boolean {
+  if (options.isFallback) return true;
+  return !options.linkRoot && !options.localAppData;
+}
+
+const defaultWin32RunCmd = (file: string, args: string[]): string =>
+  execFileSync(file, args, { encoding: 'utf8', timeout: 5_000 });
+
+/**
+ * Creates (if absent) and verifies a Windows wrapper root directory.
+ * When `verifyAcl` is enabled on a Windows runtime, it immediately tightens newly created
+ * directory ACEs (stripping inherited %SystemDrive%/shared %TEMP% write permissions), attempts
+ * `/setowner <whoami>`, and verifies via SID/elevation that the owner is either the current
+ * user or `BUILTIN\Administrators`/`SYSTEM` under an elevated admin token, with no risky ACEs.
+ * Any directory created by this call is removed best-effort if verification or setup fails.
+ */
+export function prepareSecureWin32WrapperDir(
+  dirPath: string,
+  opts: PrepareWin32WrapperDirOptions = {},
+): void {
+  const label = opts.label ?? 'wrapper root';
+  const verifyAcl = opts.verifyAcl ?? false;
+  const runtimePlatform = opts.deps?.runtimePlatform ?? process.platform;
+  const runCmd = opts.deps?.runCmd ?? defaultWin32RunCmd;
+
+  let createdDir = false;
+  let accepted = false;
+  const cleanupCreatedDir = () => {
+    if (!createdDir) return;
+    try {
+      const cur = lstatSync(dirPath);
+      if (!cur.isSymbolicLink() && cur.isDirectory()) {
+        rmSync(dirPath, { recursive: true, force: true });
+      }
+    } catch {
+      // best-effort cleanup so retries do not wedge on a weak-ACL empty dir
+    }
+  };
+
+  try {
+    let existed = false;
+    try {
+      const pre = lstatSync(dirPath);
+      if (pre.isSymbolicLink() || !pre.isDirectory()) {
+        throw new WrapperDirRejectError(`Refusing to use symlink or non-directory as ${label}: "${dirPath}"`);
+      }
+      existed = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+
+    if (!existed) {
+      const created = mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+      createdDir = created !== undefined;
+    }
+
+    const st = lstatSync(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new WrapperDirRejectError(`Refusing to use symlink or non-directory as ${label}: "${dirPath}"`);
+    }
+
+    if (verifyAcl && runtimePlatform === 'win32') {
+      // Fail closed on multi-user Windows hosts when a directory under SystemDrive or shared tmpdir()
+      // is owned by another principal or grants non-admin/non-owner write ACEs.
+      const whoami = runCmd('whoami', []).trim().toLowerCase();
+      if (!existed && whoami) {
+        // Newly created dirs inherit parent ACEs (e.g. Authenticated Users Modify under %SystemDrive% or shared %TEMP%);
+        // tighten immediately. icacls consumes only one Sid:perm per /grant:r switch.
+        runCmd('icacls', [
+          dirPath,
+          '/inheritance:r',
+          '/grant:r',
+          '*S-1-5-18:(OI)(CI)F',
+          '/grant:r',
+          '*S-1-5-32-544:(OI)(CI)F',
+          '/grant:r',
+          `${whoami}:(OI)(CI)F`,
+        ]);
+        try {
+          runCmd('icacls', [dirPath, '/setowner', whoami]);
+        } catch {
+          // Best-effort: elevated admins may already own the dir as BUILTIN\Administrators;
+          // the strict SID + enabled-admin-token check below decides fail-closed.
+        }
+      }
+
+      const icacls = runCmd('icacls', [dirPath]);
+      const riskyAclRights = new Set(['f', 'm', 'w', 'wd', 'ad', 'dc', 'wa', 'd', 'wo', 'ga', 'gw', 'wdac', 'de', 'wea']);
+      const grantsEveryoneOrUsers = icacls.split(/\r?\n/).some((line) => {
+        if (!/(?:everyone|authenticated users|builtin\\users):/i.test(line)) return false;
+        for (const match of line.matchAll(/\(([^)]*)\)/g)) {
+          const tokens = (match[1] ?? '').toLowerCase().split(/[,;\s]+/);
+          if (tokens.some((tok) => riskyAclRights.has(tok))) return true;
+        }
+        return false;
+      });
+
+      const escapedPath = dirPath.replace(/'/g, "''");
+      const ownerRaw = runCmd('powershell', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `$id=[System.Security.Principal.WindowsIdentity]::GetCurrent();$p=New-Object System.Security.Principal.WindowsPrincipal($id);$acl=Get-Acl -LiteralPath '${escapedPath}';$ownerSid=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;[pscustomobject]@{owner=$acl.Owner;ownerSid=$ownerSid;userSid=$id.User.Value;isAdmin=[bool]$p.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)}|ConvertTo-Json -Compress`,
+      ]);
+
+      let ownerInfo: { owner?: unknown; ownerSid?: unknown; userSid?: unknown; isAdmin?: unknown };
+      try {
+        ownerInfo = JSON.parse(ownerRaw.trim()) as {
+          owner?: unknown;
+          ownerSid?: unknown;
+          userSid?: unknown;
+          isAdmin?: unknown;
+        };
+      } catch {
+        throw new WrapperDirRejectError(`Refusing to reuse shared or untrusted ${label}: "${dirPath}"`);
+      }
+      if (!ownerInfo || typeof ownerInfo !== 'object' || Array.isArray(ownerInfo)) {
+        throw new WrapperDirRejectError(`Refusing to reuse shared or untrusted ${label}: "${dirPath}"`);
+      }
+
+      const ownerLine = typeof ownerInfo.owner === 'string' ? ownerInfo.owner.trim().toLowerCase() : '';
+      const ownerSid = typeof ownerInfo.ownerSid === 'string' ? ownerInfo.ownerSid.trim().toUpperCase() : '';
+      const userSid = typeof ownerInfo.userSid === 'string' ? ownerInfo.userSid.trim().toUpperCase() : '';
+      const isAdmin = ownerInfo.isAdmin === true;
+      const ownerMatchesUser =
+        ownerSid && userSid
+          ? ownerSid === userSid
+          : Boolean(ownerLine && whoami && ownerLine === whoami);
+      const ownerIsAdminOrSystem = ownerSid
+        ? ownerSid === 'S-1-5-32-544' || ownerSid === 'S-1-5-18'
+        : ownerLine === 'builtin\\administrators' || ownerLine === 'nt authority\\system';
+      const ownerTrusted = ownerMatchesUser || (isAdmin && ownerIsAdminOrSystem);
+
+      if (!whoami || !ownerTrusted || grantsEveryoneOrUsers) {
+        throw new WrapperDirRejectError(`Refusing to reuse shared or untrusted ${label}: "${dirPath}"`);
+      }
+    }
+
+    safeChmod(dirPath, 0o700);
+    accepted = true;
+  } finally {
+    if (!accepted) {
+      cleanupCreatedDir();
+    }
+  }
+}
+
 /**
  * Popost's `toolCommand()` splits `POPOST_*_CMD` on whitespace (`/\s+/`).
  * When any token in `argv` contains whitespace, generate a deterministic space-free wrapper
@@ -304,102 +475,25 @@ export function ensureSpaceSafeCommand(
       linkRoot ||
       (localAppData ? join(localAppData, 'popost-wb-links') : join(tmpdir(), `popost-wb-links-${winUser}`));
     let candidateRoot = primaryRoot;
+    let rootVerified = false;
     if (WIN_UNSAFE_PATH_RE.test(candidateRoot)) {
       if (!linkRoot) {
         const systemDrive = (asTrimmedString(process.env.SystemDrive) || 'C:').replace(/\\+$/, '');
         const fallbackRoot = `${systemDrive}\\popost-wb-links-${getWindowsUserHash()}`;
         let fallbackRejectReason: string | null = null;
         if (!WIN_UNSAFE_PATH_RE.test(fallbackRoot)) {
-          let createdFallback = false;
-          let fallbackAccepted = false;
-          const cleanupCreatedFallback = () => {
-            if (!createdFallback) return;
-            try {
-              const cur = lstatSync(fallbackRoot);
-              if (!cur.isSymbolicLink() && cur.isDirectory()) {
-                rmSync(fallbackRoot, { recursive: true, force: true });
-              }
-            } catch {
-              // best-effort cleanup so retries do not wedge on a weak-ACL empty dir
-            }
-          };
           try {
-            let existed = false;
-            try {
-              const pre = lstatSync(fallbackRoot);
-              if (pre.isSymbolicLink() || !pre.isDirectory()) {
-                fallbackRejectReason = `Refusing to use symlink or non-directory as fallback wrapper root: "${fallbackRoot}"`;
-              } else {
-                existed = true;
-              }
-            } catch (err) {
-              if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-                throw err;
-              }
+            prepareSecureWin32WrapperDir(fallbackRoot, {
+              label: 'fallback wrapper root',
+              verifyAcl: shouldVerifyWin32WrapperAcl({ linkRoot, localAppData, isFallback: true }),
+            });
+            candidateRoot = fallbackRoot;
+            rootVerified = true;
+          } catch (err) {
+            if (err instanceof WrapperDirRejectError) {
+              fallbackRejectReason = err.message;
             }
-            if (!fallbackRejectReason) {
-              if (!existed) {
-                const created = mkdirSync(fallbackRoot, { recursive: true, mode: 0o700 });
-                createdFallback = created !== undefined;
-              }
-              const st = lstatSync(fallbackRoot);
-              if (st.isSymbolicLink() || !st.isDirectory()) {
-                fallbackRejectReason = `Refusing to use symlink or non-directory as fallback wrapper root: "${fallbackRoot}"`;
-              } else if (process.platform === 'win32') {
-                // Fail closed on multi-user Windows hosts when a directory under SystemDrive
-                // is owned by another principal or grants non-admin/non-owner write ACEs.
-                const whoami = execFileSync('whoami', [], { encoding: 'utf8', timeout: 5_000 }).trim().toLowerCase();
-                if (!existed && whoami) {
-                  // Newly created dirs inherit %SystemDrive% ACEs (Authenticated Users Modify); tighten immediately.
-                  // icacls consumes only one Sid:perm per /grant:r switch.
-                  execFileSync(
-                    'icacls',
-                    [
-                      fallbackRoot,
-                      '/inheritance:r',
-                      '/grant:r',
-                      '*S-1-5-18:(OI)(CI)F',
-                      '/grant:r',
-                      '*S-1-5-32-544:(OI)(CI)F',
-                      '/grant:r',
-                      `${whoami}:(OI)(CI)F`,
-                    ],
-                    { encoding: 'utf8', timeout: 5_000 },
-                  );
-                }
-                const icacls = execFileSync('icacls', [fallbackRoot], { encoding: 'utf8', timeout: 5_000 });
-                const riskyAclRights = new Set(['f', 'm', 'w', 'wd', 'ad', 'dc', 'wa', 'd', 'wo', 'ga', 'gw', 'wdac', 'de', 'wea']);
-                const grantsEveryoneOrUsers = icacls.split(/\r?\n/).some((line) => {
-                  if (!/(?:everyone|authenticated users|builtin\\users):/i.test(line)) return false;
-                  for (const match of line.matchAll(/\(([^)]*)\)/g)) {
-                    const tokens = (match[1] ?? '').toLowerCase().split(/[,;\s]+/);
-                    if (tokens.some((tok) => riskyAclRights.has(tok))) return true;
-                  }
-                  return false;
-                });
-                const ownerLine = execFileSync('powershell', [
-                  '-NoProfile',
-                  '-NonInteractive',
-                  '-Command',
-                  `(Get-Acl -LiteralPath '${fallbackRoot.replace(/'/g, "''")}').Owner`,
-                ], { encoding: 'utf8', timeout: 5_000 }).trim().toLowerCase();
-                if (!whoami || !ownerLine || ownerLine !== whoami || grantsEveryoneOrUsers) {
-                  fallbackRejectReason = `Refusing to reuse shared or untrusted Windows fallback wrapper root: "${fallbackRoot}"`;
-                } else {
-                  candidateRoot = fallbackRoot;
-                  fallbackAccepted = true;
-                }
-              } else {
-                candidateRoot = fallbackRoot;
-                fallbackAccepted = true;
-              }
-            }
-          } catch {
-            // Fall through to explicit actionable error below
-          } finally {
-            if (!fallbackAccepted) {
-              cleanupCreatedFallback();
-            }
+            // Non-policy errors fall through to explicit actionable error below
           }
         }
         if (fallbackRejectReason) {
@@ -412,26 +506,12 @@ export function ensureSpaceSafeCommand(
         );
       }
     }
-    let rootExisted = false;
-    try {
-      const preRoot = lstatSync(candidateRoot);
-      if (preRoot.isSymbolicLink() || !preRoot.isDirectory()) {
-        throw new Error(`Refusing to use symlink or non-directory as wrapper root: "${candidateRoot}"`);
-      }
-      rootExisted = true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-        throw err;
-      }
+    if (!rootVerified) {
+      prepareSecureWin32WrapperDir(candidateRoot, {
+        label: !localAppData && !linkRoot ? 'Windows tmpdir wrapper root' : 'wrapper root',
+        verifyAcl: shouldVerifyWin32WrapperAcl({ linkRoot, localAppData, isFallback: false }),
+      });
     }
-    if (!rootExisted) {
-      mkdirSync(candidateRoot, { recursive: true, mode: 0o700 });
-    }
-    const rootStat = lstatSync(candidateRoot);
-    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-      throw new Error(`Refusing to use symlink or non-directory as wrapper root: "${candidateRoot}"`);
-    }
-    safeChmod(candidateRoot, 0o700);
     const wrapperPath = join(candidateRoot, `cmd-${hash}.cmd`);
     if (WIN_UNSAFE_PATH_RE.test(wrapperPath)) {
       throw new Error(

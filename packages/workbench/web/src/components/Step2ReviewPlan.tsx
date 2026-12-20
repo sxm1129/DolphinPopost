@@ -186,7 +186,7 @@ interface Props {
   models: GroupedModels;
   onJobUpdated: (job: JobRecord) => void;
   onError: (msg: string) => void;
-  registerBeforeLeave?: (fn: (() => Promise<boolean>) | null) => void;
+  registerBeforeLeave?: (fn: (() => Promise<boolean | 'busy'>) | null) => void;
   registerDiscardChanges?: (fn: (() => void) | null) => void;
 }
 
@@ -468,7 +468,7 @@ export function Step2ReviewPlan({
       if (isLockedRef.current || !planRef.current) return true;
       if (regenLoadingRef.current || producingRef.current) {
         onErrorRef.current('正在重抽定妆照或提交生成，请稍后再切换步骤');
-        return false;
+        return 'busy';
       }
       const hasMetaDirty = anchorStrategyDirtyRef.current || imageModelDirtyRef.current;
       if (

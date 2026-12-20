@@ -33,6 +33,17 @@ const AUDIO_ACCEPT =
   '.wav,.mp3,.m4a,.ogg,.flac,.aac,audio/wav,audio/mpeg,audio/mp4,audio/ogg,audio/flac,audio/aac';
 const DEFAULT_PREVIEW_TEXT = '你好，这是一段声音克隆效果试听文本，用于确认音色和语速是否自然。';
 
+function hasJobDeliverables(job: JobRecord): boolean {
+  const hasFinalAsset = Boolean(job.assets?.some((a) => a.role === 'final_mp4'));
+  return Boolean(
+    job.status === 'completed' ||
+      job.result?.outputMp4Url ||
+      job.result?.studioExportAvailable ||
+      job.result?.studioModifiedAt ||
+      hasFinalAsset,
+  );
+}
+
 export function getAssetReplaceConfirmMessage(
   job: JobRecord,
   role: 'ref_video' | 'person_image' | 'ref_audio',
@@ -41,15 +52,8 @@ export function getAssetReplaceConfirmMessage(
   const personImage = job.assets?.find((a) => a.role === 'person_image');
   const refAudio = job.assets?.find((a) => a.role === 'ref_audio');
   const hasAnchor = Boolean(job.assets?.some((a) => a.role === 'anchor_image'));
-  const hasFinalAsset = Boolean(job.assets?.some((a) => a.role === 'final_mp4'));
   const hasVoiceTrack = Boolean(job.assets?.some((a) => a.role === 'voice_track'));
-  const hasDeliverables = Boolean(
-    job.status === 'completed' ||
-      job.result?.outputMp4Url ||
-      job.result?.studioExportAvailable ||
-      job.result?.studioModifiedAt ||
-      hasFinalAsset,
-  );
+  const hasDeliverables = hasJobDeliverables(job);
   const hasExistingPlanOrResult = Boolean(
     job.plan || job.status === 'completed' || job.result?.outputMp4Url || hasDeliverables,
   );
@@ -65,7 +69,8 @@ export function getAssetReplaceConfirmMessage(
     }
     return '替换参考视频将清空当前的拆解结果、脚本方案、预估费用、定妆照及已有成片，任务状态将回退至草稿，需重新执行拆解。确定继续替换吗？';
   }
-  if (role === 'person_image' && personImage && (hasExistingPlanOrResult || hasAnchor)) {
+  if (role === 'person_image' && (hasDeliverables || (personImage && (hasExistingPlanOrResult || hasAnchor)))) {
+    const action = personImage ? '替换' : '添加';
     if (hasDeliverables) {
       const resetHint =
         job.status === 'completed'
@@ -73,11 +78,13 @@ export function getAssetReplaceConfirmMessage(
             ? '，任务状态将回退至步骤②待确认定妆照'
             : '，任务状态将回退至草稿'
           : '';
-      return `替换人物参考图将清除已生成的旧定妆照，并永久删除 final.mp4、project/.studio/exports 与 project/out.mp4（含 Studio 精修导出）${resetHint}；若要继续生成视频，需在步骤②重新生成定妆照或切换为「原图直出」。确定继续替换吗？`;
+      const anchorClause = personImage || hasAnchor ? '清除已生成的旧定妆照，并' : '';
+      return `${action}人物参考图将${anchorClause}永久删除 final.mp4、project/.studio/exports 与 project/out.mp4（含 Studio 精修导出）${resetHint}；若要继续生成视频，需在步骤②重新生成定妆照或切换为「原图直出」。确定继续${action}吗？`;
     }
     return '替换人物参考图将清除已生成的旧定妆照；若要继续生成视频，需在步骤②重新生成定妆照或切换为「原图直出」。确定继续替换吗？';
   }
-  if (role === 'ref_audio' && refAudio && (hasExistingPlanOrResult || hasAudioDeriv)) {
+  if (role === 'ref_audio' && (hasDeliverables || hasVoiceTrack || (refAudio && (hasExistingPlanOrResult || hasAudioDeriv)))) {
+    const action = refAudio ? '替换' : '添加';
     if (hasDeliverables || hasVoiceTrack) {
       const resetHint =
         job.status === 'completed'
@@ -85,7 +92,8 @@ export function getAssetReplaceConfirmMessage(
             ? '，任务状态将回退至步骤②待确认方案'
             : '，任务状态将回退至草稿'
           : '';
-      return `替换参考干声将清除旧的克隆试听音频与克隆音轨，并永久删除 final.mp4、project/.studio/exports 与 project/out.mp4（含 Studio 精修导出）${resetHint}；建议重新试听后再生成成片。确定继续替换吗？`;
+      const audioClause = refAudio || hasAudioDeriv ? '清除旧的克隆试听音频与克隆音轨，并' : '';
+      return `${action}参考干声将${audioClause}永久删除 final.mp4、project/.studio/exports 与 project/out.mp4（含 Studio 精修导出）${resetHint}；建议重新试听后再生成成片。确定继续${action}吗？`;
     }
     return '替换参考干声将清除旧的克隆试听音频或克隆音轨，建议重新试听后再生成成片。确定继续替换吗？';
   }
@@ -200,7 +208,7 @@ export function Step1Inputs({
 
   const serverClonedAudioUrl = clonedPreviewAsset
     ? withCacheBuster(clonedPreviewAsset.url, clonedPreviewAsset.createdAt)
-    : withCacheBuster(job.result?.previewWavUrl ?? job.result?.clonedWavUrl, job.updatedAt);
+    : withCacheBuster(job.result?.previewWavUrl, job.updatedAt);
 
   useEffect(() => {
     previewSeqRef.current += 1;
@@ -226,7 +234,14 @@ export function Step1Inputs({
       return;
     }
 
-    const replaceWarning = getReplaceConfirmMessage(role);
+    const hasDeliverables = hasJobDeliverables(job);
+    const willResetCompletedToStep2 =
+      role !== 'ref_video' && job.status === 'completed' && Boolean(job.plan);
+    const baseReplaceWarning = getReplaceConfirmMessage(role);
+    const replaceWarning =
+      baseReplaceWarning && trimDirty && willResetCompletedToStep2
+        ? `${baseReplaceWarning}\n\n当前未提交的裁切修改不会随本次上传保存。`
+        : baseReplaceWarning;
     if (replaceWarning && !window.confirm(replaceWarning)) {
       return;
     }
@@ -239,9 +254,10 @@ export function Step1Inputs({
     onError('');
 
     try {
-      if (role === 'ref_video') {
+      if (role === 'ref_video' || hasDeliverables) {
         await prepareForVideoReplace();
-      } else if (role === 'ref_audio') {
+      }
+      if (role === 'ref_audio') {
         previewSeqRef.current += 1;
         setPreviewResultUrl(null);
       }

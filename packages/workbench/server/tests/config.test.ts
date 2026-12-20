@@ -24,6 +24,8 @@ import {
   formatWindowsCmdWrapper,
   maskSecret,
   normalizeHttpUrl,
+  prepareSecureWin32WrapperDir,
+  shouldVerifyWin32WrapperAcl,
 } from '../config.ts';
 
 const dirs: string[] = [];
@@ -407,5 +409,266 @@ describe('ConfigStore', () => {
     expect(() => normalizeHttpUrl('https://maas.example/v1?')).toThrow(ConfigValidationError);
     expect(() => normalizeHttpUrl('https://maas.example/v1#')).toThrow(ConfigValidationError);
     expect(normalizeHttpUrl('https://maas.example/foo//v1')).toBe('https://maas.example/foo');
+  });
+
+  describe('prepareSecureWin32WrapperDir & shouldVerifyWin32WrapperAcl (mocked Win32 cmds)', () => {
+    function makeWin32CmdMock(options: {
+      whoami?: string;
+      icacls?: string;
+      ownerJson?: string;
+      setOwnerThrows?: boolean;
+      powershellThrows?: boolean;
+    }) {
+      const calls: Array<{ file: string; args: string[] }> = [];
+      const runCmd = (file: string, args: string[]): string => {
+        calls.push({ file, args });
+        if (file === 'whoami') return options.whoami ?? 'desktop\\alice\r\n';
+        if (file === 'icacls') {
+          if (args.includes('/inheritance:r')) return 'processed';
+          if (args.includes('/setowner')) {
+            if (options.setOwnerThrows) throw new Error('privilege not held');
+            return 'processed';
+          }
+          return (
+            options.icacls ??
+            'C:\\popost-wb-links NT AUTHORITY\\SYSTEM:(OI)(CI)(F)\r\nBUILTIN\\Administrators:(OI)(CI)(F)\r\ndesktop\\alice:(OI)(CI)(F)\r\n'
+          );
+        }
+        if (file === 'powershell') {
+          if (options.powershellThrows) throw new Error('powershell failed');
+          return (
+            options.ownerJson ??
+            JSON.stringify({
+              owner: 'DESKTOP\\alice',
+              ownerSid: 'S-1-5-21-100-1001',
+              userSid: 'S-1-5-21-100-1001',
+              isAdmin: false,
+            })
+          );
+        }
+        throw new Error(`Unexpected command: ${file}`);
+      };
+      return { calls, runCmd };
+    }
+
+    it('enforces ACL verification on fallback dirs and tmpdir primary root when LOCALAPPDATA and linkRoot are absent', () => {
+      expect(shouldVerifyWin32WrapperAcl({ isFallback: true, localAppData: 'C:\\Local', linkRoot: 'C:\\Custom' })).toBe(true);
+      expect(shouldVerifyWin32WrapperAcl({ isFallback: false, localAppData: undefined, linkRoot: undefined })).toBe(true);
+      expect(shouldVerifyWin32WrapperAcl({ isFallback: false, localAppData: '', linkRoot: undefined })).toBe(true);
+      expect(shouldVerifyWin32WrapperAcl({ isFallback: false, localAppData: 'C:\\Users\\Alice\\AppData\\Local' })).toBe(false);
+      expect(shouldVerifyWin32WrapperAcl({ isFallback: false, localAppData: undefined, linkRoot: 'C:\\Custom' })).toBe(false);
+    });
+
+    it('tightens ACEs and runs /setowner for new dirs and accepts matching user SID', () => {
+      const base = mkdtempSync(join(tmpdir(), 'wb-winacl-user-'));
+      dirs.push(base);
+      const target = join(base, 'links');
+      const mock = makeWin32CmdMock({});
+
+      prepareSecureWin32WrapperDir(target, {
+        label: 'fallback wrapper root',
+        verifyAcl: true,
+        deps: { runtimePlatform: 'win32', runCmd: mock.runCmd },
+      });
+
+      expect(existsSync(target)).toBe(true);
+      expect(mock.calls.some((c) => c.file === 'icacls' && c.args.includes('/inheritance:r'))).toBe(true);
+      expect(mock.calls.some((c) => c.file === 'icacls' && c.args.includes('/setowner') && c.args.includes('desktop\\alice'))).toBe(true);
+    });
+
+    it('prevents elevated admin self-lockout when owner is BUILTIN\\Administrators or SYSTEM even if /setowner fails', () => {
+      const base = mkdtempSync(join(tmpdir(), 'wb-winacl-admin-'));
+      dirs.push(base);
+      const adminDir = join(base, 'admin-links');
+      const adminMock = makeWin32CmdMock({
+        setOwnerThrows: true,
+        ownerJson: JSON.stringify({
+          owner: 'BUILTIN\\Administrators',
+          ownerSid: 'S-1-5-32-544',
+          userSid: 'S-1-5-21-100-1001',
+          isAdmin: true,
+        }),
+      });
+
+      prepareSecureWin32WrapperDir(adminDir, {
+        label: 'fallback wrapper root',
+        verifyAcl: true,
+        deps: { runtimePlatform: 'win32', runCmd: adminMock.runCmd },
+      });
+      expect(existsSync(adminDir)).toBe(true);
+
+      const sysDir = join(base, 'sys-links');
+      const sysMock = makeWin32CmdMock({
+        ownerJson: JSON.stringify({
+          owner: 'NT AUTHORITY\\SYSTEM',
+          ownerSid: 'S-1-5-18',
+          userSid: 'S-1-5-21-100-1001',
+          isAdmin: true,
+        }),
+      });
+      prepareSecureWin32WrapperDir(sysDir, {
+        label: 'Windows tmpdir wrapper root',
+        verifyAcl: true,
+        deps: { runtimePlatform: 'win32', runCmd: sysMock.runCmd },
+      });
+      expect(existsSync(sysDir)).toBe(true);
+    });
+
+    it('fails closed for non-elevated admin owner, foreign owner, risky ACEs, bad JSON, or symlink and cleans up only newly created dirs', () => {
+      const base = mkdtempSync(join(tmpdir(), 'wb-winacl-reject-'));
+      dirs.push(base);
+
+      // 1) Newly created dir owned by S-1-5-32-544 when NOT elevated -> reject & remove dir
+      const nonElevatedNew = join(base, 'non-elev-new');
+      expect(() =>
+        prepareSecureWin32WrapperDir(nonElevatedNew, {
+          label: 'fallback wrapper root',
+          verifyAcl: true,
+          deps: {
+            runtimePlatform: 'win32',
+            runCmd: makeWin32CmdMock({
+              ownerJson: JSON.stringify({
+                owner: 'BUILTIN\\Administrators',
+                ownerSid: 'S-1-5-32-544',
+                userSid: 'S-1-5-21-100-1001',
+                isAdmin: false,
+              }),
+            }).runCmd,
+          },
+        }),
+      ).toThrow(/untrusted/i);
+      expect(existsSync(nonElevatedNew)).toBe(false);
+
+      // 2) Pre-existing dir owned by S-1-5-32-544 when NOT elevated -> reject & DO NOT delete pre-existing dir
+      const preExisting = join(base, 'pre-existing');
+      mkdirSync(preExisting, { recursive: true });
+      const preMock = makeWin32CmdMock({
+        ownerJson: JSON.stringify({
+          owner: 'BUILTIN\\Administrators',
+          ownerSid: 'S-1-5-32-544',
+          userSid: 'S-1-5-21-100-1001',
+          isAdmin: false,
+        }),
+      });
+      expect(() =>
+        prepareSecureWin32WrapperDir(preExisting, {
+          label: 'Windows tmpdir wrapper root',
+          verifyAcl: true,
+          deps: { runtimePlatform: 'win32', runCmd: preMock.runCmd },
+        }),
+      ).toThrow(/untrusted/i);
+      expect(existsSync(preExisting)).toBe(true);
+      expect(preMock.calls.some((c) => c.file === 'icacls' && c.args.includes('/inheritance:r'))).toBe(false);
+      expect(preMock.calls.some((c) => c.file === 'icacls' && c.args.includes('/setowner'))).toBe(false);
+
+      // 3) Foreign non-admin owner even when elevated -> reject & remove newly created dir
+      const foreignNew = join(base, 'foreign-new');
+      expect(() =>
+        prepareSecureWin32WrapperDir(foreignNew, {
+          label: 'fallback wrapper root',
+          verifyAcl: true,
+          deps: {
+            runtimePlatform: 'win32',
+            runCmd: makeWin32CmdMock({
+              ownerJson: JSON.stringify({
+                owner: 'DESKTOP\\bob',
+                ownerSid: 'S-1-5-21-100-1002',
+                userSid: 'S-1-5-21-100-1001',
+                isAdmin: true,
+              }),
+            }).runCmd,
+          },
+        }),
+      ).toThrow(/untrusted/i);
+      expect(existsSync(foreignNew)).toBe(false);
+
+      // 4) Risky ACE even for elevated admin owner -> reject & remove newly created dir
+      const riskyNew = join(base, 'risky-new');
+      expect(() =>
+        prepareSecureWin32WrapperDir(riskyNew, {
+          label: 'Windows tmpdir wrapper root',
+          verifyAcl: true,
+          deps: {
+            runtimePlatform: 'win32',
+            runCmd: makeWin32CmdMock({
+              icacls: 'C:\\tmp BUILTIN\\Users:(OI)(CI)(M)\r\n',
+              ownerJson: JSON.stringify({
+                owner: 'BUILTIN\\Administrators',
+                ownerSid: 'S-1-5-32-544',
+                userSid: 'S-1-5-21-100-1001',
+                isAdmin: true,
+              }),
+            }).runCmd,
+          },
+        }),
+      ).toThrow(/untrusted/i);
+      expect(existsSync(riskyNew)).toBe(false);
+
+      // 5) Empty whoami, malformed JSON, or PowerShell failure -> reject & remove newly created dir
+      for (const opts of [
+        { whoami: '   \r\n' },
+        { ownerJson: '{not-json' },
+        { powershellThrows: true },
+      ]) {
+        const failDir = join(base, `fail-${Math.random().toString(16).slice(2, 8)}`);
+        expect(() =>
+          prepareSecureWin32WrapperDir(failDir, {
+            label: 'Windows tmpdir wrapper root',
+            verifyAcl: true,
+            deps: { runtimePlatform: 'win32', runCmd: makeWin32CmdMock(opts).runCmd },
+          }),
+        ).toThrow();
+        expect(existsSync(failDir)).toBe(false);
+      }
+
+      // 6) Regular file or symlink at path -> reject
+      const filePath = join(base, 'not-a-dir');
+      writeFileSync(filePath, 'x', 'utf8');
+      expect(() =>
+        prepareSecureWin32WrapperDir(filePath, {
+          label: 'Windows tmpdir wrapper root',
+          verifyAcl: true,
+          deps: { runtimePlatform: 'win32', runCmd: makeWin32CmdMock({}).runCmd },
+        }),
+      ).toThrow(/non-directory/i);
+
+      if (process.platform !== 'win32') {
+        const linkPath = join(base, 'sym-dir');
+        symlinkSync(preExisting, linkPath);
+        expect(() =>
+          prepareSecureWin32WrapperDir(linkPath, {
+            label: 'Windows tmpdir wrapper root',
+            verifyAcl: true,
+            deps: { runtimePlatform: 'win32', runCmd: makeWin32CmdMock({}).runCmd },
+          }),
+        ).toThrow(/symlink/i);
+      }
+    });
+
+    it('rejects a symlinked tmpdir wrapper root when LOCALAPPDATA and linkRoot are unset on win32', () => {
+      if (process.platform === 'win32') return;
+      const prevLocalAppData = process.env.LOCALAPPDATA;
+      const prevUsername = process.env.USERNAME;
+      const base = mkdtempSync(join(tmpdir(), 'wb-wintmp-sym-'));
+      const target = join(base, 'target');
+      mkdirSync(target, { recursive: true });
+      dirs.push(base);
+      const fakeUser = `u_${process.pid}_${Date.now()}`;
+      const symPath = join(tmpdir(), `popost-wb-links-${fakeUser}`);
+      symlinkSync(target, symPath);
+      try {
+        delete process.env.LOCALAPPDATA;
+        process.env.USERNAME = fakeUser;
+        expect(() =>
+          ensureSpaceSafeCommand(['C:\\Program Files\\nodejs\\node.exe', 'C:\\My Scripts\\gen.mjs'], undefined, 'win32'),
+        ).toThrow(/symlink/i);
+      } finally {
+        rmSync(symPath, { force: true });
+        if (prevLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+        else process.env.LOCALAPPDATA = prevLocalAppData;
+        if (prevUsername === undefined) delete process.env.USERNAME;
+        else process.env.USERNAME = prevUsername;
+      }
+    });
   });
 });

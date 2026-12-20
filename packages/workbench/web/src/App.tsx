@@ -114,7 +114,7 @@ export function App() {
   const activeJobRef = useRef<JobRecord | null>(null);
   const activeJobIdRef = useRef<string | null>(null);
   const jobsRef = useRef<JobRecord[]>([]);
-  const beforeLeaveStepRef = useRef<(() => Promise<boolean>) | null>(null);
+  const beforeLeaveStepRef = useRef<(() => Promise<boolean | 'busy'>) | null>(null);
   const beforeLeaveDiscardRef = useRef<(() => void) | null>(null);
   const leavingPromiseRef = useRef<Promise<boolean> | null>(null);
 
@@ -123,7 +123,7 @@ export function App() {
   jobsRef.current = jobs;
   jobsCountRef.current = Math.max(JOBS_PAGE_SIZE, jobs.length);
 
-  const registerBeforeLeave = useCallback((fn: (() => Promise<boolean>) | null) => {
+  const registerBeforeLeave = useCallback((fn: (() => Promise<boolean | 'busy'>) | null) => {
     beforeLeaveStepRef.current = fn;
   }, []);
 
@@ -398,8 +398,9 @@ export function App() {
     const leaveFn = beforeLeaveStepRef.current;
     if (!leaveFn) return true;
     const promise = (async () => {
-      const ok = await leaveFn().catch(() => false);
-      if (ok) return true;
+      const ok = await leaveFn().catch(() => false as const);
+      if (ok === true) return true;
+      if (ok === 'busy') return false;
       const discard = window.confirm('当前有未保存修改且保存失败，是否放弃修改并离开？');
       if (discard) {
         beforeLeaveDiscardRef.current?.();

@@ -64,6 +64,7 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
   const [embedStudio, setEmbedStudio] = useState(false);
   const [studioReloadKey, setStudioReloadKey] = useState(0);
   const [failedMedia, setFailedMedia] = useState<Record<string, true>>({});
+  const mountedRef = useRef(true);
   const jobIdRef = useRef(job.id);
   const openSeqRef = useRef(0);
   const externalTabOpenedRef = useRef(false);
@@ -77,7 +78,10 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
     propIsLocked ?? ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      openSeqRef.current += 1;
       if (syncTimerRef.current !== null) {
         window.clearTimeout(syncTimerRef.current);
       }
@@ -106,8 +110,9 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
   }, [isLocked]);
 
   // Keep active Studio session alive (TTL/LRU heartbeat) and refresh export/modified status.
-  // In external-tab mode (!embedStudio), keep sending heartbeat even when the Workbench tab is
-  // hidden so an actively edited Studio tab is not LRU/TTL-evicted; only gate getJob() on visibility.
+  // In external-tab mode (!embedStudio || externalTabOpenedRef.current), keep sending heartbeat even
+  // when the Workbench tab is hidden so an actively edited Studio tab is not LRU/TTL-evicted;
+  // only gate getJob() on visibility.
   const hasStudioSession = Boolean(studio);
   useEffect(() => {
     if (!hasStudioSession || isLocked) return;
@@ -118,13 +123,14 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
 
     const sendHeartbeat = () => {
       if (disposed || jobIdRef.current !== targetJobId || touchInFlight) return;
-      if (embedStudio && document.visibilityState !== 'visible') return;
+      if (embedStudio && !externalTabOpenedRef.current && document.visibilityState !== 'visible') return;
       touchInFlight = true;
       void api
         .touchStudioSession(targetJobId)
         .then((res) => {
           if (disposed || jobIdRef.current !== targetJobId) return;
           if (!res.active) {
+            externalTabOpenedRef.current = false;
             setStudio(null);
             setEmbedStudio(false);
             onErrorRef.current('Studio 会话已关闭或超时回收，如需继续编辑请重新打开。');
@@ -308,9 +314,9 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
     const popup = !inline ? window.open('about:blank', '_blank') : null;
     try {
       const session = await api.openStudio(targetJobId);
-      if (jobIdRef.current !== targetJobId || seq !== openSeqRef.current) {
+      if (!mountedRef.current || jobIdRef.current !== targetJobId || seq !== openSeqRef.current) {
         if (popup && !popup.closed) popup.close();
-        if (jobIdRef.current === targetJobId && !externalTabOpenedRef.current) {
+        if (!externalTabOpenedRef.current) {
           void api.closeStudio(targetJobId).catch(() => undefined);
         }
         return;
@@ -340,11 +346,11 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
       }
     } catch (e) {
       if (popup && !popup.closed) popup.close();
-      if (jobIdRef.current === targetJobId && seq === openSeqRef.current) {
+      if (mountedRef.current && jobIdRef.current === targetJobId && seq === openSeqRef.current) {
         onError(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (jobIdRef.current === targetJobId) {
+      if (mountedRef.current && jobIdRef.current === targetJobId) {
         setOpeningStudio(false);
       }
     }

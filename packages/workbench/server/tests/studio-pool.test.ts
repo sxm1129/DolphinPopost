@@ -1,8 +1,9 @@
+import type { ChildProcess } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { StudioProcessPool } from '../studio-pool.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { getInitialTerminatePlan, StudioProcessPool, terminateChildAndWait } from '../studio-pool.ts';
 
 const dirs: string[] = [];
 const pools: StudioProcessPool[] = [];
@@ -611,5 +612,137 @@ setTimeout(() => {}, 30000);
       alive = false;
     }
     expect(alive).toBe(false);
+  });
+
+  describe('win32 termination plan (mocked deps; Win32 runtime not executed on macOS)', () => {
+    function makeMockProc(pid: number | undefined) {
+      const signals: Array<NodeJS.Signals | number | undefined> = [];
+      let resolveDone!: () => void;
+      const done = new Promise<void>((r) => {
+        resolveDone = r;
+      });
+      const proc = {
+        pid,
+        exitCode: null,
+        signalCode: null,
+        kill: vi.fn((sig?: NodeJS.Signals | number) => {
+          signals.push(sig);
+          return true;
+        }),
+      } as unknown as ChildProcess;
+      return {
+        proc,
+        signals,
+        done,
+        markExited: () => {
+          (proc as { exitCode: number | null }).exitCode = 0;
+          resolveDone();
+        },
+      };
+    }
+
+    it('selects taskkill tree on win32 and SIGTERM group on POSIX', () => {
+      expect(getInitialTerminatePlan('win32')).toBe('win32-taskkill-tree');
+      expect(getInitialTerminatePlan('darwin')).toBe('posix-sigterm-group');
+      expect(getInitialTerminatePlan('linux')).toBe('posix-sigterm-group');
+    });
+
+    it('runs taskkill /T /F immediately without SIGTERM and waits for taskkill even if leader exits first', async () => {
+      const mock = makeMockProc(4242);
+      let resolveTaskkill!: (ok: boolean) => void;
+      const taskkillDone = new Promise<boolean>((r) => {
+        resolveTaskkill = r;
+      });
+      const runTaskkill = vi.fn(() => taskkillDone);
+
+      let completed = false;
+      const wait = terminateChildAndWait(mock.proc, mock.done, 1500, {
+        platform: 'win32',
+        runTaskkill,
+      }).then(() => {
+        completed = true;
+      });
+
+      await Promise.resolve();
+      expect(runTaskkill).toHaveBeenCalledTimes(1);
+      expect(runTaskkill).toHaveBeenCalledWith(4242, 1200);
+      expect(mock.signals).toEqual([]);
+
+      // Leader exits before taskkill finishes walking child processes
+      mock.markExited();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(completed).toBe(false);
+
+      resolveTaskkill(true);
+      await wait;
+      expect(completed).toBe(true);
+      expect(mock.signals).toEqual([]);
+    });
+
+    it('falls back to SIGKILL (never SIGTERM) when taskkill returns false or rejects', async () => {
+      const failedMock = makeMockProc(5151);
+      const waitFail = terminateChildAndWait(failedMock.proc, failedMock.done, 1000, {
+        platform: 'win32',
+        runTaskkill: async () => false,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(failedMock.signals).toEqual(['SIGKILL']);
+      failedMock.markExited();
+      await waitFail;
+
+      const throwMock = makeMockProc(5252);
+      const waitThrow = terminateChildAndWait(throwMock.proc, throwMock.done, 1000, {
+        platform: 'win32',
+        runTaskkill: async () => {
+          throw new Error('taskkill ENOENT');
+        },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(throwMock.signals).toEqual(['SIGKILL']);
+      throwMock.markExited();
+      await waitThrow;
+    });
+
+    it('escalates to SIGKILL after escalateAfter when taskkill succeeded but leader remains alive', async () => {
+      const mock = makeMockProc(6161);
+      const startedAt = Date.now();
+      (mock.proc.kill as ReturnType<typeof vi.fn>).mockImplementation((sig?: NodeJS.Signals | number) => {
+        mock.signals.push(sig);
+        if (sig === 'SIGKILL') mock.markExited();
+        return true;
+      });
+      await terminateChildAndWait(mock.proc, mock.done, 400, {
+        platform: 'win32',
+        runTaskkill: async () => true,
+      });
+      expect(mock.signals).toEqual(['SIGKILL']);
+      expect(mock.signals).not.toContain('SIGTERM');
+      expect(Date.now() - startedAt).toBeLessThan(380);
+    });
+
+    it('falls back to SIGKILL immediately without SIGTERM when pid is missing', async () => {
+      const mock = makeMockProc(undefined);
+      const runTaskkill = vi.fn(async () => true);
+      const wait = terminateChildAndWait(mock.proc, mock.done, 500, {
+        platform: 'win32',
+        runTaskkill,
+      });
+      expect(runTaskkill).not.toHaveBeenCalled();
+      expect(mock.signals).toEqual(['SIGKILL']);
+      mock.markExited();
+      await wait;
+    });
+
+    it('bounds hanging taskkill by timeoutMs and falls back to SIGKILL without hanging', async () => {
+      const mock = makeMockProc(7171);
+      const runTaskkill = vi.fn(() => new Promise<boolean>(() => {}));
+      await terminateChildAndWait(mock.proc, mock.done, 150, {
+        platform: 'win32',
+        runTaskkill,
+      });
+      expect(runTaskkill).toHaveBeenCalledTimes(1);
+      expect(mock.signals).toEqual(['SIGKILL']);
+      expect(mock.signals).not.toContain('SIGTERM');
+    });
   });
 });

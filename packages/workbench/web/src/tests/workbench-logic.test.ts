@@ -481,6 +481,91 @@ describe('getAssetReplaceConfirmMessage', () => {
     expect(studioOnlyMsg).not.toContain('回退至');
   });
 
+  it('warns on first upload of person_image or ref_audio when deliverables or voice_track exist, using add wording', () => {
+    const voiceTrackAsset = {
+      id: 'a-voice',
+      jobId: 'job-1',
+      role: 'voice_track' as const,
+      filename: 'voice-track.wav',
+      relPath: 'audio/voice-track.wav',
+      mime: 'audio/wav',
+      sizeBytes: 1024,
+      url: '/api/jobs/job-1/files/audio/voice-track.wav',
+      createdAt: '2026-12-20T00:00:00.000Z',
+    };
+    const finalAsset = {
+      id: 'a-final',
+      jobId: 'job-1',
+      role: 'final_mp4' as const,
+      filename: 'final.mp4',
+      relPath: 'out/final.mp4',
+      mime: 'video/mp4',
+      sizeBytes: 2048,
+      url: '/api/jobs/job-1/files/out/final.mp4',
+      createdAt: '2026-12-20T00:00:00.000Z',
+    };
+
+    const completedNoOptionalAssets = makeJob({
+      status: 'completed',
+      plan: makePlan(),
+      assets: [finalAsset],
+      result: { outputMp4Url: '/api/jobs/job-1/files/final.mp4', studioExportAvailable: true },
+    });
+    const personMsg = getAssetReplaceConfirmMessage(completedNoOptionalAssets, 'person_image');
+    expect(personMsg).toContain('添加人物参考图');
+    expect(personMsg).toContain('确定继续添加吗？');
+    expect(personMsg).not.toContain('替换');
+    expect(personMsg).not.toContain('清除已生成的旧定妆照');
+    expect(personMsg).toContain('永久删除');
+    expect(personMsg).toContain('final.mp4');
+    expect(personMsg).toContain('project/.studio/exports');
+    expect(personMsg).toContain('project/out.mp4');
+    expect(personMsg).toContain('步骤②');
+
+    const audioMsg = getAssetReplaceConfirmMessage(completedNoOptionalAssets, 'ref_audio');
+    expect(audioMsg).toContain('添加参考干声');
+    expect(audioMsg).toContain('确定继续添加吗？');
+    expect(audioMsg).not.toContain('替换');
+    expect(audioMsg).not.toContain('清除旧的克隆试听音频');
+    expect(audioMsg).toContain('永久删除');
+    expect(audioMsg).toContain('final.mp4');
+    expect(audioMsg).toContain('project/.studio/exports');
+    expect(audioMsg).toContain('project/out.mp4');
+    expect(audioMsg).toContain('步骤②');
+
+    const completedNoPlan = makeJob({
+      status: 'completed',
+      plan: null,
+      assets: [],
+      result: { studioModifiedAt: '2026-12-20T01:00:00.000Z' },
+    });
+    expect(getAssetReplaceConfirmMessage(completedNoPlan, 'person_image')).toContain('草稿');
+    expect(getAssetReplaceConfirmMessage(completedNoPlan, 'ref_audio')).toContain('草稿');
+
+    const voiceTrackOnly = makeJob({
+      status: 'awaiting_confirm',
+      plan: makePlan(),
+      assets: [voiceTrackAsset],
+    });
+    const voiceOnlyMsg = getAssetReplaceConfirmMessage(voiceTrackOnly, 'ref_audio');
+    expect(voiceOnlyMsg).toContain('添加参考干声');
+    expect(voiceOnlyMsg).not.toContain('替换');
+    expect(voiceOnlyMsg).toContain('清除旧的克隆试听音频与克隆音轨');
+    expect(voiceOnlyMsg).toContain('永久删除');
+    expect(voiceOnlyMsg).toContain('final.mp4');
+    expect(voiceOnlyMsg).toContain('project/.studio/exports');
+    expect(voiceOnlyMsg).toContain('project/out.mp4');
+    expect(voiceOnlyMsg).not.toContain('回退至');
+
+    const noDeliverablesNoOptional = makeJob({
+      status: 'awaiting_confirm',
+      plan: makePlan(),
+      assets: [],
+    });
+    expect(getAssetReplaceConfirmMessage(noDeliverablesNoOptional, 'person_image')).toBeNull();
+    expect(getAssetReplaceConfirmMessage(noDeliverablesNoOptional, 'ref_audio')).toBeNull();
+  });
+
   it('keeps standard warning without final.mp4 deletion when no deliverables exist', () => {
     const preDeliver = makeJob({
       status: 'awaiting_confirm',

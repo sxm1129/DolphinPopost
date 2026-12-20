@@ -48,6 +48,23 @@ describe('the rules', () => {
     for (const f of kinds.filter((k) => failureKind(k) !== 'later')) expect(nextAfter(f)).not.toMatch(/may pass when it is run again later/);
     expect(nextAfter({ code: 'UPSTREAM_ERROR', retryable: true })).toMatch(/may pass when it is run again later/);
   });
+
+  it('post-dispatch and local job codes map to unknown instead of mutating the request', () => {
+    const codes = [
+      'OUTCOME_UNKNOWN',
+      'JOB_PERSIST_FAILED',
+      'NO_JOB_ID',
+      'BAD_RESPONSE',
+      'NO_RESULT',
+      'JOB_LOCKED',
+    ];
+    for (const code of codes) {
+      const f = { code, retryable: false };
+      expect(failureKind(f), code).toBe('unknown');
+      expect(nextAfter(f), code).toMatch(/Do not run it again until you check the upstream task history/i);
+    }
+    expect(failureKind({ code: 'SOMETHING_NEW', retryable: false })).toBe('request');
+  });
 });
 
 describe('popost video generate video, for a clip that failed', () => {

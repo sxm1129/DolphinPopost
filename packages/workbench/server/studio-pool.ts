@@ -59,35 +59,65 @@ function signalProcessGroup(pid: number, sig: NodeJS.Signals): boolean {
   }
 }
 
-function runWindowsTaskkill(pid: number): void {
-  if (process.platform !== 'win32' || !pid || pid <= 0) return;
-  try {
-    const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    killer.on('error', () => {
-      // ignore if taskkill is unavailable
-    });
-    killer.unref();
-  } catch {
-    // ignore
-  }
+export type TerminatePlan = 'win32-taskkill-tree' | 'posix-sigterm-group';
+
+export function getInitialTerminatePlan(platform: NodeJS.Platform = process.platform): TerminatePlan {
+  return platform === 'win32' ? 'win32-taskkill-tree' : 'posix-sigterm-group';
 }
 
-function signalProcess(proc: ChildProcess, sig: NodeJS.Signals): void {
-  if (process.platform === 'win32') {
-    if (sig === 'SIGKILL' && proc.pid) {
-      runWindowsTaskkill(proc.pid);
-    }
+export interface TerminateChildDeps {
+  platform?: NodeJS.Platform;
+  runTaskkill?: (pid: number, timeoutMs: number) => Promise<boolean>;
+  isProcessGroupAlive?: (pid: number) => boolean;
+  signalProcessGroup?: (pid: number, sig: NodeJS.Signals) => boolean;
+}
+
+function runWindowsTaskkill(pid: number, timeoutMs = 3000): Promise<boolean> {
+  if (process.platform !== 'win32' || !pid || pid <= 0) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      resolve(ok);
+    };
     try {
-      proc.kill(sig);
+      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.once('error', () => finish(false));
+      killer.once('close', (code) => finish(code === 0));
+      killer.unref();
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        killTimer = setTimeout(() => {
+          try {
+            killer.kill();
+          } catch {
+            // ignore
+          }
+          finish(false);
+        }, timeoutMs);
+        killTimer.unref();
+      }
     } catch {
-      // ignore already exited
+      finish(false);
     }
-    return;
-  }
-  if (proc.pid && signalProcessGroup(proc.pid, sig)) {
+  });
+}
+
+// POSIX-only; win32 terminates the full process tree via taskkill /PID <pid> /T /F in terminateChildAndWait.
+function signalPosixProcess(
+  proc: ChildProcess,
+  sig: NodeJS.Signals,
+  sendGroupSignal: (pid: number, sig: NodeJS.Signals) => boolean = signalProcessGroup,
+): void {
+  if (proc.pid && sendGroupSignal(proc.pid, sig)) {
     return;
   }
   try {
@@ -119,15 +149,103 @@ function buildStudioChildEnv(
   return childEnv;
 }
 
-function terminateChildAndWait(proc: ChildProcess, done: Promise<void>, timeoutMs: number): Promise<void> {
+export function terminateChildAndWait(
+  proc: ChildProcess,
+  done: Promise<void>,
+  timeoutMs: number,
+  deps?: TerminateChildDeps,
+): Promise<void> {
+  const platform = deps?.platform ?? process.platform;
+  const plan = getInitialTerminatePlan(platform);
   const pid = proc.pid;
-  const groupAlive = () => (process.platform !== 'win32' && pid ? isProcessGroupAlive(pid) : false);
+  const checkGroupAlive = deps?.isProcessGroupAlive ?? isProcessGroupAlive;
+  const sendGroupSignal = deps?.signalProcessGroup ?? signalProcessGroup;
+  const runTaskkill = deps?.runTaskkill ?? runWindowsTaskkill;
+  const groupAlive = () => (plan !== 'win32-taskkill-tree' && pid ? checkGroupAlive(pid) : false);
   if (!isProcessAlive(proc) && !groupAlive()) return done;
 
   const bounded = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 6000;
   const escalateAfter = Math.max(100, Math.min(3000, Math.floor(bounded * 0.55)));
 
-  signalProcess(proc, 'SIGTERM');
+  const killLeaderSigkill = () => {
+    if (!isProcessAlive(proc)) return;
+    try {
+      proc.kill('SIGKILL');
+    } catch {
+      // ignore already exited
+    }
+  };
+
+  if (plan === 'win32-taskkill-tree') {
+    // Never call proc.kill('SIGTERM') first on Win32: it terminates only the leader immediately
+    // and would orphan child processes (Chrome/ffmpeg) before taskkill /T /F can run.
+    const taskkillTimeoutMs = Math.max(50, Math.min(bounded, Math.max(escalateAfter, Math.floor(bounded * 0.8))));
+    return new Promise<void>((resolve) => {
+      let finished = false;
+      let taskkillSettled = !pid || pid <= 0;
+      let doneSettled = false;
+
+      const complete = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(escalateTimer);
+        clearTimeout(totalTimer);
+        resolve();
+      };
+
+      const escalateTimer = setTimeout(() => {
+        if (taskkillSettled && isProcessAlive(proc)) {
+          killLeaderSigkill();
+        }
+      }, escalateAfter);
+      escalateTimer.unref();
+
+      const totalTimer = setTimeout(() => {
+        if (isProcessAlive(proc)) {
+          killLeaderSigkill();
+        }
+        complete();
+      }, bounded);
+      totalTimer.unref();
+
+      if (pid && pid > 0) {
+        void Promise.resolve()
+          .then(() => runTaskkill(pid, taskkillTimeoutMs))
+          .then(
+            (ok) => {
+              taskkillSettled = true;
+              if (!ok && isProcessAlive(proc)) {
+                killLeaderSigkill();
+              }
+              if (doneSettled) {
+                complete();
+              }
+            },
+            () => {
+              taskkillSettled = true;
+              if (isProcessAlive(proc)) {
+                killLeaderSigkill();
+              }
+              if (doneSettled) {
+                complete();
+              }
+            },
+          );
+      } else {
+        killLeaderSigkill();
+      }
+
+      void done.finally(() => {
+        if (finished) return;
+        doneSettled = true;
+        if (taskkillSettled) {
+          complete();
+        }
+      });
+    });
+  }
+
+  signalPosixProcess(proc, 'SIGTERM', sendGroupSignal);
 
   return new Promise<void>((resolve) => {
     let finished = false;
@@ -146,27 +264,10 @@ function terminateChildAndWait(proc: ChildProcess, done: Promise<void>, timeoutM
     };
 
     const forceKillAll = () => {
-      if (process.platform === 'win32') {
-        if (pid) runWindowsTaskkill(pid);
-        if (isProcessAlive(proc)) {
-          try {
-            proc.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
-        }
-        return;
+      if (pid && checkGroupAlive(pid)) {
+        sendGroupSignal(pid, 'SIGKILL');
       }
-      if (pid && isProcessGroupAlive(pid)) {
-        signalProcessGroup(pid, 'SIGKILL');
-      }
-      if (isProcessAlive(proc)) {
-        try {
-          proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-      }
+      killLeaderSigkill();
     };
 
     const escalateTimer = setTimeout(() => {

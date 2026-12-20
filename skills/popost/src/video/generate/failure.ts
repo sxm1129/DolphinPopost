@@ -46,6 +46,19 @@ export const failureOf = (value: unknown): Failure | undefined => {
 /** Codes of a request the model will never take as it is: sent again unchanged, it fails again, and costs nothing. */
 const REFUSED_REQUEST: ReadonlySet<string> = new Set(['VIDEO_REQUEST_REJECTED', 'VIDEO_OPTION_UNSUPPORTED']);
 
+/**
+ * Codes whose outcome after dispatch (or local job tracking/locking) is unknown or ambiguous: do not advise mutating
+ * the request (which changes reqHash / discards saved job state) or re-submitting automatically.
+ */
+const UNKNOWN_OUTCOME: ReadonlySet<string> = new Set([
+  'OUTCOME_UNKNOWN',
+  'JOB_PERSIST_FAILED',
+  'NO_JOB_ID',
+  'BAD_RESPONSE',
+  'NO_RESULT',
+  'JOB_LOCKED',
+]);
+
 /** Words of a reason that name a sound of the request, and words that name another part of it. */
 const SOUND_WORDS = /\b(?:audio|sound|voice|speech)s?\b|audio_url|音频|声音|语音|音色|配音/i;
 const OTHER_WORDS = /\b(?:image|picture|photo|frame|prompt|text)s?\b|image_url|video_url|图片|图像|画面|提示词|文本|文字/i;
@@ -65,7 +78,7 @@ export type FailureKind = 'request' | 'sound' | 'content' | 'unknown' | 'later' 
 
 export const failureKind = (f: Failure): FailureKind => {
   if (REFUSED_REQUEST.has(f.code)) return 'request';
-  if (f.code === 'OUTCOME_UNKNOWN') return 'unknown';
+  if (UNKNOWN_OUTCOME.has(f.code)) return 'unknown';
   if (f.code === 'CONTENT_REJECTED') return f.sound ? 'sound' : 'content';
   if (f.code === 'UPSTREAM_ERROR' || f.retryable === true) return 'later';
   return f.retryable === false ? 'request' : 'other';

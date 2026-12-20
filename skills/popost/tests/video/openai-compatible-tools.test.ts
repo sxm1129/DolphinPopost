@@ -1027,8 +1027,8 @@ describe('gen-openai-compatible security, retry, content hashing, and media vali
     };
     const rHtml = await runGenerator(['image', imgReq, htmlImgOut], baseEnv, { fetchImpl: htmlImgFetch });
     expect(rHtml.exitCode).toBe(1);
-    expect(JSON.parse(rHtml.stdout).error.code).toBe('INVALID_MEDIA_RESPONSE');
-    expect(JSON.parse(rHtml.stdout).error.retryable).toBe(false);
+    expect(JSON.parse(rHtml.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
+    expect(rHtml.stderr).toContain('INVALID_MEDIA_RESPONSE');
     expect(rHtml.stderr).toContain('200');
     expect(rHtml.stderr).toContain('Access Denied');
     expect(existsSync(htmlImgOut)).toBe(false);
@@ -1050,9 +1050,11 @@ describe('gen-openai-compatible security, retry, content hashing, and media vali
     };
     const rJson = await runGenerator(['video', vidReq, jsonVidOut], baseEnv, { fetchImpl: jsonVidFetch });
     expect(rJson.exitCode).toBe(1);
-    expect(JSON.parse(rJson.stdout).error.code).toBe('INVALID_MEDIA_RESPONSE');
+    expect(JSON.parse(rJson.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
+    expect(rJson.stderr).toContain('INVALID_MEDIA_RESPONSE');
     expect(rJson.stderr).toContain('token expired');
     expect(existsSync(jsonVidOut)).toBe(false);
+    expect(existsSync(`${jsonVidOut}.maas-job.json`)).toBe(true);
 
     // b64_json with data:image/png;base64, prefix decodes cleanly to raw PNG bytes
     const b64Out = join(dir, 'prefixed.png');
@@ -1429,8 +1431,8 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
       { fetchImpl: bigImgFetch },
     );
     expect(rCap.exitCode).toBe(1);
-    expect(JSON.parse(rCap.stdout).error.code).toBe('MEDIA_TOO_LARGE');
-    expect(JSON.parse(rCap.stdout).error.retryable).toBe(false);
+    expect(JSON.parse(rCap.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
+    expect(rCap.stderr).toContain('MEDIA_TOO_LARGE');
     expect(existsSync(imgOut)).toBe(false);
   });
 
@@ -2439,6 +2441,102 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
     expect(imgIdemKey).toMatch(/^[0-9a-f]{16}$/);
     expect(JSON.parse(rImgDlFail.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
 
+    // Non-retryable post-dispatch download failures (403, INVALID_MEDIA_RESPONSE) and HTTP 200 non-JSON submits return OUTCOME_UNKNOWN
+    const rImg403 = await runGenerator(
+      ['image', reqFile, outImg],
+      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1' },
+      {
+        fetchImpl: async (input) => {
+          if (String(input).endsWith('/v1/images/generations')) {
+            return jsonResponse({ data: [{ url: 'https://cdn.example/expired.png' }] });
+          }
+          return new Response('signature expired', { status: 403 });
+        },
+      },
+    );
+    expect(rImg403.exitCode).toBe(1);
+    expect(JSON.parse(rImg403.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
+    expect(JSON.parse(rImg403.stdout).error.reason).toMatch(/HTTP_403.*signature expired/);
+
+    const rImgHtml = await runGenerator(
+      ['image', reqFile, outImg],
+      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1' },
+      {
+        fetchImpl: async (input) => {
+          if (String(input).endsWith('/v1/images/generations')) {
+            return jsonResponse({ data: [{ url: 'https://cdn.example/html.png' }] });
+          }
+          return new Response('<html>denied</html>', { status: 200, headers: { 'content-type': 'text/html' } });
+        },
+      },
+    );
+    expect(rImgHtml.exitCode).toBe(1);
+    expect(JSON.parse(rImgHtml.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
+    expect(JSON.parse(rImgHtml.stdout).error.reason).toContain('INVALID_MEDIA_RESPONSE');
+
+    const rImgB64Bad = await runGenerator(
+      ['image', reqFile, outImg],
+      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1' },
+      {
+        fetchImpl: async () => jsonResponse({ data: [{ b64_json: Buffer.from('<html>bad</html>').toString('base64') }] }),
+      },
+    );
+    expect(rImgB64Bad.exitCode).toBe(1);
+    expect(JSON.parse(rImgB64Bad.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
+    expect(JSON.parse(rImgB64Bad.stdout).error.reason).toContain('INVALID_MEDIA_RESPONSE');
+
+    const outVid403 = join(dir, 'batch1-vid-403.mp4');
+    const rVidDl403 = await runGenerator(
+      ['video', reqFile, outVid403],
+      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1' },
+      {
+        fetchImpl: async (input, init) => {
+          const u = String(input);
+          if (u.endsWith('/v1/videos/generations') && init?.method === 'POST') {
+            return jsonResponse({ job_id: 'vid-dl-403', status: 'processing' }, 201);
+          }
+          if (u.endsWith('/v1/videos/generations/vid-dl-403')) {
+            return jsonResponse({ job_id: 'vid-dl-403', status: 'succeeded', video_url: 'https://cdn.example/expired.mp4' });
+          }
+          return new Response('forbidden', { status: 403 });
+        },
+      },
+    );
+    expect(rVidDl403.exitCode).toBe(1);
+    expect(JSON.parse(rVidDl403.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
+    expect(JSON.parse(rVidDl403.stdout).error.reason).toMatch(/vid-dl-403.*HTTP_403.*forbidden/);
+    expect(existsSync(`${outVid403}.maas-job.json`)).toBe(true);
+    expect(existsSync(outVid403)).toBe(false);
+
+    const rImgNonJson = await runGenerator(['image', reqFile, outImg], baseEnv, {
+      fetchImpl: async () => new Response('<html>oops</html>', { status: 200 }),
+    });
+    expect(rImgNonJson.exitCode).toBe(1);
+    expect(JSON.parse(rImgNonJson.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
+    expect(JSON.parse(rImgNonJson.stdout).error.reason).toContain('BAD_RESPONSE');
+
+    const rVidNonJson = await runGenerator(['video', reqFile, join(dir, 'batch1-vid-nonjson.mp4')], baseEnv, {
+      fetchImpl: async () => new Response('<html>oops</html>', { status: 200 }),
+    });
+    expect(rVidNonJson.exitCode).toBe(1);
+    expect(JSON.parse(rVidNonJson.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
+    expect(JSON.parse(rVidNonJson.stdout).error.reason).toContain('BAD_RESPONSE');
+
+    const rVidTooBig = await runGenerator(
+      ['video', reqFile, join(dir, 'batch1-vid-big.mp4')],
+      { ...baseEnv, MAAS_MAX_JSON_BYTES: '32' },
+      {
+        fetchImpl: async () =>
+          new Response('', {
+            status: 200,
+            headers: { 'content-length': '64' },
+          }),
+      },
+    );
+    expect(rVidTooBig.exitCode).toBe(1);
+    expect(JSON.parse(rVidTooBig.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
+    expect(JSON.parse(rVidTooBig.stdout).error.reason).toContain('MEDIA_TOO_LARGE');
+
     // failure.ts treats OUTCOME_UNKNOWN as non-auto-retryable and avoids claiming zero charge on generic errors
     expect(failureKind({ code: 'OUTCOME_UNKNOWN', retryable: false })).toBe('unknown');
     expect(nextAfter({ code: 'OUTCOME_UNKNOWN', retryable: false })).toMatch(/check the upstream task history/i);
@@ -2596,7 +2694,8 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
           headers: { 'content-length': String(bufferConstants.MAX_STRING_LENGTH - 100) },
         }),
     });
-    expect(JSON.parse(rImgTooBig.stdout).error).toMatchObject({ code: 'MEDIA_TOO_LARGE', retryable: false });
+    expect(JSON.parse(rImgTooBig.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
+    expect(JSON.parse(rImgTooBig.stdout).error.reason).toContain('MEDIA_TOO_LARGE');
 
     // 6. acquireJobLock respects updatedAt heartbeat timestamp and recovers stale legacy token-less .reclaim files
     const hbLock = join(dir, 'heartbeat.lock');
