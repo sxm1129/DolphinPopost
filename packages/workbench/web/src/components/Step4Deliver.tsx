@@ -65,6 +65,8 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
   const [studioReloadKey, setStudioReloadKey] = useState(0);
   const [failedMedia, setFailedMedia] = useState<Record<string, true>>({});
   const jobIdRef = useRef(job.id);
+  const openSeqRef = useRef(0);
+  const externalTabOpenedRef = useRef(false);
   const onJobUpdatedRef = useRef(onJobUpdated);
   const onErrorRef = useRef(onError);
   jobIdRef.current = job.id;
@@ -84,6 +86,8 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
 
   // Clear stale Studio embed/session state when job switches or becomes locked (re-run started)
   useEffect(() => {
+    openSeqRef.current += 1;
+    externalTabOpenedRef.current = false;
     setStudio(null);
     setEmbedStudio(false);
     setBlockedStudioUrl(null);
@@ -93,6 +97,8 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
 
   useEffect(() => {
     if (isLocked) {
+      openSeqRef.current += 1;
+      externalTabOpenedRef.current = false;
       setStudio(null);
       setEmbedStudio(false);
       setBlockedStudioUrl(null);
@@ -294,6 +300,7 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
 
   const handleOpenStudio = async (inline: boolean) => {
     if (!hasOutput || isLocked || openingStudio) return;
+    const seq = ++openSeqRef.current;
     setOpeningStudio(true);
     setBlockedStudioUrl(null);
     onError('');
@@ -301,8 +308,11 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
     const popup = !inline ? window.open('about:blank', '_blank') : null;
     try {
       const session = await api.openStudio(targetJobId);
-      if (jobIdRef.current !== targetJobId) {
+      if (jobIdRef.current !== targetJobId || seq !== openSeqRef.current) {
         if (popup && !popup.closed) popup.close();
+        if (jobIdRef.current === targetJobId && !externalTabOpenedRef.current) {
+          void api.closeStudio(targetJobId).catch(() => undefined);
+        }
         return;
       }
       if (!isSafeHttpUrl(session.url)) {
@@ -315,6 +325,7 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
         setEmbedStudio(true);
         setStudioReloadKey((k) => k + 1);
       } else if (popup && !popup.closed) {
+        externalTabOpenedRef.current = true;
         popup.opener = null;
         popup.location.href = session.url;
       } else {
@@ -322,11 +333,13 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
         if (!opened) {
           setBlockedStudioUrl(session.url);
           onError('浏览器拦截了弹窗，请点击下方链接在新标签页打开 Popost Video Studio。');
+        } else {
+          externalTabOpenedRef.current = true;
         }
       }
     } catch (e) {
       if (popup && !popup.closed) popup.close();
-      if (jobIdRef.current === targetJobId) {
+      if (jobIdRef.current === targetJobId && seq === openSeqRef.current) {
         onError(e instanceof Error ? e.message : String(e));
       }
     } finally {
@@ -629,9 +642,12 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
               className="wb-btn wb-btn-sm"
               onClick={() => {
                 const targetJobId = job.id;
+                openSeqRef.current += 1;
                 setEmbedStudio(false);
-                setStudio(null);
-                void api.closeStudio(targetJobId).catch(() => undefined);
+                if (!externalTabOpenedRef.current) {
+                  setStudio(null);
+                  void api.closeStudio(targetJobId).catch(() => undefined);
+                }
               }}
             >
               收起内嵌视图

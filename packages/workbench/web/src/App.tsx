@@ -113,12 +113,14 @@ export function App() {
   const prevStatusRef = useRef<JobRecord['status'] | null>(null);
   const activeJobRef = useRef<JobRecord | null>(null);
   const activeJobIdRef = useRef<string | null>(null);
+  const jobsRef = useRef<JobRecord[]>([]);
   const beforeLeaveStepRef = useRef<(() => Promise<boolean>) | null>(null);
   const beforeLeaveDiscardRef = useRef<(() => void) | null>(null);
   const leavingPromiseRef = useRef<Promise<boolean> | null>(null);
 
   activeJobRef.current = activeJob;
   activeJobIdRef.current = activeJob?.id ?? null;
+  jobsRef.current = jobs;
   jobsCountRef.current = Math.max(JOBS_PAGE_SIZE, jobs.length);
 
   const registerBeforeLeave = useCallback((fn: (() => Promise<boolean>) | null) => {
@@ -501,8 +503,9 @@ export function App() {
         setStep(1);
       }
       const list = await refreshJobList();
-      if (wasActive && list && selectSeqRef.current === deleteSelectSeq) {
-        const next = list[0];
+      if (wasActive && selectSeqRef.current === deleteSelectSeq) {
+        const candidates = list ?? jobsRef.current.filter((j) => !deletedJobIdsRef.current.has(j.id));
+        const next = candidates[0];
         if (next) {
           await handleSelectJob(next.id);
         }

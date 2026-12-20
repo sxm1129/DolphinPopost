@@ -2249,4 +2249,25 @@ describe('Workbench HTTP Router security & API invariants', () => {
     expect(updated?.estimate?.items.some((item) => item.label === 'old-anchor')).toBe(false);
     expect(updated?.estimate?.items.some((item) => /定妆|anchor|image/i.test(item.label))).toBe(false);
   });
+
+  it('[Batch3-R2][P2-1] POST /api/jobs caps topic-derived title at MAX_TITLE_LEN so PATCH round-trip succeeds', async () => {
+    const h = await startHarness();
+    const longTopic = 'T'.repeat(500);
+    const createRes = await fetch(`${h.baseUrl}/api/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ topic: longTopic }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { job: { id: string; title: string; topic: string } };
+    expect(created.job.topic.length).toBe(500);
+    expect(created.job.title.length).toBe(120);
+
+    const patchRes = await fetch(`${h.baseUrl}/api/jobs/${created.job.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: created.job.title }),
+    });
+    expect(patchRes.status).toBe(200);
+  });
 });

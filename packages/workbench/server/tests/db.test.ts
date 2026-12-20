@@ -136,7 +136,9 @@ describe('WorkbenchDb (node:sqlite)', () => {
     const dbPath = join(dir, 'workbench.db');
     const db = new WorkbenchDb(dbPath);
     try {
-      expect(lstatSync(dbPath).mode & 0o777).toBe(0o600);
+      if (process.platform !== 'win32') {
+        expect(lstatSync(dbPath).mode & 0o777).toBe(0o600);
+      }
       db.createJob({
         id: 'job-json',
         title: 'JSON guard',
@@ -167,6 +169,35 @@ describe('WorkbenchDb (node:sqlite)', () => {
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('[Batch4][P2-33] prunes job_events per job rather than by global rowId parity', () => {
+    const db = new WorkbenchDb(':memory:');
+    try {
+      for (const id of ['job-odd', 'job-even']) {
+        db.createJob({
+          id,
+          title: id,
+          topic: '',
+          voiceMode: 'native_host',
+          autoRun: false,
+          trimStartSec: 0,
+          trimEndSec: 5,
+          anchorStrategy: 'faithful_bg',
+          refAudioText: '',
+          models: defaultModels,
+          workDir: `/tmp/${id}`,
+        });
+      }
+      for (let i = 0; i < 2100; i++) {
+        db.appendEvent('job-odd', 'info', 'describe', `odd-${i}`);
+        db.appendEvent('job-even', 'info', 'describe', `even-${i}`);
+      }
+      expect(db.listEvents('job-odd', 3000).length).toBeLessThanOrEqual(2000);
+      expect(db.listEvents('job-even', 3000).length).toBeLessThanOrEqual(2000);
+    } finally {
+      db.close();
     }
   });
 

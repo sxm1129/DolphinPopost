@@ -188,4 +188,23 @@ describe('ExportEntitlement', () => {
     e.stub.me = { user: { id: 'u2' }, plan: { tier: 'free', premiumExport: false } };
     expect((await entitlement.status('en')).state).toBe('free');
   });
+
+  it('[Batch4][P2-34] pricingUrl and openPricing do not read credentials when cloud mode is off', async () => {
+    const e = await cloudEditor();
+    let refreshCalls = 0;
+    const offEntitlement = new ExportEntitlement(
+      {
+        ...e.rt,
+        refreshAccount: () => {
+          refreshCalls += 1;
+          return { env: { POPOST_API_KEY: 'sk-should-not-read', POPOST_BASE_URL: 'https://other.example' } };
+        },
+      },
+      () => 'off',
+    );
+    expect(offEntitlement.pricingUrl('en')).toBe(`${SITE}/en/pricing`);
+    const opened = await offEntitlement.openPricing('zh');
+    expect(opened.url).toBe(`${SITE}/zh/pricing`);
+    expect(refreshCalls).toBe(0);
+  });
 });

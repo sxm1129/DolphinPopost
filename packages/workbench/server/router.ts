@@ -1568,7 +1568,10 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
         try {
           job = deps.db.createJob({
             id,
-            title: titleStr || topicStr || `复刻任务 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`,
+            title:
+              titleStr ||
+              topicStr.slice(0, MAX_TITLE_LEN).trim() ||
+              `复刻任务 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`,
             topic: topicStr,
             voiceMode,
             autoRun: Boolean(body.autoRun),

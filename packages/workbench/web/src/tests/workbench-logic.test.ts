@@ -495,6 +495,33 @@ describe('getAssetReplaceConfirmMessage', () => {
     expect(audioMsg).toContain('试听音频');
     expect(audioMsg).not.toContain('final.mp4');
   });
+
+  it('[Batch3-R2][P2-2] warns explicitly about Studio exports, project/, and draft reset when replacing ref_video with deliverables', () => {
+    const completedWithRef = makeJob({
+      status: 'completed',
+      plan: makePlan(),
+      assets: [
+        {
+          id: 'rv-1',
+          jobId: 'job-1',
+          role: 'ref_video',
+          filename: 'ref.mp4',
+          relPath: 'inputs/ref.mp4',
+          mime: 'video/mp4',
+          sizeBytes: 10,
+          url: '/api/jobs/job-1/files/inputs/ref.mp4',
+          createdAt: '2026-12-20T00:00:00.000Z',
+        },
+      ],
+      result: { studioExportAvailable: true },
+    });
+    const refMsg = getAssetReplaceConfirmMessage(completedWithRef, 'ref_video');
+    expect(refMsg).toContain('final.mp4');
+    expect(refMsg).toContain('project/.studio/exports');
+    expect(refMsg).toContain('project/out.mp4');
+    expect(refMsg).toContain('project/');
+    expect(refMsg).toContain('草稿');
+  });
 });
 
 describe('resolveDeliveredVoiceInfo', () => {

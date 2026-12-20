@@ -104,7 +104,7 @@ export class ExportEntitlement {
   }
 
   pricingUrl(lang: CloudLang): string {
-    return this.pricingUrlFor(lang, this.runtime);
+    return this.pricingUrlFor(lang, this.cloudMode() === 'off' ? this.rt : this.runtime);
   }
 
   private async read(client: PopostClient, scope: string): Promise<void> {

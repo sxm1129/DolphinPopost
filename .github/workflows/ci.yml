@@ -66,3 +66,21 @@ jobs:
       # and start from dist/.
       - run: npm run build:skill
       - run: node skills/popost/dist/cli.js --help
+
+  skill-node20:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20.19'
+          cache: npm
+      - run: npm ci
+      - name: Verify skills/popost compatibility on Node 20.19
+        run: |
+          npm run typecheck -w popost
+          npm run check:video -w popost
+          npm run build:skill
+          node skills/popost/dist/cli.js --help
+          (cd skills/popost && npx vitest run --config vitest.config.ts tests/video/voice-own-cache.test.ts tests/editor-entitlement.test.ts)

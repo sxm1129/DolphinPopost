@@ -137,6 +137,7 @@ export function useJobDraft({
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const debounceTimerRef = useRef<number | null>(null);
   const inFlightRef = useRef<Promise<void>>(Promise.resolve());
+  const mountedRef = useRef<boolean>(true);
 
   jobRef.current = job;
   jobIdRef.current = job.id;
@@ -160,6 +161,7 @@ export function useJobDraft({
   }, []);
 
   const syncDirtyFlags = useCallback(() => {
+    if (!mountedRef.current) return;
     const dirty = dirtyFieldsRef.current;
     setIsDirty(dirty.size > 0);
     setTrimDirty(dirty.has('trimStartSec') || dirty.has('trimEndSec'));
@@ -254,7 +256,9 @@ export function useJobDraft({
   }, [job, isLocked, clearDebounce, detachDragListeners]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       clearDebounce();
       detachDragListeners();
     };
@@ -373,23 +377,25 @@ export function useJobDraft({
             dirty.delete('models.tts');
           }
           syncDirtyFlags();
-          if (res.job) {
+          if (res.job && mountedRef.current) {
             onJobUpdatedRef.current(res.job);
           }
         } catch (e) {
           ok = false;
-          if (jobIdRef.current === jobIdAtStart) {
+          if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
             onErrorRef.current(e instanceof Error ? e.message : String(e));
           }
         } finally {
-          setSavingDraft(false);
+          if (mountedRef.current) {
+            setSavingDraft(false);
+          }
         }
       });
 
       const remainingNonTrim = Array.from(dirtyFieldsRef.current).some(
         (f) => includeTrim || (f !== 'trimStartSec' && f !== 'trimEndSec'),
       );
-      if (ok && pass < 2 && remainingNonTrim && !isLockedRef.current && !draggingTrimRef.current) {
+      if (ok && pass < 2 && mountedRef.current && remainingNonTrim && !isLockedRef.current && !draggingTrimRef.current) {
         return flushDraft(pass + 1, options);
       }
       return ok && (isLockedRef.current || !remainingNonTrim);

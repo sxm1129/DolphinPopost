@@ -173,3 +173,10 @@ const shutdown = () => {
 
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+if (process.platform !== 'win32') {
+  process.on('SIGHUP', shutdown);
+}
+process.once('exit', () => {
+  closeDbOnce();
+  studioPool.closeAll();
+});

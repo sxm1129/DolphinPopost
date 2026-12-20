@@ -192,6 +192,7 @@ export function assertSupportedNodeVersion(version = process.versions.node): voi
 
 export class WorkbenchDb {
   private readonly db: DatabaseSyncType;
+  private readonly eventCountsSincePrune = new Map<string, number>();
 
   constructor(dbPath: string) {
     assertSupportedNodeVersion();
@@ -393,6 +394,7 @@ export class WorkbenchDb {
 
   deleteJob(id: string): boolean {
     const info = this.db.prepare('DELETE FROM jobs WHERE id = ?').run(id);
+    this.eventCountsSincePrune.delete(id);
     return Number(info.changes ?? 0) > 0;
   }
 
@@ -476,12 +478,16 @@ export class WorkbenchDb {
       .prepare('INSERT INTO job_events (job_id, level, stage, message, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(jobId, level, stage, message, now);
     const rowId = Number(info.lastInsertRowid);
-    if (rowId % 50 === 0) {
+    const count = (this.eventCountsSincePrune.get(jobId) ?? 0) + 1;
+    if (count >= 50) {
+      this.eventCountsSincePrune.set(jobId, 0);
       this.db
         .prepare(
           'DELETE FROM job_events WHERE job_id = ? AND id NOT IN (SELECT id FROM job_events WHERE job_id = ? ORDER BY id DESC LIMIT ?)',
         )
         .run(jobId, jobId, MAX_EVENTS_PER_JOB);
+    } else {
+      this.eventCountsSincePrune.set(jobId, count);
     }
     return {
       id: rowId,

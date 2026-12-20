@@ -60,7 +60,10 @@ export function getAssetReplaceConfirmMessage(
   );
 
   if (role === 'ref_video' && refVideo && hasExistingPlanOrResult) {
-    return '替换参考视频将清空当前的拆解结果、脚本方案、预估费用、定妆照及已有成片，需重新执行拆解。确定继续替换吗？';
+    if (hasDeliverables) {
+      return '替换参考视频将清空当前的拆解结果、脚本方案、预估费用、定妆照，并永久删除 final.mp4、project/.studio/exports 与 project/out.mp4（含整个 project/ 工程目录与 Studio 精修导出），任务状态将回退至草稿，需重新执行拆解。确定继续替换吗？';
+    }
+    return '替换参考视频将清空当前的拆解结果、脚本方案、预估费用、定妆照及已有成片，任务状态将回退至草稿，需重新执行拆解。确定继续替换吗？';
   }
   if (role === 'person_image' && personImage && (hasExistingPlanOrResult || hasAnchor)) {
     if (hasDeliverables) {
