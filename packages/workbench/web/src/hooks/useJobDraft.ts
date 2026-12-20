@@ -287,7 +287,7 @@ export function useJobDraft({
       let ok = true;
 
       await enqueueMutation(async () => {
-        if (isLockedRef.current) return;
+        if (!mountedRef.current || isLockedRef.current) return;
         const dirty = dirtyFieldsRef.current;
         if (dirty.size === 0) return;
 
@@ -592,7 +592,7 @@ export function useJobDraft({
     async (patch: UpdateJobPatch): Promise<JobRecord | null> => {
       let updated: JobRecord | null = null;
       await enqueueMutation(async () => {
-        if (isLockedRef.current) return;
+        if (!mountedRef.current || isLockedRef.current) return;
         const jobIdAtStart = jobRef.current.id;
         setSavingDraft(true);
         try {

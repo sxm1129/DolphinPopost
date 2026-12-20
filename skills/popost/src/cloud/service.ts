@@ -160,7 +160,8 @@ export class CloudService {
 
   /** The mode by the credential alone: the account's switch is not looked at. */
   private credentialMode(): CloudMode {
-    return resolveCloudMode(this.runtime, this.options.enabled !== false, this.options.loginOnly && !this.connectedHere);
+    if (this.options.enabled === false) return 'off';
+    return resolveCloudMode(this.runtime, true, this.options.loginOnly && !this.connectedHere);
   }
 
   /** Synchronous: `paused` comes from the switch as last read (`refreshSwitch` reads it). */

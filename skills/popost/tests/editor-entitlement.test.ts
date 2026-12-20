@@ -1,6 +1,7 @@
 /** The paid export options of the local editor service: the entitlement state, its refresh, and the pages it opens in the system browser. */
 import { describe, expect, it, vi } from 'vitest';
 import { ENTITLEMENT_FRESH_MS, ENTITLEMENT_TTL_MS, ExportEntitlement, planOf } from '../src/cloud/entitlement';
+import { CloudService } from '../src/cloud/service';
 import { cloudEditor, deviceEditor, settled, USER_CODE, type CloudEditor, type DeviceEditor } from './cloud-helpers';
 import { bodyJson, get, post, ORIGIN } from './editor-helpers';
 import { KEY, type Json } from './image-helpers';
@@ -189,19 +190,20 @@ describe('ExportEntitlement', () => {
     expect((await entitlement.status('en')).state).toBe('free');
   });
 
-  it('[Batch4][P2-34] pricingUrl and openPricing do not read credentials when cloud mode is off', async () => {
+  it('[Batch4][P2-34] pricingUrl, openPricing, and status do not read credentials when CloudService has enabled: false', async () => {
     const e = await cloudEditor();
     let refreshCalls = 0;
-    const offEntitlement = new ExportEntitlement(
-      {
-        ...e.rt,
-        refreshAccount: () => {
-          refreshCalls += 1;
-          return { env: { POPOST_API_KEY: 'sk-should-not-read', POPOST_BASE_URL: 'https://other.example' } };
-        },
+    const rtWithSpy = {
+      ...e.rt,
+      refreshAccount: () => {
+        refreshCalls += 1;
+        return { env: { POPOST_API_KEY: 'sk-should-not-read', POPOST_BASE_URL: 'https://other.example' } };
       },
-      () => 'off',
-    );
+    };
+    const offService = new CloudService(rtWithSpy, () => '/tmp', { enabled: false });
+    const offEntitlement = new ExportEntitlement(rtWithSpy, offService.mode);
+    expect(offService.mode()).toBe('off');
+    expect((await offEntitlement.status('en')).state).toBe('unknown');
     expect(offEntitlement.pricingUrl('en')).toBe(`${SITE}/en/pricing`);
     const opened = await offEntitlement.openPricing('zh');
     expect(opened.url).toBe(`${SITE}/zh/pricing`);

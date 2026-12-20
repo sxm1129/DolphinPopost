@@ -329,11 +329,12 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
         popup.opener = null;
         popup.location.href = session.url;
       } else {
-        const opened = window.open(session.url, '_blank', 'noopener,noreferrer');
+        const opened = window.open(session.url, '_blank');
         if (!opened) {
           setBlockedStudioUrl(session.url);
           onError('浏览器拦截了弹窗，请点击下方链接在新标签页打开 Popost Video Studio。');
         } else {
+          opened.opener = null;
           externalTabOpenedRef.current = true;
         }
       }
@@ -593,6 +594,12 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
                 target="_blank"
                 rel="noopener noreferrer"
                 style={{ color: 'inherit', textDecoration: 'underline' }}
+                onClick={() => {
+                  externalTabOpenedRef.current = true;
+                }}
+                onAuxClick={(e) => {
+                  if (e.button === 1) externalTabOpenedRef.current = true;
+                }}
               >
                 {safeBlockedStudioUrl}
               </a>
