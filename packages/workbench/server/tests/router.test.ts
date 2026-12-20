@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -1955,5 +1956,258 @@ describe('Workbench HTTP Router security & API invariants', () => {
       job: { result?: { anchorPromptStale?: boolean } };
     };
     expect(emptyPromptDetail.job.result?.anchorPromptStale).toBe(true);
+  });
+
+  it('[Batch2] validates plan bounds, rejects invalid enums/models, guards GET /api CSRF, blocks DELETE on cancel timeout, guards produce missing anchor, and redacts 500s', async () => {
+    const h = await startHarness();
+    h.configStore.update({
+      baseUrl: 'https://maas.example',
+      apiKey: 'sk-router-redact-987654',
+      defaults: { llm: 'l', image: 'i', video: 'v', videoResolution: '720P', tts: 't' },
+    });
+
+    // 1. POST /api/jobs rejects invalid voiceMode, videoResolution, and oversized model name
+    expect(
+      (await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ voiceMode: 'invalid' }),
+      })).status,
+    ).toBe(400);
+    expect(
+      (await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ models: { videoResolution: '4K' } }),
+      })).status,
+    ).toBe(400);
+    expect(
+      (await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ models: { llm: 'x'.repeat(201) } }),
+      })).status,
+    ).toBe(400);
+
+    // 2. GET /api/* rejects cross-site Sec-Fetch-Site while allowing headerless curl
+    expect(checkLoopbackCsrf('GET', { host: '127.0.0.1:4320', 'sec-fetch-site': 'cross-site' }, '/api/maas/models').ok).toBe(false);
+    expect(checkLoopbackCsrf('GET', { host: '127.0.0.1:4320' }, '/api/maas/models').ok).toBe(true);
+    expect(checkLoopbackCsrf('GET', { host: '127.0.0.1:4320', 'sec-fetch-site': 'cross-site' }, '/').ok).toBe(true);
+
+    // 3. Create job + check PATCH /plan shotCount and broll.seconds caps
+    const created = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Batch2 bounds' }),
+      })
+    ).json()) as { job: { id: string; workDir: string } };
+    const jobId = created.job.id;
+    const planBase = {
+      referenceDurationSec: 5,
+      shotCount: 1,
+      hasSplitScreen: true,
+      anchorPrompt: 'p',
+      beats: [{ index: 0, startSec: 0, endSec: 5, originalText: 'a', newText: 'b' }],
+      shots: [
+        { id: 'h', kind: 'host_talk' as const, seconds: 5, aspect: '9:16', prompt: 'p' },
+        { id: 'b', kind: 'broll' as const, seconds: 120, aspect: '9:16', prompt: 'p' },
+      ],
+    };
+    expect(
+      (await fetch(`${h.baseUrl}/api/jobs/${jobId}/plan`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plan: planBase }),
+      })).status,
+    ).toBe(400);
+    expect(
+      (await fetch(`${h.baseUrl}/api/jobs/${jobId}/plan`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          plan: {
+            ...planBase,
+            shotCount: 1.5,
+            shots: [planBase.shots[0]!],
+          },
+        }),
+      })).status,
+    ).toBe(400);
+    expect(
+      (await fetch(`${h.baseUrl}/api/jobs/${jobId}/plan`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          plan: {
+            ...planBase,
+            shotCount: 101,
+            shots: [planBase.shots[0]!],
+          },
+        }),
+      })).status,
+    ).toBe(400);
+
+    // 3b. [Batch2-R2][P2-3] POST/PATCH /api/jobs trim models.* so whitespace falls back cleanly
+    const paddedCreate = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'trim-check', models: { video: '  my-vid  ', llm: '   ' } }),
+      })
+    ).json()) as { job: { id: string; models: { video: string; llm: string } } };
+    expect(paddedCreate.job.models.video).toBe('my-vid');
+    expect(paddedCreate.job.models.llm).toBe('');
+    const paddedPatch = (await (
+      await fetch(`${h.baseUrl}/api/jobs/${paddedCreate.job.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ models: { video: '   ' } }),
+      })
+    ).json()) as { job: { models: { video: string } } };
+    expect(paddedPatch.job.models.video).toBe('');
+
+    // 4. [Batch2-R2][P2-6] POST /produce with ready tools fails fast (400) specifically on missing anchor_image
+    const hReady = await startHarness({ withReadyTools: true });
+    hReady.configStore.update({
+      baseUrl: 'https://maas.example',
+      apiKey: 'sk-router-p1-8-anchor',
+      defaults: { llm: 'l', image: 'i', video: 'v', videoResolution: '720P', tts: 't' },
+    });
+    const readyCreated = (await (
+      await fetch(`${hReady.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'missing-anchor' }),
+      })
+    ).json()) as { job: { id: string; workDir: string } };
+    mkdirSync(join(readyCreated.job.workDir, 'inputs'), { recursive: true });
+    writeFileSync(join(readyCreated.job.workDir, 'inputs/person.png'), 'P', 'utf8');
+    hReady.db.upsertAsset({
+      id: 'pi-1',
+      jobId: readyCreated.job.id,
+      role: 'person_image',
+      filename: 'person.png',
+      relPath: 'inputs/person.png',
+      mime: 'image/png',
+      sizeBytes: 1,
+    });
+    hReady.db.updateJob(readyCreated.job.id, {
+      status: 'awaiting_confirm',
+      anchorStrategy: 'faithful_bg',
+      plan: { ...planBase, hasSplitScreen: false, shots: [planBase.shots[0]!] },
+    });
+    const prodRes = await fetch(`${hReady.baseUrl}/api/jobs/${readyCreated.job.id}/produce`, { method: 'POST' });
+    expect(prodRes.status).toBe(400);
+    const prodBody = (await prodRes.json()) as { error: string };
+    expect(prodBody.error).toContain('定妆照缺失');
+
+    // 5. DELETE returns 409 and preserves DB row when queue cancelAndWait() times out (returns false)
+    vi.spyOn(h.queue, 'isBusy').mockReturnValue(true);
+    vi.spyOn(h.queue, 'cancelAndWait').mockResolvedValue(false);
+    const delBusy = await fetch(`${h.baseUrl}/api/jobs/${jobId}`, { method: 'DELETE' });
+    expect(delBusy.status).toBe(409);
+    expect(h.db.getJob(jobId)).not.toBeNull();
+    vi.restoreAllMocks();
+
+    // 6. Router 500 catch redacts stored API key
+    vi.spyOn(h.db, 'countJobs').mockImplementation(() => {
+      throw new Error('boom sk-router-redact-987654');
+    });
+    const errRes = await fetch(`${h.baseUrl}/api/jobs`);
+    expect(errRes.status).toBe(500);
+    const errBody = (await errRes.json()) as { error: string };
+    expect(errBody.error).not.toContain('sk-router-redact-987654');
+    expect(errBody.error).toContain('[REDACTED]');
+    vi.restoreAllMocks();
+  });
+
+  const hasFfmpeg = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
+  it.skipIf(!hasFfmpeg)('[Batch2][P2-22] studio/sync with real ffmpeg rejects truncated non-MP4 and preserves final.mp4', async () => {
+    const h = await startHarness({ env: { PATH: process.env.PATH, POPOST_FFMPEG: 'ffmpeg' } });
+    expect(h.configStore.getResolved().tools.ffmpegAvailable).toBe(true);
+    h.configStore.update({
+      baseUrl: 'https://maas.example',
+      apiKey: 'sk-sync-real-ffmpeg',
+      defaults: { llm: 'l', image: 'i', video: 'v', videoResolution: '720P', tts: 't' },
+    });
+    const created = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'real-ffmpeg-sync' }),
+      })
+    ).json()) as { job: { id: string; workDir: string } };
+    const jobId = created.job.id;
+    const outDir = join(created.job.workDir, 'project/out');
+    mkdirSync(outDir, { recursive: true });
+    const finalPath = join(outDir, 'final.mp4');
+    const studioOutPath = join(created.job.workDir, 'project/out.mp4');
+    writeFileSync(finalPath, 'GOOD_FINAL', 'utf8');
+    writeFileSync(studioOutPath, Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70]), 'binary');
+    h.db.updateJob(jobId, { status: 'completed', result: { outputMp4Url: `/api/jobs/${jobId}/files/project/out/final.mp4` } });
+
+    const syncRes = await fetch(`${h.baseUrl}/api/jobs/${jobId}/studio/sync`, { method: 'POST' });
+    expect(syncRes.status).toBe(400);
+    expect(readFileSync(finalPath, 'utf8')).toBe('GOOD_FINAL');
+  });
+
+  it('[Batch2][P2-12] anchor/regenerate recomputes estimate when anchorStrategy changes on a planned job', async () => {
+    const h = await startHarness();
+    h.configStore.update({
+      baseUrl: 'https://maas.example',
+      apiKey: 'sk-anchor-est-1234',
+      defaults: { llm: 'l', image: 'i', video: 'v', videoResolution: '720P', tts: 't' },
+    });
+    const created = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'anchor-estimate' }),
+      })
+    ).json()) as { job: { id: string; workDir: string } };
+    const jobId = created.job.id;
+    mkdirSync(join(created.job.workDir, 'inputs'), { recursive: true });
+    writeFileSync(join(created.job.workDir, 'inputs/person.png'), 'P', 'utf8');
+    h.db.upsertAsset({
+      id: 'pi-est',
+      jobId,
+      role: 'person_image',
+      filename: 'person.png',
+      relPath: 'inputs/person.png',
+      mime: 'image/png',
+      sizeBytes: 1,
+    });
+    const prevEstimate = {
+      currency: 'CNY' as const,
+      items: [{ label: 'old-anchor', model: 'i', detail: '1 张', estimatedCny: 0.89 }],
+      totalCny: 9.99,
+      note: 'old',
+    };
+    h.db.updateJob(jobId, {
+      status: 'awaiting_confirm',
+      anchorStrategy: 'faithful_bg',
+      plan: {
+        referenceDurationSec: 5,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: 'old prompt',
+        beats: [{ index: 0, startSec: 0, endSec: 5, originalText: 'a', newText: 'b' }],
+        shots: [{ id: 'h', kind: 'host_talk', seconds: 5, aspect: '9:16', prompt: 'p' }],
+      },
+      estimate: prevEstimate,
+    });
+    const res = await fetch(`${h.baseUrl}/api/jobs/${jobId}/anchor/regenerate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ strategy: 'raw_original' }),
+    });
+    expect(res.status).toBe(200);
+    const updated = h.db.getJob(jobId);
+    expect(updated?.anchorStrategy).toBe('raw_original');
+    expect(updated?.estimate).not.toBeNull();
+    expect(updated?.estimate?.totalCny).not.toBe(9.99);
+    expect(updated?.estimate?.items.some((item) => item.label === 'old-anchor')).toBe(false);
+    expect(updated?.estimate?.items.some((item) => /定妆|anchor|image/i.test(item.label))).toBe(false);
   });
 });

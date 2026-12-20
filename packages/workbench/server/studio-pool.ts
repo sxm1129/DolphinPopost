@@ -318,15 +318,23 @@ export class StudioProcessPool {
     workDir?: string;
     referencePath?: string;
     env?: NodeJS.ProcessEnv;
+    signal?: AbortSignal;
+    beforeSpawn?: () => void;
   }): Promise<StudioSessionInfo> {
     if (this.closed) {
       throw new StudioPoolError(503, 'Studio process pool is closed');
+    }
+    if (options.signal?.aborted) {
+      throw new StudioPoolError(409, `Studio launch cancelled for job ${options.jobId}`);
     }
 
     while (this.closing.has(options.jobId)) {
       await this.closing.get(options.jobId);
       if (this.closed) {
         throw new StudioPoolError(503, 'Studio process pool is closed');
+      }
+      if (options.signal?.aborted) {
+        throw new StudioPoolError(409, `Studio launch cancelled for job ${options.jobId}`);
       }
     }
 
@@ -351,10 +359,16 @@ export class StudioProcessPool {
       if (this.closed) {
         throw new StudioPoolError(503, 'Studio process pool is closed');
       }
+      if (options.signal?.aborted) {
+        throw new StudioPoolError(409, `Studio launch cancelled for job ${options.jobId}`);
+      }
       while (this.closing.has(options.jobId)) {
         await this.closing.get(options.jobId);
         if (this.closed) {
           throw new StudioPoolError(503, 'Studio process pool is closed');
+        }
+        if (options.signal?.aborted) {
+          throw new StudioPoolError(409, `Studio launch cancelled for job ${options.jobId}`);
         }
       }
       const reopened = this.sessions.get(options.jobId);
@@ -365,6 +379,11 @@ export class StudioProcessPool {
       const concurrentProc = this.openingProcs.get(options.jobId);
       if (concurrent && (!concurrentProc || !concurrentProc.cancelled)) return concurrent;
     }
+
+    if (options.signal?.aborted) {
+      throw new StudioPoolError(409, `Studio launch cancelled for job ${options.jobId}`);
+    }
+    options.beforeSpawn?.();
 
     const promise = this.spawnStudio(options).finally(() => {
       if (this.opening.get(options.jobId) === promise) {
@@ -382,9 +401,14 @@ export class StudioProcessPool {
     workDir?: string;
     referencePath?: string;
     env?: NodeJS.ProcessEnv;
+    signal?: AbortSignal;
+    beforeSpawn?: () => void;
   }): Promise<StudioSessionInfo> {
     if (this.closed) {
       throw new StudioPoolError(503, 'Studio process pool is closed');
+    }
+    if (options.signal?.aborted) {
+      throw new StudioPoolError(409, `Studio launch cancelled for job ${options.jobId}`);
     }
     if (!existsSync(options.cliPath)) {
       throw new StudioPoolError(400, `Popost CLI not found at ${options.cliPath}. Run "npm run build:skill" first.`);
@@ -441,6 +465,7 @@ export class StudioProcessPool {
         return killPromise;
       };
 
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const openingEntry: OpeningStudio = {
         proc,
         cancelled: false,
@@ -450,7 +475,10 @@ export class StudioProcessPool {
           clearOpeningProc();
           if (!settled) {
             settled = true;
-            clearTimeout(timer);
+            if (timer !== undefined) {
+              clearTimeout(timer);
+              timer = undefined;
+            }
             reject(new StudioPoolError(409, `Studio launch cancelled for job ${options.jobId}`));
           }
           return killAndTrack(timeoutMs);
@@ -458,7 +486,19 @@ export class StudioProcessPool {
       };
       this.openingProcs.set(options.jobId, openingEntry);
 
-      const timer = setTimeout(() => {
+      const onAbort = () => {
+        void openingEntry.cancel(3500);
+      };
+      if (options.signal?.aborted) {
+        onAbort();
+        return;
+      }
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+      const detachAbort = () => options.signal?.removeEventListener('abort', onAbort);
+      proc.once('exit', detachAbort);
+      proc.once('error', detachAbort);
+
+      timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         clearOpeningProc();

@@ -167,11 +167,13 @@ describe('ConfigStore', () => {
     const cmd2 = ensureSpaceSafeCommand([process.execPath, scriptPath], linkRoot);
     expect(cmd1).not.toMatch(/\s/);
     expect(cmd1).toBe(cmd2);
-    expect(execFileSync(cmd1, ['hello'], { encoding: 'utf8' })).toBe('MAIN_OK:hello');
+    if (process.platform !== 'win32') {
+      expect(execFileSync(cmd1, ['hello'], { encoding: 'utf8' })).toBe('MAIN_OK:hello');
 
-    // Verify 0o700 permissions on dir and wrapper
-    expect(lstatSync(linkRoot).mode & 0o777).toBe(0o700);
-    expect(lstatSync(cmd1).mode & 0o777).toBe(0o700);
+      // Verify 0o700 permissions on dir and wrapper
+      expect(lstatSync(linkRoot).mode & 0o777).toBe(0o700);
+      expect(lstatSync(cmd1).mode & 0o777).toBe(0o700);
+    }
 
     // Default POSIX root includes UID (never world-shared /tmp/popost-wb-links)
     const defaultCmd = ensureSpaceSafeCommand([process.execPath, scriptPath]);
@@ -179,10 +181,12 @@ describe('ConfigStore', () => {
     expect(dirname(defaultCmd)).toContain(`popost-wb-links-${uidPart}`);
     expect(dirname(defaultCmd)).not.toBe('/tmp/popost-wb-links');
 
-    // Symlink as linkRoot MUST be rejected
-    const symlinkRoot = join(base, 'evil-link-root');
-    symlinkSync(linkRoot, symlinkRoot);
-    expect(() => ensureSpaceSafeCommand([process.execPath, scriptPath], symlinkRoot)).toThrow(/symlink/i);
+    // Symlink as linkRoot MUST be rejected on POSIX
+    if (process.platform !== 'win32') {
+      const symlinkRoot = join(base, 'evil-link-root');
+      symlinkSync(linkRoot, symlinkRoot);
+      expect(() => ensureSpaceSafeCommand([process.execPath, scriptPath], symlinkRoot)).toThrow(/symlink/i);
+    }
 
     expect(ensureSpaceSafeCommand(['node', '/tmp/plain.mjs'], linkRoot)).toBe('node /tmp/plain.mjs');
   });
@@ -233,31 +237,35 @@ describe('ConfigStore', () => {
       }
     })();
     const expectedHash = createHash('sha256').update(identity).digest('hex').slice(0, 10);
-    const expectedFallback = `${fakeDriveDir}\\popost-wb-links-${expectedHash}`;
-    try {
-      process.env.LOCALAPPDATA = 'C:\\Users\\Alice Smith\\AppData\\Local';
-      process.env.SystemDrive = fakeDriveDir;
-      const fallbackCmd = ensureSpaceSafeCommand(
-        ['C:\\Program Files\\nodejs\\node.exe', 'C:\\My Scripts\\gen.mjs'],
-        undefined,
-        'win32',
-      );
-      expect(fallbackCmd).toContain(`popost-wb-links-${expectedHash}`);
-      expect(fallbackCmd).not.toMatch(/popost-wb-links\\/);
-      expect(existsSync(expectedFallback)).toBe(true);
-      rmSync(expectedFallback, { recursive: true, force: true });
+    const expectedFallback = join(fakeDriveDir, `popost-wb-links-${expectedHash}`);
+    const literalWinFallback = `${fakeDriveDir}\\popost-wb-links-${expectedHash}`;
+    if (process.platform !== 'win32') {
+      try {
+        process.env.LOCALAPPDATA = 'C:\\Users\\Alice Smith\\AppData\\Local';
+        process.env.SystemDrive = fakeDriveDir;
+        const fallbackCmd = ensureSpaceSafeCommand(
+          ['C:\\Program Files\\nodejs\\node.exe', 'C:\\My Scripts\\gen.mjs'],
+          undefined,
+          'win32',
+        );
+        expect(fallbackCmd).toContain(`popost-wb-links-${expectedHash}`);
+        expect(fallbackCmd).not.toMatch(/popost-wb-links\\/);
+        expect(existsSync(literalWinFallback)).toBe(true);
+        rmSync(literalWinFallback, { recursive: true, force: true });
 
-      // Pre-existing symlink at per-user fallback dir MUST be rejected
-      symlinkSync(targetDir, expectedFallback);
-      expect(() =>
-        ensureSpaceSafeCommand(['C:\\Program Files\\nodejs\\node.exe', 'C:\\My Scripts\\gen.mjs'], undefined, 'win32'),
-      ).toThrow(/symlink/i);
-    } finally {
-      rmSync(expectedFallback, { recursive: true, force: true });
-      if (prevLocalAppData === undefined) delete process.env.LOCALAPPDATA;
-      else process.env.LOCALAPPDATA = prevLocalAppData;
-      if (prevSystemDrive === undefined) delete process.env.SystemDrive;
-      else process.env.SystemDrive = prevSystemDrive;
+        // Pre-existing symlink at per-user fallback dir MUST be rejected
+        symlinkSync(targetDir, literalWinFallback);
+        expect(() =>
+          ensureSpaceSafeCommand(['C:\\Program Files\\nodejs\\node.exe', 'C:\\My Scripts\\gen.mjs'], undefined, 'win32'),
+        ).toThrow(/symlink/i);
+      } finally {
+        rmSync(expectedFallback, { recursive: true, force: true });
+        rmSync(literalWinFallback, { recursive: true, force: true });
+        if (prevLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+        else process.env.LOCALAPPDATA = prevLocalAppData;
+        if (prevSystemDrive === undefined) delete process.env.SystemDrive;
+        else process.env.SystemDrive = prevSystemDrive;
+      }
     }
 
     const winCmd = ensureSpaceSafeCommand(
@@ -296,8 +304,10 @@ describe('ConfigStore', () => {
         MAAS_API_KEY: 'sk-env-must-not-leak',
       },
     });
-    expect(lstatSync(store.workbenchHome).mode & 0o777).toBe(0o700);
-    expect(lstatSync(store.jobsDir).mode & 0o777).toBe(0o700);
+    if (process.platform !== 'win32') {
+      expect(lstatSync(store.workbenchHome).mode & 0o777).toBe(0o700);
+      expect(lstatSync(store.jobsDir).mode & 0o777).toBe(0o700);
+    }
     expect(store.getResolved().baseUrl).toBe('https://env-gateway.example');
 
     // Corrupted JSON must warn and NOT resurrect env MAAS_API_KEY / MAAS_BASE_URL
@@ -387,5 +397,15 @@ describe('ConfigStore', () => {
     const explicit = store.update({ baseUrl: 'https://new-gateway.example', apiKey: 'sk-explicit-1234' });
     expect(explicit.hasApiKey).toBe(true);
     expect(store.getResolved().apiKey).toBe('sk-explicit-1234');
+  });
+
+  it('[Batch2] masks short secrets fully and tightens normalizeHttpUrl', async () => {
+    const { maskSecret } = await import('../config.ts');
+    expect(maskSecret('123456789')).toBe('****');
+    expect(maskSecret('123456789012')).toBe('****');
+    expect(maskSecret('sk-1234567890abcd')).toBe('sk-1****abcd');
+    expect(() => normalizeHttpUrl('https://maas.example/v1?')).toThrow(ConfigValidationError);
+    expect(() => normalizeHttpUrl('https://maas.example/v1#')).toThrow(ConfigValidationError);
+    expect(normalizeHttpUrl('https://maas.example/foo//v1')).toBe('https://maas.example/foo');
   });
 });

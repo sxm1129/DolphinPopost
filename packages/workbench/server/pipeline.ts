@@ -28,7 +28,13 @@ import type {
   PlannedShot,
   ScriptBeat,
 } from '../shared/types.ts';
-import { ensureSpaceSafeCommand, type ConfigStore, type ResolvedWorkbenchConfig } from './config.ts';
+import {
+  assertSafeWinWrapperArgs,
+  atomicWriteFsync,
+  ensureSpaceSafeCommand,
+  type ConfigStore,
+  type ResolvedWorkbenchConfig,
+} from './config.ts';
 import type { WorkbenchDb } from './db.ts';
 import type { JobEventHub } from './event-hub.ts';
 import {
@@ -44,8 +50,10 @@ import {
 } from './maas-client.ts';
 
 export const MAX_SINGLE_CLIP_SEC = 15;
+const MAX_SHOT_COUNT = 100;
 const MAX_STDOUT_CHARS = 2 * 1024 * 1024;
 const STDERR_SOFT_LINE_LIMIT = 65_536;
+const WIN_WRAPPER_ENV_KEYS = ['POPOST_GEN_CMD', 'POPOST_TTS_CMD', 'POPOST_ASR_CMD', 'POPOST_OCR_CMD'] as const;
 
 export interface ChildRunOptions {
   cwd?: string;
@@ -66,10 +74,10 @@ export type ChildRunner = (cmd: string, args: readonly string[], opts?: ChildRun
 const redact = (text: string, secret?: string): string => redactSecret(text, secret);
 
 function stripApiSecrets(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const secretNames = new Set(['MAAS_API_KEY', 'POPOST_LLM_KEY', 'POPOST_API_KEY']);
+  const secretNames = new Set(['MAAS_API_KEY', 'POPOST_LLM_KEY', 'POPOST_API_KEY', 'POPOST_BASE_URL']);
   const next: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(env)) {
-    if (secretNames.has(process.platform === 'win32' ? k.toUpperCase() : k)) continue;
+    if (secretNames.has(k.toUpperCase())) continue;
     next[k] = v;
   }
   return next;
@@ -98,47 +106,89 @@ function parseLastJsonObject<T = Record<string, unknown>>(stdout: string): T | n
     // scan for last balanced JSON object after log prefixes
   }
 
-  let lastParsed: T | null = null;
-  for (let start = 0; start < trimmed.length; start++) {
-    if (trimmed[start] !== '{') continue;
+  // Single O(N) stack scan collects balanced spans and parses last outer-first with bounded budgets.
+  const spans: Array<[number, number]> = [];
+  const openStack: number[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      if (openStack.length > 0) inString = true;
+    } else if (ch === '{') {
+      openStack.push(i);
+    } else if (ch === '}' && openStack.length > 0) {
+      spans.push([openStack.pop()!, i]);
+    }
+  }
+  // Prefer rightmost spans first, and outer span before inner span at the same end index.
+  spans.sort((a, b) => b[1] - a[1] || a[0] - b[0]);
+  let attempts = 0;
+  let sliceBytes = 0;
+  const MAX_PARSE_ATTEMPTS = 200;
+  const MAX_SLICE_BYTES = 8 * 1024 * 1024;
+  for (const [start, end] of spans) {
+    const len = end - start + 1;
+    if (attempts >= MAX_PARSE_ATTEMPTS || sliceBytes + len > MAX_SLICE_BYTES) break;
+    attempts += 1;
+    sliceBytes += len;
+    try {
+      const parsed = JSON.parse(trimmed.slice(start, end + 1)) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as T;
+      }
+    } catch {
+      // keep scanning earlier balanced spans
+    }
+  }
+  // Fallback when an unbalanced '{' + '"' prefix desynced the global inString state.
+  let searchFrom = trimmed.length;
+  for (let tries = 0; tries < 20 && searchFrom >= 0; tries++) {
+    const nlIdx = trimmed.lastIndexOf('\n{', searchFrom);
+    const start = nlIdx >= 0 ? nlIdx + 1 : trimmed[0] === '{' ? 0 : -1;
+    if (start < 0) break;
     let depth = 0;
-    let inString = false;
-    let escaped = false;
+    let localInString = false;
+    let localEscaped = false;
     for (let i = start; i < trimmed.length; i++) {
       const ch = trimmed[i];
-      if (inString) {
-        if (escaped) {
-          escaped = false;
-        } else if (ch === '\\') {
-          escaped = true;
-        } else if (ch === '"') {
-          inString = false;
-        }
+      if (localInString) {
+        if (localEscaped) localEscaped = false;
+        else if (ch === '\\') localEscaped = true;
+        else if (ch === '"') localInString = false;
         continue;
       }
-      if (ch === '"') {
-        inString = true;
-      } else if (ch === '{') {
-        depth += 1;
-      } else if (ch === '}') {
+      if (ch === '"') localInString = true;
+      else if (ch === '{') depth += 1;
+      else if (ch === '}') {
         depth -= 1;
         if (depth === 0) {
-          const candidate = trimmed.slice(start, i + 1);
-          try {
-            const parsed = JSON.parse(candidate) as unknown;
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-              lastParsed = parsed as T;
-              start = i;
+          const len = i - start + 1;
+          if (sliceBytes + len <= MAX_SLICE_BYTES) {
+            sliceBytes += len;
+            try {
+              const parsed = JSON.parse(trimmed.slice(start, i + 1)) as unknown;
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                return parsed as T;
+              }
+            } catch {
+              // keep trying earlier line-anchored objects
             }
-          } catch {
-            // keep scanning
           }
           break;
         }
       }
     }
+    if (nlIdx < 0) break;
+    searchFrom = nlIdx - 1;
   }
-  return lastParsed;
+  return null;
 }
 
 function cleanupVoiceArtifactsForNativeHost(workDir: string): number {
@@ -177,6 +227,21 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
     if (opts.signal?.aborted) {
       reject(createCancelledError());
       return;
+    }
+
+    if (opts.env) {
+      const hasWinCmdWrapper = WIN_WRAPPER_ENV_KEYS.some((key) => {
+        const val = opts.env?.[key];
+        return typeof val === 'string' && val.startsWith('cmd.exe /d /c ');
+      });
+      if (hasWinCmdWrapper) {
+        try {
+          assertSafeWinWrapperArgs([...args, ...(opts.cwd ? [opts.cwd] : [])]);
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+      }
     }
 
     const useGroup = process.platform !== 'win32';
@@ -281,6 +346,30 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
       reject(new Error(redact(err.message, opts.redact)));
     });
 
+    const isGroupAlive = (pid: number): boolean => {
+      try {
+        process.kill(-pid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+      }
+    };
+
+    const ensureAbortedGroupReaped = async () => {
+      if (!useGroup || !proc.pid) return;
+      const pid = proc.pid;
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline && isGroupAlive(pid)) {
+        await new Promise((r) => {
+          const t = setTimeout(r, 50);
+          t.unref();
+        });
+      }
+      if (isGroupAlive(pid)) {
+        killTree('SIGKILL');
+      }
+    };
+
     proc.on('close', (code) => {
       clearAbort();
       if (stderrPending) {
@@ -290,16 +379,23 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
       }
       const exitCode = code ?? 1;
       const finalStdout = redact(stdout, opts.redact).slice(-MAX_STDOUT_CHARS);
-      // Preserve exit code 0 even if abort fired right as the child exited so callers persist request fingerprints.
-      if (exitCode === 0) {
-        resolve({ code: 0, stdout: finalStdout, stderr });
+      const finalize = () => {
+        // Preserve exit code 0 even if abort fired right as the child exited so callers persist request fingerprints.
+        if (exitCode === 0) {
+          resolve({ code: 0, stdout: finalStdout, stderr });
+          return;
+        }
+        if (opts.signal?.aborted) {
+          reject(createCancelledError());
+          return;
+        }
+        resolve({ code: exitCode, stdout: finalStdout, stderr });
+      };
+      if (opts.signal?.aborted && useGroup && proc.pid && isGroupAlive(proc.pid)) {
+        void ensureAbortedGroupReaped().finally(finalize);
         return;
       }
-      if (opts.signal?.aborted) {
-        reject(createCancelledError());
-        return;
-      }
-      resolve({ code: exitCode, stdout: finalStdout, stderr });
+      finalize();
     });
   });
 
@@ -851,7 +947,7 @@ export function buildToolEnv(
   mkdirSync(popostHome, { recursive: true });
 
   const env: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...stripApiSecrets(process.env),
     POPOST_API_KEY: '',
     POPOST_HOME: popostHome,
     POPOST_VIDEO_CACHE: 'off',
@@ -1311,8 +1407,8 @@ export class ReplicationPipeline {
           signal: opts.signal,
           redact: resolved.apiKey,
         });
-        assertNotAborted(opts.signal);
         if (res.code !== 0 || !existsSync(tmpAnchor)) {
+          assertNotAborted(opts.signal);
           throw new Error(`定妆照生成失败: ${res.stderr.trim() || res.stdout.trim()}`);
         }
       }
@@ -1322,7 +1418,6 @@ export class ReplicationPipeline {
         throw new Error('定妆照输出文件为空');
       }
 
-      assertNotAborted(opts.signal);
       if (!this.db.getJob(jobId)) {
         throw new Error('Job not found');
       }
@@ -1339,11 +1434,11 @@ export class ReplicationPipeline {
       if (strategy === 'raw_original') {
         rmSync(anchorPromptFile, { force: true });
       } else {
-        writeFileSync(anchorPromptFile, effectivePrompt, 'utf8');
+        atomicWriteFsync(anchorPromptFile, effectivePrompt, 0o600);
       }
-      writeFileSync(join(job.workDir, 'inputs/host-anchor.key'), anchorKey, 'utf8');
+      atomicWriteFsync(join(job.workDir, 'inputs/host-anchor.key'), anchorKey, 0o600);
 
-      assertNotAborted(opts.signal);
+      // Always commit the DB record for a paid exit-0 image before propagating a late abort.
       if (!this.db.getJob(jobId)) {
         throw new Error('Job not found');
       }
@@ -1363,7 +1458,6 @@ export class ReplicationPipeline {
         : null;
       const anchorUrl = `${asset.url}?v=${Date.now()}`;
       if (latest) {
-        assertNotAborted(opts.signal);
         const updated = this.db.updateJob(jobId, {
           anchorStrategy: strategy,
           models: { ...latest.models, image: imageModel },
@@ -1372,6 +1466,7 @@ export class ReplicationPipeline {
         });
         if (updated && !opts.skipJobEmit) this.emitJob(jobId, updated);
       }
+      assertNotAborted(opts.signal);
       this.log(jobId, 'info', 'anchor', '人物定妆照已更新。');
       return { anchorUrl, prompt: effectivePrompt };
     } finally {
@@ -1383,10 +1478,10 @@ export class ReplicationPipeline {
   async runAnalyzeStage(jobId: string, signal: AbortSignal): Promise<void> {
     const job = this.db.getJob(jobId);
     if (!job) return;
-    const resolved = this.configStore.getResolved();
-    const ffmpegBin = resolved.tools.ffmpegBin;
 
     try {
+      const resolved = this.configStore.getResolved();
+      const ffmpegBin = resolved.tools.ffmpegBin;
       assertNotAborted(signal);
       const refVideo = this.db.getAssetByRole(jobId, 'ref_video');
       if (!refVideo) throw new Error('请先上传参考视频');
@@ -1397,6 +1492,8 @@ export class ReplicationPipeline {
 
       const effectiveModels = resolveEffectiveModels(job, resolved.defaults);
       const env = buildToolEnv(resolved, effectiveModels, null, undefined, job.workDir);
+      const localCliEnv = { ...stripApiSecrets(env), POPOST_API_KEY: '' };
+      const ffmpegEnv = stripApiSecrets(process.env);
 
       // 1. Trim selected interval (content-hashed cache key + atomic .tmp write)
       this.setStage(jobId, 'analyzing', 'trim', signal);
@@ -1478,7 +1575,7 @@ export class ReplicationPipeline {
           'mp4',
           clipTmpAbs,
         ];
-        const trimRes = await this.runner(ffmpegBin, trimArgs, { cwd: job.workDir, signal });
+        const trimRes = await this.runner(ffmpegBin, trimArgs, { cwd: job.workDir, env: ffmpegEnv, signal });
         if (signal.aborted) {
           rmSync(clipTmpAbs, { force: true });
           throw createCancelledError();
@@ -1488,7 +1585,7 @@ export class ReplicationPipeline {
           throw new Error(`参考视频裁切失败: ${trimRes.stderr}`);
         }
         renameSync(clipTmpAbs, clipAbs);
-        writeFileSync(trimKeyFile, trimKey, 'utf8');
+        atomicWriteFsync(trimKeyFile, trimKey, 0o600);
       } else {
         this.log(jobId, 'info', 'trim', '复用已裁切的参考片段。');
       }
@@ -1551,7 +1648,7 @@ export class ReplicationPipeline {
         this.log(jobId, 'info', 'describe', '正在执行本地拆解（镜头测量 + OCR 字幕 + 语音分析）...');
         const descRes = await this.runner(process.execPath, describeArgs, {
           cwd: job.workDir,
-          env,
+          env: localCliEnv,
           signal,
           redact: resolved.apiKey,
           onStderrLine: (line) => this.log(jobId, 'progress', 'describe', line),
@@ -1560,8 +1657,23 @@ export class ReplicationPipeline {
         if (descRes.code !== 0) {
           throw new Error(`视频拆解失败: ${descRes.stderr || descRes.stdout.slice(-300)}`);
         }
+        const parsedDesc = parseLastJsonObject<{
+          speechKind?: { status?: string };
+          leftOut?: Array<{ part?: string; because?: string }>;
+        }>(descRes.stdout);
+        const speechFailed =
+          hasAsr &&
+          (parsedDesc?.speechKind?.status === 'failed' ||
+            parsedDesc?.leftOut?.some((item) => item?.part === 'speech') === true);
+        if (speechFailed) {
+          const reason =
+            parsedDesc?.leftOut?.find((item) => item?.part === 'speech')?.because ||
+            '本地 ASR 语音转写失败';
+          rmSync(describeMarker, { force: true });
+          throw new Error(`视频拆解中语音转写失败（未缓存残缺结果）: ${reason}`);
+        }
         mkdirSync(join(job.workDir, 'ref'), { recursive: true });
-        writeFileSync(describeMarker, expectedDescribeKey, 'utf8');
+        atomicWriteFsync(describeMarker, expectedDescribeKey, 0o600);
       } else {
         this.log(jobId, 'info', 'describe', '复用已完成的视频拆解产物。');
       }
@@ -1572,7 +1684,7 @@ export class ReplicationPipeline {
         const kindRes = await this.runner(
           process.execPath,
           [resolved.tools.cliPath, 'video', 'speech-kind', 'confirm', 'ref', '--all', speechKind],
-          { cwd: job.workDir, env, signal, redact: resolved.apiKey },
+          { cwd: job.workDir, env: localCliEnv, signal, redact: resolved.apiKey },
         );
         assertNotAborted(signal);
         if (kindRes.code !== 0) {
@@ -1582,14 +1694,14 @@ export class ReplicationPipeline {
         const tplRes = await this.runner(
           process.execPath,
           [resolved.tools.cliPath, 'video', 'template', 'save', 'ref', '--out', 'template', '--name', 'remake'],
-          { cwd: job.workDir, env, signal, redact: resolved.apiKey },
+          { cwd: job.workDir, env: localCliEnv, signal, redact: resolved.apiKey },
         );
         assertNotAborted(signal);
         if (tplRes.code !== 0) {
           throw new Error(`模板保存失败: ${tplRes.stderr || tplRes.stdout.slice(-300)}`);
         }
         mkdirSync(join(job.workDir, 'template'), { recursive: true });
-        writeFileSync(speechKindMarker, expectedTemplateKey, 'utf8');
+        atomicWriteFsync(speechKindMarker, expectedTemplateKey, 0o600);
       } else {
         this.log(jobId, 'info', 'describe', '复用已匹配的模板产物。');
       }
@@ -1774,6 +1886,8 @@ export class ReplicationPipeline {
           readFileSync(anchorKeyFile, 'utf8').trim() === expectedAnchorKey;
 
         if (!reuseAnchor) {
+          assertNotAborted(signal);
+          if (!this.db.getJob(jobId)) return;
           await this.generateAnchorImage(jobId, {
             prompt: rewritten.anchorPrompt,
             strategy: job.anchorStrategy,
@@ -1786,7 +1900,26 @@ export class ReplicationPipeline {
           if (job.anchorStrategy === 'raw_original') {
             rmSync(anchorPromptFile, { force: true });
           } else if (!existsSync(anchorPromptFile)) {
-            writeFileSync(anchorPromptFile, rewritten.anchorPrompt.trim(), 'utf8');
+            atomicWriteFsync(anchorPromptFile, rewritten.anchorPrompt.trim(), 0o600);
+          }
+          // Backfill DB anchor_image asset & anchorImageUrl if a prior late abort left disk populated without DB row.
+          if (!this.db.getAssetByRole(jobId, 'anchor_image') && this.db.getJob(jobId)) {
+            const backfilled = this.db.upsertAsset({
+              id: randomUUID(),
+              jobId,
+              role: 'anchor_image',
+              filename: 'host-anchor.png',
+              relPath: 'project/assets/host-anchor.png',
+              mime: 'image/png',
+              sizeBytes: statSync(existingAnchor).size,
+            });
+            const cur = this.db.getJob(jobId);
+            if (cur) {
+              const updated = this.db.updateJob(jobId, {
+                result: { ...(cur.result ?? {}), anchorImageUrl: `${backfilled.url}?v=${Date.now()}` },
+              });
+              if (updated) this.emitJob(jobId, updated);
+            }
           }
           this.log(jobId, 'info', 'anchor', '复用内容哈希一致的已生成人物定妆照。');
         }
@@ -1822,10 +1955,10 @@ export class ReplicationPipeline {
   async runProduceStage(jobId: string, signal: AbortSignal): Promise<void> {
     const job = this.db.getJob(jobId);
     if (!job) return;
-    const resolved = this.configStore.getResolved();
-    const ffmpegBin = resolved.tools.ffmpegBin;
 
     try {
+      const resolved = this.configStore.getResolved();
+      const ffmpegBin = resolved.tools.ffmpegBin;
       assertNotAborted(signal);
       if (!job.plan) throw new Error('请先完成拆解与脚本规划');
       this.setStage(jobId, 'generating', 'video_gen', signal);
@@ -1862,9 +1995,25 @@ export class ReplicationPipeline {
           `当前片段时长 ${plannedDurationSec.toFixed(1)}s 超过单段生成上限 (${MAX_SINGLE_CLIP_SEC}s)，请返回第 1 步将裁切区间缩短至 <= ${MAX_SINGLE_CLIP_SEC}s 后重新拆解。`,
         );
       }
-      if (hostShot && hostShot.seconds > MAX_SINGLE_CLIP_SEC) {
+      if (
+        !Number.isSafeInteger(job.plan.shotCount) ||
+        job.plan.shotCount < 0 ||
+        job.plan.shotCount > MAX_SHOT_COUNT
+      ) {
+        throw new Error(`计划分镜数量非法 (${job.plan.shotCount})，必须为 0-${MAX_SHOT_COUNT} 之间的整数`);
+      }
+      if (hostShot && (!Number.isFinite(hostShot.seconds) || hostShot.seconds <= 0 || hostShot.seconds > MAX_SINGLE_CLIP_SEC)) {
         throw new Error(
           `主视频分镜时长 ${hostShot.seconds}s 超过单段生成上限 (${MAX_SINGLE_CLIP_SEC}s)，请将裁切区间缩短至 <= ${MAX_SINGLE_CLIP_SEC}s 后重试。`,
+        );
+      }
+      if (
+        job.plan.hasSplitScreen &&
+        brollShot &&
+        (!Number.isFinite(brollShot.seconds) || brollShot.seconds <= 0 || brollShot.seconds > MAX_SINGLE_CLIP_SEC)
+      ) {
+        throw new Error(
+          `B-roll 分镜时长 ${brollShot.seconds}s 超过单段生成上限 (${MAX_SINGLE_CLIP_SEC}s)，请缩短分镜时长后重试。`,
         );
       }
 
@@ -1872,6 +2021,8 @@ export class ReplicationPipeline {
       validateBeatCapacities(job.plan.beats, job.workDir);
 
       const env = buildToolEnv(resolved, effectiveModels, refAudioAbs, job.refAudioText, job.workDir);
+      const localCliEnv = { ...stripApiSecrets(env), POPOST_API_KEY: '' };
+      const ffmpegEnv = stripApiSecrets(process.env);
 
       // Reconcile template/.speech-kind with current voiceMode BEFORE paying for any video generation
       const trimKeyFile = join(job.workDir, 'inputs/ref-clip.key');
@@ -1882,7 +2033,7 @@ export class ReplicationPipeline {
         if (refVideoAbs && existsSync(refVideoAbs)) {
           const startSec = Math.max(0, job.trimStartSec);
           const spanSec = Math.max(3, job.trimEndSec - startSec);
-          currentTrimKey = sha256Json({ refVideoSha256: sha256File(refVideoAbs), startSec, spanSec });
+          currentTrimKey = sha256Json({ refVideoSha256: sha256File(refVideoAbs), startSec, spanSec, trimSpec: 'v2' });
         }
       }
       const expectedSpeechKind = job.voiceMode === 'clone_narration' ? 'narration' : 'on-camera';
@@ -1902,7 +2053,7 @@ export class ReplicationPipeline {
         const kindRes = await this.runner(
           process.execPath,
           [resolved.tools.cliPath, 'video', 'speech-kind', 'confirm', 'ref', '--all', expectedSpeechKind],
-          { cwd: job.workDir, env, signal, redact: resolved.apiKey },
+          { cwd: job.workDir, env: localCliEnv, signal, redact: resolved.apiKey },
         );
         assertNotAborted(signal);
         if (kindRes.code !== 0) {
@@ -1912,18 +2063,18 @@ export class ReplicationPipeline {
         const tplRes = await this.runner(
           process.execPath,
           [resolved.tools.cliPath, 'video', 'template', 'save', 'ref', '--out', 'template', '--name', 'remake'],
-          { cwd: job.workDir, env, signal, redact: resolved.apiKey },
+          { cwd: job.workDir, env: localCliEnv, signal, redact: resolved.apiKey },
         );
         assertNotAborted(signal);
         if (tplRes.code !== 0) {
           throw new Error(`同步刷新模板失败: ${tplRes.stderr || tplRes.stdout.slice(-300)}`);
         }
         mkdirSync(join(job.workDir, 'template'), { recursive: true });
-        writeFileSync(speechKindMarker, expectedTemplateKey, 'utf8');
+        atomicWriteFsync(speechKindMarker, expectedTemplateKey, 0o600);
 
-        // Fail fast before paid video generation if reconcile altered beat count vs plan.
+        // Fail fast before paid video generation if reconcile altered beat count vs plan (including empty captions).
         const tplAfter = readOptionalJson<RawTemplateJson>(join(job.workDir, 'template/template.json'));
-        if (tplAfter && tplAfter.captions !== undefined) {
+        if (tplAfter) {
           const reconciled = readStructuredAnalysis(job.workDir);
           if (reconciled.beats.length !== job.plan.beats.length) {
             throw new Error(
@@ -1974,7 +2125,10 @@ export class ReplicationPipeline {
             throw new Error('定妆提示词标记文件异常，请返回第 2 步重新生成定妆照');
           }
         }
-        if (preStat) {
+        if (!preStat) {
+          throw new Error('定妆提示词标记文件缺失，请返回第 2 步重新生成定妆照后再生成视频');
+        }
+        {
           let generatedPrompt: string | null = null;
           let fd: number | null = null;
           try {
@@ -2025,8 +2179,10 @@ export class ReplicationPipeline {
           ? normalizeLanguageTag(job.plan.detectedLanguage)
           : undefined) ??
         detectScriptLanguage(job.language, job.plan.beats, readTranscriptLanguage(job.workDir));
-      const hasSpokenBeats = job.plan.beats.some((b) => b.newText.trim().length > 0);
-      const fullScript = job.plan.beats.map((b) => b.newText).join('，');
+      const cleanedLines = job.plan.beats.map((b) => unmarkCaptionText(b.newText)).filter(Boolean);
+      const hasSpokenBeats = cleanedLines.length > 0;
+      const fullScript =
+        effectiveLanguage === 'zh' ? cleanedLines.join('，') : cleanedLines.join(', ');
       const hostOut = join(assetsDir, 'host-talk.mp4');
       const brollOut = join(assetsDir, 'broll.mp4');
 
@@ -2048,6 +2204,7 @@ export class ReplicationPipeline {
         throw err;
       };
       const genTasks: Array<Promise<void>> = [];
+      let genSettled = false;
 
       try {
         if (hostShot) {
@@ -2059,9 +2216,9 @@ export class ReplicationPipeline {
           } else if (effectiveLanguage === 'zh') {
             promptText = `${hostShot.prompt} 全程用普通话自然流畅说出以下台词：「${fullScript}」口型与语音自然同步，无字幕，无水印。`;
           } else if (effectiveLanguage !== 'unknown') {
-            promptText = `${hostShot.prompt} 自然流畅说出以下 ${effectiveLanguage} 台词：「${fullScript}」口型与语音自然同步，无字幕，无水印。`;
+            promptText = `${hostShot.prompt} Speak the following ${effectiveLanguage} lines naturally with synchronized lip movement: "${fullScript}". No subtitles, no watermark.`;
           } else {
-            promptText = `${hostShot.prompt} 自然流畅说出以下台词：「${fullScript}」口型与语音自然同步，无字幕，无水印。`;
+            promptText = `${hostShot.prompt} Speak the following lines naturally with synchronized lip movement: "${fullScript}". No subtitles, no watermark.`;
           }
 
           // Note: gen.mjs enforces mutual exclusion between firstFrame and reference audios/images.
@@ -2095,7 +2252,9 @@ export class ReplicationPipeline {
             this.log(jobId, 'info', 'video_gen', '复用参数与素材哈希一致的已生成主视频。');
           } else {
             const reqPath = join(job.workDir, 'inputs/req-host.json');
-            writeFileSync(reqPath, JSON.stringify(hostReqPayload), 'utf8');
+            atomicWriteFsync(reqPath, JSON.stringify(hostReqPayload), 0o600);
+            assertNotAborted(signal);
+            if (!this.db.getJob(jobId)) return;
             this.log(
               jobId,
               'info',
@@ -2112,7 +2271,7 @@ export class ReplicationPipeline {
                 .then((r) => {
                   // Persist fingerprint immediately on exit 0 even if abort fired right after completion.
                   if (r.code === 0 && existsSync(hostOut)) {
-                    writeFileSync(hostFpFile, hostFp, 'utf8');
+                    atomicWriteFsync(hostFpFile, hostFp, 0o600);
                   }
                   assertNotAborted(genAc.signal);
                   if (r.code !== 0 || !existsSync(hostOut)) {
@@ -2147,7 +2306,9 @@ export class ReplicationPipeline {
             this.log(jobId, 'info', 'video_gen', '复用参数与素材哈希一致的已生成 B-roll 视频。');
           } else {
             const reqPath = join(job.workDir, 'inputs/req-broll.json');
-            writeFileSync(reqPath, JSON.stringify(brollReqPayload), 'utf8');
+            atomicWriteFsync(reqPath, JSON.stringify(brollReqPayload), 0o600);
+            assertNotAborted(signal);
+            if (!this.db.getJob(jobId)) return;
             this.log(
               jobId,
               'info',
@@ -2164,7 +2325,7 @@ export class ReplicationPipeline {
                 .then((r) => {
                   // Persist fingerprint immediately on exit 0 even if abort fired right after completion.
                   if (r.code === 0 && existsSync(brollOut)) {
-                    writeFileSync(brollFpFile, brollFp, 'utf8');
+                    atomicWriteFsync(brollFpFile, brollFp, 0o600);
                   }
                   assertNotAborted(genAc.signal);
                   if (r.code !== 0 || !existsSync(brollOut)) {
@@ -2180,11 +2341,16 @@ export class ReplicationPipeline {
         if (genTasks.length > 0) {
           await Promise.allSettled(genTasks);
         }
+        genSettled = true;
         if (hasFirstErr) {
           throw firstErr;
         }
       } finally {
         signal.removeEventListener('abort', onOuterAbort);
+        if (!genSettled && genTasks.length > 0) {
+          genAc.abort();
+          await Promise.allSettled(genTasks);
+        }
       }
       assertNotAborted(signal);
 
@@ -2273,7 +2439,7 @@ export class ReplicationPipeline {
             'mp4',
             compTmpAbs,
           ],
-          { cwd: job.workDir, signal },
+          { cwd: job.workDir, env: ffmpegEnv, signal },
         );
         if (signal.aborted) {
           rmSync(compTmpAbs, { force: true });
@@ -2298,7 +2464,7 @@ export class ReplicationPipeline {
           const wavRes = await this.runner(
             ffmpegBin,
             ['-y', '-loglevel', 'error', '-i', activeClipAbs, '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', wavAbs],
-            { cwd: job.workDir, signal },
+            { cwd: job.workDir, env: ffmpegEnv, signal },
           );
           assertNotAborted(signal);
           if (wavRes.code !== 0 || !existsSync(wavAbs) || statSync(wavAbs).size === 0) {
@@ -2318,32 +2484,57 @@ export class ReplicationPipeline {
               : effectiveLanguage !== 'unknown'
                 ? effectiveLanguage
                 : undefined;
-          const lines = job.plan.beats.map((b) => ({
-            speaker: 'host',
-            text: b.newText,
-            beat: b.index,
-            at: b.startSec,
-            to: b.endSec,
-          }));
+          const lines = job.plan.beats.map((b) => {
+            const at = Math.max(0, Math.min(dur, b.startSec));
+            const to = Math.max(at, Math.min(dur, b.endSec));
+            return {
+              speaker: 'host',
+              text: b.newText,
+              beat: b.index,
+              at,
+              to,
+            };
+          });
+          const videoSha256 = sha256File(activeClipAbs);
+          const audioSha256 = sha256File(wavAbs);
+          const textJoined = lines.map((l) => l.text).join(' ');
+          const speechReceiptPath = `${activeClipAbs}.speech.json`;
+          const prevReceipt = readOptionalJson<{
+            videoSha256?: string;
+            audioSha256?: string;
+            text?: string;
+            lines?: unknown[];
+            measured?: unknown;
+          }>(speechReceiptPath);
+          const canKeepMeasured =
+            prevReceipt !== null &&
+            prevReceipt.measured !== undefined &&
+            prevReceipt.videoSha256 === videoSha256 &&
+            prevReceipt.audioSha256 === audioSha256 &&
+            prevReceipt.text === textJoined &&
+            JSON.stringify(prevReceipt.lines) === JSON.stringify(lines);
           const receipt = {
             version: 1,
             mode: 'native',
             speaker: 'host',
             ...(speechLanguage ? { language: speechLanguage } : {}),
-            text: lines.map((l) => l.text).join(' '),
+            text: textJoined,
             lines,
-            videoSha256: sha256File(activeClipAbs),
-            audioSha256: sha256File(wavAbs),
+            videoSha256,
+            audioSha256,
             audio: `${activeClipRel.split('/').pop()}.speech.wav`,
             sourceFrames: Math.round(dur * clipFps),
             sourceFps: clipFps,
+            ...(canKeepMeasured ? { measured: prevReceipt!.measured } : {}),
           };
-          writeFileSync(`${activeClipAbs}.speech.json`, JSON.stringify(receipt, null, 2), 'utf8');
+          atomicWriteFsync(speechReceiptPath, JSON.stringify(receipt, null, 2), 0o600);
           const removedOther = cleanupNonActiveSpeechSidecars(assetsDir, activeClipAbs);
           if (removedOther > 0) {
             this.log(jobId, 'info', 'speech_check', `已清理 ${removedOther} 个非当前片段的残留口播辅助文件。`);
           }
-          rmSync(`${activeClipAbs}.speech-observed.json`, { force: true });
+          if (!canKeepMeasured) {
+            rmSync(`${activeClipAbs}.speech-observed.json`, { force: true });
+          }
 
           if (!resolved.tools.asrCmd) {
             const note = '未配置本地 POPOST_ASR_CMD，口播字幕与切点按计划节拍对齐（未执行 ASR 词级对齐）';
@@ -2354,7 +2545,7 @@ export class ReplicationPipeline {
             const checkRes = await this.runner(
               process.execPath,
               [resolved.tools.cliPath, 'video', 'speech-check', 'project', '--clip', activeClipAbs],
-              { cwd: job.workDir, env, signal, redact: resolved.apiKey },
+              { cwd: job.workDir, env: localCliEnv, signal, redact: resolved.apiKey },
             );
             assertNotAborted(signal);
             if (checkRes.code !== 0) {
@@ -2447,16 +2638,21 @@ export class ReplicationPipeline {
         ...(job.voiceMode === 'clone_narration' ? { voice: 'default' } : {}),
       };
       const fillPath = join(job.workDir, 'fill.json');
-      writeFileSync(fillPath, JSON.stringify(fillJson, null, 2), 'utf8');
+      atomicWriteFsync(fillPath, JSON.stringify(fillJson, null, 2), 0o600);
 
       const fillArgs = [resolved.tools.cliPath, 'video', 'template', 'fill', 'template', '--fill', fillPath, '--out', 'project'];
+      const fillEnv: NodeJS.ProcessEnv =
+        job.voiceMode === 'clone_narration' ? { ...env } : { ...localCliEnv };
       if (job.voiceMode === 'clone_narration') {
+        // voice/index.ts hashes MAAS_BASE_URL/model/voice/refText/refAudio into cache keys,
+        // so enabling cache solely for fill --speak avoids double-billing succeeded lines on retry.
+        delete fillEnv.POPOST_VIDEO_CACHE;
         fillArgs.push('--speak', '--voice-asked', 'user selected voice-clone narration in workbench');
       }
       this.log(jobId, 'info', 'fill', '正在生成时间轴工程与字幕对齐 (popost video template fill)...');
       const fillRes = await this.runner(process.execPath, fillArgs, {
         cwd: job.workDir,
-        env,
+        env: fillEnv,
         signal,
         redact: resolved.apiKey,
       });
@@ -2522,6 +2718,22 @@ export class ReplicationPipeline {
       assertNotAborted(signal);
       if (renderRes.code !== 0 || !existsSync(finalAbs)) {
         throw new Error(`成片渲染失败: ${renderRes.stderr || renderRes.stdout.slice(-400)}`);
+      }
+      const parsedRender = parseLastJsonObject<{
+        deliverable?: boolean;
+        problems?: Array<{ level?: string; message?: string }>;
+        gate?: { problem?: string };
+      }>(renderRes.stdout);
+      for (const p of parsedRender?.problems ?? []) {
+        if (p?.message) {
+          if (!runLimitations.includes(p.message)) runLimitations.push(p.message);
+          this.log(jobId, 'warn', 'render', p.message);
+        }
+      }
+      if (parsedRender?.deliverable === false) {
+        const reason = parsedRender.gate?.problem || '渲染未达到交付质检条件，请检查日志告警';
+        if (!runLimitations.includes(reason)) runLimitations.push(reason);
+        this.log(jobId, 'warn', 'render', `渲染警告 (deliverable=false): ${reason}`);
       }
 
       // Extract visual review contact sheet (no --unseen so shot 1 always renders on re-renders)

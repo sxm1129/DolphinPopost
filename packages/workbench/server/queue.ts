@@ -33,13 +33,15 @@ function waitWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<
 
 export class JobQueue {
   private readonly maxConcurrency: number;
+  private readonly onError?: (jobId: string, err: unknown) => void;
   private readonly active = new Map<string, ActiveTask>();
   private readonly activePromises = new Map<string, Promise<void>>();
   private readonly pending: PendingTask[] = [];
 
-  constructor(maxConcurrency = 2) {
+  constructor(maxConcurrency = 2, options?: { onError?: (jobId: string, err: unknown) => void }) {
     const parsed = Number.isFinite(maxConcurrency) ? Math.floor(maxConcurrency) : 2;
     this.maxConcurrency = Math.max(1, parsed);
+    this.onError = options?.onError;
   }
 
   enqueue(task: QueuedTask): { accepted: boolean; position: number } {
@@ -126,17 +128,30 @@ export class JobQueue {
       let runPromise: Promise<void>;
       try {
         runPromise = Promise.resolve(next.run(next.controller.signal));
-      } catch {
+      } catch (err) {
+        this.reportTaskError(next.jobId, err);
         runPromise = Promise.resolve();
       }
       void runPromise
-        .catch(() => undefined)
+        .catch((err) => {
+          this.reportTaskError(next.jobId, err);
+        })
         .finally(() => {
           this.active.delete(next.jobId);
           this.activePromises.delete(next.jobId);
           resolveDone();
           this.drain();
         });
+    }
+  }
+
+  private reportTaskError(jobId: string, err: unknown): void {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`[workbench] Unhandled job task error (${jobId}): ${msg}`);
+    try {
+      this.onError?.(jobId, err);
+    } catch {
+      // ignore error-hook failures so queue drain never stalls
     }
   }
 }

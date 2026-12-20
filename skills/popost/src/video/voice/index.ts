@@ -57,8 +57,27 @@ export const commandSpeaker = (rt: Runtime, wallet: Wallet = NOTHING()): Speaker
  * speaker whose settings live outside its command line (a voice in its own environment) speaks the same line the same
  * way until `.popost/video-cache/voice/` is deleted; POPOST_VIDEO_CACHE=off speaks every line.
  */
+const envVoiceIdentity = async (rt: Runtime): Promise<string> => {
+  const baseUrl = (rt.env.MAAS_BASE_URL ?? '').trim();
+  const model = (rt.env.MAAS_TTS_MODEL ?? '').trim();
+  const defaultVoice = (rt.env.MAAS_TTS_VOICE ?? '').trim();
+  const refText = (rt.env.MAAS_TTS_REF_TEXT ?? '').trim();
+  const refAudio = (rt.env.MAAS_TTS_REF_AUDIO ?? '').trim();
+  if (!baseUrl && !model && !defaultVoice && !refText && !refAudio) return '';
+  let refAudioHash = '';
+  if (refAudio) {
+    if (/^(?:https?:|data:)/i.test(refAudio)) {
+      refAudioHash = 'ref:' + sha256(refAudio);
+    } else {
+      const bytes = await rt.fs.readFile(refAudio).catch(() => undefined);
+      refAudioHash = bytes ? 'file:' + sha256(bytes) : 'missing:' + sha256(refAudio);
+    }
+  }
+  return ':' + sha256(JSON.stringify({ baseUrl, model, defaultVoice, refText, refAudioHash }));
+};
+
 const speakOwn = async (rt: Runtime, command: readonly string[], text: string, out: string, opts: { voice?: string; speed?: number }): Promise<void> => {
-  const voice = 'command:' + sha256(command.join(' ')) + ':' + (opts.voice ?? '');
+  const voice = 'command:' + sha256(command.join(' ')) + ':' + (opts.voice ?? '') + await envVoiceIdentity(rt);
   const speed = opts.speed ?? 1;
   const kept = await keptLine(rt, voice, text, speed);
   if (kept) {

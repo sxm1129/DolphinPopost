@@ -356,9 +356,12 @@ describe('StudioProcessPool', () => {
     const s3 = await pool.open({ jobId: 'j3', cliPath, projectDir: dir, env: { FAKE_PORT: '45703' } });
     expect(s3.port).toBe(45703);
 
-    // j2 should still be cached on the same port; j1 was evicted so reopening spawns on new port
+    // j2 should still be cached on the same port; j1 was evicted so touch('j1') is false and reopening spawns on new port
+    expect(pool.touch('j1')).toBe(false);
     const s2 = await pool.open({ jobId: 'j2', cliPath, projectDir: dir, env: { FAKE_PORT: '45799' } });
     expect(s2.port).toBe(45702);
+    const s1Reopened = await pool.open({ jobId: 'j1', cliPath, projectDir: dir, env: { FAKE_PORT: '45704' } });
+    expect(s1Reopened.port).toBe(45704);
   });
 
   it('kills surviving POSIX grandchildren after leader exits on SIGTERM', async () => {
@@ -522,5 +525,91 @@ describe('StudioProcessPool', () => {
     });
     expect(stale2.port).toBe(45727);
     expect(stalePool.touch('stale-1')).toBe(false);
+  });
+
+  it('[Batch2][P1-11] open() honors pre-spawn abort signal and beforeSpawn guard without spawning', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-pool-abort-'));
+    dirs.push(dir);
+    const spawnMarker = join(dir, 'spawned.txt');
+    const cliPath = join(dir, 'fake-cli.mjs');
+    writeFileSync(
+      cliPath,
+      `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(spawnMarker)}, 'yes', 'utf8');
+setTimeout(() => {}, 30000);
+`,
+      'utf8',
+    );
+    const pool = new StudioProcessPool(30_000, 2_000, 1);
+    pools.push(pool);
+
+    const ac = new AbortController();
+    ac.abort();
+    await expect(
+      pool.open({ jobId: 'aborted-job', cliPath, projectDir: dir, signal: ac.signal }),
+    ).rejects.toMatchObject({ status: 409 });
+
+    await expect(
+      pool.open({
+        jobId: 'guarded-job',
+        cliPath,
+        projectDir: dir,
+        beforeSpawn: () => {
+          throw new Error('job deleted');
+        },
+      }),
+    ).rejects.toThrow('job deleted');
+
+    expect(() => readFileSync(spawnMarker, 'utf8')).toThrow();
+  });
+
+  it('[Batch2-R2][P2-5] spawnStudio post-spawn abort guard rejects 409 (no timer TDZ ReferenceError) and kills child', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-pool-tdz-'));
+    dirs.push(dir);
+    const pidFile = join(dir, 'child.pid');
+    const cliPath = join(dir, 'fake-cli.mjs');
+    writeFileSync(
+      cliPath,
+      `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), 'utf8');
+setTimeout(() => {}, 30000);
+`,
+      'utf8',
+    );
+    const pool = new StudioProcessPool(30_000, 5_000, 1);
+    pools.push(pool);
+
+    // Flip aborted true strictly on the post-spawn read (after open() + spawnStudio() pre-checks pass).
+    let reads = 0;
+    const listeners = new Set<() => void>();
+    const fakeSignal = {
+      get aborted() {
+        reads += 1;
+        return reads >= 4;
+      },
+      addEventListener: (_type: string, cb: () => void) => {
+        listeners.add(cb);
+      },
+      removeEventListener: (_type: string, cb: () => void) => {
+        listeners.delete(cb);
+      },
+    } as unknown as AbortSignal;
+
+    await expect(
+      pool.open({ jobId: 'tdz-job', cliPath, projectDir: dir, signal: fakeSignal }),
+    ).rejects.toMatchObject({ name: 'StudioPoolError', status: 409 });
+    expect(reads).toBe(4);
+    expect(listeners.size).toBe(0);
+
+    await new Promise((r) => setTimeout(r, 150));
+    let alive = false;
+    try {
+      const pid = Number(readFileSync(pidFile, 'utf8').trim());
+      alive = pid > 0 && isPidAlive(pid);
+      if (alive) process.kill(pid, 'SIGKILL');
+    } catch {
+      alive = false;
+    }
+    expect(alive).toBe(false);
   });
 });

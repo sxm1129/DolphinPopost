@@ -78,8 +78,8 @@ function tryGetOrigin(rawUrl: string): string | null {
 export function maskSecret(secret: string): string {
   const trimmed = secret.trim();
   if (!trimmed) return '';
-  if (trimmed.length <= 8) return '****';
-  return `${trimmed.slice(0, 6)}****${trimmed.slice(-4)}`;
+  if (trimmed.length <= 12) return '****';
+  return `${trimmed.slice(0, 4)}****${trimmed.slice(-4)}`;
 }
 
 function safeChmod(targetPath: string, mode: number): void {
@@ -92,7 +92,7 @@ function safeChmod(targetPath: string, mode: number): void {
 
 function stripTrailingV1(pathname: string): string {
   const noTrailing = pathname.replace(/\/+$/, '');
-  const stripped = noTrailing.replace(/\/v1$/i, '');
+  const stripped = noTrailing.replace(/\/v1$/i, '').replace(/\/+$/, '');
   return stripped === '/' ? '' : stripped;
 }
 
@@ -102,6 +102,9 @@ export function normalizeHttpUrl(raw: string): string {
   }
   const trimmed = raw.trim();
   if (!trimmed) return '';
+  if (trimmed.includes('?') || trimmed.includes('#')) {
+    throw new ConfigValidationError('MAAS Base URL must not contain query string or hash fragment');
+  }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -151,7 +154,7 @@ function fsyncDirBestEffort(dirPath: string): void {
   }
 }
 
-function atomicWriteFsync(targetPath: string, content: string, mode: number): void {
+export function atomicWriteFsync(targetPath: string, content: string, mode = 0o600): void {
   const tmpPath = `${targetPath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
   let fd: number | undefined;
   try {
@@ -328,6 +331,46 @@ export function ensureSpaceSafeCommand(
               const st = lstatSync(fallbackRoot);
               if (st.isSymbolicLink() || !st.isDirectory()) {
                 fallbackRejectReason = `Refusing to use symlink or non-directory as fallback wrapper root: "${fallbackRoot}"`;
+              } else if (process.platform === 'win32') {
+                // Fail closed on multi-user Windows hosts when a directory under SystemDrive
+                // is owned by another principal or grants non-admin/non-owner write ACEs.
+                const whoami = execFileSync('whoami', [], { encoding: 'utf8', timeout: 5_000 }).trim().toLowerCase();
+                if (!existed && whoami) {
+                  // Newly created dirs inherit %SystemDrive% ACEs (Authenticated Users Modify); tighten immediately.
+                  execFileSync(
+                    'icacls',
+                    [
+                      fallbackRoot,
+                      '/inheritance:r',
+                      '/grant:r',
+                      '*S-1-5-18:(OI)(CI)F',
+                      '*S-1-5-32-544:(OI)(CI)F',
+                      `${whoami}:(OI)(CI)F`,
+                    ],
+                    { encoding: 'utf8', timeout: 5_000 },
+                  );
+                }
+                const icacls = execFileSync('icacls', [fallbackRoot], { encoding: 'utf8', timeout: 5_000 });
+                const riskyAclRights = new Set(['f', 'm', 'w', 'wd', 'ad', 'dc', 'wa', 'd', 'wo', 'ga', 'gw', 'wdac', 'de', 'wea']);
+                const grantsEveryoneOrUsers = icacls.split(/\r?\n/).some((line) => {
+                  if (!/(?:everyone|authenticated users|builtin\\users):/i.test(line)) return false;
+                  for (const match of line.matchAll(/\(([^)]*)\)/g)) {
+                    const tokens = (match[1] ?? '').toLowerCase().split(/[,;\s]+/);
+                    if (tokens.some((tok) => riskyAclRights.has(tok))) return true;
+                  }
+                  return false;
+                });
+                const ownerLine = execFileSync('powershell', [
+                  '-NoProfile',
+                  '-NonInteractive',
+                  '-Command',
+                  `(Get-Acl -LiteralPath '${fallbackRoot.replace(/'/g, "''")}').Owner`,
+                ], { encoding: 'utf8', timeout: 5_000 }).trim().toLowerCase();
+                if (!whoami || !ownerLine || ownerLine !== whoami || grantsEveryoneOrUsers) {
+                  fallbackRejectReason = `Refusing to reuse shared or untrusted Windows fallback wrapper root: "${fallbackRoot}"`;
+                } else {
+                  candidateRoot = fallbackRoot;
+                }
               } else {
                 candidateRoot = fallbackRoot;
               }
@@ -673,6 +716,11 @@ export class ConfigStore {
         ttsAdapter: existsSync(resolved.tools.ttsAdapterPath),
       },
     };
+  }
+
+  getApiKeyForRedaction(): string {
+    const { config: stored } = this.readStoredState();
+    return this.resolveCredentialsFromState(stored).apiKey;
   }
 
   getResolved(): ResolvedWorkbenchConfig {

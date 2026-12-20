@@ -2433,8 +2433,9 @@ describe('ReplicationPipeline & helpers', () => {
 
     await pipe.runProduceStage('job-test', new AbortController().signal);
     expect(h.db.getJob('job-test')?.status).toBe('completed');
-    expect(hostPrompt).toContain('ja 台词');
+    expect(hostPrompt).toContain('Speak the following ja lines naturally');
     expect(hostPrompt).not.toContain('普通话');
+    expect(hostPrompt).not.toContain('台词');
     const speechJson = JSON.parse(
       readFileSync(join(h.workDir, 'project/assets/host-talk.mp4.speech.json'), 'utf8'),
     ) as { language?: string };
@@ -2616,6 +2617,411 @@ describe('ReplicationPipeline & helpers', () => {
     await pipe.generateAnchorImage('job-test', { strategy: 'raw_original' });
     expect(existsSync(promptFile)).toBe(false);
 
+    h.hub.close();
+    h.db.close();
+  });
+
+  it('[Batch2] closes anchor abort/reuse DB gap, ASR silent-cache, broll/shotCount caps, missing prompt marker, render warnings, env stripping, and speech receipt preservation', async () => {
+    const h = createTestHarness({ withPerson: true });
+    h.db.updateJob('job-test', {
+      language: 'en',
+      plan: {
+        referenceDurationSec: 6,
+        shotCount: 1,
+        hasSplitScreen: true,
+        anchorPrompt: '室内书房定妆照',
+        beats: [{ index: 0, startSec: 0, endSec: 9.5, originalText: '原句', newText: '*Hello* world' }],
+        shots: [
+          { id: 'host', kind: 'host_talk', seconds: 6, aspect: '9:16', prompt: 'host' },
+          { id: 'broll', kind: 'broll', seconds: 25, aspect: '9:16', prompt: 'broll' },
+        ],
+      },
+    });
+    const ac = new AbortController();
+    const anchorPipe = new ReplicationPipeline({
+      db: h.db,
+      configStore: h.configStore,
+      hub: h.hub,
+      runner: async (cmd, args) => {
+        if (cmd === process.execPath && args[1] === 'image') {
+          writeFileSync(String(args[3]), 'PAID_ANCHOR', 'utf8');
+          ac.abort();
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        return { code: 0, stdout: '{}', stderr: '' };
+      },
+    });
+    await expect(
+      anchorPipe.generateAnchorImage('job-test', { prompt: '室内书房定妆照', signal: ac.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(h.db.getAssetByRole('job-test', 'anchor_image')).not.toBeNull();
+    expect(h.db.getJob('job-test')?.result?.anchorImageUrl).toContain('host-anchor.png');
+
+    // 2. broll.seconds > MAX_SINGLE_CLIP_SEC fails BEFORE paid video submit
+    let videoCalls = 0;
+    const guardPipe = new ReplicationPipeline({
+      db: h.db,
+      configStore: h.configStore,
+      hub: h.hub,
+      runner: async (_cmd, args) => {
+        if (args.join(' ').includes('gen.mjs video')) videoCalls += 1;
+        return { code: 0, stdout: '{}', stderr: '' };
+      },
+    });
+    await guardPipe.runProduceStage('job-test', new AbortController().signal);
+    expect(h.db.getJob('job-test')?.status).toBe('failed');
+    expect(h.db.getJob('job-test')?.errorMessage).toContain('B-roll');
+    expect(videoCalls).toBe(0);
+
+    // 3. Missing host-anchor-prompt.txt fails closed before paid video submit
+    const curJob = h.db.getJob('job-test')!;
+    h.db.updateJob('job-test', {
+      status: 'awaiting_confirm',
+      plan: {
+        ...curJob.plan!,
+        hasSplitScreen: false,
+        shots: [{ id: 'host', kind: 'host_talk', seconds: 6, aspect: '9:16', prompt: 'host' }],
+      },
+    });
+    rmSync(join(h.workDir, 'inputs/host-anchor-prompt.txt'), { force: true });
+    await guardPipe.runProduceStage('job-test', new AbortController().signal);
+    expect(h.db.getJob('job-test')?.status).toBe('failed');
+    expect(h.db.getJob('job-test')?.errorMessage).toContain('缺失');
+    expect(videoCalls).toBe(0);
+
+    // 4. Full produce with en language: strips *highlight*, English prompt, clamps .speech.json, surfaces render deliverable=false warning,
+    // and deletes POPOST_VIDEO_CACHE solely on clone_narration fill --speak
+    writeFileSync(join(h.workDir, 'inputs/host-anchor-prompt.txt'), '室内书房定妆照', 'utf8');
+    let hostPromptSeen = '';
+    let describeHasKey = true;
+    let fillCacheEnv: string | undefined = 'UNSET';
+    let speechCheckRuns = 0;
+    const prevBase = process.env.POPOST_BASE_URL;
+    const prevLowerKey = process.env.popost_api_key;
+    process.env.POPOST_BASE_URL = 'https://private.example';
+    process.env.popost_api_key = 'sk-leak-lower';
+    try {
+      const fullPipe = new ReplicationPipeline({
+        db: h.db,
+        configStore: h.configStore,
+        hub: h.hub,
+        runner: async (cmd, args, opts) => {
+          const joined = args.join(' ');
+          if (joined.includes('gen.mjs video') && joined.includes('req-host')) {
+            hostPromptSeen = (JSON.parse(readFileSync(String(args[2]), 'utf8')) as { prompt: string }).prompt;
+            mkdirSync(join(h.workDir, 'project/assets'), { recursive: true });
+            writeFileSync(String(args[3]), 'HOST_MP4', 'utf8');
+            return { code: 0, stdout: '{}', stderr: '' };
+          }
+          if (joined.includes('video describe')) {
+            describeHasKey = Boolean(opts?.env?.MAAS_API_KEY || opts?.env?.POPOST_BASE_URL || opts?.env?.popost_api_key);
+            return {
+              code: 0,
+              stdout:
+                'warn: unclosed { "err\n' +
+                JSON.stringify({
+                  speechKind: { status: 'failed' },
+                  leftOut: [{ part: 'speech', because: 'the transcription failed: asr crash' }],
+                }),
+              stderr: '',
+            };
+          }
+          if (cmd.includes('ffmpeg') && args.includes('-vn')) {
+            writeFileSync(String(args[args.length - 1]), 'WAV', 'utf8');
+            return { code: 0, stdout: '', stderr: '' };
+          }
+          if (cmd.includes('ffmpeg') && args[0] === '-i') {
+            return { code: 0, stdout: '', stderr: 'Duration: 00:00:06.00' };
+          }
+          if (joined.includes('speech-check')) {
+            speechCheckRuns += 1;
+            return { code: 0, stdout: JSON.stringify({ ok: true, clips: [{ share: 0.9, script: 2, heard: 2, spans: [[0, 1]] }] }), stderr: '' };
+          }
+          if (joined.includes('template fill')) {
+            fillCacheEnv = opts?.env?.POPOST_VIDEO_CACHE;
+            return { code: 0, stdout: '{}', stderr: '' };
+          }
+          if (joined.includes('video render')) {
+            mkdirSync(join(h.workDir, 'project/out'), { recursive: true });
+            writeFileSync(join(h.workDir, 'project/out/final.mp4'), 'FINAL', 'utf8');
+            return {
+              code: 0,
+              stdout: JSON.stringify({ deliverable: false, problems: [{ level: 'warning', message: 'length mismatch' }] }),
+              stderr: '',
+            };
+          }
+          return { code: 0, stdout: '{}', stderr: '' };
+        },
+      });
+      await fullPipe.runProduceStage('job-test', new AbortController().signal);
+      expect(hostPromptSeen).toContain('Speak the following en lines naturally');
+      expect(hostPromptSeen).toContain('Hello world');
+      expect(hostPromptSeen).not.toContain('*Hello*');
+      const speechReceipt = JSON.parse(readFileSync(join(h.workDir, 'project/assets/host-talk.mp4.speech.json'), 'utf8')) as {
+        lines: Array<{ at: number; to: number }>;
+      };
+      expect(speechReceipt.lines[0]?.to).toBe(6);
+      expect(h.db.getJob('job-test')?.result?.limitations).toContain('length mismatch');
+      expect(speechCheckRuns).toBe(0);
+      expect(fillCacheEnv).toBe('off');
+
+      // Re-run in clone_narration: POPOST_VIDEO_CACHE must be deleted for fill --speak
+      const refAudioAbs = join(h.workDir, 'inputs/ref.wav');
+      writeFileSync(refAudioAbs, 'REF_WAV', 'utf8');
+      h.db.upsertAsset({
+        id: 'ra1',
+        jobId: 'job-test',
+        role: 'ref_audio',
+        filename: 'ref.wav',
+        relPath: 'inputs/ref.wav',
+        mime: 'audio/wav',
+        sizeBytes: 7,
+      });
+      h.db.updateJob('job-test', { voiceMode: 'clone_narration', status: 'awaiting_confirm' });
+      await fullPipe.runProduceStage('job-test', new AbortController().signal);
+      expect(fillCacheEnv).toBeUndefined();
+
+      // Silent ASR failure in describe must NOT cache ref/.describe-key
+      h.db.updateJob('job-test', { status: 'queued' });
+      const asrCfg = {
+        getResolved: () => ({
+          ...h.configStore.getResolved(),
+          tools: { ...h.configStore.getResolved().tools, asrCmd: 'fake-asr' },
+        }),
+      } as unknown as typeof h.configStore;
+      const asrPipe = new ReplicationPipeline({
+        db: h.db,
+        configStore: asrCfg,
+        hub: h.hub,
+        runner: async (cmd, args, opts) => {
+          const joined = args.join(' ');
+          if (cmd.includes('ffmpeg')) {
+            mkdirSync(join(h.workDir, 'inputs'), { recursive: true });
+            writeFileSync(String(args[args.length - 1]), 'CLIP', 'utf8');
+            return { code: 0, stdout: '', stderr: 'Duration: 00:00:06.00' };
+          }
+          if (joined.includes('video describe')) {
+            describeHasKey = Boolean(opts?.env?.MAAS_API_KEY || opts?.env?.POPOST_BASE_URL || opts?.env?.popost_api_key);
+            return {
+              code: 0,
+              stdout:
+                'warn: unclosed { "err\n' +
+                JSON.stringify({
+                  speechKind: { status: 'failed' },
+                  leftOut: [{ part: 'speech', because: 'the transcription failed: asr crash' }],
+                }),
+              stderr: '',
+            };
+          }
+          return { code: 0, stdout: '{}', stderr: '' };
+        },
+      });
+      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      expect(describeHasKey).toBe(false);
+      expect(existsSync(join(h.workDir, 'ref/.describe-key'))).toBe(false);
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('语音转写失败');
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('asr crash');
+
+      // getResolved() throw inside runAnalyzeStage is caught and fails the job cleanly (never stuck queued)
+      const brokenCfg = {
+        getResolved: () => {
+          throw new Error('wrapper exploded');
+        },
+      } as unknown as typeof h.configStore;
+      const brokenPipe = new ReplicationPipeline({
+        db: h.db,
+        configStore: brokenCfg,
+        hub: h.hub,
+        runner: async () => ({ code: 0, stdout: '', stderr: '' }),
+      });
+      h.db.updateJob('job-test', { status: 'queued', errorMessage: null });
+      await brokenPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      expect(h.db.getJob('job-test')?.status).toBe('failed');
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('wrapper exploded');
+    } finally {
+      if (prevBase === undefined) delete process.env.POPOST_BASE_URL;
+      else process.env.POPOST_BASE_URL = prevBase;
+      if (prevLowerKey === undefined) delete process.env.popost_api_key;
+      else process.env.popost_api_key = prevLowerKey;
+      h.hub.close();
+      h.db.close();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('[Batch2][P1-14] defaultChildRunner reaps orphan descendant left in aborted process group', async () => {
+    const dir = makeTempDir('wb-pgid-');
+    const pidFile = join(dir, 'orphan.pid');
+    const script = `
+      const { spawn } = require('node:child_process');
+      const { writeFileSync } = require('node:fs');
+      const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+      writeFileSync(process.argv[1], String(child.pid), 'utf8');
+      process.on('SIGTERM', () => process.exit(143));
+      setTimeout(() => {}, 30000);
+    `;
+    const ac = new AbortController();
+    const runPromise = defaultChildRunner(process.execPath, ['-e', script, pidFile], {
+      cwd: dir,
+      signal: ac.signal,
+    });
+    const deadline = Date.now() + 3000;
+    while (!existsSync(pidFile) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(existsSync(pidFile)).toBe(true);
+    const childPid = Number(readFileSync(pidFile, 'utf8').trim());
+    expect(childPid).toBeGreaterThan(0);
+
+    ac.abort();
+    await expect(runPromise).rejects.toMatchObject({ name: 'AbortError' });
+    // Orphan ignoring group SIGTERM? defaultChildRunner polls PGID and escalates SIGKILL.
+    await new Promise((r) => setTimeout(r, 100));
+    let alive = true;
+    try {
+      process.kill(childPid, 0);
+    } catch (err) {
+      alive = (err as NodeJS.ErrnoException).code === 'EPERM';
+    }
+    if (alive) {
+      try {
+        process.kill(childPid, 'SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    expect(alive).toBe(false);
+  });
+
+  it('[Batch2-R2][P1-1] reuseAnchor backfills anchor_image DB row with project/assets/host-anchor.png', async () => {
+    const h = createTestHarness({ withPerson: true });
+    let anchorGenCalls = 0;
+    const pipe = new ReplicationPipeline({
+      db: h.db,
+      configStore: h.configStore,
+      hub: h.hub,
+      fetchImpl: makeStandardFetch(),
+      runner: async (cmd, args) => {
+        const joined = args.join(' ');
+        if (cmd.includes('ffmpeg') && args.includes('-t')) {
+          mkdirSync(join(h.workDir, 'inputs'), { recursive: true });
+          writeFileSync(String(args[args.length - 1]), 'CLIP', 'utf8');
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if (cmd.includes('ffmpeg') && args[0] === '-i') {
+          return { code: 0, stdout: '', stderr: 'Duration: 00:00:06.00, Video: h264, 1080x1920, 30 fps' };
+        }
+        if (joined.includes('video describe')) {
+          mkdirSync(join(h.workDir, 'ref'), { recursive: true });
+          writeFileSync(
+            join(h.workDir, 'ref/timeline.md'),
+            '## 0.0–6.0s\n- speech: 你好世界\n',
+            'utf8',
+          );
+          writeFileSync(join(h.workDir, 'ref/measure.json'), JSON.stringify({ shots: [{ id: 1, start: 0, end: 6 }] }), 'utf8');
+          return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+        }
+        if (cmd === process.execPath && args[1] === 'image') {
+          anchorGenCalls += 1;
+          mkdirSync(join(h.workDir, 'project/assets'), { recursive: true });
+          writeFileSync(String(args[3]), 'ANCHOR_BYTES', 'utf8');
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        return { code: 0, stdout: '{}', stderr: '' };
+      },
+    });
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    expect(anchorGenCalls).toBe(1);
+    expect(h.db.getAssetByRole('job-test', 'anchor_image')?.relPath).toBe('project/assets/host-anchor.png');
+
+    // Simulate late-abort recovery: disk anchor + key remain, DB row removed.
+    h.db.deleteAssetsByRoles('job-test', ['anchor_image']);
+    const cur = h.db.getJob('job-test')!;
+    h.db.updateJob('job-test', { result: { ...(cur.result ?? {}), anchorImageUrl: undefined } });
+
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    expect(anchorGenCalls).toBe(1);
+    const backfilled = h.db.getAssetByRole('job-test', 'anchor_image');
+    expect(backfilled?.relPath).toBe('project/assets/host-anchor.png');
+    expect(h.db.getJob('job-test')?.result?.anchorImageUrl).toContain('project/assets/host-anchor.png');
+
+    h.hub.close();
+    h.db.close();
+  });
+
+  it('[Batch2-R2][P1-2] brollShot abort/delete exit aborts and awaits in-flight hostShot genTask', async () => {
+    const h = createTestHarness({ withPerson: false });
+    h.db.updateJob('job-test', {
+      status: 'awaiting_confirm',
+      anchorStrategy: 'raw_original',
+      plan: {
+        referenceDurationSec: 6,
+        shotCount: 2,
+        hasSplitScreen: true,
+        anchorPrompt: '',
+        beats: [{ index: 0, startSec: 0, endSec: 6, originalText: '原句', newText: '新台词' }],
+        shots: [
+          { id: 'host', kind: 'host_talk', seconds: 6, aspect: '9:16', prompt: 'host' },
+          { id: 'broll', kind: 'broll', seconds: 6, aspect: '9:16', prompt: 'broll' },
+        ],
+      },
+    });
+    mkdirSync(join(h.workDir, 'ref'), { recursive: true });
+    writeFileSync(join(h.workDir, 'ref/inset.json'), JSON.stringify({ x: 0, y: 0, w: 100, h: 100 }), 'utf8');
+
+    let hostSettled = false;
+    let hostAborted = false;
+    let hostStartedResolve!: () => void;
+    const hostStarted = new Promise<void>((r) => {
+      hostStartedResolve = r;
+    });
+
+    const pipe = new ReplicationPipeline({
+      db: h.db,
+      configStore: h.configStore,
+      hub: h.hub,
+      runner: async (_cmd, args, opts) => {
+        const joined = args.join(' ');
+        if (joined.includes('gen.mjs video') && joined.includes('req-host')) {
+          hostStartedResolve();
+          return await new Promise((_resolve, reject) => {
+            opts?.signal?.addEventListener(
+              'abort',
+              () => {
+                hostAborted = true;
+                setTimeout(() => {
+                  hostSettled = true;
+                  const err = new Error('aborted');
+                  err.name = 'AbortError';
+                  reject(err);
+                }, 40);
+              },
+              { once: true },
+            );
+          });
+        }
+        return { code: 0, stdout: '{}', stderr: '' };
+      },
+    });
+
+    // Delete job right after hostShot spawns, before brollShot runs its db.getJob guard.
+    const originalGetJob = h.db.getJob.bind(h.db);
+    let sawReqHost = false;
+    vi.spyOn(h.db, 'getJob').mockImplementation((id) => {
+      if (existsSync(join(h.workDir, 'inputs/req-broll.json'))) {
+        sawReqHost = true;
+        return null;
+      }
+      return originalGetJob(id);
+    });
+    const runPromise = pipe.runProduceStage('job-test', new AbortController().signal);
+    await hostStarted;
+    await runPromise;
+
+    expect(sawReqHost).toBe(true);
+    expect(hostAborted).toBe(true);
+    expect(hostSettled).toBe(true);
+
+    vi.restoreAllMocks();
     h.hub.close();
     h.db.close();
   });

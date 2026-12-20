@@ -35,8 +35,8 @@ import type {
 import { ConfigValidationError, type ConfigStore, type ConfigUpdatePatch } from './config.ts';
 import type { UpdateJobPatch, WorkbenchDb } from './db.ts';
 import type { JobEventHub } from './event-hub.ts';
-import { countTtsChars, estimateProductionCost, listGroupedModels } from './maas-client.ts';
-import { probeMediaDuration, type ChildRunner, type ReplicationPipeline } from './pipeline.ts';
+import { countTtsChars, estimateProductionCost, listGroupedModels, redactSecret } from './maas-client.ts';
+import { MAX_SINGLE_CLIP_SEC, probeMediaDuration, type ChildRunner, type ReplicationPipeline } from './pipeline.ts';
 import type { JobQueue } from './queue.ts';
 import { StudioPoolError, type StudioProcessPool } from './studio-pool.ts';
 
@@ -138,6 +138,10 @@ const MAX_PREVIEW_TEXT_LEN = 1000;
 const MAX_REF_AUDIO_TEXT_LEN = 1000;
 const MAX_MODEL_NAME_LEN = 200;
 const MAX_ANCHOR_PROMPT_LEN = 2000;
+const MAX_SHOT_COUNT = 100;
+const MAX_PLAN_BEATS = 200;
+const MAX_PLAN_SHOTS = 50;
+const MAX_BEAT_TEXT_LEN = 1000;
 const DEFAULT_JOB_TITLE = '新爆款视频复刻';
 const PROBE_TIMEOUT_MS = 30_000;
 const SAFE_LANGUAGE_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
@@ -908,8 +912,14 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
   if (!Array.isArray(raw.beats)) {
     throw new HttpError(400, 'plan.beats must be an array');
   }
+  if (raw.beats.length > MAX_PLAN_BEATS) {
+    throw new HttpError(400, `plan.beats exceeds maximum count of ${MAX_PLAN_BEATS}`);
+  }
   if (!Array.isArray(raw.shots)) {
     throw new HttpError(400, 'plan.shots must be an array');
+  }
+  if (raw.shots.length > MAX_PLAN_SHOTS) {
+    throw new HttpError(400, `plan.shots exceeds maximum count of ${MAX_PLAN_SHOTS}`);
   }
 
   let prevBeatIndex = -1;
@@ -935,6 +945,9 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
     }
     if (typeof item.newText !== 'string') {
       throw new HttpError(400, `plan.beats[${idx}].newText must be a string`);
+    }
+    if (item.originalText.length > MAX_BEAT_TEXT_LEN || item.newText.length > MAX_BEAT_TEXT_LEN) {
+      throw new HttpError(400, `plan.beats[${idx}] text exceeds maximum length of ${MAX_BEAT_TEXT_LEN} characters`);
     }
     const beat: ScriptBeat & Record<string, unknown> = {
       index: item.index,
@@ -980,14 +993,28 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
     if (item.kind !== 'host_talk' && item.kind !== 'broll' && item.kind !== 'split_screen') {
       throw new HttpError(400, `plan.shots[${idx}].kind must be host_talk, broll, or split_screen`);
     }
-    if (typeof item.seconds !== 'number' || !Number.isFinite(item.seconds) || item.seconds <= 0) {
-      throw new HttpError(400, `plan.shots[${idx}].seconds must be a positive finite number`);
+    if (
+      typeof item.seconds !== 'number' ||
+      !Number.isFinite(item.seconds) ||
+      item.seconds <= 0 ||
+      item.seconds > MAX_SINGLE_CLIP_SEC
+    ) {
+      throw new HttpError(
+        400,
+        `plan.shots[${idx}].seconds must be a positive finite number <= ${MAX_SINGLE_CLIP_SEC}`,
+      );
     }
     if (typeof item.aspect !== 'string' || !item.aspect.trim()) {
       throw new HttpError(400, `plan.shots[${idx}].aspect must be a non-empty string`);
     }
     if (typeof item.prompt !== 'string') {
       throw new HttpError(400, `plan.shots[${idx}].prompt must be a string`);
+    }
+    if (item.prompt.length > MAX_ANCHOR_PROMPT_LEN) {
+      throw new HttpError(
+        400,
+        `plan.shots[${idx}].prompt exceeds maximum length of ${MAX_ANCHOR_PROMPT_LEN} characters`,
+      );
     }
     const shot: PlannedShot = {
       id: item.id.trim(),
@@ -1021,8 +1048,14 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
   if (raw.referenceDurationSec !== undefined && (typeof raw.referenceDurationSec !== 'number' || !Number.isFinite(raw.referenceDurationSec) || raw.referenceDurationSec < 0)) {
     throw new HttpError(400, 'plan.referenceDurationSec must be a non-negative finite number');
   }
-  if (raw.shotCount !== undefined && (typeof raw.shotCount !== 'number' || !Number.isFinite(raw.shotCount) || raw.shotCount < 0)) {
-    throw new HttpError(400, 'plan.shotCount must be a non-negative finite number');
+  if (
+    raw.shotCount !== undefined &&
+    (typeof raw.shotCount !== 'number' ||
+      !Number.isSafeInteger(raw.shotCount) ||
+      raw.shotCount < 0 ||
+      raw.shotCount > MAX_SHOT_COUNT)
+  ) {
+    throw new HttpError(400, `plan.shotCount must be an integer between 0 and ${MAX_SHOT_COUNT}`);
   }
   if (raw.hasSplitScreen !== undefined && typeof raw.hasSplitScreen !== 'boolean') {
     throw new HttpError(400, 'plan.hasSplitScreen must be a boolean');
@@ -1101,6 +1134,14 @@ async function recomputeJobEstimate(
   if (!job.plan) return job;
   const resolved = deps.configStore.getResolved();
 
+  const effectiveModels: JobModels = {
+    llm: job.models.llm || resolved.defaults.llm,
+    image: job.models.image || resolved.defaults.image,
+    video: job.models.video || resolved.defaults.video,
+    videoResolution: job.models.videoResolution || resolved.defaults.videoResolution,
+    tts: job.models.tts || resolved.defaults.tts,
+  };
+
   const snapshot = {
     updatedAt: job.updatedAt,
     voiceMode: job.voiceMode,
@@ -1109,6 +1150,9 @@ async function recomputeJobEstimate(
     trimEndSec: job.trimEndSec,
     modelsJson: JSON.stringify(job.models),
     planVersion: job.plan?.planVersion ?? null,
+    baseUrl: resolved.baseUrl,
+    hasApiKey: Boolean(resolved.apiKey),
+    effectiveModelsJson: JSON.stringify(effectiveModels),
   };
 
   const canApplySnapshot = (): JobRecord | null => {
@@ -1117,6 +1161,14 @@ async function recomputeJobEstimate(
     if (deps.queue.isBusy(job.id)) return null;
     const latest = deps.db.getJob(job.id);
     if (!latest) return null;
+    const currentResolved = deps.configStore.getResolved();
+    const currentEffectiveModels: JobModels = {
+      llm: latest.models.llm || currentResolved.defaults.llm,
+      image: latest.models.image || currentResolved.defaults.image,
+      video: latest.models.video || currentResolved.defaults.video,
+      videoResolution: latest.models.videoResolution || currentResolved.defaults.videoResolution,
+      tts: latest.models.tts || currentResolved.defaults.tts,
+    };
     const sameSnapshot =
       latest.updatedAt === snapshot.updatedAt &&
       latest.voiceMode === snapshot.voiceMode &&
@@ -1124,7 +1176,10 @@ async function recomputeJobEstimate(
       latest.trimStartSec === snapshot.trimStartSec &&
       latest.trimEndSec === snapshot.trimEndSec &&
       JSON.stringify(latest.models) === snapshot.modelsJson &&
-      (latest.plan?.planVersion ?? null) === snapshot.planVersion;
+      (latest.plan?.planVersion ?? null) === snapshot.planVersion &&
+      currentResolved.baseUrl === snapshot.baseUrl &&
+      Boolean(currentResolved.apiKey) === snapshot.hasApiKey &&
+      JSON.stringify(currentEffectiveModels) === snapshot.effectiveModelsJson;
     return sameSnapshot ? latest : null;
   };
 
@@ -1136,14 +1191,6 @@ async function recomputeJobEstimate(
     }
     return deps.db.updateJob(job.id, { estimate: null });
   }
-
-  const effectiveModels: JobModels = {
-    llm: job.models.llm || resolved.defaults.llm,
-    image: job.models.image || resolved.defaults.image,
-    video: job.models.video || resolved.defaults.video,
-    videoResolution: job.models.videoResolution || resolved.defaults.videoResolution,
-    tts: job.models.tts || resolved.defaults.tts,
-  };
 
   const spanSec = Math.max(4, Math.ceil(Math.max(1, job.trimEndSec - job.trimStartSec)));
   const shotsForEstimate = options.useTrimSpan
@@ -1248,6 +1295,7 @@ function checkHeaderOriginMatchesHost(
 export function checkLoopbackCsrf(
   method: string,
   headers: IncomingMessage['headers'],
+  pathname?: string,
 ): { ok: true } | { ok: false; reason: string } {
   const rawHost = headers.host;
   const normalizedHost = typeof rawHost === 'string' ? normalizeLoopbackHostHeader(rawHost) : null;
@@ -1261,7 +1309,9 @@ export function checkLoopbackCsrf(
     };
   }
 
-  if (!MUTATING_METHODS.has(method.toUpperCase())) return { ok: true };
+  const isMutating = MUTATING_METHODS.has(method.toUpperCase());
+  const isApiPath = pathname === '/api' || Boolean(pathname?.startsWith('/api/'));
+  if (!isMutating && !isApiPath) return { ok: true };
 
   const fetchSite = typeof headers['sec-fetch-site'] === 'string' ? headers['sec-fetch-site'].trim().toLowerCase() : '';
   if (fetchSite && !ALLOWED_FETCH_SITES.has(fetchSite)) {
@@ -1280,13 +1330,20 @@ export function checkLoopbackCsrf(
   return { ok: true };
 }
 
-function waitWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
-  return new Promise<void>((resolveWait) => {
-    const timer = setTimeout(resolveWait, timeoutMs);
+function waitWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  return new Promise<boolean>((resolveWait) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolveWait(false);
+    }, timeoutMs);
     timer.unref();
     void promise.finally(() => {
       clearTimeout(timer);
-      resolveWait();
+      if (settled) return;
+      settled = true;
+      resolveWait(true);
     });
   });
 }
@@ -1394,7 +1451,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
       }
       pathname = url.pathname;
 
-      const csrf = checkLoopbackCsrf(method, req.headers);
+      const csrf = checkLoopbackCsrf(method, req.headers, pathname);
       if (!csrf.ok) {
         sendJson(res, 403, { error: csrf.reason });
         return;
@@ -1464,6 +1521,10 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           }
         }
         const anchorStrategy = (body.anchorStrategy ?? 'faithful_bg') as AnchorStrategy;
+        if (body.voiceMode !== undefined && body.voiceMode !== 'native_host' && body.voiceMode !== 'clone_narration') {
+          throw new HttpError(400, 'Invalid voiceMode (native_host | clone_narration)');
+        }
+        const voiceMode: VoiceMode = body.voiceMode === 'clone_narration' ? 'clone_narration' : 'native_host';
 
         const resolved = deps.configStore.getResolved();
         let mergedModels: JobModels = { ...resolved.defaults };
@@ -1472,16 +1533,24 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             throw new HttpError(400, 'models must be an object');
           }
           const m = body.models;
-          const nextRes =
-            m.videoResolution === '480P' || m.videoResolution === '720P' || m.videoResolution === '1080P'
-              ? m.videoResolution
-              : resolved.defaults.videoResolution;
+          if (
+            m.videoResolution !== undefined &&
+            m.videoResolution !== '480P' &&
+            m.videoResolution !== '720P' &&
+            m.videoResolution !== '1080P'
+          ) {
+            throw new HttpError(400, 'Invalid models.videoResolution (480P | 720P | 1080P)');
+          }
+          const llm = validateOptionalBoundedString(m.llm, 'models.llm', MAX_MODEL_NAME_LEN);
+          const image = validateOptionalBoundedString(m.image, 'models.image', MAX_MODEL_NAME_LEN);
+          const video = validateOptionalBoundedString(m.video, 'models.video', MAX_MODEL_NAME_LEN);
+          const tts = validateOptionalBoundedString(m.tts, 'models.tts', MAX_MODEL_NAME_LEN);
           mergedModels = {
-            llm: typeof m.llm === 'string' ? m.llm.trim() : resolved.defaults.llm,
-            image: typeof m.image === 'string' ? m.image.trim() : resolved.defaults.image,
-            video: typeof m.video === 'string' ? m.video.trim() : resolved.defaults.video,
-            videoResolution: nextRes,
-            tts: typeof m.tts === 'string' ? m.tts.trim() : resolved.defaults.tts,
+            llm: llm?.trim() ?? resolved.defaults.llm,
+            image: image?.trim() ?? resolved.defaults.image,
+            video: video?.trim() ?? resolved.defaults.video,
+            videoResolution: m.videoResolution ?? resolved.defaults.videoResolution,
+            tts: tts?.trim() ?? resolved.defaults.tts,
           };
         }
 
@@ -1500,7 +1569,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             id,
             title: titleStr || topicStr || `复刻任务 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`,
             topic: topicStr,
-            voiceMode: body.voiceMode === 'clone_narration' ? 'clone_narration' : 'native_host',
+            voiceMode,
             autoRun: Boolean(body.autoRun),
             trimStartSec,
             trimEndSec,
@@ -1617,16 +1686,24 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                 throw new HttpError(400, 'models must be an object');
               }
               const m = raw.models as Partial<JobModels>;
-              const nextRes =
-                m.videoResolution === '480P' || m.videoResolution === '720P' || m.videoResolution === '1080P'
-                  ? m.videoResolution
-                  : currentJob.models.videoResolution;
+              if (
+                m.videoResolution !== undefined &&
+                m.videoResolution !== '480P' &&
+                m.videoResolution !== '720P' &&
+                m.videoResolution !== '1080P'
+              ) {
+                throw new HttpError(400, 'Invalid models.videoResolution (480P | 720P | 1080P)');
+              }
+              const llm = validateOptionalBoundedString(m.llm, 'models.llm', MAX_MODEL_NAME_LEN);
+              const image = validateOptionalBoundedString(m.image, 'models.image', MAX_MODEL_NAME_LEN);
+              const video = validateOptionalBoundedString(m.video, 'models.video', MAX_MODEL_NAME_LEN);
+              const tts = validateOptionalBoundedString(m.tts, 'models.tts', MAX_MODEL_NAME_LEN);
               safePatch.models = {
-                llm: typeof m.llm === 'string' ? m.llm.trim() : currentJob.models.llm,
-                image: typeof m.image === 'string' ? m.image.trim() : currentJob.models.image,
-                video: typeof m.video === 'string' ? m.video.trim() : currentJob.models.video,
-                videoResolution: nextRes,
-                tts: typeof m.tts === 'string' ? m.tts.trim() : currentJob.models.tts,
+                llm: llm?.trim() ?? currentJob.models.llm,
+                image: image?.trim() ?? currentJob.models.image,
+                video: video?.trim() ?? currentJob.models.video,
+                videoResolution: m.videoResolution ?? currentJob.models.videoResolution,
+                tts: tts?.trim() ?? currentJob.models.tts,
               };
             }
 
@@ -1684,11 +1761,16 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             if (activeOp && !activeOp.signal.aborted) {
               activeOp.abort();
             }
-            await Promise.all([
-              activeOpDone ? waitWithTimeout(activeOpDone, 6000) : Promise.resolve(),
-              deps.queue.cancelAndWait(jobId),
+            const wasQueueBusy = deps.queue.isBusy(jobId);
+            const [opSettled, queueSettled] = await Promise.all([
+              activeOpDone ? waitWithTimeout(activeOpDone, 6000) : Promise.resolve(true),
+              wasQueueBusy ? deps.queue.cancelAndWait(jobId) : Promise.resolve(true),
               deps.studioPool.closeJobAndWait(jobId),
             ]);
+            if (!opSettled || !queueSettled || deps.queue.isBusy(jobId)) {
+              sendJson(res, 409, { error: '任务仍在取消收尾中，请稍后重试删除' });
+              return;
+            }
             deps.hub.closeJob(jobId);
             const jobsDir = deps.configStore.jobsDir;
             const safeWorkDir = resolveInside(jobsDir, relative(jobsDir, job.workDir));
@@ -2039,7 +2121,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
         if (method === 'POST' && sub === 'anchor/regenerate') {
           await withJobOp(jobId, async (op) => {
             const body = await readJsonBody<Record<string, unknown>>(req);
-            requireLiveEditableJob(jobId, op);
+            const beforeRegen = requireLiveEditableJob(jobId, op);
+            const prevStrategy = beforeRegen.anchorStrategy;
+            const prevImageModel = beforeRegen.models.image;
             const prompt = validateOptionalBoundedString(body.prompt, 'prompt', MAX_ANCHOR_PROMPT_LEN);
             const imageModel = validateOptionalBoundedString(body.imageModel, 'imageModel', MAX_MODEL_NAME_LEN);
             let strategy: AnchorStrategy | undefined;
@@ -2064,13 +2148,25 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               sendJson(res, 404, { error: 'Job not found' });
               return;
             }
-            const latest = deps.db.getJob(jobId);
+            let latest = deps.db.getJob(jobId);
             if (!latest) {
               sendJson(res, 404, { error: 'Job not found' });
               return;
             }
             if (op.signal.aborted) {
               throw new HttpError(409, '任务操作已取消');
+            }
+            if (
+              latest.plan &&
+              (latest.anchorStrategy !== prevStrategy || latest.models.image !== prevImageModel)
+            ) {
+              latest = await recomputeJobEstimate(deps, latest, {
+                guard: { deletingJobs, signal: op.signal },
+              });
+              if (!latest || deletingJobs.has(jobId)) {
+                sendJson(res, 404, { error: 'Job not found' });
+                return;
+              }
             }
             const enriched = enrichJobWithStudioState(latest, deps.db);
             deps.hub.emit(jobId, 'job', enriched);
@@ -2109,6 +2205,14 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               sendJson(res, 400, { error: '未检测到 FFmpeg，请先安装 ffmpeg 并确保其在 PATH 中（或设置 POPOST_FFMPEG）' });
               return;
             }
+            if (
+              deps.db.getAssetByRole(jobId, 'person_image') &&
+              currentJob.anchorStrategy !== 'raw_original' &&
+              !deps.db.getAssetByRole(jobId, 'anchor_image')
+            ) {
+              sendJson(res, 400, { error: '定妆照缺失，请先返回第 2 步生成定妆照，或将保真策略切换为原图直出' });
+              return;
+            }
             await deps.studioPool.closeJobAndWait(jobId);
             requireLiveEditableJob(jobId, op);
             deps.db.updateJob(jobId, { status: 'queued', stage: 'video_gen', errorMessage: null });
@@ -2142,33 +2246,45 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
         }
 
         if (method === 'POST' && sub === 'studio') {
-          if (activeOps.has(jobId) || deps.queue.isBusy(jobId)) {
-            throw new HttpError(409, '任务正在执行中，请先取消或等待当前阶段完成后再打开 Studio');
-          }
-          const resolved = deps.configStore.getResolved();
-          const projectDir = resolveInside(job.workDir, 'project');
-          if (!projectDir || !existsSync(join(projectDir, 'video.json'))) {
-            sendJson(res, 400, { error: '该任务尚未生成 video.json，请先完成渲染后再打开 Studio' });
-            return;
-          }
-          const refClip = resolveInside(job.workDir, 'inputs/ref-clip.mp4');
-          const session = await deps.studioPool.open({
-            jobId,
-            cliPath: resolved.tools.cliPath,
-            projectDir,
-            workDir: job.workDir,
-            referencePath: refClip && existsSync(refClip) ? refClip : undefined,
+          await withJobOp(jobId, async (op) => {
+            if (deps.queue.isBusy(jobId)) {
+              throw new HttpError(409, '任务正在执行中，请先取消或等待当前阶段完成后再打开 Studio');
+            }
+            const currentJob = requireLiveEditableJob(jobId, op);
+            const resolved = deps.configStore.getResolved();
+            const projectDir = resolveInside(currentJob.workDir, 'project');
+            if (!projectDir || !existsSync(join(projectDir, 'video.json'))) {
+              sendJson(res, 400, { error: '该任务尚未生成 video.json，请先完成渲染后再打开 Studio' });
+              return;
+            }
+            const refClip = resolveInside(currentJob.workDir, 'inputs/ref-clip.mp4');
+            const session = await deps.studioPool.open({
+              jobId,
+              cliPath: resolved.tools.cliPath,
+              projectDir,
+              workDir: currentJob.workDir,
+              referencePath: refClip && existsSync(refClip) ? refClip : undefined,
+              signal: op.signal,
+              beforeSpawn: () => {
+                if (deletingJobs.has(jobId) || !deps.db.getJob(jobId)) {
+                  throw new HttpError(404, 'Job not found');
+                }
+                if (op.signal.aborted || deps.queue.isBusy(jobId) || !existsSync(join(projectDir, 'video.json'))) {
+                  throw new HttpError(409, '任务状态已变更，请重试打开 Studio');
+                }
+              },
+            });
+            if (deletingJobs.has(jobId) || !deps.db.getJob(jobId)) {
+              await deps.studioPool.closeJobAndWait(jobId);
+              sendJson(res, 404, { error: 'Job not found' });
+              return;
+            }
+            if (op.signal.aborted || deps.queue.isBusy(jobId) || !existsSync(join(projectDir, 'video.json'))) {
+              await deps.studioPool.closeJobAndWait(jobId);
+              throw new HttpError(409, '任务状态已变更，请重试打开 Studio');
+            }
+            sendJson(res, 200, session);
           });
-          if (deletingJobs.has(jobId) || !deps.db.getJob(jobId)) {
-            await deps.studioPool.closeJobAndWait(jobId);
-            sendJson(res, 404, { error: 'Job not found' });
-            return;
-          }
-          if (activeOps.has(jobId) || deps.queue.isBusy(jobId) || !existsSync(join(projectDir, 'video.json'))) {
-            await deps.studioPool.closeJobAndWait(jobId);
-            throw new HttpError(409, '任务状态已变更，请重试打开 Studio');
-          }
-          sendJson(res, 200, session);
           return;
         }
 
@@ -2362,7 +2478,13 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               ? err.status
               : 500;
       const message = err instanceof Error ? err.message : String(err);
-      sendJson(res, status, { error: message });
+      let apiKey = '';
+      try {
+        apiKey = deps.configStore.getApiKeyForRedaction();
+      } catch {
+        apiKey = '';
+      }
+      sendJson(res, status, { error: redactSecret(message, apiKey) });
     }
   };
   return Object.assign(handler, { abortActiveOpsAndWait });
