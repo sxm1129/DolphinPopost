@@ -7,14 +7,24 @@ import {
   normalizeModelPickerState,
   type PlanWithMeta,
 } from '../api.ts';
-import { getAssetReplaceConfirmMessage } from '../components/Step1Inputs.tsx';
+import { fetchJobsUpToCount, JOBS_API_MAX_LIMIT } from '../App.tsx';
+import {
+  buildAssetReplaceConfirmMessage,
+  getAssetReplaceConfirmMessage,
+} from '../components/Step1Inputs.tsx';
 import { computeConfirmBlockers, MAX_ANCHOR_PROMPT_LEN } from '../components/Step2ReviewPlan.tsx';
-import { resolveDeliveredVoiceInfo } from '../components/Step4Deliver.tsx';
+import { getStep3ActionConfirmMessage } from '../components/Step3Progress.tsx';
+import {
+  getCloseStudioConfirmMessage,
+  resolveDeliveredVoiceInfo,
+} from '../components/Step4Deliver.tsx';
 import {
   computeUploadPreflight,
+  getAnchorStrategyBoundaryConfirmMessage,
   getTrimInvalidationWarning,
   MAX_UPLOAD_BYTES,
   shouldApplyServerJob,
+  wouldCrossRawOriginalWithAnchor,
 } from '../hooks/useJobDraft.ts';
 
 function makeJob(overrides: Partial<JobRecord> = {}): JobRecord {
@@ -137,16 +147,94 @@ describe('getTrimInvalidationWarning', () => {
     const withPlan = makeJob({ trimStartSec: 0, trimEndSec: 10, plan: makePlan() });
     const msg = getTrimInvalidationWarning(withPlan, 0.5, 10);
     expect(msg).toContain('脚本方案');
+    expect(msg).toContain('project/');
+    expect(msg).toContain('定妆照');
+    expect(msg).toContain('inputs/ref-clip.*');
+    expect(msg).toContain('Studio');
   });
 
   it('returns stronger warning when job is completed or has outputMp4Url', () => {
     const completed = makeJob({
       status: 'completed',
       plan: makePlan(),
+      assets: [
+        {
+          id: 'anc-1',
+          jobId: 'job-1',
+          role: 'anchor_image',
+          filename: 'host-anchor.png',
+          relPath: 'project/assets/host-anchor.png',
+          mime: 'image/png',
+          sizeBytes: 100,
+          url: '/api/jobs/job-1/files/project/assets/host-anchor.png',
+          createdAt: '2026-12-20T00:00:00.000Z',
+        },
+      ],
       result: { outputMp4Url: '/api/jobs/job-1/files/final.mp4' },
     });
     const msg = getTrimInvalidationWarning(completed, 0, 8);
     expect(msg).toContain('生成成片');
+    expect(msg).toContain('Studio');
+    expect(msg).toContain('定妆照');
+    expect(msg).toContain('project/assets/host-anchor.png');
+    expect(msg).toContain('final.mp4');
+    expect(msg).toContain('project/.studio/exports');
+    expect(msg).toContain('project/out.mp4');
+    expect(msg).toContain('project/');
+    expect(msg).toContain('草稿');
+
+    const studioOnly = makeJob({
+      status: 'awaiting_confirm',
+      plan: makePlan(),
+      result: { studioExportAvailable: true },
+    });
+    const studioMsg = getTrimInvalidationWarning(studioOnly, 1, 10);
+    expect(studioMsg).toContain('final.mp4');
+    expect(studioMsg).toContain('Studio 精修导出');
+  });
+});
+
+describe('wouldCrossRawOriginalWithAnchor', () => {
+  const anchorAsset = {
+    id: 'anc-1',
+    jobId: 'job-1',
+    role: 'anchor_image' as const,
+    filename: 'host-anchor.png',
+    relPath: 'project/assets/host-anchor.png',
+    mime: 'image/png',
+    sizeBytes: 123,
+    url: '/api/jobs/job-1/files/project/assets/host-anchor.png',
+    createdAt: '2026-12-20T00:00:00.000Z',
+  };
+
+  it('returns false/null when not crossing raw_original or when no anchor exists', () => {
+    const withAnchor = makeJob({ assets: [anchorAsset] });
+    expect(wouldCrossRawOriginalWithAnchor('faithful_bg', 'creative', withAnchor)).toBe(false);
+    expect(wouldCrossRawOriginalWithAnchor('creative', 'faithful_bg', withAnchor)).toBe(false);
+    expect(wouldCrossRawOriginalWithAnchor('raw_original', 'raw_original', withAnchor)).toBe(false);
+    expect(getAnchorStrategyBoundaryConfirmMessage('faithful_bg', 'creative', withAnchor)).toBeNull();
+
+    const withoutAnchor = makeJob({ assets: [], result: null });
+    expect(wouldCrossRawOriginalWithAnchor('faithful_bg', 'raw_original', withoutAnchor)).toBe(false);
+    expect(getAnchorStrategyBoundaryConfirmMessage('raw_original', 'creative', withoutAnchor)).toBeNull();
+  });
+
+  it('detects crossing raw_original in either direction when anchor asset or anchorImageUrl exists', () => {
+    const withAsset = makeJob({ assets: [anchorAsset] });
+    expect(wouldCrossRawOriginalWithAnchor('faithful_bg', 'raw_original', withAsset)).toBe(true);
+    const toRawMsg = getAnchorStrategyBoundaryConfirmMessage('faithful_bg', 'raw_original', withAsset);
+    expect(toRawMsg).toContain('Studio');
+    expect(toRawMsg).toContain('host-anchor.png');
+    expect(toRawMsg).toContain('永久删除');
+
+    const withUrlOnly = makeJob({
+      assets: [],
+      result: { anchorImageUrl: '/api/jobs/job-1/files/project/assets/host-anchor.png' },
+    });
+    expect(wouldCrossRawOriginalWithAnchor('raw_original', 'creative', withUrlOnly)).toBe(true);
+    const fromRawMsg = getAnchorStrategyBoundaryConfirmMessage('raw_original', 'creative', withUrlOnly);
+    expect(fromRawMsg).toContain('Studio');
+    expect(fromRawMsg).toContain('host-anchor.png');
   });
 });
 
@@ -678,6 +766,88 @@ describe('resolveDeliveredVoiceInfo', () => {
     expect(noAudio.showSeparatePreviewWav).toBe(true);
     expect(noAudio.voiceModeMismatchNotice).toBeNull();
   });
+
+  it('downgrades legacy cloned-preview URLs and unbacked native_host clonedWavUrl to preview audio', () => {
+    const voiceTrackAsset = {
+      id: 'vt-1',
+      jobId: 'job-1',
+      role: 'voice_track' as const,
+      filename: 'voice.m4a',
+      relPath: 'project/assets/voice.m4a',
+      mime: 'audio/mp4',
+      sizeBytes: 100,
+      url: '/api/jobs/job-1/files/project/assets/voice.m4a',
+      createdAt: '2026-12-20T00:00:00.000Z',
+    };
+
+    const previewInCloned = resolveDeliveredVoiceInfo({
+      voiceMode: 'clone_narration',
+      assets: [voiceTrackAsset],
+      result: {
+        clonedWavUrl: '/api/jobs/job-1/files/inputs/cloned-preview.wav?v=1',
+      },
+    });
+    expect(previewInCloned.deliveredIsClone).toBe(false);
+    expect(previewInCloned.deliveredVoiceUrl).toBeUndefined();
+    expect(previewInCloned.previewVoiceUrl).toBe('/api/jobs/job-1/files/inputs/cloned-preview.wav?v=1');
+    expect(previewInCloned.showSeparatePreviewWav).toBe(true);
+
+    const hashedPreviewWithOwnPreview = resolveDeliveredVoiceInfo({
+      voiceMode: 'native_host',
+      result: {
+        clonedWavUrl: '/api/jobs/job-1/files/inputs/cloned-preview-deadbeef.wav',
+        previewWavUrl: '/api/jobs/job-1/files/inputs/other-preview.wav',
+      },
+    });
+    expect(hashedPreviewWithOwnPreview.deliveredIsClone).toBe(false);
+    expect(hashedPreviewWithOwnPreview.deliveredVoiceUrl).toBeUndefined();
+    expect(hashedPreviewWithOwnPreview.previewVoiceUrl).toBe('/api/jobs/job-1/files/inputs/other-preview.wav');
+
+    const unbackedNative = resolveDeliveredVoiceInfo({
+      voiceMode: 'native_host',
+      assets: [],
+      result: {
+        clonedWavUrl: '/api/jobs/job-1/files/project/assets/voice.m4a',
+      },
+    });
+    expect(unbackedNative.deliveredIsClone).toBe(false);
+    expect(unbackedNative.deliveredVoiceUrl).toBeUndefined();
+    expect(unbackedNative.previewVoiceUrl).toBe('/api/jobs/job-1/files/project/assets/voice.m4a');
+    expect(unbackedNative.showSeparatePreviewWav).toBe(true);
+
+    const backedByAsset = resolveDeliveredVoiceInfo({
+      voiceMode: 'native_host',
+      assets: [voiceTrackAsset],
+      result: {
+        clonedWavUrl: '/api/jobs/job-1/files/project/assets/voice.m4a',
+      },
+    });
+    expect(backedByAsset.deliveredIsClone).toBe(true);
+    expect(backedByAsset.deliveredVoiceUrl).toBe('/api/jobs/job-1/files/project/assets/voice.m4a');
+
+    const legacyCloneMode = resolveDeliveredVoiceInfo({
+      voiceMode: 'clone_narration',
+      assets: [],
+      result: {
+        clonedWavUrl: '/api/jobs/job-1/files/project/assets/voice.m4a',
+      },
+    });
+    expect(legacyCloneMode.deliveredIsClone).toBe(true);
+    expect(legacyCloneMode.deliveredVoiceUrl).toBe('/api/jobs/job-1/files/project/assets/voice.m4a');
+  });
+});
+
+describe('getCloseStudioConfirmMessage', () => {
+  it('warns that closing stops Studio and interrupts unfinished exports or unsaved edits', () => {
+    const inlineMsg = getCloseStudioConfirmMessage(false);
+    expect(inlineMsg).toContain('停止');
+    expect(inlineMsg).toContain('未完成的导出');
+    expect(inlineMsg).not.toContain('外部标签页');
+
+    const externalMsg = getCloseStudioConfirmMessage(true);
+    expect(externalMsg).toContain('外部标签页');
+    expect(externalMsg).toContain('未完成的导出');
+  });
 });
 
 describe('isSafeHttpUrl', () => {
@@ -720,5 +890,167 @@ describe('normalizeModelPickerState', () => {
       isCustom: true,
       hasCurrentInOptions: false,
     });
+  });
+});
+
+describe('fetchJobsUpToCount', () => {
+  it('pages in <=200 chunks until reaching targetCount beyond 200', async () => {
+    const allJobs = Array.from({ length: 320 }, (_, i) => makeJob({ id: `job-${i}` }));
+    const calls: Array<{ limit: number; offset: number }> = [];
+    const listJobs = async (params: { limit: number; offset: number }) => {
+      calls.push(params);
+      const clampedLimit = Math.min(JOBS_API_MAX_LIMIT, params.limit);
+      return {
+        jobs: allJobs.slice(params.offset, params.offset + clampedLimit),
+        total: allJobs.length,
+      };
+    };
+
+    const result = await fetchJobsUpToCount(listJobs, 260);
+    expect(calls).toEqual([
+      { limit: 200, offset: 0 },
+      { limit: 60, offset: 200 },
+    ]);
+    expect(result.total).toBe(320);
+    expect(result.jobs).toHaveLength(260);
+    expect(result.jobs[0]?.id).toBe('job-0');
+    expect(result.jobs[259]?.id).toBe('job-259');
+  });
+
+  it('handles server clamps below 200, deduplicates overlapping rows, and stops at total or empty page', async () => {
+    const allJobs = Array.from({ length: 250 }, (_, i) => makeJob({ id: `job-${i}` }));
+    const calls: Array<{ limit: number; offset: number }> = [];
+    const clampedRes = await fetchJobsUpToCount(
+      async (params) => {
+        calls.push(params);
+        const clamped = Math.min(100, params.limit);
+        return {
+          jobs: allJobs.slice(params.offset, params.offset + clamped),
+          total: allJobs.length,
+        };
+      },
+      260,
+    );
+    expect(calls).toEqual([
+      { limit: 200, offset: 0 },
+      { limit: 160, offset: 100 },
+      { limit: 60, offset: 200 },
+    ]);
+    expect(clampedRes.jobs).toHaveLength(250);
+    expect(clampedRes.total).toBe(250);
+
+    const dupRes = await fetchJobsUpToCount(
+      async ({ offset }) => ({
+        jobs: offset === 0 ? [makeJob({ id: 'a' }), makeJob({ id: 'b' })] : [makeJob({ id: 'b' })],
+        total: 3,
+      }),
+      3,
+    );
+    expect(dupRes.jobs.map((j) => j.id)).toEqual(['a', 'b']);
+
+    const emptyRes = await fetchJobsUpToCount(async () => ({ jobs: [], total: 0 }), 50);
+    expect(emptyRes).toEqual({ jobs: [], total: 0 });
+  });
+});
+
+describe('buildAssetReplaceConfirmMessage', () => {
+  const refVideoAsset = {
+    id: 'vid-1',
+    jobId: 'job-1',
+    role: 'ref_video' as const,
+    filename: 'ref.mp4',
+    relPath: 'inputs/ref.mp4',
+    mime: 'video/mp4',
+    sizeBytes: 1024,
+    url: '/api/jobs/job-1/files/inputs/ref.mp4',
+    createdAt: '2026-12-20T00:00:00.000Z',
+  };
+  const personAsset = {
+    id: 'img-1',
+    jobId: 'job-1',
+    role: 'person_image' as const,
+    filename: 'person.png',
+    relPath: 'inputs/person.png',
+    mime: 'image/png',
+    sizeBytes: 1024,
+    url: '/api/jobs/job-1/files/inputs/person.png',
+    createdAt: '2026-12-20T00:00:00.000Z',
+  };
+  const audioAsset = {
+    id: 'aud-1',
+    jobId: 'job-1',
+    role: 'ref_audio' as const,
+    filename: 'voice.wav',
+    relPath: 'inputs/voice.wav',
+    mime: 'audio/wav',
+    sizeBytes: 1024,
+    url: '/api/jobs/job-1/files/inputs/voice.wav',
+    createdAt: '2026-12-20T00:00:00.000Z',
+  };
+
+  it('appends default-range overwrite note for ref_video when trimDirty even without deliverables', () => {
+    const planOnlyJob = makeJob({ plan: makePlan(), assets: [refVideoAsset] });
+    const withTrim = buildAssetReplaceConfirmMessage(planOnlyJob, 'ref_video', true);
+    expect(withTrim).toContain('新视频的默认区间覆盖');
+    expect(buildAssetReplaceConfirmMessage(planOnlyJob, 'ref_video', false)).toBe(
+      getAssetReplaceConfirmMessage(planOnlyJob, 'ref_video'),
+    );
+  });
+
+  it('appends trim-discard note for person_image/ref_audio whenever trimDirty && hasDeliverables', () => {
+    const completedNoPlan = makeJob({
+      status: 'completed',
+      plan: null,
+      assets: [personAsset, audioAsset],
+      result: { outputMp4Url: '/api/jobs/job-1/files/final.mp4' },
+    });
+    expect(buildAssetReplaceConfirmMessage(completedNoPlan, 'person_image', true)).toContain(
+      '当前未提交的裁切修改不会随本次上传保存',
+    );
+    expect(buildAssetReplaceConfirmMessage(completedNoPlan, 'ref_audio', true)).toContain(
+      '当前未提交的裁切修改不会随本次上传保存',
+    );
+
+    const studioExportOnly = makeJob({
+      status: 'failed',
+      plan: makePlan(),
+      assets: [personAsset, audioAsset],
+      result: { studioExportAvailable: true },
+    });
+    expect(buildAssetReplaceConfirmMessage(studioExportOnly, 'person_image', true)).toContain(
+      '当前未提交的裁切修改不会随本次上传保存',
+    );
+
+    const planOnly = makeJob({
+      status: 'awaiting_confirm',
+      plan: makePlan(),
+      assets: [personAsset],
+    });
+    expect(buildAssetReplaceConfirmMessage(planOnly, 'person_image', true)).toBe(
+      getAssetReplaceConfirmMessage(planOnly, 'person_image'),
+    );
+  });
+});
+
+describe('getStep3ActionConfirmMessage', () => {
+  it('warns before startProduce/startAnalyze when studioModifiedAt exists and before reanalyze when plan exists', () => {
+    const plainJob = makeJob({ plan: null, result: null });
+    expect(getStep3ActionConfirmMessage('retry_produce', plainJob)).toBeNull();
+    expect(getStep3ActionConfirmMessage('retry_analyze', plainJob)).toBeNull();
+    expect(getStep3ActionConfirmMessage('reanalyze', plainJob)).toBeNull();
+
+    const planJob = makeJob({ plan: makePlan(), result: null });
+    expect(getStep3ActionConfirmMessage('retry_produce', planJob)).toBeNull();
+    expect(getStep3ActionConfirmMessage('retry_analyze', planJob)).toContain('脚本方案');
+    expect(getStep3ActionConfirmMessage('reanalyze', planJob)).toContain('脚本方案');
+
+    const studioJob = makeJob({
+      plan: makePlan(),
+      result: { studioModifiedAt: '2026-12-21T08:00:00.000Z' },
+    });
+    expect(getStep3ActionConfirmMessage('retry_produce', studioJob)).toContain('Studio');
+    expect(getStep3ActionConfirmMessage('retry_analyze', studioJob)).toContain('Studio');
+    expect(getStep3ActionConfirmMessage('retry_analyze', studioJob)).toContain('脚本方案');
+    expect(getStep3ActionConfirmMessage('reanalyze', studioJob)).toContain('Studio');
   });
 });

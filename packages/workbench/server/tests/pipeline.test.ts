@@ -10,8 +10,11 @@ import { classifyModels } from '../maas-client.ts';
 import {
   buildToolEnv,
   defaultChildRunner,
+  killActivePipelineProcessesSync,
   MAX_SINGLE_CLIP_SEC,
   nearestAspectRatio,
+  parseAnchorKeyFile,
+  parseLastJsonObject,
   parseTimelineMd,
   probeMediaInfo,
   readStructuredAnalysis,
@@ -3283,5 +3286,278 @@ describe('ReplicationPipeline & helpers', () => {
       h.hub.close();
       h.db.close();
     }
+  });
+
+  it('[Batch5][P2-1] parseLastJsonObject rejects truncated/broken outer payloads and gives fallback its own slice budget', () => {
+    // Truncated outer object must NOT return inner sub-object
+    expect(parseLastJsonObject('{"speechKind":{"status":"ok"},"leftOut":[{"part":"speech"}]')).toBeNull();
+    // Truncated outer object after unclosed prefix must return null
+    expect(parseLastJsonObject('warn: unclosed { "err\n{"outer":{"inner":1}')).toBeNull();
+    // Earlier valid object must NOT be returned when trailing line-anchored JSON object is truncated
+    expect(parseLastJsonObject('{"ok":true}\n{"outer":{"inner":1}')).toBeNull();
+    // Closed broken outer JSON must NOT return inner sub-object
+    expect(parseLastJsonObject('{"outer":oops,"inner":{"ok":true}}')).toBeNull();
+    // Valid top-level object after unclosed prefix still succeeds
+    expect(parseLastJsonObject('warn: unclosed { "err\n{"ok":true}')).toEqual({ ok: true });
+    // Separate fallback slice budget allows finding an earlier valid object after primary budget exhaustion
+    const bigBadA = `{"a":"${'x'.repeat(5_000_000)}",bad}`;
+    const bigBadB = `{"b":"${'y'.repeat(4_000_000)}",bad}`;
+    expect(parseLastJsonObject(`{"ok":true}\n${bigBadA}\n${bigBadB}`)).toEqual({ ok: true });
+  });
+
+  it('[Batch5][P2-3] redacts resolved.apiKey on ffmpeg runner calls and inside recordFailure', async () => {
+    const secret = 'sk-ffmpeg-redact-secret-99999';
+    const h = createTestHarness({ withPerson: false });
+    try {
+      h.configStore.update({ apiKey: secret });
+      const seenRedacts: Array<{ cmd: string; args: string; redact?: string }> = [];
+      const pipe = new ReplicationPipeline({
+        db: h.db,
+        configStore: h.configStore,
+        hub: h.hub,
+        runner: async (cmd, args, opts) => {
+          seenRedacts.push({ cmd, args: args.join(' '), redact: opts?.redact });
+          if (cmd === 'ffmpeg' && args.join(' ').includes('ref-clip.mp4.tmp')) {
+            return { code: 1, stdout: '', stderr: `ffmpeg boom with ${secret}` };
+          }
+          return { code: 1, stdout: '', stderr: 'Duration: 00:00:06.00' };
+        },
+      });
+      await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+      const trimCall = seenRedacts.find((c) => c.cmd === 'ffmpeg' && c.args.includes('ref-clip.mp4.tmp'));
+      expect(trimCall?.redact).toBe(secret);
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('[REDACTED]');
+      expect(h.db.getJob('job-test')?.errorMessage).not.toContain(secret);
+
+      // Produce stage passes redact to compRes and wavRes and redacts recordFailure errorMessage
+      const hProd = createTestHarness({ withPerson: false });
+      try {
+        hProd.configStore.update({ apiKey: secret });
+        mkdirSync(join(hProd.workDir, 'template'), { recursive: true });
+        writeFileSync(join(hProd.workDir, 'inputs/ref-clip.key'), 'k-r');
+        writeFileSync(join(hProd.workDir, 'template/.speech-kind'), 'k-r:on-camera');
+        hProd.db.updateJob('job-test', {
+          plan: {
+            referenceDurationSec: 6,
+            shotCount: 2,
+            hasSplitScreen: true,
+            splitStartSec: 1,
+            splitEndSec: 4,
+            anchorPrompt: '',
+            beats: [{ index: 0, startSec: 0, endSec: 3, originalText: 'a', newText: 'b' }],
+            shots: [
+              { id: 'host-talk', kind: 'host_talk', seconds: 6, aspect: '9:16', prompt: 'p' },
+              { id: 'broll', kind: 'broll', seconds: 4, aspect: '9:16', prompt: 'b', splitStartSec: 1, splitEndSec: 4 },
+            ],
+          },
+        });
+        const prodRedacts: Array<{ args: string; redact?: string }> = [];
+        const pipeProd = new ReplicationPipeline({
+          db: hProd.db,
+          configStore: hProd.configStore,
+          hub: hProd.hub,
+          runner: async (cmd, args, opts) => {
+            const joined = args.join(' ');
+            if (cmd === 'ffmpeg') prodRedacts.push({ args: joined, redact: opts?.redact });
+            if (joined.includes('gen.mjs video')) {
+              writeFileSync(args[3]!, 'MP4');
+              return { code: 0, stdout: '{}', stderr: '' };
+            }
+            if (cmd === 'ffmpeg' && joined.includes('host-talk-composite.mp4.tmp')) {
+              writeFileSync(args[args.length - 1]!, 'COMP');
+              return { code: 0, stdout: '', stderr: '' };
+            }
+            if (cmd === 'ffmpeg' && joined.includes('.speech.wav')) {
+              return { code: 1, stdout: '', stderr: `wav err ${secret}` };
+            }
+            if (cmd === 'ffmpeg' && args[0] === '-i') {
+              return { code: 1, stdout: '', stderr: 'Duration: 00:00:06.00, Video: h264, 1080x1920, 30 fps' };
+            }
+            return { code: 0, stdout: '{}', stderr: '' };
+          },
+        });
+        await pipeProd.runProduceStage('job-test', new AbortController().signal);
+        expect(prodRedacts.find((c) => c.args.includes('host-talk-composite.mp4.tmp'))?.redact).toBe(secret);
+        expect(prodRedacts.find((c) => c.args.includes('.speech.wav'))?.redact).toBe(secret);
+        expect(hProd.db.getJob('job-test')?.errorMessage).toContain('[REDACTED]');
+        expect(hProd.db.getJob('job-test')?.errorMessage).not.toContain(secret);
+      } finally {
+        hProd.hub.close();
+        hProd.db.close();
+      }
+    } finally {
+      h.hub.close();
+      h.db.close();
+    }
+  });
+
+  it('[Batch5][P2-7][P2-9] verifies host-anchor.key metadata (strategy/aspect/personSha256, ignores image model), rejects shotCount 0 and missing host_talk', async () => {
+    const h = createTestHarness({ withPerson: true });
+    try {
+      let videoGenCalls = 0;
+      const pipe = new ReplicationPipeline({
+        db: h.db,
+        configStore: h.configStore,
+        hub: h.hub,
+        runner: async (_cmd, args) => {
+          const joined = args.join(' ');
+          if (joined.includes('gen.mjs image')) {
+            writeFileSync(args[3]!, 'ANCHOR');
+            return { code: 0, stdout: '{}', stderr: '' };
+          }
+          if (joined.includes('gen.mjs video')) {
+            videoGenCalls += 1;
+            return { code: 0, stdout: '{}', stderr: '' };
+          }
+          return { code: 0, stdout: '{}', stderr: '' };
+        },
+      });
+      const basePlan = {
+        referenceDurationSec: 6,
+        shotCount: 1,
+        hasSplitScreen: false,
+        aspect: '9:16',
+        anchorPrompt: 'studio',
+        beats: [{ index: 0, startSec: 0, endSec: 3, originalText: 'hi', newText: '你好' }],
+        shots: [{ id: 'host-talk', kind: 'host_talk' as const, seconds: 6, aspect: '9:16', prompt: 'p' }],
+      };
+      h.db.updateJob('job-test', { anchorStrategy: 'faithful_bg', plan: basePlan });
+      await pipe.generateAnchorImage('job-test', { prompt: 'studio', strategy: 'faithful_bg' });
+
+      const keyRaw = readFileSync(join(h.workDir, 'inputs/host-anchor.key'), 'utf8');
+      const parsedMeta = parseAnchorKeyFile(keyRaw);
+      expect(parsedMeta?.strategy).toBe('faithful_bg');
+      expect(parsedMeta?.aspect).toBe('9:16');
+      expect(parsedMeta?.personSha256).toMatch(/^[a-f0-9]{64}$/);
+
+      // Strategy mismatch blocks produce before paid video gen
+      h.db.updateJob('job-test', { anchorStrategy: 'creative', plan: basePlan });
+      await pipe.runProduceStage('job-test', new AbortController().signal);
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('定妆策略已修改');
+      expect(videoGenCalls).toBe(0);
+
+      // Aspect mismatch blocks produce before paid video gen
+      h.db.updateJob('job-test', { anchorStrategy: 'faithful_bg', plan: { ...basePlan, aspect: '16:9' } });
+      await pipe.runProduceStage('job-test', new AbortController().signal);
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('画面比例已变更');
+      expect(videoGenCalls).toBe(0);
+
+      // Missing host-anchor.key with matching prompt still passes anchor preflight (legacy test compatibility)
+      const savedKey = keyRaw;
+      rmSync(join(h.workDir, 'inputs/host-anchor.key'));
+      h.db.updateJob('job-test', { anchorStrategy: 'faithful_bg', plan: basePlan });
+      mkdirSync(join(h.workDir, 'template'), { recursive: true });
+      writeFileSync(join(h.workDir, 'inputs/ref-clip.key'), 'k-ok');
+      writeFileSync(join(h.workDir, 'template/.speech-kind'), 'k-ok:on-camera');
+      await pipe.runProduceStage('job-test', new AbortController().signal);
+      expect(videoGenCalls).toBe(1);
+      // Restore key and verify changing models.image alone does NOT block produce
+      writeFileSync(join(h.workDir, 'inputs/host-anchor.key'), savedKey);
+      const cur = h.db.getJob('job-test')!;
+      h.db.updateJob('job-test', { models: { ...cur.models, image: 'other-image-model' } });
+      await pipe.runProduceStage('job-test', new AbortController().signal);
+      expect(h.db.getJob('job-test')?.errorMessage ?? '').not.toContain('定妆');
+
+      // person_image bytes changed in place blocks produce
+      writeFileSync(join(h.workDir, 'inputs/person_image.png'), 'DIFFERENT_PERSON_BYTES');
+      await pipe.runProduceStage('job-test', new AbortController().signal);
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('人物参考图已变更');
+
+      // Corrupted host-anchor.key blocks produce
+      writeFileSync(join(h.workDir, 'inputs/host-anchor.key'), '{not-json');
+      await pipe.runProduceStage('job-test', new AbortController().signal);
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('定妆照校验标记异常');
+
+      // P2-9: shotCount < 1 rejected before paid video gen
+      const beforeZero = videoGenCalls;
+      h.db.updateJob('job-test', { plan: { ...basePlan, shotCount: 0 } });
+      await pipe.runProduceStage('job-test', new AbortController().signal);
+      expect(h.db.getJob('job-test')?.status).toBe('failed');
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('1-100');
+      expect(videoGenCalls).toBe(beforeZero);
+
+      // P2-9: missing host_talk shot rejected before paid video gen
+      h.db.updateJob('job-test', {
+        plan: {
+          ...basePlan,
+          shots: [{ id: 'broll-only', kind: 'broll', seconds: 4, aspect: '9:16', prompt: 'b' }],
+        },
+      });
+      await pipe.runProduceStage('job-test', new AbortController().signal);
+      expect(h.db.getJob('job-test')?.status).toBe('failed');
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('host_talk');
+      expect(videoGenCalls).toBe(beforeZero);
+    } finally {
+      h.hub.close();
+      h.db.close();
+    }
+  });
+
+  it('[Batch5][P2-12] runVoiceClonePreview includes baseUrl in previewHash', async () => {
+    const h = createTestHarness({ voiceMode: 'clone_narration', withRefAudio: true });
+    try {
+      const seenPaths: string[] = [];
+      const pipe = new ReplicationPipeline({
+        db: h.db,
+        configStore: h.configStore,
+        hub: h.hub,
+        runner: async (_cmd, args) => {
+          seenPaths.push(args[2]!);
+          writeFileSync(args[2]!, 'WAV123');
+          return { code: 0, stdout: '{}', stderr: '' };
+        },
+      });
+      h.configStore.update({ baseUrl: 'https://maas-a.example', apiKey: 'sk-test-123456' });
+      await pipe.runVoiceClonePreview({
+        jobId: 'job-test',
+        refAudioPath: join(h.workDir, 'inputs/ref_audio.wav'),
+        previewText: '试听文案',
+      });
+      h.configStore.update({ baseUrl: 'https://maas-b.example', apiKey: 'sk-test-123456' });
+      await pipe.runVoiceClonePreview({
+        jobId: 'job-test',
+        refAudioPath: join(h.workDir, 'inputs/ref_audio.wav'),
+        previewText: '试听文案',
+      });
+      expect(seenPaths).toHaveLength(2);
+      expect(seenPaths[0]).not.toBe(seenPaths[1]);
+    } finally {
+      h.hub.close();
+      h.db.close();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('[Batch5][P2-13] killActivePipelineProcessesSync terminates live spawned process groups and clears tracking', async () => {
+    const dir = makeTempDir('wb-kill-sync-');
+    const pidFile = join(dir, 'child.pid');
+    const script = `
+      const { spawn } = require('node:child_process');
+      const { writeFileSync } = require('node:fs');
+      const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+      writeFileSync(process.argv[1], String(child.pid), 'utf8');
+      setTimeout(() => {}, 30000);
+    `;
+    const runPromise = defaultChildRunner(process.execPath, ['-e', script, pidFile], { cwd: dir });
+    const deadline = Date.now() + 3000;
+    while (!existsSync(pidFile) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(existsSync(pidFile)).toBe(true);
+    const grandChildPid = Number(readFileSync(pidFile, 'utf8').trim());
+
+    const killed = killActivePipelineProcessesSync();
+    expect(killed).toBe(1);
+    const res = await runPromise;
+    expect(res.code).not.toBe(0);
+
+    await new Promise((r) => setTimeout(r, 100));
+    let alive = true;
+    try {
+      process.kill(grandChildPid, 0);
+    } catch (err) {
+      alive = (err as NodeJS.ErrnoException).code === 'EPERM';
+    }
+    expect(alive).toBe(false);
+    expect(killActivePipelineProcessesSync()).toBe(0);
   });
 });

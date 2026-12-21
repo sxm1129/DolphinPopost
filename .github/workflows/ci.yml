@@ -83,4 +83,4 @@ jobs:
           npm run check:video -w popost
           npm run build:skill
           node skills/popost/dist/cli.js --help
-          (cd skills/popost && npx --no-install vitest run --config vitest.config.ts tests/video/voice-own-cache.test.ts tests/editor-entitlement.test.ts)
+          (cd skills/popost && npx --no-install vitest run --config vitest.config.ts tests/video/describe-text-kept.test.ts tests/video/read-commands.test.ts tests/video/generate-failure.test.ts tests/video/openai-compatible-tools.test.ts tests/video/voice-own-cache.test.ts tests/editor-cloud.test.ts tests/editor-entitlement.test.ts)

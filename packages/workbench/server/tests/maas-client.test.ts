@@ -1273,4 +1273,61 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
     expect(() => normalizeMaasBaseUrl('https://maas.example/v1#')).toThrow(/query parameters or hash/i);
     expect(normalizeMaasBaseUrl('https://maas.example/foo//v1')).toBe('https://maas.example/foo');
   });
+
+  it('[Batch4] does not strip response_format or retry unrelated 400/422 errors, but retries json-mode errors', async () => {
+    for (const [status, detail] of [
+      [400, 'invalid model: demo-llm'],
+      [400, 'insufficient_quota'],
+      [422, 'content moderation rejected'],
+    ] as const) {
+      let calls = 0;
+      const out = await rewriteScriptWithLlm(
+        'https://maas.example',
+        'sk-key',
+        'demo-llm',
+        baseRewriteInput,
+        async () => {
+          calls += 1;
+          return new Response(detail, { status });
+        },
+      );
+      expect(calls).toBe(1);
+      expect(out.fallbackReason).toContain(detail);
+    }
+
+    for (const detail of ['structured output is not supported', 'json mode unavailable']) {
+      const bodies: Array<Record<string, unknown>> = [];
+      const out = await rewriteScriptWithLlm(
+        'https://maas.example',
+        'sk-key',
+        'demo-llm',
+        baseRewriteInput,
+        async (_input, init) => {
+          bodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+          if (bodies.length === 1) return new Response(detail, { status: 400 });
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      beats: [
+                        { index: 0, newText: '第一句成功' },
+                        { index: 1, newText: '第二句成功' },
+                      ],
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        },
+      );
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0]?.response_format).toEqual({ type: 'json_object' });
+      expect(bodies[1]?.response_format).toBeUndefined();
+      expect(out.fallbackReason).toBeUndefined();
+    }
+  });
 });

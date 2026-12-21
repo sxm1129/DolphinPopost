@@ -34,13 +34,48 @@ interface Props {
   onGoStep?: (step: 1 | 2 | 3 | 4) => void;
 }
 
+export function getStep3ActionConfirmMessage(
+  action: 'retry_produce' | 'retry_analyze' | 'reanalyze',
+  job: Pick<JobRecord, 'plan' | 'result'>,
+): string | null {
+  const hasStudioMod = Boolean(job.result?.studioModifiedAt);
+  if (action === 'retry_produce') {
+    if (hasStudioMod) {
+      return '检测到该任务已在 Popost Video Studio 中手动修改过，断点续跑/重新生成成片将覆盖 Studio 的手动修改。确定继续吗？';
+    }
+    return null;
+  }
+  if (action === 'reanalyze' || action === 'retry_analyze') {
+    if (hasStudioMod) {
+      return '检测到该任务已在 Popost Video Studio 中手动修改过，重新拆解规划将清空当前脚本方案、定妆照与已有成片，并覆盖 Studio 的手动修改。确定继续吗？';
+    }
+    if (job.plan) {
+      return '重新拆解规划将清空当前的脚本方案、预估费用与已生成的定妆照，并从阶段一重新执行拆解。确定继续吗？';
+    }
+    return null;
+  }
+  return null;
+}
+
 export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
   const [cancelling, setCancelling] = useState(false);
   const [cancelPending, setCancelPending] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [reanalyzing, setReanalyzing] = useState(false);
   const jobIdRef = useRef(job.id);
+  const mountedRef = useRef(true);
+  const onJobUpdatedRef = useRef(onJobUpdated);
+  const onErrorRef = useRef(onError);
   jobIdRef.current = job.id;
+  onJobUpdatedRef.current = onJobUpdated;
+  onErrorRef.current = onError;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const activeIdx = STAGES.findIndex((s) => s.id === job.stage);
   const isRunning = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
@@ -76,20 +111,20 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
     onError('');
     try {
       await api.cancelJob(jobIdAtStart);
-      if (jobIdRef.current !== jobIdAtStart) return;
+      if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
       const res = await api.getJob(jobIdAtStart);
-      if (jobIdRef.current !== jobIdAtStart) return;
-      onJobUpdated(res.job);
+      if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
+      onJobUpdatedRef.current(res.job);
       if (!['queued', 'analyzing', 'generating', 'rendering'].includes(res.job.status)) {
         setCancelPending(false);
       }
     } catch (e) {
-      if (jobIdRef.current === jobIdAtStart) {
+      if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
         setCancelPending(false);
-        onError(e instanceof Error ? e.message : String(e));
+        onErrorRef.current(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (jobIdRef.current === jobIdAtStart) {
+      if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
         setCancelling(false);
       }
     }
@@ -97,6 +132,11 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
 
   const handleRetry = async () => {
     if (actionBusy) return;
+    const confirmMsg = getStep3ActionConfirmMessage(
+      shouldRetryProduce ? 'retry_produce' : 'retry_analyze',
+      job,
+    );
+    if (confirmMsg && !window.confirm(confirmMsg)) return;
     const jobIdAtStart = job.id;
     setRetrying(true);
     onError('');
@@ -104,14 +144,14 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
       const res = shouldRetryProduce
         ? await api.startProduce(jobIdAtStart)
         : await api.startAnalyze(jobIdAtStart);
-      if (jobIdRef.current !== jobIdAtStart) return;
-      if (res.job) onJobUpdated(res.job);
+      if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
+      if (res.job) onJobUpdatedRef.current(res.job);
     } catch (e) {
-      if (jobIdRef.current === jobIdAtStart) {
-        onError(e instanceof Error ? e.message : String(e));
+      if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
+        onErrorRef.current(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (jobIdRef.current === jobIdAtStart) {
+      if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
         setRetrying(false);
       }
     }
@@ -119,19 +159,21 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
 
   const handleReanalyze = async () => {
     if (actionBusy) return;
+    const confirmMsg = getStep3ActionConfirmMessage('reanalyze', job);
+    if (confirmMsg && !window.confirm(confirmMsg)) return;
     const jobIdAtStart = job.id;
     setReanalyzing(true);
     onError('');
     try {
       const res = await api.startAnalyze(jobIdAtStart);
-      if (jobIdRef.current !== jobIdAtStart) return;
-      if (res.job) onJobUpdated(res.job);
+      if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
+      if (res.job) onJobUpdatedRef.current(res.job);
     } catch (e) {
-      if (jobIdRef.current === jobIdAtStart) {
-        onError(e instanceof Error ? e.message : String(e));
+      if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
+        onErrorRef.current(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (jobIdRef.current === jobIdAtStart) {
+      if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
         setReanalyzing(false);
       }
     }

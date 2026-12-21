@@ -1763,7 +1763,8 @@ export async function rewriteScriptWithLlm(
           activeTokenParam = 'none';
           continue;
         }
-        if (!triedWithoutJsonMode && activeJsonMode) {
+        const mentionsJsonMode = /response_format|json_object|json mode|structured/i.test(res.detail);
+        if (!triedWithoutJsonMode && activeJsonMode && mentionsJsonMode) {
           triedWithoutJsonMode = true;
           activeJsonMode = false;
           continue;

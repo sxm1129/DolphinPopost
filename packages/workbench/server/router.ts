@@ -1,18 +1,13 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
-  closeSync,
-  constants as fsConstants,
   copyFileSync,
   createReadStream,
   createWriteStream,
   existsSync,
-  fstatSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readdirSync,
-  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -41,7 +36,9 @@ import type { JobEventHub } from './event-hub.ts';
 import { countTtsChars, estimateProductionCost, listGroupedModels, redactSecret } from './maas-client.ts';
 import {
   MAX_SINGLE_CLIP_SEC,
+  parseAnchorKeyFile,
   probeMediaDuration,
+  readSafeMarkerFile,
   stripApiSecrets,
   type ChildRunner,
   type ReplicationPipeline,
@@ -270,7 +267,22 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-async function readJsonBody<T>(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<T> {
+async function readJsonBody<T>(
+  req: IncomingMessage,
+  maxBytes = 2 * 1024 * 1024,
+  signal?: AbortSignal,
+): Promise<T> {
+  const makeAbortError = (): Error => {
+    const err = new Error('Request cancelled');
+    err.name = 'AbortError';
+    return err;
+  };
+  if (signal?.aborted) {
+    req.on('error', () => {});
+    req.pause();
+    req.destroy();
+    throw makeAbortError();
+  }
   const contentLength = parseContentLengthHeader(req);
   const hasTransferEncoding = req.headers['transfer-encoding'] !== undefined;
   const jsonCt = isJsonContentType(req);
@@ -282,14 +294,76 @@ async function readJsonBody<T>(req: IncomingMessage, maxBytes = 2 * 1024 * 1024)
     throw new HttpError(415, 'Content-Type must be application/json');
   }
 
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > maxBytes) throw new HttpError(413, `Request body exceeds ${formatMaxBytes(maxBytes)} limit`);
-    chunks.push(buf);
-  }
+  const chunks = await new Promise<Buffer[]>((resolveChunks, rejectChunks) => {
+    const bufChunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    const swallowLateError = () => {};
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onError);
+      req.removeListener('close', onClose);
+      // Keep a no-op error listener so late RSTs (e.g. after 413 pause or abort) cannot crash the process.
+      req.on('error', swallowLateError);
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectChunks(err);
+    };
+
+    const onAbort = () => {
+      fail(makeAbortError());
+      req.pause();
+      req.destroy();
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        req.pause();
+        fail(new HttpError(413, `Request body exceeds ${formatMaxBytes(maxBytes)} limit`));
+        return;
+      }
+      bufChunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolveChunks(bufChunks);
+    };
+
+    const onError = (err: Error) => {
+      fail(err);
+    };
+
+    const onClose = () => {
+      if (!settled && !req.complete) {
+        fail(signal?.aborted ? makeAbortError() : new HttpError(499, 'Request closed prematurely'));
+      }
+    };
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('close', onClose);
+  });
+
+  const total = chunks.reduce((sum, c) => sum + c.length, 0);
   if (total > 0 && !jsonCt) {
     throw new HttpError(415, 'Content-Type must be application/json');
   }
@@ -734,6 +808,19 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim'
     for (const rel of ['inputs/cloned-preview.wav', 'inputs/cloned-preview.key', 'inputs/cloned-preview.txt']) {
       safeRmPath(resolveInside(job.workDir, rel));
     }
+    const inputsDir = resolveInside(job.workDir, 'inputs');
+    if (inputsDir) {
+      try {
+        for (const entry of readdirSync(inputsDir, { withFileTypes: true })) {
+          if (entry.name.startsWith('cloned-preview-')) {
+            // Direct child path avoids following a planted symlink target outside workDir.
+            safeRmPath(join(inputsDir, entry.name));
+          }
+        }
+      } catch {
+        // ignore missing or unreadable inputs dir
+      }
+    }
     db.deleteAssetsByRoles(job.id, ['cloned_preview']);
     const latest = db.getJob(job.id);
     if (latest) {
@@ -861,28 +948,33 @@ function enrichJobWithStudioState(job: JobRecord, db: WorkbenchDb): JobRecord {
     if (job.anchorStrategy !== 'raw_original' && job.plan) {
       const hostAnchorAbs = resolveInside(job.workDir, 'project/assets/host-anchor.png');
       const promptFileAbs = resolveInside(job.workDir, 'inputs/host-anchor-prompt.txt');
-      if (hostAnchorAbs && promptFileAbs && existsSync(hostAnchorAbs) && existsSync(promptFileAbs)) {
-        let fd: number | null = null;
-        try {
-          const preStat = lstatSync(promptFileAbs);
-          if (preStat.isFile() && !preStat.isSymbolicLink() && preStat.size <= 64 * 1024) {
-            fd = openSync(promptFileAbs, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-            const st = fstatSync(fd);
-            if (st.isFile() && st.size <= 64 * 1024) {
-              const savedPrompt = readFileSync(fd, 'utf8').trim();
-              if (savedPrompt !== planAnchorPrompt) {
-                anchorPromptStale = true;
-              }
-            }
+      const hasAnchor = Boolean(db.getAssetByRole(job.id, 'anchor_image')) || Boolean(hostAnchorAbs && existsSync(hostAnchorAbs));
+      if (hasAnchor) {
+        if (!promptFileAbs) {
+          anchorPromptStale = true;
+        } else {
+          const promptMarker = readSafeMarkerFile(promptFileAbs);
+          if (!promptMarker.exists || promptMarker.error || promptMarker.content.trim() !== planAnchorPrompt) {
+            anchorPromptStale = true;
           }
-        } catch {
-          // ignore unreadable/symlink prompt marker
-        } finally {
-          if (fd !== null) {
-            try {
-              closeSync(fd);
-            } catch {
-              // ignore close error
+        }
+        if (!anchorPromptStale) {
+          const anchorKeyAbs = resolveInside(job.workDir, 'inputs/host-anchor.key');
+          if (anchorKeyAbs) {
+            const keyMarker = readSafeMarkerFile(anchorKeyAbs);
+            if (keyMarker.exists) {
+              if (keyMarker.error) {
+                anchorPromptStale = true;
+              } else {
+                const keyMeta = parseAnchorKeyFile(keyMarker.content);
+                if (!keyMeta) {
+                  anchorPromptStale = true;
+                } else if (keyMeta.strategy && keyMeta.strategy !== job.anchorStrategy) {
+                  anchorPromptStale = true;
+                } else if (keyMeta.aspect && job.plan.aspect && keyMeta.aspect !== job.plan.aspect) {
+                  anchorPromptStale = true;
+                }
+              }
             }
           }
         }
@@ -1095,10 +1187,10 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
     raw.shotCount !== undefined &&
     (typeof raw.shotCount !== 'number' ||
       !Number.isSafeInteger(raw.shotCount) ||
-      raw.shotCount < 0 ||
+      raw.shotCount < 1 ||
       raw.shotCount > MAX_SHOT_COUNT)
   ) {
-    throw new HttpError(400, `plan.shotCount must be an integer between 0 and ${MAX_SHOT_COUNT}`);
+    throw new HttpError(400, `plan.shotCount must be an integer between 1 and ${MAX_SHOT_COUNT}`);
   }
   if (raw.hasSplitScreen !== undefined && typeof raw.hasSplitScreen !== 'boolean') {
     throw new HttpError(400, 'plan.hasSplitScreen must be a boolean');
@@ -1127,6 +1219,24 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
     raw.splitEndSec <= raw.splitStartSec
   ) {
     throw new HttpError(400, 'plan.splitEndSec must be > splitStartSec');
+  }
+  const planSplitStart = typeof raw.splitStartSec === 'number' ? raw.splitStartSec : undefined;
+  const planSplitEnd = typeof raw.splitEndSec === 'number' ? raw.splitEndSec : undefined;
+  for (let idx = 0; idx < shots.length; idx++) {
+    const shot = shots[idx]!;
+    if (shot.kind !== 'broll' && shot.kind !== 'split_screen') continue;
+    const effectiveStart = shot.splitStartSec ?? planSplitStart;
+    const effectiveEnd = shot.splitEndSec ?? planSplitEnd;
+    if (effectiveStart !== undefined || effectiveEnd !== undefined) {
+      const resolvedStart = effectiveStart ?? 1.5;
+      const resolvedEnd = effectiveEnd ?? 5.2;
+      if (resolvedEnd <= resolvedStart) {
+        throw new HttpError(
+          400,
+          `plan.shots[${idx}] effective split window is invalid (splitEndSec ${resolvedEnd} must be > splitStartSec ${resolvedStart})`,
+        );
+      }
+    }
   }
   for (const dimKey of ['canvasWidth', 'canvasHeight'] as const) {
     if (raw[dimKey] !== undefined) {
@@ -1534,6 +1644,16 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
 
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const method = (req.method || 'GET').toUpperCase();
+    const keysForRedaction = new Set<string>();
+    const captureRedactionKey = () => {
+      try {
+        const key = deps.configStore.getApiKeyForRedaction();
+        if (key) keysForRedaction.add(key);
+      } catch {
+        // ignore config read failure
+      }
+    };
+    captureRedactionKey();
     let url: URL;
     let pathname: string;
 
@@ -1619,6 +1739,10 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           throw new HttpError(400, 'Invalid voiceMode (native_host | clone_narration)');
         }
         const voiceMode: VoiceMode = body.voiceMode === 'clone_narration' ? 'clone_narration' : 'native_host';
+        if (body.autoRun !== undefined && typeof body.autoRun !== 'boolean') {
+          throw new HttpError(400, 'autoRun must be a boolean');
+        }
+        const autoRun = body.autoRun ?? false;
 
         const resolved = deps.configStore.getResolved();
         let mergedModels: JobModels = { ...resolved.defaults };
@@ -1667,7 +1791,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               `复刻任务 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`,
             topic: topicStr,
             voiceMode,
-            autoRun: Boolean(body.autoRun),
+            autoRun,
             trimStartSec,
             trimEndSec,
             anchorStrategy,
@@ -1706,7 +1830,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
 
         if (method === 'PATCH' && !sub) {
           await withJobOp(jobId, async (op) => {
-            const raw = await readJsonBody<Record<string, unknown>>(req);
+            const raw = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
             let currentJob = requireLiveEditableJob(jobId, op);
             const safePatch: UpdateJobPatch = {};
             const rawTitle = validateOptionalBoundedString(raw.title, 'title', MAX_TITLE_LEN);
@@ -1724,7 +1848,12 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               }
               safePatch.voiceMode = raw.voiceMode;
             }
-            if (typeof raw.autoRun === 'boolean') safePatch.autoRun = raw.autoRun;
+            if (raw.autoRun !== undefined) {
+              if (typeof raw.autoRun !== 'boolean') {
+                throw new HttpError(400, 'autoRun must be a boolean');
+              }
+              safePatch.autoRun = raw.autoRun;
+            }
             if (raw.trimStartSec !== undefined) {
               if (typeof raw.trimStartSec !== 'number' || !Number.isFinite(raw.trimStartSec) || raw.trimStartSec < 0) {
                 throw new HttpError(400, 'trimStartSec must be a non-negative finite number');
@@ -2100,7 +2229,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
 
         if (method === 'POST' && sub === 'voice/preview') {
           await withJobOp(jobId, async (op) => {
-            const body = await readJsonBody<Record<string, unknown>>(req);
+            const body = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
             const currentJob = requireLiveEditableJob(jobId, op);
             const previewTextRaw = validateOptionalBoundedString(body.previewText, 'previewText', MAX_PREVIEW_TEXT_LEN);
             const refAudioTextRaw = validateOptionalBoundedString(body.refAudioText, 'refAudioText', MAX_REF_AUDIO_TEXT_LEN);
@@ -2179,7 +2308,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
 
         if (method === 'PATCH' && sub === 'plan') {
           await withJobOp(jobId, async (op) => {
-            const body = await readJsonBody<Record<string, unknown>>(req);
+            const body = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
             const currentJob = requireLiveEditableJob(jobId, op);
             const validatedPlan = validateJobPlan(body.plan, currentJob.plan);
             let nextVoiceMode: VoiceMode | undefined;
@@ -2220,7 +2349,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
 
         if (method === 'POST' && sub === 'anchor/regenerate') {
           await withJobOp(jobId, async (op) => {
-            const body = await readJsonBody<Record<string, unknown>>(req);
+            const body = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
             const beforeRegen = requireLiveEditableJob(jobId, op);
             const prevStrategy = beforeRegen.anchorStrategy;
             const prevImageModel = beforeRegen.models.image;
@@ -2578,13 +2707,15 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               ? err.status
               : 500;
       const message = err instanceof Error ? err.message : String(err);
-      let apiKey = '';
-      try {
-        apiKey = deps.configStore.getApiKeyForRedaction();
-      } catch {
-        apiKey = '';
+      captureRedactionKey();
+      let safeMessage = message;
+      for (const key of keysForRedaction) {
+        safeMessage = redactSecret(safeMessage, key);
       }
-      sendJson(res, status, { error: redactSecret(message, apiKey) });
+      if (keysForRedaction.size === 0) {
+        safeMessage = redactSecret(safeMessage, '');
+      }
+      sendJson(res, status, { error: safeMessage });
     }
   };
   return Object.assign(handler, { abortActiveOpsAndWait });

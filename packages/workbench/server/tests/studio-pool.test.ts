@@ -820,5 +820,87 @@ setTimeout(() => {}, 30000);
       expect(isPidAlive(pid)).toBe(false);
       await openPromise;
     });
+
+    it('[Batch4] detaches startup abort listener on resolve and all reject paths so late aborts never kill healthy Studio', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'wb-pool-detach-'));
+      dirs.push(dir);
+      const pidFile = join(dir, 'healthy.pid');
+      const healthyCli = join(dir, 'healthy-cli.mjs');
+      writeFileSync(
+        healthyCli,
+        [
+          "import { writeFileSync } from 'node:fs';",
+          'if (process.env.TEST_PID_FILE) writeFileSync(process.env.TEST_PID_FILE, String(process.pid), "utf8");',
+          'console.log(JSON.stringify({ ok: true, url: "http://127.0.0.1:45790" }));',
+          'setInterval(() => {}, 1000);',
+        ].join('\n'),
+        'utf8',
+      );
+      const badUrlCli = join(dir, 'bad-url.mjs');
+      writeFileSync(
+        badUrlCli,
+        'console.log(JSON.stringify({ ok: true, url: "not-a-url" })); setInterval(() => {}, 1000);\n',
+        'utf8',
+      );
+      const earlyExitCli = join(dir, 'early-exit.mjs');
+      writeFileSync(earlyExitCli, 'process.exit(1);\n', 'utf8');
+      const timeoutCli = join(dir, 'timeout.mjs');
+      writeFileSync(timeoutCli, 'setInterval(() => {}, 1000);\n', 'utf8');
+
+      const makeTrackedSignal = () => {
+        const listeners = new Set<() => void>();
+        const signal = {
+          aborted: false,
+          addEventListener: (_type: string, cb: () => void) => {
+            listeners.add(cb);
+          },
+          removeEventListener: (_type: string, cb: () => void) => {
+            listeners.delete(cb);
+          },
+        } as unknown as AbortSignal;
+        return { listeners, signal };
+      };
+
+      const pool = new StudioProcessPool(60_000, 250);
+      pools.push(pool);
+
+      // 1) Reject paths detach listener
+      const badTracked = makeTrackedSignal();
+      await expect(
+        pool.open({ jobId: 'bad-url', cliPath: badUrlCli, projectDir: dir, signal: badTracked.signal }),
+      ).rejects.toThrow(/malformed URL/i);
+      expect(badTracked.listeners.size).toBe(0);
+
+      const exitTracked = makeTrackedSignal();
+      await expect(
+        pool.open({ jobId: 'early-exit', cliPath: earlyExitCli, projectDir: dir, signal: exitTracked.signal }),
+      ).rejects.toMatchObject({ status: 502 });
+      expect(exitTracked.listeners.size).toBe(0);
+
+      const timeoutTracked = makeTrackedSignal();
+      await expect(
+        pool.open({ jobId: 'timeout', cliPath: timeoutCli, projectDir: dir, signal: timeoutTracked.signal }),
+      ).rejects.toMatchObject({ status: 504 });
+      expect(timeoutTracked.listeners.size).toBe(0);
+
+      // 2) Resolve path detaches listener and late abort does not kill healthy child
+      const healthyTracked = makeTrackedSignal();
+      await pool.open({ jobId: 'healthy-tracked', cliPath: healthyCli, projectDir: dir, signal: healthyTracked.signal });
+      expect(healthyTracked.listeners.size).toBe(0);
+
+      const ac = new AbortController();
+      await pool.open({
+        jobId: 'healthy-ac',
+        cliPath: healthyCli,
+        projectDir: dir,
+        env: { TEST_PID_FILE: pidFile },
+        signal: ac.signal,
+      });
+      const pid = Number(await waitForFile(pidFile));
+      ac.abort();
+      await new Promise((r) => setTimeout(r, 120));
+      expect(pool.touch('healthy-ac')).toBe(true);
+      expect(isPidAlive(pid)).toBe(true);
+    });
   });
 });

@@ -13,6 +13,7 @@ import {
   type PlanWithMeta,
   withCacheBuster,
 } from '../api.ts';
+import { getAnchorStrategyBoundaryConfirmMessage } from '../hooks/useJobDraft.ts';
 import { ModelPicker } from './SettingsDrawer.tsx';
 
 export const MAX_ANCHOR_PROMPT_LEN = 2000;
@@ -267,6 +268,7 @@ export function Step2ReviewPlan({
 
   const lastServerFpRef = useRef<string>(getPlanFingerprint(serverPlan));
   const anchorStrategyDirtyRef = useRef(false);
+  const confirmedAnchorStrategyCrossRef = useRef<AnchorStrategy | null>(null);
   const imageModelDirtyRef = useRef(false);
   const voiceModeDirtyRef = useRef(false);
   const lastSavedVoiceModeRef = useRef<VoiceMode>(job.voiceMode);
@@ -284,6 +286,7 @@ export function Step2ReviewPlan({
   const producingRef = useRef(producing);
   const jobRef = useRef(job);
   const jobIdRef = useRef(job.id);
+  const mountedRef = useRef(true);
   const onJobUpdatedRef = useRef(onJobUpdated);
   const onErrorRef = useRef(onError);
 
@@ -300,7 +303,15 @@ export function Step2ReviewPlan({
   onJobUpdatedRef.current = onJobUpdated;
   onErrorRef.current = onError;
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const syncMetaDirty = useCallback(() => {
+    if (!mountedRef.current) return;
     setMetaDirty(anchorStrategyDirtyRef.current || imageModelDirtyRef.current);
   }, []);
 
@@ -312,6 +323,7 @@ export function Step2ReviewPlan({
       isDirtyRef.current = false;
       setIsDirty(false);
       anchorStrategyDirtyRef.current = false;
+      confirmedAnchorStrategyCrossRef.current = null;
       imageModelDirtyRef.current = false;
       voiceModeDirtyRef.current = false;
       setMetaDirty(false);
@@ -341,7 +353,12 @@ export function Step2ReviewPlan({
   }, [job.voiceMode]);
 
   useEffect(() => {
+    confirmedAnchorStrategyCrossRef.current = null;
+  }, [job.id]);
+
+  useEffect(() => {
     if (!anchorStrategyDirtyRef.current) {
+      confirmedAnchorStrategyCrossRef.current = null;
       setAnchorStrategy(job.anchorStrategy);
     }
   }, [job.anchorStrategy]);
@@ -375,24 +392,55 @@ export function Step2ReviewPlan({
         .then(async (): Promise<boolean> => {
           const currentPlan = planRef.current;
           const jobIdAtStart = jobIdRef.current;
-          if (!currentPlan || isLockedRef.current) return true;
+          if (!mountedRef.current || !currentPlan || isLockedRef.current) return true;
           if (regenLoadingRef.current || (!opts?.allowDuringProduce && producingRef.current)) {
-            if (jobIdRef.current === jobIdAtStart) {
+            if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
               onErrorRef.current('正在重抽定妆照或提交生成，请稍后再保存');
             }
             return false;
           }
           const nextVoiceMode = overrideVoiceMode ?? voiceModeRef.current;
           const isVoiceModeSave = overrideVoiceMode !== undefined;
-          const sendAnchorStrategy = anchorStrategyDirtyRef.current;
+          let sendAnchorStrategy = anchorStrategyDirtyRef.current;
           const sendImageModel = imageModelDirtyRef.current;
           const submittedStrategy = anchorStrategyRef.current;
           const submittedImageModel = imageModelRef.current;
 
+          let strategyCrossCancelled = false;
+          if (sendAnchorStrategy) {
+            const serverJob = jobRef.current;
+            const warning = getAnchorStrategyBoundaryConfirmMessage(
+              serverJob.anchorStrategy,
+              submittedStrategy,
+              serverJob,
+            );
+            if (warning && confirmedAnchorStrategyCrossRef.current !== submittedStrategy) {
+              if (!window.confirm(warning)) {
+                anchorStrategyDirtyRef.current = false;
+                confirmedAnchorStrategyCrossRef.current = null;
+                anchorStrategyRef.current = serverJob.anchorStrategy;
+                setAnchorStrategy(serverJob.anchorStrategy);
+                syncMetaDirty();
+                sendAnchorStrategy = false;
+                strategyCrossCancelled = true;
+              } else {
+                confirmedAnchorStrategyCrossRef.current = submittedStrategy;
+              }
+            }
+          }
+          if (strategyCrossCancelled) {
+            if (opts?.allowDuringProduce) {
+              return false;
+            }
+            if (overrideVoiceMode === undefined && !isDirtyRef.current && !sendImageModel && !voiceModeDirtyRef.current) {
+              return true;
+            }
+          }
+
           pendingSaveCountRef.current += 1;
           if (isVoiceModeSave) pendingVoiceModeSavesRef.current += 1;
           setSaving(true);
-          if (jobIdRef.current === jobIdAtStart) onErrorRef.current('');
+          if (mountedRef.current && jobIdRef.current === jobIdAtStart) onErrorRef.current('');
           let metaCommitted = false;
           try {
             // Persist anchorStrategy / imageModel edits via updateJob so they are never silently dropped
@@ -401,10 +449,11 @@ export function Step2ReviewPlan({
               if (sendAnchorStrategy) metaPatch.anchorStrategy = submittedStrategy;
               if (sendImageModel) metaPatch.models = { image: submittedImageModel };
               const metaRes = await api.updateJob(jobIdAtStart, metaPatch);
-              if (jobIdRef.current !== jobIdAtStart) return false;
+              if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return false;
               metaCommitted = true;
               if (sendAnchorStrategy && anchorStrategyRef.current === submittedStrategy) {
                 anchorStrategyDirtyRef.current = false;
+                confirmedAnchorStrategyCrossRef.current = null;
               }
               if (sendImageModel && imageModelRef.current === submittedImageModel) {
                 imageModelDirtyRef.current = false;
@@ -414,7 +463,7 @@ export function Step2ReviewPlan({
             }
 
             const res = await api.savePlan(jobIdAtStart, currentPlan, nextVoiceMode);
-            if (jobIdRef.current !== jobIdAtStart) return false;
+            if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return false;
             const savedPlan = (res.job?.plan ?? currentPlan) as PlanWithMeta;
             lastServerFpRef.current = getPlanFingerprint(savedPlan);
             lastSavedVoiceModeRef.current = res.job?.voiceMode ?? nextVoiceMode;
@@ -431,7 +480,7 @@ export function Step2ReviewPlan({
             if (res.job) onJobUpdatedRef.current(res.job);
             return true;
           } catch (e) {
-            if (jobIdRef.current === jobIdAtStart) {
+            if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
               const rawMsg = e instanceof Error ? e.message : String(e);
               onErrorRef.current(
                 metaCommitted ? `定妆策略/生图模型已保存，但脚本保存失败：${rawMsg}` : rawMsg,
@@ -443,14 +492,16 @@ export function Step2ReviewPlan({
             if (isVoiceModeSave) {
               pendingVoiceModeSavesRef.current = Math.max(0, pendingVoiceModeSavesRef.current - 1);
             }
-            setSaving(pendingSaveCountRef.current > 0);
+            if (mountedRef.current) {
+              setSaving(pendingSaveCountRef.current > 0);
+            }
           }
         });
       inFlightRef.current = next;
       const ok = await next;
       const stillDirty =
         isDirtyRef.current || anchorStrategyDirtyRef.current || imageModelDirtyRef.current;
-      if (overrideVoiceMode === undefined && ok && pass < 2 && stillDirty && !isLockedRef.current) {
+      if (overrideVoiceMode === undefined && ok && pass < 2 && mountedRef.current && stillDirty && !isLockedRef.current) {
         return savePlanInternal(undefined, pass + 1, opts);
       }
       if (overrideVoiceMode === undefined) {
@@ -507,6 +558,7 @@ export function Step2ReviewPlan({
       isDirtyRef.current = false;
       setIsDirty(false);
       anchorStrategyDirtyRef.current = false;
+      confirmedAnchorStrategyCrossRef.current = null;
       imageModelDirtyRef.current = false;
       voiceModeDirtyRef.current = false;
       setMetaDirty(false);
@@ -559,6 +611,7 @@ export function Step2ReviewPlan({
     voiceModeRef.current = nextMode;
     setVoiceMode(nextMode);
     const ok = await savePlanInternal(nextMode);
+    if (!mountedRef.current) return;
     if (!ok && voiceModeRef.current === nextMode) {
       voiceModeDirtyRef.current = false;
       setVoiceModeDirty(false);
@@ -587,22 +640,25 @@ export function Step2ReviewPlan({
         strategy: submittedStrategy,
         imageModel: submittedImageModel,
       });
-      if (jobIdRef.current !== jobIdAtStart) return;
+      if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
       if (anchorStrategyRef.current === submittedStrategy) {
         anchorStrategyDirtyRef.current = false;
+        confirmedAnchorStrategyCrossRef.current = null;
       }
       if (imageModelRef.current === submittedImageModel) {
         imageModelDirtyRef.current = false;
       }
       syncMetaDirty();
-      if (res.job) onJobUpdated(res.job);
+      if (res.job) onJobUpdatedRef.current(res.job);
     } catch (e) {
-      if (jobIdRef.current === jobIdAtStart) {
-        onError(e instanceof Error ? e.message : String(e));
+      if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
+        onErrorRef.current(e instanceof Error ? e.message : String(e));
       }
     } finally {
       regenLoadingRef.current = false;
-      setRegenLoading(false);
+      if (mountedRef.current) {
+        setRegenLoading(false);
+      }
     }
   };
 
@@ -649,18 +705,20 @@ export function Step2ReviewPlan({
     onError('');
     try {
       const saved = await savePlanInternal(undefined, 0, { allowDuringProduce: true });
-      if (jobIdRef.current !== jobIdAtStart) return;
+      if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
       if (!saved) return;
       const res = await api.startProduce(jobIdAtStart);
-      if (jobIdRef.current !== jobIdAtStart) return;
-      if (res.job) onJobUpdated(res.job);
+      if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
+      if (res.job) onJobUpdatedRef.current(res.job);
     } catch (e) {
-      if (jobIdRef.current === jobIdAtStart) {
-        onError(e instanceof Error ? e.message : String(e));
+      if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
+        onErrorRef.current(e instanceof Error ? e.message : String(e));
       }
     } finally {
       producingRef.current = false;
-      setProducing(false);
+      if (mountedRef.current) {
+        setProducing(false);
+      }
     }
   };
 
@@ -873,6 +931,20 @@ export function Step2ReviewPlan({
               onChange={(e) => {
                 if (isLockedRef.current || producingRef.current) return;
                 const nextStrategy = e.target.value as AnchorStrategy;
+                const serverJob = jobRef.current;
+                const warning = getAnchorStrategyBoundaryConfirmMessage(
+                  serverJob.anchorStrategy,
+                  nextStrategy,
+                  serverJob,
+                );
+                if (warning) {
+                  if (!window.confirm(warning)) {
+                    return;
+                  }
+                  confirmedAnchorStrategyCrossRef.current = nextStrategy;
+                } else {
+                  confirmedAnchorStrategyCrossRef.current = null;
+                }
                 anchorStrategyDirtyRef.current = true;
                 anchorStrategyRef.current = nextStrategy;
                 setAnchorStrategy(nextStrategy);

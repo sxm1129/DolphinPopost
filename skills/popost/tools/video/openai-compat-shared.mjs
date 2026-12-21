@@ -1488,6 +1488,7 @@ export function acquireJobLock(lockPath, opts = {}) {
               const hbReclaimToken = randomBytes(8).toString('hex');
               let hbReclaimFd;
               let ownsHbReclaim = false;
+              let wroteHbToken = false;
               try {
                 // Guard heartbeat writes with .reclaim so a paused holder can never clobber a newly reclaimed lock.
                 hbReclaimFd = openSync(reclaimPath, 'wx');
@@ -1497,6 +1498,7 @@ export function acquireJobLock(lockPath, opts = {}) {
                   JSON.stringify({ pid: process.pid, token: hbReclaimToken, createdAt: nowImpl() }),
                   'utf8',
                 );
+                wroteHbToken = true;
                 closeSync(hbReclaimFd);
                 hbReclaimFd = undefined;
 
@@ -1523,10 +1525,12 @@ export function acquireJobLock(lockPath, opts = {}) {
                   } catch {
                     // ignore
                   }
-                  try {
-                    unlinkSync(reclaimPath);
-                  } catch {
-                    // best-effort cleanup on write failure
+                  if (!wroteHbToken) {
+                    try {
+                      unlinkSync(reclaimPath);
+                    } catch {
+                      // best-effort cleanup on write failure
+                    }
                   }
                 }
                 if (hbErr?.code === 'EEXIST') {
@@ -1719,7 +1723,10 @@ export function acquireJobLock(lockPath, opts = {}) {
                     try {
                       renameSync(reclaimPath, staleTmp);
                       let movedHolder = null;
+                      let movedSameInode = false;
                       try {
+                        const movedSt = statSync(staleTmp);
+                        movedSameInode = movedSt.ino === rSt.ino && movedSt.dev === rSt.dev;
                         movedHolder = JSON.parse(readFileSync(staleTmp, 'utf8'));
                       } catch {
                         movedHolder = null;
@@ -1739,7 +1746,8 @@ export function acquireJobLock(lockPath, opts = {}) {
                         typeof rHolder.createdAt === 'number' &&
                         movedHolder.pid === rHolder.pid &&
                         movedHolder.createdAt === rHolder.createdAt;
-                      if (!sameMovedToken && !sameMovedLegacy && !(rHolder === null && movedHolder === null)) {
+                      const sameMovedNull = rHolder === null && movedHolder === null && movedSameInode;
+                      if (!sameMovedToken && !sameMovedLegacy && !sameMovedNull) {
                         try {
                           linkSync(staleTmp, reclaimPath);
                         } catch {

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -13,7 +14,7 @@ import {
 } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   assertSafeWinWrapperArgs,
   clearDetectToolsCache,
@@ -210,7 +211,7 @@ describe('ConfigStore', () => {
     expect(() => formatWindowsCmdWrapper(['node', 'bad"quote'])).toThrow(/double-quote/);
 
     // Reject cmd metacharacters in linkRoot
-    for (const bad of ['&', '|', '<', '>', '^', '(', ')', '%', '!', '"', ';']) {
+    for (const bad of ['&', '|', '<', '>', '^', '(', ')', '%', '!', '"', ';', ',', '=']) {
       expect(() =>
         ensureSpaceSafeCommand(['C:\\Program Files\\node.exe', 'a b.mjs'], join(linkRoot, `bad${bad}dir`), 'win32'),
       ).toThrow(/metacharacters/);
@@ -420,10 +421,10 @@ describe('ConfigStore', () => {
       setOwnerThrows?: boolean;
       powershellThrows?: boolean;
     }) {
-      const calls: Array<{ file: string; args: string[] }> = [];
-      const runCmd = (file: string, args: string[]): string => {
-        calls.push({ file, args });
-        if (file === 'whoami') return options.whoami ?? 'desktop\\alice\r\n';
+      const calls: Array<{ file: string; args: string[]; env?: NodeJS.ProcessEnv }> = [];
+      const runCmd = (file: string, args: string[], env?: NodeJS.ProcessEnv): string => {
+        calls.push({ file, args, ...(env ? { env } : {}) });
+        if (file === 'whoami') return options.whoami ?? '"DESKTOP\\alice","S-1-5-21-100-1001"\r\n';
         if (file === 'icacls') {
           if (args.includes('/inheritance:r')) return 'processed';
           if (args.includes('/setowner')) {
@@ -472,13 +473,142 @@ describe('ConfigStore', () => {
       });
 
       expect(existsSync(target)).toBe(true);
-      expect(mock.calls.some((c) => c.file === 'icacls' && c.args.includes('/inheritance:r'))).toBe(true);
-      expect(mock.calls.some((c) => c.file === 'icacls' && c.args.includes('/setowner') && c.args.includes('desktop\\alice'))).toBe(true);
+      expect(mock.calls.some((c) => c.file === 'whoami' && c.args.join(' ') === '/user /fo csv /nh')).toBe(true);
+      expect(
+        mock.calls.some(
+          (c) =>
+            c.file === 'icacls' &&
+            c.args.includes('/inheritance:r') &&
+            c.args.includes('*S-1-5-21-100-1001:(OI)(CI)F'),
+        ),
+      ).toBe(true);
+      expect(
+        mock.calls.some((c) => c.file === 'icacls' && c.args.includes('/setowner') && c.args.includes('*S-1-5-21-100-1001')),
+      ).toBe(true);
       const psCall = mock.calls.find((c) => c.file === 'powershell');
+      expect(psCall?.env?.POPOST_ACL_PATH).toBe(target);
+      expect(psCall?.args.join(' ')).toContain('$env:POPOST_ACL_PATH');
+      expect(psCall?.args.join(' ')).not.toContain(target);
       expect(psCall?.args.join(' ')).toContain('S-1-5-18');
       expect(psCall?.args.join(' ')).toContain('S-1-5-32-544');
       expect(psCall?.args.join(' ')).toContain('0x520D0156');
       expect(psCall?.args.join(' ')).toContain('riskyAces');
+    });
+
+    it('passes curly-quote paths via POPOST_ACL_PATH env var and uses pure-ASCII SID for non-ASCII usernames', () => {
+      const base = mkdtempSync(join(tmpdir(), 'wb-winacl-sid-'));
+      dirs.push(base);
+      const curlyDir = join(base, 'dir\u2018quote\u2019here');
+      const mock = makeWin32CmdMock({
+        whoami: '"PC\\张三\ufffd","S-1-5-21-200-2002"\r\n',
+        ownerJson: JSON.stringify({
+          owner: 'PC\\张三',
+          ownerSid: 'S-1-5-21-200-2002',
+          userSid: 'S-1-5-21-200-2002',
+          isAdmin: false,
+          riskyAces: [],
+        }),
+      });
+
+      prepareSecureWin32WrapperDir(curlyDir, {
+        label: 'fallback wrapper root',
+        verifyAcl: true,
+        deps: { runtimePlatform: 'win32', runCmd: mock.runCmd },
+      });
+
+      expect(existsSync(curlyDir)).toBe(true);
+      expect(
+        mock.calls.some(
+          (c) => c.file === 'icacls' && c.args.includes('/grant:r') && c.args.includes('*S-1-5-21-200-2002:(OI)(CI)F'),
+        ),
+      ).toBe(true);
+      expect(
+        mock.calls.some((c) => c.file === 'icacls' && c.args.includes('/setowner') && c.args.includes('*S-1-5-21-200-2002')),
+      ).toBe(true);
+      const psCall = mock.calls.find((c) => c.file === 'powershell');
+      expect(psCall?.env?.POPOST_ACL_PATH).toBe(curlyDir);
+      expect(psCall?.args.join(' ')).toContain('Get-Acl -LiteralPath $env:POPOST_ACL_PATH');
+      expect(psCall?.args.join(' ')).not.toContain('\u2018');
+      expect(psCall?.args.join(' ')).not.toContain('\u2019');
+
+      // Non-SID whoami output fails closed instead of passing raw username to icacls
+      const badWhoamiDir = join(base, 'bad-whoami');
+      const badMock = makeWin32CmdMock({ whoami: 'desktop\\alice\r\n' });
+      expect(() =>
+        prepareSecureWin32WrapperDir(badWhoamiDir, {
+          label: 'fallback wrapper root',
+          verifyAcl: true,
+          deps: { runtimePlatform: 'win32', runCmd: badMock.runCmd },
+        }),
+      ).toThrow(/untrusted/i);
+      expect(badMock.calls.some((c) => c.file === 'icacls')).toBe(false);
+      expect(existsSync(badWhoamiDir)).toBe(false);
+    });
+
+    it('does not run icacls /inheritance:r or /setowner when mkdirSync loses a race (returns undefined)', async () => {
+      const base = mkdtempSync(join(tmpdir(), 'wb-winacl-race-'));
+      dirs.push(base);
+      const racedDir = join(base, 'raced');
+      vi.resetModules();
+      try {
+        vi.doMock('node:fs', async (importOriginal) => {
+          const actual = await importOriginal<typeof import('node:fs')>();
+          let firstStat = true;
+          return {
+            ...actual,
+            lstatSync: (p: Parameters<typeof actual.lstatSync>[0]) => {
+              if (String(p) === racedDir && firstStat) {
+                firstStat = false;
+                throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+              }
+              return actual.lstatSync(p);
+            },
+            mkdirSync: (p: Parameters<typeof actual.mkdirSync>[0], opts?: Parameters<typeof actual.mkdirSync>[1]) => {
+              if (String(p) === racedDir) {
+                actual.mkdirSync(p, opts);
+                return undefined;
+              }
+              return actual.mkdirSync(p, opts);
+            },
+          };
+        });
+        const mod = await import('../config.ts');
+        const mock = makeWin32CmdMock({});
+        mod.prepareSecureWin32WrapperDir(racedDir, {
+          label: 'fallback wrapper root',
+          verifyAcl: true,
+          deps: { runtimePlatform: 'win32', runCmd: mock.runCmd },
+        });
+        expect(existsSync(racedDir)).toBe(true);
+        expect(mock.calls.some((c) => c.file === 'icacls')).toBe(false);
+      } finally {
+        vi.doUnmock('node:fs');
+        vi.resetModules();
+      }
+    });
+
+    it('preserves non-policy fallback error reason instead of swallowing it into generic metacharacter message', () => {
+      if (process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0)) return;
+      const prevLocalAppData = process.env.LOCALAPPDATA;
+      const prevSystemDrive = process.env.SystemDrive;
+      const roParent = mkdtempSync(join(tmpdir(), 'wb-winro-'));
+      const fakeDrive = join(roParent, 'drv');
+      mkdirSync(fakeDrive);
+      dirs.push(roParent);
+      try {
+        chmodSync(roParent, 0o500);
+        process.env.LOCALAPPDATA = 'C:\\Users\\Alice Smith\\AppData\\Local';
+        process.env.SystemDrive = fakeDrive;
+        expect(() =>
+          ensureSpaceSafeCommand(['C:\\Program Files\\nodejs\\node.exe', 'C:\\My Scripts\\gen.mjs'], undefined, 'win32'),
+        ).toThrow(/EACCES|permission denied/i);
+      } finally {
+        chmodSync(roParent, 0o700);
+        if (prevLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+        else process.env.LOCALAPPDATA = prevLocalAppData;
+        if (prevSystemDrive === undefined) delete process.env.SystemDrive;
+        else process.env.SystemDrive = prevSystemDrive;
+      }
     });
 
     it('prevents elevated admin self-lockout when owner is BUILTIN\\Administrators or SYSTEM even if /setowner fails', () => {

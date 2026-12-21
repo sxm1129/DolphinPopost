@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { ConfigStore } from './config.ts';
 import { assertSupportedNodeVersion, WorkbenchDb } from './db.ts';
 import { JobEventHub } from './event-hub.ts';
-import { ReplicationPipeline } from './pipeline.ts';
+import { killActivePipelineProcessesSync, ReplicationPipeline } from './pipeline.ts';
 import { JobQueue } from './queue.ts';
 import { createRequestHandler } from './router.ts';
 import { StudioProcessPool } from './studio-pool.ts';
@@ -154,6 +154,7 @@ const shutdown = () => {
   hub.close();
   server.closeAllConnections?.();
   const forceExit = setTimeout(() => {
+    killActivePipelineProcessesSync();
     closeDbOnce();
     process.exit(0);
   }, 6500);
@@ -177,6 +178,7 @@ if (process.platform !== 'win32') {
   process.on('SIGHUP', shutdown);
 }
 process.once('exit', () => {
+  killActivePipelineProcessesSync();
   closeDbOnce();
   studioPool.closeAllSync();
 });

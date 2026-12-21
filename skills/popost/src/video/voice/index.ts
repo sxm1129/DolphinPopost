@@ -57,6 +57,41 @@ export const commandSpeaker = (rt: Runtime, wallet: Wallet = NOTHING()): Speaker
  * speaker whose settings live outside its command line (a voice in its own environment) speaks the same line the same
  * way until `.popost/video-cache/voice/` is deleted; POPOST_VIDEO_CACHE=off speaks every line.
  */
+const MAX_REF_AUDIO_HASH_BYTES = 100 * 1024 * 1024;
+const MAX_REF_AUDIO_CACHE_ENTRIES = 64;
+const refAudioHashCache = new WeakMap<Runtime['fs'], Map<string, string>>();
+
+const memoizedRefAudioHash = async (rt: Runtime, refAudio: string): Promise<string> => {
+  if (/^(?:https?:|data:)/i.test(refAudio)) return 'ref:' + sha256(refAudio);
+  const resolved = rt.path.resolve(rt.cwd, refAudio);
+  const stat = await rt.fs.stat(resolved).catch(() => null);
+  if (!stat?.isFile) return 'missing:' + sha256(resolved);
+  if (stat.size > MAX_REF_AUDIO_HASH_BYTES) return 'oversize:' + sha256(`${resolved}\0${stat.size}\0${stat.mtimeMs}`);
+  const key = `${resolved}\0${stat.size}\0${stat.mtimeMs}`;
+  let cache = refAudioHashCache.get(rt.fs);
+  const cached = cache?.get(key);
+  if (cached !== undefined && cache) {
+    cache.delete(key);
+    cache.set(key, cached);
+    return cached;
+  }
+  const bytes = await rt.fs.readFile(resolved).catch(() => undefined);
+  if (!bytes) return 'missing:' + sha256(resolved);
+  const hash = 'file:' + sha256(bytes);
+  if (bytes.byteLength === stat.size) {
+    if (!cache) {
+      cache = new Map();
+      refAudioHashCache.set(rt.fs, cache);
+    }
+    if (cache.size >= MAX_REF_AUDIO_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(key, hash);
+  }
+  return hash;
+};
+
 const envVoiceIdentity = async (rt: Runtime): Promise<string> => {
   const baseUrl = (rt.env.MAAS_BASE_URL ?? '').trim();
   const model = (rt.env.MAAS_TTS_MODEL ?? '').trim();
@@ -64,15 +99,7 @@ const envVoiceIdentity = async (rt: Runtime): Promise<string> => {
   const refText = (rt.env.MAAS_TTS_REF_TEXT ?? '').trim();
   const refAudio = (rt.env.MAAS_TTS_REF_AUDIO ?? '').trim();
   if (!baseUrl && !model && !defaultVoice && !refText && !refAudio) return '';
-  let refAudioHash = '';
-  if (refAudio) {
-    if (/^(?:https?:|data:)/i.test(refAudio)) {
-      refAudioHash = 'ref:' + sha256(refAudio);
-    } else {
-      const bytes = await rt.fs.readFile(refAudio).catch(() => undefined);
-      refAudioHash = bytes ? 'file:' + sha256(bytes) : 'missing:' + sha256(refAudio);
-    }
-  }
+  const refAudioHash = refAudio ? await memoizedRefAudioHash(rt, refAudio) : '';
   return ':' + sha256(JSON.stringify({ baseUrl, model, defaultVoice, refText, refAudioHash }));
 };
 

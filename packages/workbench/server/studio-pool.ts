@@ -366,6 +366,7 @@ export class StudioProcessPool {
   private readonly opening = new Map<string, Promise<StudioSessionInfo>>();
   private readonly openingProcs = new Map<string, OpeningStudio>();
   private readonly closing = new Map<string, Promise<void>>();
+  private readonly closingProcs = new Set<ChildProcess>();
   private readonly sweeper: ReturnType<typeof setInterval>;
   private readonly idleTtlMs: number;
   private readonly startupTimeoutMs: number;
@@ -607,12 +608,13 @@ export class StudioProcessPool {
 
       const killAndTrack = (timeoutMs = 3500): Promise<void> => {
         if (!killPromise) {
-          killPromise = this.trackClosing(options.jobId, terminateChildAndWait(proc, done, timeoutMs));
+          killPromise = this.trackClosing(options.jobId, terminateChildAndWait(proc, done, timeoutMs), proc);
         }
         return killPromise;
       };
 
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let detachAbort = () => {};
       const openingEntry: OpeningStudio = {
         proc,
         cancelled: false,
@@ -620,6 +622,7 @@ export class StudioProcessPool {
         cancel: (timeoutMs = 3500) => {
           openingEntry.cancelled = true;
           clearOpeningProc();
+          detachAbort();
           if (!settled) {
             settled = true;
             if (timer !== undefined) {
@@ -640,14 +643,25 @@ export class StudioProcessPool {
         onAbort();
         return;
       }
-      options.signal?.addEventListener('abort', onAbort, { once: true });
-      const detachAbort = () => options.signal?.removeEventListener('abort', onAbort);
-      proc.once('exit', detachAbort);
-      proc.once('error', detachAbort);
+      if (options.signal) {
+        const signal = options.signal;
+        let detached = false;
+        detachAbort = () => {
+          if (detached) return;
+          detached = true;
+          signal.removeEventListener('abort', onAbort);
+          proc.removeListener('exit', detachAbort);
+          proc.removeListener('error', detachAbort);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        proc.once('exit', detachAbort);
+        proc.once('error', detachAbort);
+      }
 
       timer = setTimeout(() => {
         if (settled) return;
         settled = true;
+        detachAbort();
         clearOpeningProc();
         void killAndTrack(3500);
         reject(
@@ -660,6 +674,7 @@ export class StudioProcessPool {
 
       proc.on('error', (err) => {
         clearOpeningProc();
+        detachAbort();
         if (this.sessions.get(options.jobId)?.proc === proc) {
           this.sessions.delete(options.jobId);
         }
@@ -705,6 +720,7 @@ export class StudioProcessPool {
             } catch (urlErr) {
               settled = true;
               clearTimeout(timer);
+              detachAbort();
               clearOpeningProc();
               void killAndTrack(3500);
               reject(
@@ -719,6 +735,7 @@ export class StudioProcessPool {
             if (openingEntry.cancelled || this.closed) {
               settled = true;
               clearTimeout(timer);
+              detachAbort();
               clearOpeningProc();
               void killAndTrack(3500);
               reject(
@@ -732,6 +749,7 @@ export class StudioProcessPool {
 
             settled = true;
             clearTimeout(timer);
+            detachAbort();
             clearOpeningProc();
             stdoutBuf = '';
             const port = Number(parsedUrl.port) || (parsedUrl.protocol === 'https:' ? 443 : 80);
@@ -754,6 +772,7 @@ export class StudioProcessPool {
           if (parsed.ok === false) {
             settled = true;
             clearTimeout(timer);
+            detachAbort();
             clearOpeningProc();
             void killAndTrack(3500);
             reject(new StudioPoolError(502, parsed.error || 'Studio refused to start'));
@@ -769,6 +788,7 @@ export class StudioProcessPool {
 
       proc.on('exit', (code) => {
         clearOpeningProc();
+        detachAbort();
         if (this.sessions.get(options.jobId)?.proc === proc) {
           this.sessions.delete(options.jobId);
         }
@@ -781,7 +801,13 @@ export class StudioProcessPool {
     });
   }
 
-  private trackClosing(jobId: string, wait: Promise<void>): Promise<void> {
+  private trackClosing(jobId: string, wait: Promise<void>, proc?: ChildProcess): Promise<void> {
+    if (proc) {
+      this.closingProcs.add(proc);
+      void wait.finally(() => {
+        this.closingProcs.delete(proc);
+      });
+    }
     const prev = this.closing.get(jobId);
     const combined = prev ? Promise.all([prev, wait]).then(() => undefined) : wait;
     this.closing.set(jobId, combined);
@@ -803,7 +829,7 @@ export class StudioProcessPool {
     const entry = this.sessions.get(jobId);
     if (!entry) return;
     this.sessions.delete(jobId);
-    void this.trackClosing(jobId, terminateChildAndWait(entry.proc, entry.done, 3500));
+    void this.trackClosing(jobId, terminateChildAndWait(entry.proc, entry.done, 3500), entry.proc);
   }
 
   async closeJobAndWait(jobId: string, timeoutMs = 6000): Promise<void> {
@@ -824,7 +850,7 @@ export class StudioProcessPool {
     const entry = this.sessions.get(jobId);
     if (entry) {
       this.sessions.delete(jobId);
-      waits.push(this.trackClosing(jobId, terminateChildAndWait(entry.proc, entry.done, timeoutMs)));
+      waits.push(this.trackClosing(jobId, terminateChildAndWait(entry.proc, entry.done, timeoutMs), entry.proc));
     }
 
     if (waits.length > 0) {
@@ -863,6 +889,10 @@ export class StudioProcessPool {
     for (const [jobId, entry] of this.sessions.entries()) {
       this.sessions.delete(jobId);
       terminateChildSync(entry.proc, deps);
+    }
+    for (const proc of [...this.closingProcs]) {
+      this.closingProcs.delete(proc);
+      terminateChildSync(proc, deps);
     }
   }
 

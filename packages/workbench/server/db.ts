@@ -325,7 +325,7 @@ export class WorkbenchDb {
     const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(200, Math.floor(limit))) : 50;
     const safeOffset = Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : 0;
     const rows = this.db
-      .prepare('SELECT * FROM jobs ORDER BY updated_at DESC LIMIT ? OFFSET ?')
+      .prepare('SELECT * FROM jobs ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?')
       .all(safeLimit, safeOffset) as unknown as RawJobRow[];
     return rows.map((row) => rowToJob(row));
   }
@@ -460,14 +460,14 @@ export class WorkbenchDb {
 
   listAssets(jobId: string): JobAsset[] {
     const rows = this.db
-      .prepare('SELECT * FROM job_assets WHERE job_id = ? ORDER BY created_at ASC')
+      .prepare('SELECT * FROM job_assets WHERE job_id = ? ORDER BY created_at ASC, id ASC')
       .all(jobId) as unknown as RawAssetRow[];
     return rows.map(rowToAsset);
   }
 
   getAssetByRole(jobId: string, role: AssetRole): JobAsset | null {
     const row = this.db
-      .prepare('SELECT * FROM job_assets WHERE job_id = ? AND role = ? ORDER BY created_at DESC LIMIT 1')
+      .prepare('SELECT * FROM job_assets WHERE job_id = ? AND role = ? ORDER BY created_at DESC, id DESC LIMIT 1')
       .get(jobId, role) as unknown as RawAssetRow | undefined;
     return row ? rowToAsset(row) : null;
   }

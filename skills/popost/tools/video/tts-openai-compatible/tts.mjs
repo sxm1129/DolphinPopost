@@ -81,6 +81,29 @@ const TTS_FORMAT_BY_EXT = Object.freeze({
   '.wav': 'wav',
 });
 
+function isAmbiguousSubmitStatus(status) {
+  return status === 408 || (status >= 500 && status <= 599);
+}
+
+function isPreConnectError(err) {
+  let cur = err;
+  for (let depth = 0; cur && typeof cur === 'object' && depth < 4; depth += 1) {
+    if (cur.name === 'AbortError' || cur.name === 'TimeoutError') return false;
+    if (cur.code === 'ECONNREFUSED' || cur.code === 'ENOTFOUND' || cur.code === 'EAI_AGAIN') return true;
+    cur = cur.cause;
+  }
+  return false;
+}
+
+function formatErrorDetail(err) {
+  const message = err instanceof Error ? err.message : String(err);
+  const code =
+    err && typeof err === 'object' && typeof err.code === 'string' && err.code.trim()
+      ? err.code.trim()
+      : '';
+  return code ? `${code}: ${message}` : message;
+}
+
 export function toAudioDataUri(filePath, opts = {}) {
   return toDataUri(filePath, 'audio/wav', opts);
 }
@@ -227,6 +250,12 @@ export async function runTts(argv, env = process.env, deps = {}) {
   };
 
   const writeBase64Audio = (rawB64) => {
+    if (!/[^\s=]/.test(rawB64)) {
+      const err = new Error('TTS response decoded to an empty audio buffer');
+      err.code = 'INVALID_MEDIA_RESPONSE';
+      err.retryable = false;
+      throw err;
+    }
     const buf = decodeBase64MediaLimited(rawB64, downloadMaxBytes);
     validateMediaResponse(null, buf, 'audio', apiKey);
     writeFileAtomic(outWav, buf);
@@ -240,25 +269,48 @@ export async function runTts(argv, env = process.env, deps = {}) {
     let jobId = null;
     let jobState = null;
     if (existsSync(jobFile)) {
+      let saved;
       try {
-        const saved = JSON.parse(readFileSync(jobFile, 'utf8'));
-        const savedJobId = extractJobId({ job_id: saved?.jobId });
-        if (saved && saved.reqHash === reqHash && savedJobId) {
-          jobId = savedJobId;
-          const savedCreatedAtMs = Date.parse(saved.createdAt);
-          const savedFirstMissAtMs = Date.parse(saved.firstMissAt);
-          jobState = {
-            jobId,
-            reqHash,
-            model: typeof saved.model === 'string' && saved.model ? saved.model : model,
-            createdAt: Number.isFinite(savedCreatedAtMs) ? saved.createdAt : new Date(nowImpl()).toISOString(),
-            hasSeenJob: Boolean(saved.hasSeenJob),
-            pollMisses: nonNegativeInt(saved.pollMisses, 0),
-            ...(Number.isFinite(savedFirstMissAtMs) ? { firstMissAt: saved.firstMissAt } : {}),
-          };
-        }
-      } catch {
-        // ignore corrupted job file and submit fresh
+        saved = JSON.parse(readFileSync(jobFile, 'utf8'));
+      } catch (err) {
+        return {
+          exitCode: 1,
+          stderr: redactSecret(
+            `OUTCOME_UNKNOWN: Existing job sidecar ${jobFile} is unreadable or corrupted (check upstream history or remove it explicitly before retrying): ${formatErrorDetail(err)}`,
+            apiKey,
+          ),
+        };
+      }
+      const savedJobId = extractJobId({ job_id: saved?.jobId });
+      if (
+        !saved ||
+        typeof saved !== 'object' ||
+        Array.isArray(saved) ||
+        typeof saved.reqHash !== 'string' ||
+        !saved.reqHash ||
+        !savedJobId
+      ) {
+        return {
+          exitCode: 1,
+          stderr: redactSecret(
+            `OUTCOME_UNKNOWN: Existing job sidecar ${jobFile} is missing valid jobId/reqHash fields (check upstream history or remove it explicitly before retrying)`,
+            apiKey,
+          ),
+        };
+      }
+      if (saved.reqHash === reqHash) {
+        jobId = savedJobId;
+        const savedCreatedAtMs = Date.parse(saved.createdAt);
+        const savedFirstMissAtMs = Date.parse(saved.firstMissAt);
+        jobState = {
+          jobId,
+          reqHash,
+          model: typeof saved.model === 'string' && saved.model ? saved.model : model,
+          createdAt: Number.isFinite(savedCreatedAtMs) ? saved.createdAt : new Date(nowImpl()).toISOString(),
+          hasSeenJob: Boolean(saved.hasSeenJob),
+          pollMisses: nonNegativeInt(saved.pollMisses, 0),
+          ...(Number.isFinite(savedFirstMissAtMs) ? { firstMissAt: saved.firstMissAt } : {}),
+        };
       }
     }
 
@@ -312,35 +364,85 @@ export async function runTts(argv, env = process.env, deps = {}) {
         'Content-Type': 'application/json',
         ...(sendIdempotencyKey ? { 'Idempotency-Key': reqHash } : {}),
       };
-      const res = await fetchSafe(`${baseUrl}/v1/audio/speech`, {
-        method: 'POST',
-        headers: submitHeaders,
-        body: JSON.stringify(body),
-      });
+      let res;
+      try {
+        res = await fetchSafe(`${baseUrl}/v1/audio/speech`, {
+          method: 'POST',
+          headers: submitHeaders,
+          body: JSON.stringify(body),
+        });
+      } catch (err) {
+        if (err && typeof err === 'object' && err.retryable === false) {
+          throw err;
+        }
+        if (isPreConnectError(err)) {
+          return {
+            exitCode: 1,
+            stderr: redactSecret(`TTS submit could not connect: ${formatErrorDetail(err)}`, apiKey),
+          };
+        }
+        return {
+          exitCode: 1,
+          stderr: redactSecret(
+            `TTS submit failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${formatErrorDetail(err)}`,
+            apiKey,
+          ),
+        };
+      }
 
       if (!res.ok) {
         const errRaw = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
+        if (isAmbiguousSubmitStatus(res.status)) {
+          return {
+            exitCode: 1,
+            stderr: `TTS failed HTTP ${res.status} (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${safeSnippet(errRaw, 300, apiKey)}`,
+          };
+        }
         return { exitCode: 1, stderr: `TTS failed HTTP ${res.status}: ${safeSnippet(errRaw, 300, apiKey)}` };
       }
 
       const contentType = String(res.headers.get('content-type') || '').toLowerCase();
       const mime = contentType.split(';')[0].trim();
       if (mime !== 'application/json' && !mime.endsWith('+json')) {
-        const buf = await readResponseBytesLimited(res, downloadMaxBytes);
-        validateMediaResponse(res, buf, 'audio', apiKey);
-        writeFileAtomic(outWav, buf);
+        try {
+          const buf = await readResponseBytesLimited(res, downloadMaxBytes);
+          validateMediaResponse(res, buf, 'audio', apiKey);
+          writeFileAtomic(outWav, buf);
+        } catch (err) {
+          return {
+            exitCode: 1,
+            stderr: redactSecret(
+              `TTS returned HTTP ${res.status} but reading or saving the audio failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${formatErrorDetail(err)}`,
+              apiKey,
+            ),
+          };
+        }
         removeIfExists(jobFile);
         return { exitCode: 0, stderr: '' };
       }
 
       // Asynchronous audio task (e.g. voice-clone models returning {"id": "...", "status": "processing"})
       // or JSON envelope containing b64_json / audio_url audio
-      const text = await readResponseTextLimited(res, b64EnvelopeMaxBytes);
+      let text;
+      try {
+        text = await readResponseTextLimited(res, b64EnvelopeMaxBytes);
+      } catch (err) {
+        return {
+          exitCode: 1,
+          stderr: redactSecret(
+            `TTS submit returned HTTP ${res.status} but reading the body failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${formatErrorDetail(err)}`,
+            apiKey,
+          ),
+        };
+      }
       let created;
       try {
         created = JSON.parse(text);
       } catch {
-        return { exitCode: 1, stderr: `TTS JSON response is invalid: ${safeSnippet(text, 200, apiKey)}` };
+        return {
+          exitCode: 1,
+          stderr: `TTS JSON response is invalid (HTTP ${res.status}, OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${safeSnippet(text, 200, apiKey)}`,
+        };
       }
 
       const createdStatus = typeof created?.status === 'string' ? created.status.trim().toLowerCase() : '';
@@ -350,14 +452,34 @@ export async function runTts(argv, env = process.env, deps = {}) {
 
       const inlineB64 = extractBase64(created);
       if (inlineB64 && (!createdStatus || TERMINAL_SUCCESS_STATES.has(createdStatus))) {
-        writeBase64Audio(inlineB64);
+        try {
+          writeBase64Audio(inlineB64);
+        } catch (err) {
+          return {
+            exitCode: 1,
+            stderr: redactSecret(
+              `TTS audio was generated but decoding or saving b64_json failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${formatErrorDetail(err)}`,
+              apiKey,
+            ),
+          };
+        }
         removeIfExists(jobFile);
         return { exitCode: 0, stderr: '' };
       }
 
       const inlineUrl = extractMediaUrl(created, 'audio_url');
       if (inlineUrl && (!createdStatus || TERMINAL_SUCCESS_STATES.has(createdStatus))) {
-        await downloadAudio(inlineUrl, nowImpl() + timeoutMs);
+        try {
+          await downloadAudio(inlineUrl, nowImpl() + timeoutMs);
+        } catch (err) {
+          return {
+            exitCode: 1,
+            stderr: redactSecret(
+              `TTS audio was generated but downloading the result failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${formatErrorDetail(err)}`,
+              apiKey,
+            ),
+          };
+        }
         removeIfExists(jobFile);
         return { exitCode: 0, stderr: '' };
       }
@@ -442,7 +564,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
             throw createHttpError(pollRes.status, `TTS poll failed HTTP ${pollRes.status}: ${snippet}`, retryAfterMs);
           }
 
-          const pollText = await readResponseTextLimited(pollRes, b64EnvelopeMaxBytes);
+          const pollText = await readResponseTextLimited(pollRes, jsonMaxBytes);
           let state;
           try {
             state = JSON.parse(pollText);

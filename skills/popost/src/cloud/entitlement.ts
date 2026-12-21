@@ -85,9 +85,9 @@ export class ExportEntitlement {
     return this.rt.refreshAccount ? { ...this.rt, ...this.rt.refreshAccount() } : this.rt;
   }
 
-  private client(): PopostClient | null {
+  private client(rt: Runtime): PopostClient | null {
     try {
-      return new PopostClient(this.runtime);
+      return new PopostClient(rt);
     } catch {
       return null; // an unusable POPOST_BASE_URL: nothing can be asked
     }
@@ -107,7 +107,7 @@ export class ExportEntitlement {
     return this.pricingUrlFor(lang, this.cloudMode() === 'off' ? this.rt : this.runtime);
   }
 
-  private async read(client: PopostClient, scope: string): Promise<void> {
+  private async read(client: PopostClient, scope: string, isCurrent: () => boolean): Promise<void> {
     let plan: Known['plan'] = null;
     let failed = false;
     try {
@@ -115,6 +115,7 @@ export class ExportEntitlement {
     } catch {
       failed = true;
     }
+    if (!isCurrent()) return;
     const now = this.rt.now().getTime();
     // A failed read keeps what was known of the same account and is retried soon.
     if (failed && this.known?.scope === scope && this.known.plan) this.known = { ...this.known, at: now - ENTITLEMENT_TTL_MS + RETRY_MS };
@@ -123,8 +124,10 @@ export class ExportEntitlement {
 
   /** The current entitlement; `fresh` asks the platform again instead of trusting an answer of the last minutes. */
   async status(lang: CloudLang, fresh = false): Promise<Entitlement> {
-    if (this.cloudMode() === 'off') {
+    const mode = this.cloudMode();
+    if (mode === 'off') {
       this.known = undefined;
+      this.reading = undefined;
       return {
         ok: true,
         state: 'unknown',
@@ -137,26 +140,30 @@ export class ExportEntitlement {
       };
     }
     const runtime = this.runtime;
-    const client = this.client();
+    const client = this.client(runtime);
     const connected = Boolean(client?.hasKey());
     const base = {
       ok: true as const,
-      pricingUrl: this.pricingUrl(lang),
+      pricingUrl: this.pricingUrlFor(lang, runtime),
       canOpenExternal: Boolean(this.rt.openExternal),
-      canConnect: !connected && this.cloudMode() === 'anonymous',
+      canConnect: !connected && mode === 'anonymous',
     };
     if (!client || !connected) {
       this.known = undefined;
+      this.reading = undefined;
       return { ...base, state: 'unknown', connected: false, premium: false, verified: false };
     }
     const scope = `${client.baseUrl}|${runtime.credentialScope ?? runtime.env.POPOST_API_KEY ?? ''}`;
     const age = this.known?.scope === scope ? this.rt.now().getTime() - this.known.at : Infinity;
     if (age >= (fresh ? ENTITLEMENT_FRESH_MS : ENTITLEMENT_TTL_MS)) {
-      if (this.reading?.scope !== scope) {
-        const reading = { scope, done: this.read(client, scope).finally(() => void (this.reading === reading && (this.reading = undefined))) };
-        this.reading = reading;
+      let active = this.reading;
+      if (active?.scope !== scope) {
+        const created: { scope: string; done: Promise<void> } = { scope, done: Promise.resolve() };
+        this.reading = created;
+        created.done = this.read(client, scope, () => this.reading === created).finally(() => void (this.reading === created && (this.reading = undefined)));
+        active = created;
       }
-      await this.reading.done;
+      await active.done;
     }
     const plan = this.known?.scope === scope ? this.known.plan : null;
     if (!plan) return { ...base, state: 'unknown', connected: true, premium: false, verified: false };

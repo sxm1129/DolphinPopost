@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
@@ -100,7 +100,7 @@ function safeFpsFromProbe(fps: number | null | undefined): number {
   return Math.abs(fps - rounded) < 0.01 ? rounded : Number(fps.toFixed(3));
 }
 
-function parseLastJsonObject<T = Record<string, unknown>>(stdout: string): T | null {
+export function parseLastJsonObject<T = Record<string, unknown>>(stdout: string): T | null {
   const trimmed = stdout.trim();
   if (!trimmed) return null;
   try {
@@ -109,11 +109,12 @@ function parseLastJsonObject<T = Record<string, unknown>>(stdout: string): T | n
       return direct as T;
     }
   } catch {
-    // scan for last balanced JSON object after log prefixes
+    // scan for last balanced top-level JSON object after log prefixes
   }
 
-  // Single O(N) stack scan collects balanced spans and parses last outer-first with bounded budgets.
-  const spans: Array<[number, number]> = [];
+  // Single O(N) stack scan collects ONLY top-level balanced spans (depth 0 after pop) so inner
+  // sub-objects are never mistaken for a truncated or broken outer JSON payload.
+  const topLevelSpans: Array<[number, number]> = [];
   const openStack: number[] = [];
   let inString = false;
   let escaped = false;
@@ -130,40 +131,51 @@ function parseLastJsonObject<T = Record<string, unknown>>(stdout: string): T | n
     } else if (ch === '{') {
       openStack.push(i);
     } else if (ch === '}' && openStack.length > 0) {
-      spans.push([openStack.pop()!, i]);
+      const start = openStack.pop()!;
+      if (openStack.length === 0) {
+        topLevelSpans.push([start, i]);
+      }
     }
   }
-  // Prefer rightmost spans first, and outer span before inner span at the same end index.
-  spans.sort((a, b) => b[1] - a[1] || a[0] - b[0]);
-  let attempts = 0;
-  let sliceBytes = 0;
+
   const MAX_PARSE_ATTEMPTS = 200;
   const MAX_SLICE_BYTES = 8 * 1024 * 1024;
-  let sawUnclosedOrFailed = openStack.length > 0;
+  const MAX_FALLBACK_TRIES = 20;
+  const MAX_FALLBACK_SLICE_BYTES = 8 * 1024 * 1024;
+
   let best: { parsed: T; start: number; end: number } | null = null;
-  for (const [start, end] of spans) {
-    const len = end - start + 1;
-    if (attempts >= MAX_PARSE_ATTEMPTS || sliceBytes + len > MAX_SLICE_BYTES) break;
-    attempts += 1;
-    sliceBytes += len;
-    try {
-      const parsed = JSON.parse(trimmed.slice(start, end + 1)) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        best = { parsed: parsed as T, start, end };
-        break;
+  const hasUnclosedOuter = openStack.length > 0;
+  if (!hasUnclosedOuter) {
+    // Rightmost top-level spans first.
+    topLevelSpans.sort((a, b) => b[1] - a[1] || a[0] - b[0]);
+    let attempts = 0;
+    let sliceBytes = 0;
+    for (const [start, end] of topLevelSpans) {
+      const len = end - start + 1;
+      if (attempts >= MAX_PARSE_ATTEMPTS || sliceBytes + len > MAX_SLICE_BYTES) break;
+      attempts += 1;
+      sliceBytes += len;
+      try {
+        const parsed = JSON.parse(trimmed.slice(start, end + 1)) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          best = { parsed: parsed as T, start, end };
+          break;
+        }
+      } catch {
+        // keep scanning earlier top-level spans
       }
-      sawUnclosedOrFailed = true;
-    } catch {
-      sawUnclosedOrFailed = true;
-      // keep scanning earlier balanced spans
+    }
+    if (best && best.end === trimmed.length - 1) {
+      return best.parsed;
     }
   }
-  if (best && !sawUnclosedOrFailed && best.end === trimmed.length - 1) {
-    return best.parsed;
-  }
-  // Fallback when primary scan is incomplete, failed, or ended early (e.g. unbalanced '{' + '"' prefix desynced inString).
+
+  // Fallback scan from the end for line-anchored complete top-level objects using its own budget.
+  // This recovers when an unbalanced '{' + '"' prefix desynced inString, while still returning null
+  // if the trailing JSON object itself is truncated.
+  let fallbackSliceBytes = 0;
   let searchFrom = trimmed.length;
-  for (let tries = 0; tries < 20 && searchFrom >= 0; tries++) {
+  for (let tries = 0; tries < MAX_FALLBACK_TRIES && searchFrom >= 0; tries++) {
     const nlIdx = trimmed.lastIndexOf('\n{', searchFrom);
     const start = nlIdx >= 0 ? nlIdx + 1 : trimmed[0] === '{' ? 0 : -1;
     if (start < 0) break;
@@ -171,6 +183,7 @@ function parseLastJsonObject<T = Record<string, unknown>>(stdout: string): T | n
     let localInString = false;
     let localEscaped = false;
     let reachedEnd = false;
+    let closedAt = -1;
     for (let i = start; i < trimmed.length; i++) {
       const ch = trimmed[i];
       if (localInString) {
@@ -184,23 +197,33 @@ function parseLastJsonObject<T = Record<string, unknown>>(stdout: string): T | n
       else if (ch === '}') {
         depth -= 1;
         if (depth === 0) {
-          const len = i - start + 1;
-          if (sliceBytes + len <= MAX_SLICE_BYTES) {
-            sliceBytes += len;
-            try {
-              const parsed = JSON.parse(trimmed.slice(start, i + 1)) as unknown;
-              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                if (!best || i > best.end || (i === best.end && start < best.start)) {
-                  best = { parsed: parsed as T, start, end: i };
-                }
-                reachedEnd = i === trimmed.length - 1;
-              }
-            } catch {
-              // keep trying earlier line-anchored objects
-            }
-          }
+          closedAt = i;
           break;
         }
+      }
+    }
+    if (closedAt < 0) {
+      // Unclosed trailing line-anchored JSON object: never fall back to an earlier object or inner span.
+      if (!best && /^\{\s*(?:"|\})/.test(trimmed.slice(start, Math.min(trimmed.length, start + 32)))) {
+        return null;
+      }
+      if (nlIdx < 0) break;
+      searchFrom = nlIdx - 1;
+      continue;
+    }
+    const len = closedAt - start + 1;
+    if (fallbackSliceBytes + len <= MAX_FALLBACK_SLICE_BYTES) {
+      fallbackSliceBytes += len;
+      try {
+        const parsed = JSON.parse(trimmed.slice(start, closedAt + 1)) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          if (!best || closedAt > best.end || (closedAt === best.end && start < best.start)) {
+            best = { parsed: parsed as T, start, end: closedAt };
+          }
+          reachedEnd = closedAt === trimmed.length - 1;
+        }
+      } catch {
+        // keep trying earlier line-anchored objects
       }
     }
     if (reachedEnd) break;
@@ -241,6 +264,62 @@ function assertNotAborted(signal?: AbortSignal): void {
   }
 }
 
+interface ActivePipelineProcess {
+  proc: ChildProcess;
+  useGroup: boolean;
+}
+
+const activePipelineProcesses = new Set<ActivePipelineProcess>();
+
+export function killActivePipelineProcessesSync(): number {
+  let killed = 0;
+  for (const entry of [...activePipelineProcesses]) {
+    activePipelineProcesses.delete(entry);
+    const { proc, useGroup } = entry;
+    const pid = proc.pid;
+    if (!pid) continue;
+    if (process.platform === 'win32') {
+      try {
+        execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+          stdio: 'ignore',
+          windowsHide: true,
+          timeout: 2000,
+        });
+        killed += 1;
+        continue;
+      } catch {
+        // fallback to direct kill
+      }
+      try {
+        proc.kill('SIGKILL');
+        killed += 1;
+      } catch {
+        // already exited
+      }
+    } else {
+      let groupKilled = false;
+      if (useGroup) {
+        try {
+          process.kill(-pid, 'SIGKILL');
+          groupKilled = true;
+          killed += 1;
+        } catch {
+          // group may already be gone; fall back to direct kill
+        }
+      }
+      if (!groupKilled && proc.exitCode === null && proc.signalCode === null) {
+        try {
+          proc.kill('SIGKILL');
+          killed += 1;
+        } catch {
+          // already exited
+        }
+      }
+    }
+  }
+  return killed;
+}
+
 export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
   new Promise((resolve, reject) => {
     if (opts.signal?.aborted) {
@@ -270,6 +349,14 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
       detached: useGroup,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    const activeEntry: ActivePipelineProcess = { proc, useGroup };
+    activePipelineProcesses.add(activeEntry);
+    const unregisterActive = () => {
+      activePipelineProcesses.delete(activeEntry);
+    };
+    if (!useGroup) {
+      proc.once('exit', unregisterActive);
+    }
 
     let stdout = '';
     let stderr = '';
@@ -307,6 +394,7 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
             stdio: 'ignore',
             windowsHide: true,
           });
+          killer.on('error', () => {});
           killer.unref();
           return;
         }
@@ -361,6 +449,7 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
     });
 
     proc.on('error', (err) => {
+      unregisterActive();
       clearAbort();
       reject(new Error(redact(err.message, opts.redact)));
     });
@@ -390,6 +479,7 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
     };
 
     proc.on('close', (code) => {
+      unregisterActive();
       clearAbort();
       if (stderrPending) {
         const rest = stderrPending;
@@ -894,9 +984,11 @@ export async function probeMediaInfo(
   filePath: string,
   runner: ChildRunner = defaultChildRunner,
   ffmpegBin = 'ffmpeg',
+  secret?: string,
 ): Promise<ProbedMediaInfo> {
   const res = await runner(ffmpegBin, ['-i', filePath], {
     env: stripApiSecrets(process.env, { includePopostHome: true }),
+    ...(secret ? { redact: secret } : {}),
   }).catch(() => null);
   if (!res) return { durationSec: null, width: null, height: null, fps: null, tbr: null, isVfr: false, hasAudio: false };
 
@@ -923,9 +1015,83 @@ export async function probeMediaDuration(
   filePath: string,
   runner: ChildRunner = defaultChildRunner,
   ffmpegBin = 'ffmpeg',
+  secret?: string,
 ): Promise<number | null> {
-  const info = await probeMediaInfo(filePath, runner, ffmpegBin);
+  const info = await probeMediaInfo(filePath, runner, ffmpegBin, secret);
   return info.durationSec;
+}
+
+export type SafeMarkerReadResult =
+  | { exists: false }
+  | { exists: true; error: true }
+  | { exists: true; error: false; content: string };
+
+export function readSafeMarkerFile(filePath: string, maxBytes = 64 * 1024): SafeMarkerReadResult {
+  let preStat: ReturnType<typeof lstatSync>;
+  try {
+    preStat = lstatSync(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { exists: false };
+    }
+    return { exists: true, error: true };
+  }
+  if (!preStat.isFile() || preStat.isSymbolicLink() || preStat.size > maxBytes) {
+    return { exists: true, error: true };
+  }
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) {
+      return { exists: true, error: true };
+    }
+    return { exists: true, error: false, content: readFileSync(fd, 'utf8') };
+  } catch {
+    return { exists: true, error: true };
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
+export interface AnchorKeyMeta {
+  key: string;
+  strategy?: AnchorStrategy;
+  aspect?: string;
+  personSha256?: string;
+}
+
+export function parseAnchorKeyFile(raw: string): AnchorKeyMeta | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      const obj = parsed as Record<string, unknown>;
+      if (typeof obj.key !== 'string' || !obj.key.trim()) return null;
+      const meta: AnchorKeyMeta = { key: obj.key.trim() };
+      if (obj.strategy === 'faithful_bg' || obj.strategy === 'creative' || obj.strategy === 'raw_original') {
+        meta.strategy = obj.strategy;
+      }
+      if (typeof obj.aspect === 'string' && obj.aspect.trim()) {
+        meta.aspect = obj.aspect.trim();
+      }
+      if (typeof obj.personSha256 === 'string' && obj.personSha256.trim()) {
+        meta.personSha256 = obj.personSha256.trim();
+      }
+      return meta;
+    } catch {
+      return null;
+    }
+  }
+  return { key: trimmed };
 }
 
 function sha256File(filePath: string): string {
@@ -1237,10 +1403,11 @@ export class ReplicationPipeline {
     return updated;
   }
 
-  private recordFailure(jobId: string, signal: AbortSignal, err: unknown): void {
+  private recordFailure(jobId: string, signal: AbortSignal, err: unknown, secret?: string): void {
     const latest = this.db.getJob(jobId);
     if (!latest) return;
-    const msg = err instanceof Error ? err.message : String(err);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const msg = redact(rawMsg, secret);
     const cancelled = signal.aborted || (err instanceof Error && err.name === 'AbortError');
     const updated = this.db.updateJob(jobId, {
       status: cancelled ? 'cancelled' : 'failed',
@@ -1288,6 +1455,7 @@ export class ReplicationPipeline {
 
     const refAudioSha256 = existsSync(input.refAudioPath) ? sha256File(input.refAudioPath) : '';
     const previewHash = sha256Json({
+      baseUrl: resolved.baseUrl,
       ttsModel,
       refAudioSha256,
       refAudioText: input.refAudioText?.trim() ?? '',
@@ -1442,9 +1610,10 @@ export class ReplicationPipeline {
       if (!this.db.getJob(jobId)) {
         throw new Error('Job not found');
       }
+      const personSha256 = sha256File(personAbs);
       const anchorKey = sha256Json({
         baseUrl: resolved.baseUrl,
-        personSha256: sha256File(personAbs),
+        personSha256,
         strategy,
         anchorPrompt: effectivePrompt,
         imageModel,
@@ -1457,7 +1626,13 @@ export class ReplicationPipeline {
       } else {
         atomicWriteFsync(anchorPromptFile, effectivePrompt, 0o600);
       }
-      atomicWriteFsync(join(job.workDir, 'inputs/host-anchor.key'), anchorKey, 0o600);
+      const anchorKeyPayload: AnchorKeyMeta = {
+        key: anchorKey,
+        strategy,
+        aspect,
+        personSha256,
+      };
+      atomicWriteFsync(join(job.workDir, 'inputs/host-anchor.key'), JSON.stringify(anchorKeyPayload), 0o600);
 
       // Always commit the DB record for a paid exit-0 image before propagating a late abort.
       if (!this.db.getJob(jobId)) {
@@ -1500,8 +1675,10 @@ export class ReplicationPipeline {
     const job = this.db.getJob(jobId);
     if (!job) return;
 
+    let apiKeyForRedaction: string | undefined;
     try {
       const resolved = this.configStore.getResolved();
+      apiKeyForRedaction = resolved.apiKey;
       const ffmpegBin = resolved.tools.ffmpegBin;
       assertNotAborted(signal);
       const refVideo = this.db.getAssetByRole(jobId, 'ref_video');
@@ -1559,7 +1736,7 @@ export class ReplicationPipeline {
         this.log(jobId, 'info', 'trim', `正在裁切参考片段 ${startSec.toFixed(1)}s - ${(startSec + spanSec).toFixed(1)}s...`);
         mkdirSync(join(job.workDir, 'inputs'), { recursive: true });
         rmSync(clipTmpAbs, { force: true });
-        const refInfo = await probeMediaInfo(refVideoAbs, this.runner, ffmpegBin);
+        const refInfo = await probeMediaInfo(refVideoAbs, this.runner, ffmpegBin, resolved.apiKey);
         assertNotAborted(signal);
         const trimArgs = [
           '-y',
@@ -1596,7 +1773,12 @@ export class ReplicationPipeline {
           'mp4',
           clipTmpAbs,
         ];
-        const trimRes = await this.runner(ffmpegBin, trimArgs, { cwd: job.workDir, env: ffmpegEnv, signal });
+        const trimRes = await this.runner(ffmpegBin, trimArgs, {
+          cwd: job.workDir,
+          env: ffmpegEnv,
+          signal,
+          redact: resolved.apiKey,
+        });
         if (signal.aborted) {
           rmSync(clipTmpAbs, { force: true });
           throw createCancelledError();
@@ -1750,7 +1932,7 @@ export class ReplicationPipeline {
       let canvasWidth = structured.canvasWidth;
       let canvasHeight = structured.canvasHeight;
       if (!canvasWidth || !canvasHeight) {
-        const probed = await probeMediaInfo(clipAbs, this.runner, ffmpegBin);
+        const probed = await probeMediaInfo(clipAbs, this.runner, ffmpegBin, resolved.apiKey);
         assertNotAborted(signal);
         canvasWidth = canvasWidth ?? probed.width ?? 1080;
         canvasHeight = canvasHeight ?? probed.height ?? 1920;
@@ -1906,21 +2088,27 @@ export class ReplicationPipeline {
         const personAbs = join(job.workDir, personAsset.relPath);
         const existingAnchor = join(job.workDir, 'project/assets/host-anchor.png');
         const anchorKeyFile = join(job.workDir, 'inputs/host-anchor.key');
-        const expectedAnchorKey = existsSync(personAbs)
+        const personSha256 = existsSync(personAbs) ? sha256File(personAbs) : '';
+        const expectedAnchorKey = personSha256
           ? sha256Json({
               baseUrl: resolved.baseUrl,
-              personSha256: sha256File(personAbs),
+              personSha256,
               strategy: job.anchorStrategy,
               anchorPrompt: rewritten.anchorPrompt,
               imageModel: effectiveModels.image,
               aspect: targetAspect,
             })
           : '';
+        const anchorKeyMarker = readSafeMarkerFile(anchorKeyFile);
+        const storedAnchorMeta =
+          anchorKeyMarker.exists && !anchorKeyMarker.error ? parseAnchorKeyFile(anchorKeyMarker.content) : null;
         const reuseAnchor =
           Boolean(expectedAnchorKey) &&
           existsSync(existingAnchor) &&
-          existsSync(anchorKeyFile) &&
-          readFileSync(anchorKeyFile, 'utf8').trim() === expectedAnchorKey;
+          storedAnchorMeta?.key === expectedAnchorKey &&
+          (!storedAnchorMeta.strategy || storedAnchorMeta.strategy === job.anchorStrategy) &&
+          (!storedAnchorMeta.aspect || storedAnchorMeta.aspect === targetAspect) &&
+          (!storedAnchorMeta.personSha256 || storedAnchorMeta.personSha256 === personSha256);
 
         if (!reuseAnchor) {
           assertNotAborted(signal);
@@ -1985,7 +2173,7 @@ export class ReplicationPipeline {
       this.setStage(jobId, 'awaiting_confirm', 'anchor', signal);
       this.log(jobId, 'info', 'anchor', '拆解、脚本与定妆照已就绪，请核对后点击「确认并一键生成成片」。');
     } catch (err) {
-      this.recordFailure(jobId, signal, err);
+      this.recordFailure(jobId, signal, err, apiKeyForRedaction);
     }
   }
 
@@ -1993,8 +2181,10 @@ export class ReplicationPipeline {
     const job = this.db.getJob(jobId);
     if (!job) return;
 
+    let apiKeyForRedaction: string | undefined;
     try {
       const resolved = this.configStore.getResolved();
+      apiKeyForRedaction = resolved.apiKey;
       const ffmpegBin = resolved.tools.ffmpegBin;
       assertNotAborted(signal);
       if (!job.plan) throw new Error('请先完成拆解与脚本规划');
@@ -2034,12 +2224,15 @@ export class ReplicationPipeline {
       }
       if (
         !Number.isSafeInteger(job.plan.shotCount) ||
-        job.plan.shotCount < 0 ||
+        job.plan.shotCount < 1 ||
         job.plan.shotCount > MAX_SHOT_COUNT
       ) {
-        throw new Error(`计划分镜数量非法 (${job.plan.shotCount})，必须为 0-${MAX_SHOT_COUNT} 之间的整数`);
+        throw new Error(`计划分镜数量非法 (${job.plan.shotCount})，必须为 1-${MAX_SHOT_COUNT} 之间的整数`);
       }
-      if (hostShot && (!Number.isFinite(hostShot.seconds) || hostShot.seconds <= 0 || hostShot.seconds > MAX_SINGLE_CLIP_SEC)) {
+      if (!hostShot) {
+        throw new Error('计划中缺少主视频分镜 (host_talk)，请返回第 1 步重新拆解并确认脚本');
+      }
+      if (!Number.isFinite(hostShot.seconds) || hostShot.seconds <= 0 || hostShot.seconds > MAX_SINGLE_CLIP_SEC) {
         throw new Error(
           `主视频分镜时长 ${hostShot.seconds}s 超过单段生成上限 (${MAX_SINGLE_CLIP_SEC}s)，请将裁切区间缩短至 <= ${MAX_SINGLE_CLIP_SEC}s 后重试。`,
         );
@@ -2155,49 +2348,41 @@ export class ReplicationPipeline {
       }
       if (personAsset && anchorAsset && job.anchorStrategy !== 'raw_original') {
         const anchorPromptFile = join(job.workDir, 'inputs/host-anchor-prompt.txt');
-        let preStat: ReturnType<typeof lstatSync> | null = null;
-        try {
-          preStat = lstatSync(anchorPromptFile);
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-            throw new Error('定妆提示词标记文件异常，请返回第 2 步重新生成定妆照');
-          }
-        }
-        if (!preStat) {
+        const promptMarker = readSafeMarkerFile(anchorPromptFile);
+        if (!promptMarker.exists) {
           throw new Error('定妆提示词标记文件缺失，请返回第 2 步重新生成定妆照后再生成视频');
         }
-        {
-          let generatedPrompt: string | null = null;
-          let fd: number | null = null;
-          try {
-            if (!preStat.isFile() || preStat.isSymbolicLink() || preStat.size > 64 * 1024) {
-              throw new Error('定妆提示词标记文件异常，请返回第 2 步重新生成定妆照');
-            }
-            fd = openSync(anchorPromptFile, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-            const st = fstatSync(fd);
-            if (!st.isFile() || st.size > 64 * 1024) {
-              throw new Error('定妆提示词标记文件异常，请返回第 2 步重新生成定妆照');
-            }
-            generatedPrompt = readFileSync(fd, 'utf8').trim();
-          } catch (err) {
-            if (err instanceof Error && err.message.includes('定妆提示词标记文件异常')) {
-              throw err;
-            }
-            throw new Error('定妆提示词标记文件异常，请返回第 2 步重新生成定妆照');
-          } finally {
-            if (fd !== null) {
-              try {
-                closeSync(fd);
-              } catch {
-                // ignore close error
-              }
-            }
+        if (promptMarker.error) {
+          throw new Error('定妆提示词标记文件异常，请返回第 2 步重新生成定妆照');
+        }
+        const generatedPrompt = promptMarker.content.trim();
+        const currentPrompt = job.plan.anchorPrompt.trim();
+        if (generatedPrompt !== currentPrompt) {
+          throw new Error(
+            '定妆提示词已修改但未重新生成定妆照，请先返回第 2 步点击「重新生成定妆照」或恢复原提示词',
+          );
+        }
+        const anchorKeyFile = join(job.workDir, 'inputs/host-anchor.key');
+        const keyMarker = readSafeMarkerFile(anchorKeyFile);
+        if (keyMarker.exists) {
+          if (keyMarker.error) {
+            throw new Error('定妆照校验标记异常，请返回第 2 步重新生成定妆照');
           }
-          const currentPrompt = job.plan.anchorPrompt.trim();
-          if (generatedPrompt !== currentPrompt) {
-            throw new Error(
-              '定妆提示词已修改但未重新生成定妆照，请先返回第 2 步点击「重新生成定妆照」或恢复原提示词',
-            );
+          const keyMeta = parseAnchorKeyFile(keyMarker.content);
+          if (!keyMeta) {
+            throw new Error('定妆照校验标记异常，请返回第 2 步重新生成定妆照');
+          }
+          if (keyMeta.strategy && keyMeta.strategy !== job.anchorStrategy) {
+            throw new Error('定妆策略已修改但未重新生成定妆照，请先返回第 2 步点击「重新生成定妆照」或恢复原策略');
+          }
+          if (keyMeta.aspect && job.plan.aspect && keyMeta.aspect !== job.plan.aspect) {
+            throw new Error('画面比例已变更但未重新生成定妆照，请先返回第 2 步点击「重新生成定妆照」');
+          }
+          if (keyMeta.personSha256) {
+            const personAbs = join(job.workDir, personAsset.relPath);
+            if (existsSync(personAbs) && sha256File(personAbs) !== keyMeta.personSha256) {
+              throw new Error('人物参考图已变更但未重新生成定妆照，请先返回第 2 步点击「重新生成定妆照」');
+            }
           }
         }
       }
@@ -2409,7 +2594,7 @@ export class ReplicationPipeline {
           job.plan.canvasHeight ?? (job.plan.aspect === '16:9' ? 720 : job.plan.aspect === '1:1' ? 720 : 1024),
         );
 
-        const hostInfo = await probeMediaInfo(hostOut, this.runner, ffmpegBin);
+        const hostInfo = await probeMediaInfo(hostOut, this.runner, ffmpegBin, resolved.apiKey);
         assertNotAborted(signal);
         const compFps = safeFpsFromProbe(hostInfo.fps);
 
@@ -2477,7 +2662,7 @@ export class ReplicationPipeline {
             'mp4',
             compTmpAbs,
           ],
-          { cwd: job.workDir, env: ffmpegEnv, signal },
+          { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
         );
         if (signal.aborted) {
           rmSync(compTmpAbs, { force: true });
@@ -2502,7 +2687,7 @@ export class ReplicationPipeline {
           const wavRes = await this.runner(
             ffmpegBin,
             ['-y', '-loglevel', 'error', '-i', activeClipAbs, '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', wavAbs],
-            { cwd: job.workDir, env: ffmpegEnv, signal },
+            { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
           );
           assertNotAborted(signal);
           if (wavRes.code !== 0 || !existsSync(wavAbs) || statSync(wavAbs).size === 0) {
@@ -2512,7 +2697,7 @@ export class ReplicationPipeline {
             );
           }
 
-          const probedClip = await probeMediaInfo(activeClipAbs, this.runner, ffmpegBin);
+          const probedClip = await probeMediaInfo(activeClipAbs, this.runner, ffmpegBin, resolved.apiKey);
           assertNotAborted(signal);
           const dur = probedClip.durationSec ?? (hostShot?.seconds ?? 10);
           const clipFps = safeFpsFromProbe(probedClip.fps);
@@ -2802,7 +2987,7 @@ export class ReplicationPipeline {
         sizeBytes: statSync(finalAbs).size,
       });
 
-      const finalDur = await probeMediaDuration(finalAbs, this.runner, ffmpegBin);
+      const finalDur = await probeMediaDuration(finalAbs, this.runner, ffmpegBin, resolved.apiKey);
       assertNotAborted(signal);
 
       const sheetRel = findReviewSheetRelPath(job.workDir, reviewDirRel, lookRes.stdout);
@@ -2842,7 +3027,7 @@ export class ReplicationPipeline {
       if (completed) this.emitJob(jobId, completed);
       this.log(jobId, 'info', 'done', '复刻成片渲染完成！可并排对比预览或跳转 Popost Video Studio 精修。');
     } catch (err) {
-      this.recordFailure(jobId, signal, err);
+      this.recordFailure(jobId, signal, err, apiKeyForRedaction);
     }
   }
 }

@@ -2839,4 +2839,122 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
       }
     }
   });
+
+  it('[Batch7] decouples tts poll JSON cap, fails closed on corrupt/EISDIR sidecars, and marks ambiguous submit/inline failures OUTCOME_UNKNOWN', async () => {
+    const dir = makeTempDir();
+    const txtFile = join(dir, 'tts.txt');
+    writeFileSync(txtFile, 'Batch7 TTS check');
+    const ttsEnv = {
+      MAAS_BASE_URL: 'https://maas.example',
+      MAAS_API_KEY: 'sk-batch7-tts-secret',
+      MAAS_TTS_MODEL: 'tts-test',
+      MAAS_POLL_INTERVAL_MS: '1',
+      MAAS_RETRY_BASE_DELAY_MS: '0',
+      MAAS_RETRY_MAX_ATTEMPTS: '1',
+    };
+
+    // 1. Poll endpoint enforces MAAS_MAX_JSON_BYTES even when POPOST_MEDIA_MAX_DOWNLOAD_BYTES is larger
+    let pollHits = 0;
+    const oversizePoll = await runTts(
+      [txtFile, join(dir, 'poll-cap.wav')],
+      { ...ttsEnv, MAAS_MAX_JSON_BYTES: '64', POPOST_MEDIA_MAX_DOWNLOAD_BYTES: '1048576' },
+      {
+        fetchImpl: async (input) => {
+          if (String(input).includes('/audio/speech')) return jsonResponse({ id: 'tts-cap-1', status: 'processing' });
+          pollHits += 1;
+          return jsonResponse({ id: 'tts-cap-1', status: 'processing', pad: 'x'.repeat(256) });
+        },
+        sleepImpl: async () => undefined,
+      },
+    );
+    expect(oversizePoll.exitCode).toBe(1);
+    expect(pollHits).toBe(1);
+    expect(oversizePoll.stderr).toMatch(/exceeds maximum allowed size.*64 bytes|too large|MEDIA_TOO_LARGE/i);
+
+    // 2. Corrupt, incomplete, or directory sidecars fail closed with OUTCOME_UNKNOWN and zero POSTs
+    let postHits = 0;
+    const countingFetch: typeof fetch = async () => {
+      postHits += 1;
+      return jsonResponse({ id: 'tts-fresh-1', status: 'succeeded', b64_json: VALID_WAV.toString('base64') });
+    };
+    for (const [idx, raw] of ['{not-json', '{"jobId":"tts-1"}', '{"reqHash":"abc123"}'].entries()) {
+      const outPath = join(dir, `corrupt-tts-${idx}.wav`);
+      writeFileSync(`${outPath}.maas-job.json`, raw, 'utf8');
+      const res = await runTts([txtFile, outPath], ttsEnv, { fetchImpl: countingFetch });
+      expect(res.exitCode).toBe(1);
+      expect(res.stderr).toContain('OUTCOME_UNKNOWN');
+      expect(existsSync(`${outPath}.maas-job.json`)).toBe(true);
+    }
+    const dirOut = join(dir, 'dir-sidecar.wav');
+    mkdirSync(`${dirOut}.maas-job.json`, { recursive: true });
+    const dirRes = await runTts([txtFile, dirOut], ttsEnv, { fetchImpl: countingFetch });
+    expect(dirRes.exitCode).toBe(1);
+    expect(dirRes.stderr).toContain('OUTCOME_UNKNOWN');
+    expect(postHits).toBe(0);
+
+    // Valid sidecar with mismatched reqHash still submits fresh as designed
+    const mismatchOut = join(dir, 'mismatch-tts.wav');
+    writeFileSync(
+      `${mismatchOut}.maas-job.json`,
+      JSON.stringify({ jobId: 'tts-old-1', reqHash: '0000000000000000' }),
+    );
+    const mismatchRes = await runTts([txtFile, mismatchOut], ttsEnv, { fetchImpl: countingFetch });
+    expect(mismatchRes.exitCode).toBe(0);
+    expect(postHits).toBe(1);
+
+    // 3. Ambiguous submit / inline failures explicitly report OUTCOME_UNKNOWN guidance
+    const phrase = 'outcome unknown — check upstream history before retrying';
+    const cases: Array<{ name: string; fetchImpl: typeof fetch }> = [
+      { name: '408', fetchImpl: async () => new Response('timeout', { status: 408 }) },
+      { name: '504', fetchImpl: async () => new Response('gateway timeout', { status: 504 }) },
+      { name: 'bad-json', fetchImpl: async () => new Response('{bad', { status: 200, headers: { 'content-type': 'application/json' } }) },
+      {
+        name: 'timeout-err',
+        fetchImpl: async () => {
+          const err = new Error('request timed out');
+          err.name = 'TimeoutError';
+          throw err;
+        },
+      },
+      {
+        name: 'inline-dl',
+        fetchImpl: async (input) =>
+          String(input).includes('/audio/speech')
+            ? jsonResponse({ audio_url: 'https://cdn.example/out.wav' })
+            : new Response('gone', { status: 403 }),
+      },
+      {
+        name: 'inline-b64-pad',
+        fetchImpl: async () => jsonResponse({ b64_json: ' = \r\n = ' }),
+      },
+    ];
+    for (const c of cases) {
+      const res = await runTts([txtFile, join(dir, `ambig-${c.name}.wav`)], ttsEnv, {
+        fetchImpl: c.fetchImpl,
+        sleepImpl: async () => undefined,
+      });
+      expect(res.exitCode).toBe(1);
+      expect(res.stderr).toContain('OUTCOME_UNKNOWN');
+      expect(res.stderr).toContain(phrase);
+    }
+
+    // Pre-connect failure and non-ambiguous 403 keep distinct messages
+    const preConnect = await runTts([txtFile, join(dir, 'preconnect.wav')], ttsEnv, {
+      fetchImpl: async () => {
+        const err = new Error('connect ECONNREFUSED') as NodeJS.ErrnoException;
+        err.code = 'ECONNREFUSED';
+        throw err;
+      },
+    });
+    expect(preConnect.exitCode).toBe(1);
+    expect(preConnect.stderr).toContain('could not connect');
+    expect(preConnect.stderr).not.toContain('OUTCOME_UNKNOWN');
+
+    const forbidden = await runTts([txtFile, join(dir, '403.wav')], ttsEnv, {
+      fetchImpl: async () => new Response('denied', { status: 403 }),
+    });
+    expect(forbidden.exitCode).toBe(1);
+    expect(forbidden.stderr).toContain('HTTP 403');
+    expect(forbidden.stderr).not.toContain('OUTCOME_UNKNOWN');
+  });
 });

@@ -50,7 +50,8 @@ Settings can be configured in the UI (`Settings` drawer) or via environment vari
 - `MAAS_BASE_URL` / `MAAS_API_KEY`
 - `POPOST_LLM_MODEL`, `MAAS_IMAGE_MODEL`, `MAAS_VIDEO_MODEL`, `MAAS_VIDEO_RESOLUTION`, `MAAS_TTS_MODEL`
 - `POPOST_WORKBENCH_HOME` (defaults to `~/.popost/workbench`)
-- `WORKBENCH_PORT` (defaults to `4320`), `WORKBENCH_MAX_CONCURRENCY` (defaults to `2`)
+- `WORKBENCH_PORT` (defaults to `4320`), `WORKBENCH_HOST` (defaults to `127.0.0.1`), `WORKBENCH_MAX_CONCURRENCY` (defaults to `2`)
+- Optional overrides: `POPOST_LLM_URL`, `POPOST_LLM_KEY`, `POPOST_GEN_CMD`, `POPOST_GEN_FRAMES`, `POPOST_GEN_NO_WAIT`, `POPOST_TTS_CMD`, `POPOST_VIDEO_CACHE`, `MAAS_TTS_REF_AUDIO`, `MAAS_TTS_REF_TEXT`, `POPOST_HOME`, `POPOST_API_KEY`, `POPOST_BASE_URL`
 
 ## Studio Export Sync
 

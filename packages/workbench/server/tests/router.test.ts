@@ -2426,4 +2426,330 @@ describe('Workbench HTTP Router security & API invariants', () => {
     expect(posUpdated?.estimate).not.toBeNull();
     expect(posUpdated!.estimate!.items.some((item) => /定妆|anchor|image/i.test(item.label))).toBe(true);
   });
+
+  it('[Batch5][P2-2] aborts stalled readJsonBody across all 4 withJobOp JSON routes via POST /cancel', async () => {
+    const h = await startHarness();
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Abort Body Test' }),
+      })
+    ).json()) as { job: { id: string } };
+
+    const routes: Array<{ method: string; path: string }> = [
+      { method: 'PATCH', path: `/api/jobs/${job.id}` },
+      { method: 'PATCH', path: `/api/jobs/${job.id}/plan` },
+      { method: 'POST', path: `/api/jobs/${job.id}/voice/preview` },
+      { method: 'POST', path: `/api/jobs/${job.id}/anchor/regenerate` },
+    ];
+
+    for (const route of routes) {
+      let cancelPromise: Promise<{ cancelled?: boolean }> | null = null;
+      const outcome = await new Promise<{ abortedSocket: boolean; status?: number; body?: string }>((resolveOutcome) => {
+        const req = httpRequest(
+          {
+            hostname: '127.0.0.1',
+            port: h.port,
+            method: route.method,
+            path: route.path,
+            headers: {
+              'content-type': 'application/json',
+              'transfer-encoding': 'chunked',
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => {
+              resolveOutcome({
+                abortedSocket: false,
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString('utf8'),
+              });
+            });
+          },
+        );
+        req.on('error', (err: NodeJS.ErrnoException) => {
+          const isDisconnect =
+            err.code === 'ECONNRESET' || /socket hang up/i.test(err.message);
+          if (isDisconnect) {
+            resolveOutcome({ abortedSocket: true });
+          } else {
+            resolveOutcome({ abortedSocket: false, status: -1, body: err.message });
+          }
+        });
+        req.write('{"partial":');
+        setTimeout(() => {
+          cancelPromise = fetch(`${h.baseUrl}/api/jobs/${job.id}/cancel`, { method: 'POST' })
+            .then((r) => r.json() as Promise<{ cancelled?: boolean }>);
+        }, 40);
+      });
+      if (!outcome.abortedSocket) {
+        expect(outcome.status, `${route.method} ${route.path}`).toBe(409);
+        expect(outcome.body, `${route.method} ${route.path}`).toContain('取消');
+      }
+      expect(cancelPromise, `${route.method} ${route.path} cancel triggered`).not.toBeNull();
+      const cancelData = await cancelPromise!;
+      expect(cancelData.cancelled, `${route.method} ${route.path}`).toBe(true);
+      const unlockCheck = await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Still Editable' }),
+      });
+      expect(unlockCheck.status, `${route.method} ${route.path} unlock`).toBe(200);
+    }
+  });
+
+  it('[Batch5][P2-4] global catch redacts both entry-time and updated API keys after mid-request key switch/clear', async () => {
+    const oldKey = 'sk-old-entry-secret-111111';
+    const newKey = 'sk-new-switch-secret-222222';
+    const holder: { h?: TestHarness } = {};
+    const h = await startHarness({
+      env: { MAAS_BASE_URL: 'https://maas.example', MAAS_API_KEY: oldKey },
+      pipelineOverrides: {
+        runVoiceClonePreview: async () => {
+          holder.h!.configStore.update({ apiKey: newKey });
+          throw new Error(`boom old=${oldKey} new=${newKey}`);
+        },
+      },
+    });
+    holder.h = h;
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Redact Switch' }),
+      })
+    ).json()) as { job: { id: string } };
+    await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_audio&filename=ref.wav`, {
+      method: 'POST',
+      body: Buffer.from('WAV'),
+    });
+
+    const res = await fetch(`${h.baseUrl}/api/jobs/${job.id}/voice/preview`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ previewText: 'hello' }),
+    });
+    expect(res.status).toBe(500);
+    const json = (await res.json()) as { error: string };
+    expect(json.error).toContain('[REDACTED]');
+    expect(json.error).not.toContain(oldKey);
+    expect(json.error).not.toContain(newKey);
+  });
+
+  it('[Batch5][P2-6][P2-7][P2-8][P2-9][P2-10][P2-11] anchor marker/key staleness, merged split window, shotCount>=1, strict autoRun, and prefix preview cleanup', async () => {
+    const h = await startHarness();
+
+    // P2-10: POST /api/jobs rejects non-boolean autoRun without leaking orphan workDir
+    const jobsBefore = existsSync(h.configStore.jobsDir) ? readdirSync(h.configStore.jobsDir) : [];
+    const badPostAuto = await fetch(`${h.baseUrl}/api/jobs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Bad Auto', autoRun: 'false' }),
+    });
+    expect(badPostAuto.status).toBe(400);
+    const jobsAfter = existsSync(h.configStore.jobsDir) ? readdirSync(h.configStore.jobsDir) : [];
+    expect(jobsAfter).toEqual(jobsBefore);
+
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Batch5 Combined', autoRun: false, anchorStrategy: 'faithful_bg' }),
+      })
+    ).json()) as { job: { id: string; workDir: string } };
+
+    // P2-10: PATCH rejects non-boolean autoRun and accepts boolean
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ autoRun: 'false' }),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ autoRun: true }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // P2-8 & P2-9: merged split window and shotCount >= 1
+    const basePlan = {
+      referenceDurationSec: 8,
+      shotCount: 2,
+      hasSplitScreen: true,
+      aspect: '9:16',
+      anchorPrompt: 'prompt v1',
+      beats: [{ index: 0, startSec: 0, endSec: 5, originalText: 'a', newText: 'b' }],
+      shots: [
+        { id: 'h', kind: 'host_talk' as const, seconds: 8, aspect: '9:16', prompt: 'p' },
+        { id: 'b', kind: 'broll' as const, seconds: 4, aspect: '9:16', prompt: 'b' },
+      ],
+    };
+    // Merged broll window: plan.splitStartSec=6, shot.splitEndSec=4 -> 400
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            plan: {
+              ...basePlan,
+              splitStartSec: 6,
+              shots: [basePlan.shots[0], { ...basePlan.shots[1], splitEndSec: 4 }],
+            },
+          }),
+        })
+      ).status,
+    ).toBe(400);
+    // Merged split_screen window: plan.splitEndSec=3, shot.splitStartSec=5 -> 400
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            plan: {
+              ...basePlan,
+              splitEndSec: 3,
+              shots: [basePlan.shots[0], { ...basePlan.shots[1], kind: 'split_screen', splitStartSec: 5 }],
+            },
+          }),
+        })
+      ).status,
+    ).toBe(400);
+    // Valid merged window -> 200
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            plan: {
+              ...basePlan,
+              splitStartSec: 2,
+              shots: [basePlan.shots[0], { ...basePlan.shots[1], splitEndSec: 5 }],
+            },
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    // shotCount: 0 -> 400
+    expect(
+      (
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ plan: { ...basePlan, shotCount: 0 } }),
+        })
+      ).status,
+    ).toBe(400);
+
+    // P2-6 & P2-7: missing/symlink/oversized prompt marker and strategy/aspect key mismatch
+    mkdirSync(join(job.workDir, 'project/assets'), { recursive: true });
+    mkdirSync(join(job.workDir, 'inputs'), { recursive: true });
+    writeFileSync(join(job.workDir, 'project/assets/host-anchor.png'), 'PNG');
+    h.db.upsertAsset({
+      id: 'anchor-b5-1',
+      jobId: job.id,
+      role: 'anchor_image',
+      filename: 'host-anchor.png',
+      relPath: 'project/assets/host-anchor.png',
+      mime: 'image/png',
+      sizeBytes: 3,
+    });
+    h.db.updateJob(job.id, { anchorStrategy: 'faithful_bg', plan: basePlan });
+
+    const getStale = async () =>
+      ((await (await fetch(`${h.baseUrl}/api/jobs/${job.id}`)).json()) as {
+        job: { result?: { anchorPromptStale?: boolean } };
+      }).job.result?.anchorPromptStale;
+
+    // Missing marker -> true
+    expect(await getStale()).toBe(true);
+    // Dangling symlink marker -> true
+    const promptPath = join(job.workDir, 'inputs/host-anchor-prompt.txt');
+    symlinkSync(join(job.workDir, 'missing.txt'), promptPath);
+    expect(await getStale()).toBe(true);
+    rmSync(promptPath, { force: true });
+    // Oversized marker -> true
+    writeFileSync(promptPath, 'x'.repeat(65 * 1024));
+    expect(await getStale()).toBe(true);
+    // Valid matching prompt + JSON host-anchor.key -> false
+    writeFileSync(promptPath, 'prompt v1');
+    writeFileSync(
+      join(job.workDir, 'inputs/host-anchor.key'),
+      JSON.stringify({ key: 'k1', strategy: 'faithful_bg', aspect: '9:16', personSha256: 'abc' }),
+    );
+    expect(await getStale()).toBeUndefined();
+    // Switching faithful_bg -> creative preserves host-anchor.png & sets anchorPromptStale = true
+    const switchCreative = (await (
+      await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ anchorStrategy: 'creative' }),
+      })
+    ).json()) as { job: { result?: { anchorPromptStale?: boolean } } };
+    expect(switchCreative.job.result?.anchorPromptStale).toBe(true);
+    expect(existsSync(join(job.workDir, 'project/assets/host-anchor.png'))).toBe(true);
+    // Restoring faithful_bg clears stale; changing aspect sets stale = true
+    await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ anchorStrategy: 'faithful_bg' }),
+    });
+    expect(await getStale()).toBeUndefined();
+    const aspectChange = (await (
+      await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ plan: { ...basePlan, aspect: '16:9' } }),
+      })
+    ).json()) as { job: { result?: { anchorPromptStale?: boolean } } };
+    expect(aspectChange.job.result?.anchorPromptStale).toBe(true);
+
+    // P2-11: replacing ref_audio cleans cloned-preview-* files by prefix plus legacy names
+    writeFileSync(join(job.workDir, 'inputs/cloned-preview-deadbeef01234567.wav'), 'W');
+    writeFileSync(join(job.workDir, 'inputs/cloned-preview-deadbeef01234567.txt'), 'T');
+    writeFileSync(join(job.workDir, 'inputs/cloned-preview-deadbeef01234567.wav.maas-job.json'), '{}');
+    writeFileSync(join(job.workDir, 'inputs/cloned-preview.wav'), 'OLD');
+    writeFileSync(join(job.workDir, 'inputs/keep-me.txt'), 'KEEP');
+    const upRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_audio&filename=voice.wav`, {
+      method: 'POST',
+      body: Buffer.from('NEW_WAV'),
+    });
+    expect(upRes.status).toBe(200);
+    expect(existsSync(join(job.workDir, 'inputs/cloned-preview-deadbeef01234567.wav'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'inputs/cloned-preview-deadbeef01234567.txt'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'inputs/cloned-preview-deadbeef01234567.wav.maas-job.json'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'inputs/cloned-preview.wav'))).toBe(false);
+    expect(existsSync(join(job.workDir, 'inputs/keep-me.txt'))).toBe(true);
+
+    // Partial split windows inverted against runtime defaults (1.5 / 5.2) must return 400
+    for (const badShot of [
+      { id: 'b1', kind: 'broll', seconds: 4, aspect: '16:9', prompt: 'p', splitStartSec: 6 },
+      { id: 'b2', kind: 'broll', seconds: 4, aspect: '16:9', prompt: 'p', splitEndSec: 1 },
+    ]) {
+      const badRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          plan: {
+            ...basePlan,
+            hasSplitScreen: true,
+            shots: [...basePlan.shots, badShot],
+          },
+        }),
+      });
+      expect(badRes.status, JSON.stringify(badShot)).toBe(400);
+    }
+  });
 });

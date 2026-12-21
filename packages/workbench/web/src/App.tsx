@@ -12,7 +12,38 @@ import { shouldApplyServerJob } from './hooks/useJobDraft.ts';
 
 type ActiveStep = 1 | 2 | 3 | 4;
 
+export const JOBS_API_MAX_LIMIT = 200;
 const JOBS_PAGE_SIZE = 50;
+
+export async function fetchJobsUpToCount(
+  listJobs: (params: { limit: number; offset: number }) => Promise<{ jobs: JobRecord[]; total: number }>,
+  targetCount: number,
+  maxPageSize = JOBS_API_MAX_LIMIT,
+): Promise<{ jobs: JobRecord[]; total: number }> {
+  const goal = Math.max(1, Math.floor(targetCount));
+  const pageLimit = Math.max(1, Math.min(JOBS_API_MAX_LIMIT, Math.floor(maxPageSize)));
+  const collected: JobRecord[] = [];
+  const seenIds = new Set<string>();
+  let offset = 0;
+  let total = 0;
+
+  while (collected.length < goal) {
+    const limit = Math.min(pageLimit, goal - collected.length);
+    const page = await listJobs({ limit, offset });
+    total = page.total;
+    if (page.jobs.length === 0) break;
+    for (const job of page.jobs) {
+      if (!seenIds.has(job.id)) {
+        seenIds.add(job.id);
+        collected.push(job);
+      }
+    }
+    offset += page.jobs.length;
+    if (offset >= total) break;
+  }
+
+  return { jobs: collected, total };
+}
 
 const RUNNING_STATUSES: ReadonlySet<JobRecord['status']> = new Set([
   'queued',
@@ -104,6 +135,7 @@ export function App() {
   const [sseDisconnected, setSseDisconnected] = useState(false);
   const [sseNonce, setSseNonce] = useState(0);
   const [dismissedStatusKey, setDismissedStatusKey] = useState('');
+  const [activeStudioJobIds, setActiveStudioJobIds] = useState<string[]>([]);
 
   const selectSeqRef = useRef(0);
   const refreshSeqRef = useRef(0);
@@ -133,7 +165,10 @@ export function App() {
 
   const refreshJobList = useCallback(async (): Promise<JobRecord[] | null> => {
     const seq = ++refreshSeqRef.current;
-    const page = await api.listJobs({ limit: Math.max(JOBS_PAGE_SIZE, jobsCountRef.current), offset: 0 });
+    const page = await fetchJobsUpToCount(
+      api.listJobs,
+      Math.max(JOBS_PAGE_SIZE, jobsCountRef.current),
+    );
     if (seq !== refreshSeqRef.current) return null;
     const filtered = page.jobs.filter((j) => !deletedJobIdsRef.current.has(j.id));
     const removedCount = page.jobs.length - filtered.length;
@@ -166,8 +201,20 @@ export function App() {
     }
   }, [loadingMoreJobs, jobs.length]);
 
+  const handleStudioSessionChange = useCallback((jobId: string, active: boolean) => {
+    setActiveStudioJobIds((prev) => {
+      if (active) {
+        return prev.includes(jobId) ? prev : [...prev, jobId];
+      }
+      return prev.includes(jobId) ? prev.filter((id) => id !== jobId) : prev;
+    });
+  }, []);
+
   const applyServerJob = useCallback((updated: JobRecord) => {
     if (deletedJobIdsRef.current.has(updated.id)) return false;
+    if (RUNNING_STATUSES.has(updated.status)) {
+      handleStudioSessionChange(updated.id, false);
+    }
     setJobs((prev) =>
       prev.map((j) => (j.id === updated.id && shouldApplyServerJob(j, updated) ? updated : j)),
     );
@@ -188,7 +235,7 @@ export function App() {
       return true;
     }
     return false;
-  }, []);
+  }, [handleStudioSessionChange]);
 
   useEffect(() => {
     let cancelled = false;
@@ -355,6 +402,57 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [hasInactiveRunningJob, refreshJobList]);
 
+  // Keep all active external/collapsed/background Studio sessions alive even after switching steps or jobs
+  useEffect(() => {
+    if (activeStudioJobIds.length === 0) return;
+    let disposed = false;
+    const inFlightIds = new Set<string>();
+
+    const sendHeartbeats = () => {
+      for (const targetJobId of activeStudioJobIds) {
+        if (disposed || inFlightIds.has(targetJobId)) continue;
+        const knownJob = jobsRef.current.find((j) => j.id === targetJobId);
+        if (
+          deletedJobIdsRef.current.has(targetJobId) ||
+          (knownJob && RUNNING_STATUSES.has(knownJob.status))
+        ) {
+          handleStudioSessionChange(targetJobId, false);
+          continue;
+        }
+        inFlightIds.add(targetJobId);
+        void api
+          .touchStudioSession(targetJobId)
+          .then((res) => {
+            if (disposed) return;
+            if (!res.active) {
+              handleStudioSessionChange(targetJobId, false);
+              if (activeJobIdRef.current === targetJobId) {
+                setErrorMsg('Studio 会话已关闭或超时回收，如需继续编辑请重新打开。');
+              }
+            }
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            inFlightIds.delete(targetJobId);
+          });
+      }
+    };
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        sendHeartbeats();
+      }
+    };
+
+    const timer = window.setInterval(sendHeartbeats, 5_000);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [activeStudioJobIds, handleStudioSessionChange]);
+
   // Refresh active job when returning to Step 4 tab/window (e.g. from Studio tab)
   const activeJobId = activeJob?.id ?? null;
   useEffect(() => {
@@ -430,7 +528,7 @@ export function App() {
     setStep(nextStep);
   };
 
-  const handleSelectJob = async (jobId: string) => {
+  const handleSelectJob = async (jobId: string, opts?: { preserveError?: boolean }) => {
     if (deletedJobIdsRef.current.has(jobId)) return;
     const seq = ++selectSeqRef.current;
     if (activeJobIdRef.current) {
@@ -438,7 +536,9 @@ export function App() {
       if (!canLeave || seq !== selectSeqRef.current || deletedJobIdsRef.current.has(jobId)) return;
     }
     if (seq !== selectSeqRef.current || deletedJobIdsRef.current.has(jobId)) return;
-    setErrorMsg('');
+    if (!opts?.preserveError) {
+      setErrorMsg('');
+    }
     setSseDisconnected(false);
     try {
       const detail = await api.getJob(jobId);
@@ -463,23 +563,45 @@ export function App() {
     setSseDisconnected(false);
     try {
       const { job } = await api.createJob({ title: DEFAULT_JOB_TITLE });
-      await refreshJobList();
+      let refreshErr = '';
+      try {
+        await refreshJobList();
+      } catch (refreshError) {
+        const detail = refreshError instanceof Error ? refreshError.message : String(refreshError);
+        refreshErr = `任务已创建，但刷新任务列表失败：${detail}`;
+      }
       if (seq !== selectSeqRef.current) return;
+      if (refreshErr) {
+        const alreadyListed = jobsRef.current.some((j) => j.id === job.id);
+        setJobs((prev) => (prev.some((j) => j.id === job.id) ? prev : [job, ...prev]));
+        if (!alreadyListed) {
+          setJobsTotal((prev) => prev + 1);
+        }
+      }
       prevStatusRef.current = job.status;
       activeJobRef.current = job;
       activeJobIdRef.current = job.id;
       setActiveJob(job);
       setEvents([]);
       setStep(1);
+      if (refreshErr) {
+        setErrorMsg(refreshErr);
+      }
     } catch (e) {
       if (seq === selectSeqRef.current) setErrorMsg(e instanceof Error ? e.message : String(e));
     }
   };
 
   const handleDeleteJob = async (jobId: string) => {
-    setErrorMsg('');
+    const wasActiveAtStart = activeJobIdRef.current === jobId;
+    const targetJob = jobsRef.current.find((j) => j.id === jobId);
+    const targetLabel = targetJob?.title ? `${targetJob.title}（${jobId}）` : jobId;
+    if (wasActiveAtStart) {
+      setErrorMsg('');
+    }
     try {
       await api.deleteJob(jobId);
+      handleStudioSessionChange(jobId, false);
       const firstDelete = !deletedJobIdsRef.current.has(jobId);
       deletedJobIdsRef.current.add(jobId);
       refreshSeqRef.current += 1;
@@ -503,16 +625,25 @@ export function App() {
         setEvents([]);
         setStep(1);
       }
-      const list = await refreshJobList();
+      let list: JobRecord[] | null = null;
+      let refreshFailed = false;
+      try {
+        list = await refreshJobList();
+      } catch (refreshError) {
+        refreshFailed = true;
+        const detail = refreshError instanceof Error ? refreshError.message : String(refreshError);
+        setErrorMsg(`任务 ${targetLabel} 已删除，但刷新任务列表失败：${detail}`);
+      }
       if (wasActive && selectSeqRef.current === deleteSelectSeq) {
         const candidates = list ?? jobsRef.current.filter((j) => !deletedJobIdsRef.current.has(j.id));
         const next = candidates[0];
         if (next) {
-          await handleSelectJob(next.id);
+          await handleSelectJob(next.id, { preserveError: refreshFailed });
         }
       }
     } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : String(e));
+      const detail = e instanceof Error ? e.message : String(e);
+      setErrorMsg(activeJobIdRef.current === jobId ? detail : `删除任务 ${targetLabel} 失败：${detail}`);
     }
   };
 
@@ -758,6 +889,8 @@ export function App() {
                   key={activeJob.id}
                   job={activeJob}
                   isLocked={activeIsLocked}
+                  studioSessionActive={activeStudioJobIds.includes(activeJob.id)}
+                  onStudioSessionChange={handleStudioSessionChange}
                   onJobUpdated={handleJobUpdated}
                   onError={setErrorMsg}
                 />
@@ -779,6 +912,9 @@ export function App() {
           onSaved={(nextCfg, nextModels, connectionState, errDetail) => {
             maasFetchSeqRef.current += 1;
             if (nextCfg) {
+              if (configLoadFailed) {
+                setErrorMsg((prev) => (prev.startsWith('读取配置失败：') ? '' : prev));
+              }
               setConfig(nextCfg);
               setConfigLoadFailed(false);
             }

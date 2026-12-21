@@ -57,4 +57,62 @@ writeFileSync(out + '.words.json', JSON.stringify({ words: [{ text, start: 0.01,
     await speak('Hello there', 'g', {}, { POPOST_VIDEO_CACHE: 'off' });
     expect(await calls()).toBe(before + 5);
   });
+
+  it('[Batch7] resolves MAAS_TTS_REF_AUDIO via rt.cwd, memoizes SHA-256 by (resolved,size,mtimeMs), and skips non-files or oversized files', async () => {
+    const refDir = rt.path.join(rt.dir, 'ref-dir');
+    await rt.fs.mkdir(refDir);
+    const refFile = rt.path.join(refDir, 'ref.wav');
+    await rt.fs.writeFile(refFile, new Uint8Array([1, 2, 3, 4]));
+
+    let refReads = 0;
+    let fakeOversize = false;
+    const origReadFile = rt.fs.readFile.bind(rt.fs);
+    const origStat = rt.fs.stat.bind(rt.fs);
+    const wrappedFs: DiskRuntime['fs'] = {
+      ...rt.fs,
+      stat: async (p) => {
+        const st = await origStat(p);
+        if (fakeOversize && st && rt.path.resolve(p) === refFile) {
+          return { ...st, size: 100 * 1024 * 1024 + 1 };
+        }
+        return st;
+      },
+      readFile: async (p) => {
+        if (rt.path.resolve(p) === refFile) refReads += 1;
+        return origReadFile(p);
+      },
+    };
+    const speakWrapped = async (text: string, name: string, refAudio: string, cwd = rt.dir) => {
+      const at = {
+        ...rt,
+        cwd,
+        fs: wrappedFs,
+        env: { ...rt.env, POPOST_TTS_CMD: process.execPath + ' ' + script, MAAS_TTS_REF_AUDIO: refAudio },
+      };
+      const out = rt.path.join(rt.dir, name + '.wav');
+      await commandSpeaker(at)?.speak(text, out);
+    };
+
+    const before = await calls();
+    // Same relative ref audio across two different narration lines reads disk only once
+    await speakWrapped('Line one', 'ref-1', 'ref-dir/ref.wav');
+    await speakWrapped('Line two', 'ref-2', './ref-dir/ref.wav');
+    expect(refReads).toBe(1);
+    expect(await calls()).toBe(before + 2);
+
+    // Changing file size invalidates memoized hash and re-reads once
+    await rt.fs.writeFile(refFile, new Uint8Array([1, 2, 3, 4, 5, 6]));
+    await speakWrapped('Line one', 'ref-3', 'ref.wav', refDir);
+    expect(refReads).toBe(2);
+    expect(await calls()).toBe(before + 3);
+
+    // Directory path is ignored without calling readFile
+    await speakWrapped('Line dir', 'ref-4', refDir);
+    expect(refReads).toBe(2);
+
+    // Oversized file skips readFile completely
+    fakeOversize = true;
+    await speakWrapped('Line huge', 'ref-5', refFile);
+    expect(refReads).toBe(2);
+  });
 });

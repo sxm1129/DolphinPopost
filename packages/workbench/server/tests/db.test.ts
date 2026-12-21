@@ -327,4 +327,61 @@ describe('WorkbenchDb (node:sqlite)', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('[Batch4] breaks timestamp ties deterministically by id for listJobs, listAssets, and getAssetByRole', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-db-order-'));
+    const dbPath = join(dir, 'order.db');
+    const db = new WorkbenchDb(dbPath);
+    try {
+      for (const id of ['job-a', 'job-b']) {
+        db.createJob({
+          id,
+          title: id,
+          topic: '',
+          voiceMode: 'native_host',
+          autoRun: false,
+          trimStartSec: 0,
+          trimEndSec: 5,
+          anchorStrategy: 'faithful_bg',
+          refAudioText: '',
+          models: defaultModels,
+          workDir: dir,
+        });
+      }
+      db.upsertAsset({
+        id: 'clip-a',
+        jobId: 'job-a',
+        role: 'generated_clip',
+        filename: 'a.mp4',
+        relPath: 'clips/a.mp4',
+        mime: 'video/mp4',
+        sizeBytes: 10,
+      });
+      db.upsertAsset({
+        id: 'clip-b',
+        jobId: 'job-a',
+        role: 'generated_clip',
+        filename: 'b.mp4',
+        relPath: 'clips/b.mp4',
+        mime: 'video/mp4',
+        sizeBytes: 12,
+      });
+
+      const req = createRequire(import.meta.url);
+      const { DatabaseSync } = req('node:sqlite') as typeof import('node:sqlite');
+      const rawDb = new DatabaseSync(dbPath);
+      rawDb.prepare("UPDATE jobs SET updated_at = '2026-01-01T00:00:00.000Z'").run();
+      rawDb.prepare("UPDATE job_assets SET created_at = '2026-01-01T00:00:00.000Z'").run();
+      rawDb.close();
+
+      expect(db.listJobs(10, 0).map((j) => j.id)).toEqual(['job-b', 'job-a']);
+      expect(db.listJobs(1, 0).map((j) => j.id)).toEqual(['job-b']);
+      expect(db.listJobs(1, 1).map((j) => j.id)).toEqual(['job-a']);
+      expect(db.listAssets('job-a').map((a) => a.id)).toEqual(['clip-a', 'clip-b']);
+      expect(db.getAssetByRole('job-a', 'generated_clip')?.id).toBe('clip-b');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

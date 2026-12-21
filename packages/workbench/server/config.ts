@@ -199,7 +199,7 @@ export function resolveRepoRoot(): string {
 
 const posixQuote = (arg: string): string => `'${arg.replace(/'/g, `'\\''`)}'`;
 
-const WIN_UNSAFE_PATH_RE = /[\s&|<>^()%!"\r\n\0;]/;
+const WIN_UNSAFE_PATH_RE = /[\s&|<>^()%!"\r\n\0;,=]/;
 const WIN_CMD_META_RE = /[&|<>^()%;!]/;
 
 /**
@@ -292,7 +292,7 @@ class WrapperDirRejectError extends Error {
 
 export interface Win32WrapperDirDeps {
   runtimePlatform?: NodeJS.Platform;
-  runCmd?: (file: string, args: string[]) => string;
+  runCmd?: (file: string, args: string[], env?: NodeJS.ProcessEnv) => string;
 }
 
 export interface PrepareWin32WrapperDirOptions {
@@ -310,14 +310,27 @@ export function shouldVerifyWin32WrapperAcl(options: {
   return !options.linkRoot && !options.localAppData;
 }
 
-const defaultWin32RunCmd = (file: string, args: string[]): string =>
-  execFileSync(file, args, { encoding: 'utf8', timeout: 5_000 });
+const defaultWin32RunCmd = (file: string, args: string[], env?: NodeJS.ProcessEnv): string =>
+  execFileSync(file, args, {
+    encoding: 'utf8',
+    timeout: 5_000,
+    ...(env ? { env: { ...process.env, ...env } } : {}),
+  });
+
+function parseWhoamiUserSid(output: string): string {
+  const trimmed = output.trim();
+  if (!trimmed) return '';
+  // `whoami /user /fo csv /nh` prints `"DOMAIN\\User","S-1-5-21-..."`; match only the final CSV column so
+  // non-ASCII/OEM-corrupted usernames (or usernames containing quotes/commas/SID-like text) cannot interfere.
+  const match = /(?:^|,)\s*"?(S-1-\d+(?:-\d+)+)"?\s*$/i.exec(trimmed);
+  return match?.[1] ? match[1].toUpperCase() : '';
+}
 
 /**
  * Creates (if absent) and verifies a Windows wrapper root directory.
  * When `verifyAcl` is enabled on a Windows runtime, it immediately tightens newly created
  * directory ACEs (stripping inherited %SystemDrive%/shared %TEMP% write permissions), attempts
- * `/setowner <whoami>`, and verifies via SID/elevation that the owner is either the current
+ * `/setowner *<userSid>`, and verifies via SID/elevation that the owner is either the current
  * user or `BUILTIN\Administrators`/`SYSTEM` under an elevated admin token, with no risky ACEs.
  * Any directory created by this call is removed best-effort if verification or setup fails.
  */
@@ -371,10 +384,11 @@ export function prepareSecureWin32WrapperDir(
     if (verifyAcl && runtimePlatform === 'win32') {
       // Fail closed on multi-user Windows hosts when a directory under SystemDrive or shared tmpdir()
       // is owned by another principal or grants non-admin/non-owner write ACEs.
-      const whoami = runCmd('whoami', []).trim().toLowerCase();
-      if (!existed && whoami) {
+      const currentUserSid = parseWhoamiUserSid(runCmd('whoami', ['/user', '/fo', 'csv', '/nh']));
+      if (createdDir && currentUserSid) {
         // Newly created dirs inherit parent ACEs (e.g. Authenticated Users Modify under %SystemDrive% or shared %TEMP%);
-        // tighten immediately. icacls consumes only one Sid:perm per /grant:r switch.
+        // tighten immediately using the pure-ASCII SID so non-ASCII usernames cannot be corrupted by OEM code pages.
+        // icacls consumes only one Sid:perm per /grant:r switch.
         runCmd('icacls', [
           dirPath,
           '/inheritance:r',
@@ -383,30 +397,35 @@ export function prepareSecureWin32WrapperDir(
           '/grant:r',
           '*S-1-5-32-544:(OI)(CI)F',
           '/grant:r',
-          `${whoami}:(OI)(CI)F`,
+          `*${currentUserSid}:(OI)(CI)F`,
         ]);
         try {
-          runCmd('icacls', [dirPath, '/setowner', whoami]);
+          runCmd('icacls', [dirPath, '/setowner', `*${currentUserSid}`]);
         } catch {
           // Best-effort: elevated admins may already own the dir as BUILTIN\Administrators;
           // the strict SID + enabled-admin-token check below decides fail-closed.
         }
       }
 
-      const escapedPath = dirPath.replace(/'/g, "''");
+      // Pass dirPath via env var so Unicode curly quotes (\u2018-\u201b) or single quotes cannot break PowerShell parsing.
       // Check ACEs by SID allowlist (locale-independent) rather than English icacls group names.
-      const ownerRaw = runCmd('powershell', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        `$id=[System.Security.Principal.WindowsIdentity]::GetCurrent();$p=New-Object System.Security.Principal.WindowsPrincipal($id);$acl=Get-Acl -LiteralPath '${escapedPath}';$ownerSid=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;$allowed=@('S-1-5-18','S-1-5-32-544',$id.User.Value);$riskyMask=0x520D0156;$riskyAces=@();foreach($ace in $acl.Access){if($ace.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Deny){continue};$rights=[int64]$ace.FileSystemRights;if(($rights -band $riskyMask) -eq 0){continue};$sid=$null;try{$sid=$ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value}catch{$sid='UNRESOLVED'};if($allowed -notcontains $sid){$riskyAces+=[pscustomobject]@{sid=$sid;rights=$rights}}};[pscustomobject]@{owner=$acl.Owner;ownerSid=$ownerSid;userSid=$id.User.Value;isAdmin=[bool]$p.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator);riskyAces=@($riskyAces)}|ConvertTo-Json -Compress`,
-      ]);
+      const ownerRaw = runCmd(
+        'powershell',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          '$id=[System.Security.Principal.WindowsIdentity]::GetCurrent();$p=New-Object System.Security.Principal.WindowsPrincipal($id);$acl=Get-Acl -LiteralPath $env:POPOST_ACL_PATH;$ownerSid=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;$sddl=$acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access);$nullDacl=([string]::IsNullOrEmpty($sddl) -or $sddl -eq \'D:NO_ACCESS_CONTROL\' -or $sddl -eq \'D:\');$allowed=@(\'S-1-5-18\',\'S-1-5-32-544\',$id.User.Value);$riskyMask=0x520D0156;$riskyAces=@();foreach($ace in $acl.Access){if($ace.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Deny){continue};$rights=[int64]$ace.FileSystemRights;if(($rights -band $riskyMask) -eq 0){continue};$sid=$null;try{$sid=$ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value}catch{$sid=\'UNRESOLVED\'};if($allowed -notcontains $sid){$riskyAces+=[pscustomobject]@{sid=$sid;rights=$rights}}};[pscustomobject]@{owner=$acl.Owner;ownerSid=$ownerSid;userSid=$id.User.Value;isAdmin=[bool]$p.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator);nullDacl=$nullDacl;riskyAces=@($riskyAces)}|ConvertTo-Json -Compress',
+        ],
+        { POPOST_ACL_PATH: dirPath },
+      );
 
       let ownerInfo: {
         owner?: unknown;
         ownerSid?: unknown;
         userSid?: unknown;
         isAdmin?: unknown;
+        nullDacl?: unknown;
         riskyAces?: unknown;
       };
       try {
@@ -415,6 +434,7 @@ export function prepareSecureWin32WrapperDir(
           ownerSid?: unknown;
           userSid?: unknown;
           isAdmin?: unknown;
+          nullDacl?: unknown;
           riskyAces?: unknown;
         };
       } catch {
@@ -430,7 +450,8 @@ export function prepareSecureWin32WrapperDir(
         : ownerInfo.riskyAces && typeof ownerInfo.riskyAces === 'object'
           ? [ownerInfo.riskyAces]
           : null;
-      const grantsUntrustedPrincipal = !hasRiskyField || riskyAcesList === null || riskyAcesList.length > 0;
+      const grantsUntrustedPrincipal =
+        ownerInfo.nullDacl === true || !hasRiskyField || riskyAcesList === null || riskyAcesList.length > 0;
 
       const ownerLine = typeof ownerInfo.owner === 'string' ? ownerInfo.owner.trim().toLowerCase() : '';
       const ownerSid = typeof ownerInfo.ownerSid === 'string' ? ownerInfo.ownerSid.trim().toUpperCase() : '';
@@ -439,13 +460,13 @@ export function prepareSecureWin32WrapperDir(
       const ownerMatchesUser =
         ownerSid && userSid
           ? ownerSid === userSid
-          : Boolean(ownerLine && whoami && ownerLine === whoami);
+          : Boolean(ownerSid && currentUserSid && ownerSid === currentUserSid);
       const ownerIsAdminOrSystem = ownerSid
         ? ownerSid === 'S-1-5-32-544' || ownerSid === 'S-1-5-18'
         : ownerLine === 'builtin\\administrators' || ownerLine === 'nt authority\\system';
       const ownerTrusted = ownerMatchesUser || (isAdmin && ownerIsAdminOrSystem);
 
-      if (!whoami || !ownerTrusted || grantsUntrustedPrincipal) {
+      if (!currentUserSid || !ownerTrusted || grantsUntrustedPrincipal) {
         throw new WrapperDirRejectError(`Refusing to reuse shared or untrusted ${label}: "${dirPath}"`);
       }
     }
@@ -486,6 +507,7 @@ export function ensureSpaceSafeCommand(
         const systemDrive = (asTrimmedString(process.env.SystemDrive) || 'C:').replace(/\\+$/, '');
         const fallbackRoot = `${systemDrive}\\popost-wb-links-${getWindowsUserHash()}`;
         let fallbackRejectReason: string | null = null;
+        let fallbackErrorReason: string | null = null;
         if (!WIN_UNSAFE_PATH_RE.test(fallbackRoot)) {
           try {
             prepareSecureWin32WrapperDir(fallbackRoot, {
@@ -497,12 +519,18 @@ export function ensureSpaceSafeCommand(
           } catch (err) {
             if (err instanceof WrapperDirRejectError) {
               fallbackRejectReason = err.message;
+            } else {
+              fallbackErrorReason = err instanceof Error ? err.message : String(err);
             }
-            // Non-policy errors fall through to explicit actionable error below
           }
         }
         if (fallbackRejectReason) {
           throw new Error(fallbackRejectReason);
+        }
+        if (fallbackErrorReason) {
+          throw new Error(
+            `Cannot create space-free wrapper directory for POPOST_*_CMD: "${primaryRoot}" contains whitespace or cmd metacharacters, and fallback "${fallbackRoot}" failed: ${fallbackErrorReason}`,
+          );
         }
       }
       if (WIN_UNSAFE_PATH_RE.test(candidateRoot)) {

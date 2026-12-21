@@ -5,6 +5,8 @@ import { api, isSafeHttpUrl, withCacheBuster } from '../api.ts';
 interface Props {
   job: JobRecord;
   isLocked?: boolean;
+  studioSessionActive?: boolean;
+  onStudioSessionChange?: (jobId: string, active: boolean) => void;
   onJobUpdated?: (job: JobRecord) => void;
   onError: (msg: string) => void;
 }
@@ -20,7 +22,17 @@ function formatVoiceModeLabel(mode: VoiceMode): string {
   return mode === 'clone_narration' ? '克隆旁白模式' : '真人口播模式';
 }
 
-export function resolveDeliveredVoiceInfo(job: Pick<JobRecord, 'voiceMode' | 'result'>): {
+const CLONED_PREVIEW_URL_RE = /cloned-preview/i;
+
+export function getCloseStudioConfirmMessage(externalTabOpened: boolean): string {
+  return externalTabOpened
+    ? '当前任务可能已在外部标签页打开 Popost Video Studio；关闭会话将停止该 Studio 进程并中断任何未完成的导出或未保存修改。确定关闭 Studio 会话吗？'
+    : '关闭 Studio 会话将停止当前任务的本地 Popost Video Studio 进程，并中断任何未完成的导出或未保存修改。确定关闭 Studio 会话吗？';
+}
+
+export function resolveDeliveredVoiceInfo(
+  job: Pick<JobRecord, 'voiceMode' | 'result'> & Partial<Pick<JobRecord, 'assets'>>,
+): {
   deliveredIsClone: boolean;
   deliveredVoiceUrl: string | undefined;
   previewVoiceUrl: string | undefined;
@@ -28,11 +40,32 @@ export function resolveDeliveredVoiceInfo(job: Pick<JobRecord, 'voiceMode' | 're
   voiceModeMismatchNotice: string | null;
 } {
   const renderedVoiceMode = job.result?.renderedVoiceMode;
-  const deliveredIsClone = renderedVoiceMode
-    ? renderedVoiceMode === 'clone_narration'
-    : Boolean(job.result?.clonedWavUrl);
-  const deliveredVoiceUrl = deliveredIsClone ? job.result?.clonedWavUrl : undefined;
-  const previewVoiceUrl = job.result?.previewWavUrl;
+  const rawClonedWavUrl = job.result?.clonedWavUrl;
+  const rawPreviewWavUrl = job.result?.previewWavUrl;
+
+  let deliveredIsClone: boolean;
+  let previewVoiceUrl: string | undefined = rawPreviewWavUrl;
+
+  if (renderedVoiceMode) {
+    deliveredIsClone = renderedVoiceMode === 'clone_narration';
+  } else if (!rawClonedWavUrl) {
+    deliveredIsClone = false;
+  } else {
+    const looksLikePreview = CLONED_PREVIEW_URL_RE.test(rawClonedWavUrl);
+    const hasVoiceTrackAsset = Array.isArray(job.assets)
+      ? job.assets.some((a) => a.role === 'voice_track')
+      : undefined;
+    const isLikelyUnmixedPreview =
+      looksLikePreview || (hasVoiceTrackAsset === false && job.voiceMode !== 'clone_narration');
+    if (isLikelyUnmixedPreview) {
+      deliveredIsClone = false;
+      previewVoiceUrl = rawPreviewWavUrl ?? rawClonedWavUrl;
+    } else {
+      deliveredIsClone = true;
+    }
+  }
+
+  const deliveredVoiceUrl = deliveredIsClone ? rawClonedWavUrl : undefined;
   const showSeparatePreviewWav =
     Boolean(previewVoiceUrl) && previewVoiceUrl?.split('?')[0] !== deliveredVoiceUrl?.split('?')[0];
   const voiceModeMismatchNotice =
@@ -49,7 +82,14 @@ export function resolveDeliveredVoiceInfo(job: Pick<JobRecord, 'voiceMode' | 're
   };
 }
 
-export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onError }: Props) {
+export function Step4Deliver({
+  job,
+  isLocked: propIsLocked,
+  studioSessionActive,
+  onStudioSessionChange,
+  onJobUpdated,
+  onError,
+}: Props) {
   const refVideoEl = useRef<HTMLVideoElement>(null);
   const outVideoEl = useRef<HTMLVideoElement>(null);
   const lastSyncActionRef = useRef<'play' | 'pause' | 'seek' | null>(null);
@@ -68,9 +108,14 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
   const jobIdRef = useRef(job.id);
   const openSeqRef = useRef(0);
   const externalTabOpenedRef = useRef(false);
+  const studioSessionActiveRef = useRef(Boolean(studioSessionActive));
+  const prevStudioSessionActiveRef = useRef<boolean | undefined>(studioSessionActive);
+  const onStudioSessionChangeRef = useRef(onStudioSessionChange);
   const onJobUpdatedRef = useRef(onJobUpdated);
   const onErrorRef = useRef(onError);
   jobIdRef.current = job.id;
+  studioSessionActiveRef.current = Boolean(studioSessionActive);
+  onStudioSessionChangeRef.current = onStudioSessionChange;
   onJobUpdatedRef.current = onJobUpdated;
   onErrorRef.current = onError;
 
@@ -106,41 +151,31 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
       setStudio(null);
       setEmbedStudio(false);
       setBlockedStudioUrl(null);
+      onStudioSessionChangeRef.current?.(jobIdRef.current, false);
     }
   }, [isLocked]);
 
-  // Keep active Studio session alive (TTL/LRU heartbeat) and refresh export/modified status.
-  // In external-tab mode (!embedStudio || externalTabOpenedRef.current), keep sending heartbeat even
-  // when the Workbench tab is hidden so an actively edited Studio tab is not LRU/TTL-evicted;
-  // only gate getJob() on visibility.
-  const hasStudioSession = Boolean(studio);
+  // Clear local Studio UI if the lifted App heartbeat discovers the session was closed/evicted
+  useEffect(() => {
+    const wasActive = prevStudioSessionActiveRef.current;
+    prevStudioSessionActiveRef.current = studioSessionActive;
+    if (wasActive === true && studioSessionActive === false) {
+      openSeqRef.current += 1;
+      externalTabOpenedRef.current = false;
+      setStudio(null);
+      setEmbedStudio(false);
+      setBlockedStudioUrl(null);
+    }
+  }, [studioSessionActive]);
+
+  // Refresh export/modified status while Step 4 is visible with an active Studio session.
+  // Session heartbeat itself is owned by App.tsx so external/collapsed sessions stay alive across step/job switches.
+  const hasStudioSession = Boolean(studio || studioSessionActive);
   useEffect(() => {
     if (!hasStudioSession || isLocked) return;
     const targetJobId = job.id;
     let disposed = false;
-    let touchInFlight = false;
     let refreshing = false;
-
-    const sendHeartbeat = () => {
-      if (disposed || jobIdRef.current !== targetJobId || touchInFlight) return;
-      if (embedStudio && !externalTabOpenedRef.current && document.visibilityState !== 'visible') return;
-      touchInFlight = true;
-      void api
-        .touchStudioSession(targetJobId)
-        .then((res) => {
-          if (disposed || jobIdRef.current !== targetJobId) return;
-          if (!res.active) {
-            externalTabOpenedRef.current = false;
-            setStudio(null);
-            setEmbedStudio(false);
-            onErrorRef.current('Studio 会话已关闭或超时回收，如需继续编辑请重新打开。');
-          }
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          touchInFlight = false;
-        });
-    };
 
     const refreshJob = () => {
       if (disposed || jobIdRef.current !== targetJobId || refreshing) return;
@@ -160,22 +195,18 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
 
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
-        sendHeartbeat();
         refreshJob();
       }
     };
 
-    const timer = window.setInterval(() => {
-      sendHeartbeat();
-      refreshJob();
-    }, 5_000);
+    const timer = window.setInterval(refreshJob, 5_000);
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       disposed = true;
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [hasStudioSession, embedStudio, job.id, isLocked]);
+  }, [hasStudioSession, job.id, isLocked]);
 
   const lockSync = (source: HTMLVideoElement | null, action: 'play' | 'pause' | 'seek', holdMs = 180) => {
     syncingRef.current = true;
@@ -316,7 +347,7 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
       const session = await api.openStudio(targetJobId);
       if (!mountedRef.current || jobIdRef.current !== targetJobId || seq !== openSeqRef.current) {
         if (popup && !popup.closed) popup.close();
-        if (!externalTabOpenedRef.current) {
+        if (!externalTabOpenedRef.current && !studioSessionActiveRef.current) {
           void api.closeStudio(targetJobId).catch(() => undefined);
         }
         return;
@@ -326,6 +357,7 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
         onError('Studio 返回了不安全或无效的 URL，已阻止打开。');
         return;
       }
+      onStudioSessionChangeRef.current?.(targetJobId, true);
       setStudio(session);
       if (inline) {
         setEmbedStudio(true);
@@ -356,6 +388,24 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
     }
   };
 
+  const handleCloseStudioSession = () => {
+    if (!window.confirm(getCloseStudioConfirmMessage(externalTabOpenedRef.current))) {
+      return;
+    }
+    const targetJobId = job.id;
+    openSeqRef.current += 1;
+    externalTabOpenedRef.current = false;
+    setEmbedStudio(false);
+    setStudio(null);
+    setBlockedStudioUrl(null);
+    onStudioSessionChangeRef.current?.(targetJobId, false);
+    void api.closeStudio(targetJobId).catch((e) => {
+      if (mountedRef.current && jobIdRef.current === targetJobId) {
+        onErrorRef.current(e instanceof Error ? e.message : String(e));
+      }
+    });
+  };
+
   const handleSyncStudioExport = async () => {
     if (!hasOutput || isLocked || syncingStudio) return;
     const targetJobId = job.id;
@@ -364,17 +414,17 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
     onError('');
     try {
       const res = await api.syncStudioExport(targetJobId);
-      if (jobIdRef.current !== targetJobId) return;
+      if (!mountedRef.current || jobIdRef.current !== targetJobId) return;
       if (res.job) {
-        onJobUpdated?.(res.job);
+        onJobUpdatedRef.current?.(res.job);
       }
       setSyncNotice('已将 Studio 最新导出同步为当前交付成片。');
     } catch (e) {
-      if (jobIdRef.current === targetJobId) {
-        onError(e instanceof Error ? e.message : String(e));
+      if (mountedRef.current && jobIdRef.current === targetJobId) {
+        onErrorRef.current(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (jobIdRef.current === targetJobId) {
+      if (mountedRef.current && jobIdRef.current === targetJobId) {
         setSyncingStudio(false);
       }
     }
@@ -531,7 +581,7 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
                 href={previewVoiceDownloadHref}
                 download={`voice-preview.${previewVoiceExt}`}
                 style={{ textDecoration: 'none' }}
-                title="该文件为步骤①生成的克隆试听音频，未混入当前成片"
+                title="该文件为克隆试听或历史遗留音频，未混入当前成片"
               >
                 试听音频 (未混入成片)
               </a>
@@ -571,8 +621,23 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
                     : undefined
               }
             >
-              {openingStudio ? '启动 Studio...' : embedStudio ? '刷新内嵌 Studio' : '内嵌打开 Studio'}
+              {openingStudio
+                ? '启动 Studio...'
+                : embedStudio
+                  ? '刷新内嵌 Studio'
+                  : safeStudioUrl
+                    ? '展开内嵌 Studio'
+                    : '内嵌打开 Studio'}
             </button>
+            {!embedStudio && (safeStudioUrl || studioSessionActive) && !isLocked && (
+              <button
+                type="button"
+                className="wb-btn"
+                onClick={handleCloseStudioSession}
+              >
+                关闭 Studio 会话
+              </button>
+            )}
             <button
               type="button"
               className="wb-btn wb-btn-primary"
@@ -650,21 +715,24 @@ export function Step4Deliver({ job, isLocked: propIsLocked, onJobUpdated, onErro
         <div className="wb-card">
           <div className="wb-card-title">
             <span>Popost Video Studio ({safeStudioUrl})</span>
-            <button
-              type="button"
-              className="wb-btn wb-btn-sm"
-              onClick={() => {
-                const targetJobId = job.id;
-                openSeqRef.current += 1;
-                setEmbedStudio(false);
-                if (!externalTabOpenedRef.current) {
-                  setStudio(null);
-                  void api.closeStudio(targetJobId).catch(() => undefined);
-                }
-              }}
-            >
-              收起内嵌视图
-            </button>
+            <div className="wb-row">
+              <button
+                type="button"
+                className="wb-btn wb-btn-sm"
+                onClick={() => {
+                  setEmbedStudio(false);
+                }}
+              >
+                收起视图
+              </button>
+              <button
+                type="button"
+                className="wb-btn wb-btn-sm"
+                onClick={handleCloseStudioSession}
+              >
+                关闭 Studio 会话
+              </button>
+            </div>
           </div>
           <iframe
             key={studioReloadKey}

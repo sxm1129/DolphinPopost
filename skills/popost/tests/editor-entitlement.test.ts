@@ -209,4 +209,87 @@ describe('ExportEntitlement', () => {
     expect(opened.url).toBe(`${SITE}/zh/pricing`);
     expect(refreshCalls).toBe(0);
   });
+
+  it('[Batch7] snapshots runtime per status() call and ignores stale in-flight reads after account switch or disconnect', async () => {
+    const e = await cloudEditor();
+    let refreshSeq = 0;
+    let current = { scope: 'a', key: 'sk-a', base: SITE };
+    let resolveA: (() => void) | undefined;
+    let startedA = false;
+    const seenAuth: string[] = [];
+
+    const rt = {
+      ...e.rt,
+      refreshAccount: () => {
+        refreshSeq += 1;
+        return {
+          env: { ...e.rt.env, POPOST_API_KEY: current.key, POPOST_BASE_URL: `${current.base}/api/open/v1` },
+          credentialScope: current.scope,
+        };
+      },
+      fetch: vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        const auth = new Headers(init?.headers).get('authorization') ?? '';
+        seenAuth.push(auth);
+        if (auth === 'Bearer sk-a') {
+          startedA = true;
+          await new Promise<void>((resolve) => { resolveA = resolve; });
+          return new Response(JSON.stringify({ success: true, data: { user, plan: { tier: 'pro', premiumExport: true } } }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ success: true, data: { user: { id: 'u2' }, plan: { tier: 'free', premiumExport: false } } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }),
+    };
+
+    // 1. status() snapshots runtime once (not re-reading refreshAccount for client / pricingUrl)
+    const entitlement = new ExportEntitlement(rt);
+    const pendingA = entitlement.status('en');
+    await settled(() => startedA, 'account A read started');
+    expect(refreshSeq).toBe(1);
+
+    // 2. Account switches to B while A is in flight; B finishes first, then stale A resolves later
+    current = { scope: 'b', key: 'sk-b', base: SITE };
+    const resB = await entitlement.status('en');
+    expect(resB).toMatchObject({ state: 'free', connected: true, tier: 'free' });
+    resolveA?.();
+    const resA = await pendingA;
+    // A must not receive B's plan cached under A's scope, nor overwrite B's cached plan
+    expect(resA).toMatchObject({ state: 'unknown', connected: true, verified: false });
+    const afterB = await entitlement.status('en');
+    expect(afterB).toMatchObject({ state: 'free', connected: true, tier: 'free' });
+    expect(seenAuth).toEqual(['Bearer sk-a', 'Bearer sk-b']);
+
+    // 3. Disconnect while read is in flight prevents stale write
+    current = { scope: 'a', key: 'sk-a', base: SITE };
+    startedA = false;
+    const pendingA2 = entitlement.status('en', true);
+    await settled(() => startedA, 'second account A read started');
+    current = { scope: '', key: '', base: SITE };
+    expect((await entitlement.status('en')).connected).toBe(false);
+    resolveA?.();
+    await pendingA2;
+    current = { scope: 'a', key: 'sk-a', base: SITE };
+    startedA = false;
+    const pendingA3 = entitlement.status('en');
+    await settled(() => startedA, 'account A re-fetched after disconnect');
+    resolveA?.();
+    expect((await pendingA3).state).toBe('paid');
+  });
+
+  it('[Batch7] direct CloudService start() and push() on enabled: false skip credentials and never set LOGIN_REQUIRED', async () => {
+    const e = await cloudEditor();
+    let refreshCalls = 0;
+    const rtWithSpy = {
+      ...e.rt,
+      refreshAccount: () => {
+        refreshCalls += 1;
+        return { env: { POPOST_API_KEY: 'sk-should-not-read', POPOST_BASE_URL: 'https://other.example' } };
+      },
+    };
+    const offService = new CloudService(rtWithSpy, () => e.project.root, { enabled: false });
+    await expect(offService.start('en')).rejects.toMatchObject({ code: 'CONNECT_UNAVAILABLE' });
+    const pushed = await offService.push({ lang: 'en' });
+    expect(pushed).toMatchObject({ ok: false, mode: 'off', state: 'idle', dirty: false, error: { code: 'CLOUD_OFF' } });
+    expect((await offService.status())).toMatchObject({ mode: 'off', state: 'idle' });
+    expect(refreshCalls).toBe(0);
+    offService.dispose();
+  });
 });

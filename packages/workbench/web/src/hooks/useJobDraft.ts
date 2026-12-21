@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { MAX_TITLE_LEN, type JobModels, type JobRecord } from '../../../shared/types.ts';
+import {
+  type AnchorStrategy,
+  MAX_TITLE_LEN,
+  type JobModels,
+  type JobRecord,
+} from '../../../shared/types.ts';
 import { api, DEFAULT_JOB_TITLE } from '../api.ts';
 
 export type DraftField =
@@ -42,8 +47,56 @@ export function shouldApplyServerJob(prev: JobRecord | null | undefined, incomin
   return incoming.updatedAt >= prev.updatedAt;
 }
 
+export function hasJobDeliverables(
+  job: Pick<JobRecord, 'status' | 'result'> & Partial<Pick<JobRecord, 'assets'>>,
+): boolean {
+  const hasFinalAsset = Boolean(job.assets?.some((a) => a.role === 'final_mp4'));
+  return Boolean(
+    job.status === 'completed' ||
+      job.result?.outputMp4Url ||
+      job.result?.studioExportAvailable ||
+      job.result?.studioModifiedAt ||
+      hasFinalAsset,
+  );
+}
+
+export function hasJobAnchorAsset(
+  job: Pick<JobRecord, 'result'> & Partial<Pick<JobRecord, 'assets'>>,
+): boolean {
+  return Boolean(
+    job.assets?.some((a) => a.role === 'anchor_image') || job.result?.anchorImageUrl,
+  );
+}
+
+export function wouldCrossRawOriginalWithAnchor(
+  prevStrategy: AnchorStrategy,
+  nextStrategy: AnchorStrategy,
+  job: Pick<JobRecord, 'result'> & Partial<Pick<JobRecord, 'assets'>>,
+): boolean {
+  if (prevStrategy === nextStrategy) return false;
+  const crossesRaw = (prevStrategy === 'raw_original') !== (nextStrategy === 'raw_original');
+  if (!crossesRaw) return false;
+  return hasJobAnchorAsset(job);
+}
+
+export function getAnchorStrategyBoundaryConfirmMessage(
+  prevStrategy: AnchorStrategy,
+  nextStrategy: AnchorStrategy,
+  job: Pick<JobRecord, 'result'> & Partial<Pick<JobRecord, 'assets'>>,
+): string | null {
+  if (!wouldCrossRawOriginalWithAnchor(prevStrategy, nextStrategy, job)) {
+    return null;
+  }
+  const direction =
+    nextStrategy === 'raw_original'
+      ? '切换为「直接使用原图作首帧」'
+      : '从「直接使用原图作首帧」切回生成定妆照策略';
+  return `${direction}会立即关闭当前任务正在运行的 Popost Video Studio 会话，并永久删除已付费生成的定妆照（host-anchor.png、相关标记文件与定妆照记录）。确定继续切换吗？`;
+}
+
 export function getTrimInvalidationWarning(
-  job: Pick<JobRecord, 'trimStartSec' | 'trimEndSec' | 'plan' | 'status' | 'result'>,
+  job: Pick<JobRecord, 'trimStartSec' | 'trimEndSec' | 'plan' | 'status' | 'result'> &
+    Partial<Pick<JobRecord, 'assets'>>,
   nextStartSec: number,
   nextEndSec: number,
 ): string | null {
@@ -51,11 +104,19 @@ export function getTrimInvalidationWarning(
     Math.abs(nextStartSec - job.trimStartSec) > 0.01 ||
     Math.abs(nextEndSec - job.trimEndSec) > 0.01;
   if (!changed) return null;
-  if (job.status === 'completed' || Boolean(job.result?.outputMp4Url)) {
-    return '修改裁切区间将清空当前拆解方案与预估费用，并需要重新拆解与生成成片。确定继续应用新裁切区间吗？';
+  const hasDeliverables = hasJobDeliverables(job);
+  const hasAnchor = hasJobAnchorAsset(job);
+  if (hasDeliverables) {
+    const anchorClause = hasAnchor
+      ? '定妆照（project/assets/host-anchor.png 与定妆提示词文件）、'
+      : '定妆照（若已存入 project/）、';
+    return `修改裁切区间将关闭 Studio 会话，清空当前拆解结果、脚本方案与预估费用，并永久删除 ${anchorClause}final.mp4、project/.studio/exports 与 project/out.mp4（含整个 project/ 工程目录、ref/、template/、generated/、inputs/ref-clip.* 与 Studio 精修导出），任务状态将回退至草稿，需重新拆解与生成成片。确定继续应用新裁切区间吗？`;
   }
   if (job.plan) {
-    return '修改裁切区间将清空当前已拆解的脚本方案与预估费用，需要重新执行拆解。确定继续应用新裁切区间吗？';
+    const anchorClause = hasAnchor
+      ? '、定妆照（project/assets/host-anchor.png 与定妆提示词文件）'
+      : '及已生成的定妆照（若在 project/ 内）';
+    return `修改裁切区间将关闭 Studio 会话，清空当前已拆解的脚本方案与预估费用${anchorClause}，并永久删除整个 project/ 工程目录（含 ref/、template/、generated/、inputs/ref-clip.*），任务状态将回退至草稿，需要重新执行拆解。确定继续应用新裁切区间吗？`;
   }
   return null;
 }
@@ -436,14 +497,16 @@ export function useJobDraft({
     setTrimDirty(false);
   }, [clearDebounce, detachDragListeners]);
 
-  const prepareForVideoReplace = useCallback(async (): Promise<void> => {
+  const prepareForVideoReplace = useCallback(async (): Promise<boolean> => {
     clearDebounce();
     draggingTrimRef.current = false;
     detachDragListeners();
     await inFlightRef.current.catch(() => undefined);
-    if (dirtyFieldsRef.current.size > 0 && !isLockedRef.current) {
-      await flushDraft(0, { includeTrim: false });
+    if (!mountedRef.current || isLockedRef.current) return false;
+    if (dirtyFieldsRef.current.size > 0) {
+      return flushDraft(0, { includeTrim: false });
     }
+    return true;
   }, [clearDebounce, detachDragListeners, flushDraft]);
 
   const resetTrimFromCurrentJob = useCallback(() => {
@@ -597,17 +660,19 @@ export function useJobDraft({
         setSavingDraft(true);
         try {
           const res = await api.updateJob(jobIdAtStart, patch);
-          if (jobIdRef.current !== jobIdAtStart) return;
+          if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
           if (res.job) {
             updated = res.job;
             onJobUpdatedRef.current(res.job);
           }
         } catch (e) {
-          if (jobIdRef.current === jobIdAtStart) {
+          if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
             onErrorRef.current(e instanceof Error ? e.message : String(e));
           }
         } finally {
-          setSavingDraft(false);
+          if (mountedRef.current) {
+            setSavingDraft(false);
+          }
         }
       });
       return updated;

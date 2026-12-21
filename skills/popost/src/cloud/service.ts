@@ -101,6 +101,10 @@ const loginRequired = () => ({
   code: LOGIN_REQUIRED,
   message: msg('connect your popost.ai account to save this project to the cloud', '请先连接 popost.ai 账号，才能把这个工程保存到云端'),
 });
+const cloudOff = () => ({
+  code: 'CLOUD_OFF',
+  message: msg('cloud save is turned off', '云端保存已关闭'),
+});
 const connectDenied = () => ({ code: 'CONNECT_DENIED', message: msg('The connection was declined on popost.ai.', '连接已在 popost.ai 被拒绝。') });
 const connectExpired = () => ({ code: 'CONNECT_EXPIRED', message: msg('The code expired before it was approved. Start again.', '验证码在批准前已过期，请重新开始。') });
 
@@ -308,6 +312,7 @@ export class CloudService {
    * a browser was launched.
    */
   async start(lang: CloudLang, open = false): Promise<CloudStart> {
+    if (this.options.enabled === false) throw new CloudError('CONNECT_UNAVAILABLE', cloudOff().message);
     this.sync();
     const rt = this.runtime;
     let target: DeviceTarget;
@@ -426,6 +431,16 @@ export class CloudService {
    * answers `LOGIN_REQUIRED`: the account must be connected first (`start`).
    */
   async push(options: { force?: boolean; lang?: CloudLang }): Promise<CloudStatus> {
+    if (this.options.enabled === false) {
+      return {
+        ok: false,
+        mode: 'off',
+        state: 'idle',
+        dirty: false,
+        ...(this.rt.openExternal ? { canOpenExternal: true } : {}),
+        error: cloudOff(),
+      };
+    }
     this.sync();
     if (options.lang) this.lang = options.lang;
     await this.refreshSwitch();
