@@ -1065,6 +1065,7 @@ export interface AnchorKeyMeta {
   strategy?: AnchorStrategy;
   aspect?: string;
   personSha256?: string;
+  imageModel?: string;
 }
 
 export function parseAnchorKeyFile(raw: string): AnchorKeyMeta | null {
@@ -1085,6 +1086,9 @@ export function parseAnchorKeyFile(raw: string): AnchorKeyMeta | null {
       }
       if (typeof obj.personSha256 === 'string' && obj.personSha256.trim()) {
         meta.personSha256 = obj.personSha256.trim();
+      }
+      if (typeof obj.imageModel === 'string' && obj.imageModel.trim()) {
+        meta.imageModel = obj.imageModel.trim();
       }
       return meta;
     } catch {
@@ -1469,6 +1473,54 @@ export class ReplicationPipeline {
     const txtAbs = join(inputsDir, `cloned-preview-${previewHash}.txt`);
     const jobFileAbs = `${outAbs}.maas-job.json`;
 
+    // Reuse a completed non-empty cached preview WAV for identical inputs instead of calling paid TTS again.
+    let hasJobFile = false;
+    try {
+      lstatSync(jobFileAbs);
+      hasJobFile = true;
+    } catch (err) {
+      hasJobFile = (err as NodeJS.ErrnoException)?.code !== 'ENOENT';
+    }
+    if (!hasJobFile) {
+      let cachedSize = 0;
+      try {
+        const st = lstatSync(outAbs);
+        if (!st.isSymbolicLink() && st.isFile() && st.size > 0) {
+          cachedSize = st.size;
+        }
+      } catch {
+        cachedSize = 0;
+      }
+      if (cachedSize > 0) {
+        const existingAsset = this.db.getAssetByRole(job.id, 'cloned_preview');
+        const assetReplaced =
+          !existingAsset || existingAsset.relPath !== outRel || existingAsset.sizeBytes !== cachedSize;
+        const asset = assetReplaced
+          ? this.db.upsertAsset({
+              id: randomUUID(),
+              jobId: job.id,
+              role: 'cloned_preview',
+              filename,
+              relPath: outRel,
+              mime: 'audio/wav',
+              sizeBytes: cachedSize,
+            })
+          : existingAsset;
+        const latest = this.db.getJob(job.id);
+        if (latest) {
+          const currentUrl = latest.result?.previewWavUrl?.split('?')[0];
+          if (assetReplaced || currentUrl !== asset.url) {
+            const updated = this.db.updateJob(job.id, {
+              result: { ...(latest.result ?? {}), previewWavUrl: `${asset.url}?v=${Date.now()}` },
+            });
+            if (updated) this.emitJob(job.id, updated);
+          }
+        }
+        this.log(job.id, 'info', 'upload', '复用已生成的声音克隆试听缓存。');
+        return { url: asset.url, relPath: outRel, sizeBytes: cachedSize };
+      }
+    }
+
     let removeJobFile = false;
     try {
       writeFileSync(txtAbs, trimmedPreview, 'utf8');
@@ -1631,6 +1683,7 @@ export class ReplicationPipeline {
         strategy,
         aspect,
         personSha256,
+        imageModel,
       };
       atomicWriteFsync(join(job.workDir, 'inputs/host-anchor.key'), JSON.stringify(anchorKeyPayload), 0o600);
 
@@ -2108,7 +2161,8 @@ export class ReplicationPipeline {
           storedAnchorMeta?.key === expectedAnchorKey &&
           (!storedAnchorMeta.strategy || storedAnchorMeta.strategy === job.anchorStrategy) &&
           (!storedAnchorMeta.aspect || storedAnchorMeta.aspect === targetAspect) &&
-          (!storedAnchorMeta.personSha256 || storedAnchorMeta.personSha256 === personSha256);
+          (!storedAnchorMeta.personSha256 || storedAnchorMeta.personSha256 === personSha256) &&
+          (!storedAnchorMeta.imageModel || storedAnchorMeta.imageModel === effectiveModels.image);
 
         if (!reuseAnchor) {
           assertNotAborted(signal);
@@ -2377,6 +2431,9 @@ export class ReplicationPipeline {
           }
           if (keyMeta.aspect && job.plan.aspect && keyMeta.aspect !== job.plan.aspect) {
             throw new Error('画面比例已变更但未重新生成定妆照，请先返回第 2 步点击「重新生成定妆照」');
+          }
+          if (keyMeta.imageModel && effectiveModels.image && keyMeta.imageModel !== effectiveModels.image) {
+            throw new Error('生图模型已变更但未重新生成定妆照，请先返回第 2 步点击「重新生成定妆照」或恢复原模型');
           }
           if (keyMeta.personSha256) {
             const personAbs = join(job.workDir, personAsset.relPath);

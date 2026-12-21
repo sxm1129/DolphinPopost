@@ -904,7 +904,11 @@ function findNewestStudioExport(projectDir: string): StudioExportCandidate | nul
   return candidates[0] ?? null;
 }
 
-function enrichJobWithStudioState(job: JobRecord, db: WorkbenchDb): JobRecord {
+function enrichJobWithStudioState(
+  job: JobRecord,
+  db: WorkbenchDb,
+  getDefaultImageModel?: () => string,
+): JobRecord {
   try {
     const projectDir = resolveInside(job.workDir, 'project');
     if (!projectDir) return job;
@@ -973,6 +977,18 @@ function enrichJobWithStudioState(job: JobRecord, db: WorkbenchDb): JobRecord {
                   anchorPromptStale = true;
                 } else if (keyMeta.aspect && job.plan.aspect && keyMeta.aspect !== job.plan.aspect) {
                   anchorPromptStale = true;
+                } else if (keyMeta.imageModel) {
+                  let effectiveImageModel = job.models.image;
+                  if (!effectiveImageModel && getDefaultImageModel) {
+                    try {
+                      effectiveImageModel = getDefaultImageModel();
+                    } catch {
+                      effectiveImageModel = '';
+                    }
+                  }
+                  if (effectiveImageModel && keyMeta.imageModel !== effectiveImageModel) {
+                    anchorPromptStale = true;
+                  }
                 }
               }
             }
@@ -1574,7 +1590,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
   const maxUploadBytes = deps.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
 
   (deps.pipeline as { setJobEnricher?: (fn: (j: JobRecord) => JobRecord) => void }).setJobEnricher?.((j) =>
-    enrichJobWithStudioState(j, deps.db),
+    enrichJobWithStudioState(j, deps.db, () => deps.configStore.getResolved().defaults.image),
   );
 
   const assertJobNotDeleting = (jobId: string): void => {
@@ -1824,7 +1840,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
         }
 
         if (method === 'GET' && !sub) {
-          sendJson(res, 200, { job: enrichJobWithStudioState(job, deps.db), events: deps.db.listEvents(jobId, 100) });
+          sendJson(res, 200, { job: enrichJobWithStudioState(job, deps.db, () => deps.configStore.getResolved().defaults.image), events: deps.db.listEvents(jobId, 100) });
           return;
         }
 
@@ -1975,7 +1991,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               sendJson(res, 404, { error: 'Job not found' });
               return;
             }
-            const enriched = enrichJobWithStudioState(updated, deps.db);
+            const enriched = enrichJobWithStudioState(updated, deps.db, () => deps.configStore.getResolved().defaults.image);
             deps.hub.emit(jobId, 'job', enriched);
             sendJson(res, 200, { job: enriched });
           });
@@ -2032,7 +2048,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           }
           if (!deps.hub.subscribe(jobId, res)) return;
           const recent = deps.db.listEvents(jobId, 100);
-          deps.hub.send(jobId, res, 'snapshot', { job: enrichJobWithStudioState(job, deps.db), events: recent });
+          deps.hub.send(jobId, res, 'snapshot', { job: enrichJobWithStudioState(job, deps.db, () => deps.configStore.getResolved().defaults.image), events: recent });
           return;
         }
 
@@ -2220,7 +2236,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               sendJson(res, 404, { error: 'Job not found' });
               return;
             }
-            const enriched = enrichJobWithStudioState(latest, deps.db);
+            const enriched = enrichJobWithStudioState(latest, deps.db, () => deps.configStore.getResolved().defaults.image);
             deps.hub.emit(jobId, 'job', enriched);
             sendJson(res, 200, { asset, durationSec, job: enriched });
           });
@@ -2299,7 +2315,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               run: (signal) => deps.pipeline.runAnalyzeStage(jobId, signal),
             });
             const latest = deps.db.getJob(jobId);
-            const enrichedLatest = latest ? enrichJobWithStudioState(latest, deps.db) : null;
+            const enrichedLatest = latest ? enrichJobWithStudioState(latest, deps.db, () => deps.configStore.getResolved().defaults.image) : null;
             if (enrichedLatest) deps.hub.emit(jobId, 'job', enrichedLatest);
             sendJson(res, 202, { ok: true, position: queued.position, job: enrichedLatest });
           });
@@ -2340,7 +2356,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               sendJson(res, 404, { error: 'Job not found' });
               return;
             }
-            const enriched = enrichJobWithStudioState(updated, deps.db);
+            const enriched = enrichJobWithStudioState(updated, deps.db, () => deps.configStore.getResolved().defaults.image);
             deps.hub.emit(jobId, 'job', enriched);
             sendJson(res, 200, { job: enriched });
           });
@@ -2397,7 +2413,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                 return;
               }
             }
-            const enriched = enrichJobWithStudioState(latest, deps.db);
+            const enriched = enrichJobWithStudioState(latest, deps.db, () => deps.configStore.getResolved().defaults.image);
             deps.hub.emit(jobId, 'job', enriched);
             sendJson(res, 200, { ...out, job: enriched });
           });
@@ -2450,7 +2466,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               run: (signal) => deps.pipeline.runProduceStage(jobId, signal),
             });
             const latest = deps.db.getJob(jobId);
-            const enrichedLatest = latest ? enrichJobWithStudioState(latest, deps.db) : null;
+            const enrichedLatest = latest ? enrichJobWithStudioState(latest, deps.db, () => deps.configStore.getResolved().defaults.image) : null;
             if (enrichedLatest) deps.hub.emit(jobId, 'job', enrichedLatest);
             sendJson(res, 202, { ok: true, position: queued.position, job: enrichedLatest });
           });
@@ -2468,7 +2484,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           const cancelled = queueCancelled || opCancelled;
           if (queueCancelled) {
             const updated = deps.db.cancelJobIfActive(jobId, '任务已取消');
-            if (updated) deps.hub.emit(jobId, 'job', enrichJobWithStudioState(updated, deps.db));
+            if (updated) deps.hub.emit(jobId, 'job', enrichJobWithStudioState(updated, deps.db, () => deps.configStore.getResolved().defaults.image));
           }
           sendJson(res, 200, { ok: true, cancelled });
           return;
@@ -2620,7 +2636,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               sendJson(res, 404, { error: 'Job not found' });
               return;
             }
-            const enriched = enrichJobWithStudioState(updated, deps.db);
+            const enriched = enrichJobWithStudioState(updated, deps.db, () => deps.configStore.getResolved().defaults.image);
             deps.hub.emit(jobId, 'job', enriched);
             sendJson(res, 200, { job: enriched, syncedFrom: newest.relPath, updatedAt });
           });

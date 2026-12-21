@@ -3451,12 +3451,13 @@ describe('ReplicationPipeline & helpers', () => {
       writeFileSync(join(h.workDir, 'template/.speech-kind'), 'k-ok:on-camera');
       await pipe.runProduceStage('job-test', new AbortController().signal);
       expect(videoGenCalls).toBe(1);
-      // Restore key and verify changing models.image alone does NOT block produce
+      // Restore key and verify changing models.image invalidates anchor reuse under the confirmed policy
       writeFileSync(join(h.workDir, 'inputs/host-anchor.key'), savedKey);
       const cur = h.db.getJob('job-test')!;
       h.db.updateJob('job-test', { models: { ...cur.models, image: 'other-image-model' } });
       await pipe.runProduceStage('job-test', new AbortController().signal);
-      expect(h.db.getJob('job-test')?.errorMessage ?? '').not.toContain('定妆');
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('生图模型已变更');
+      h.db.updateJob('job-test', { models: cur.models });
 
       // person_image bytes changed in place blocks produce
       writeFileSync(join(h.workDir, 'inputs/person_image.png'), 'DIFFERENT_PERSON_BYTES');
@@ -3508,19 +3509,94 @@ describe('ReplicationPipeline & helpers', () => {
         },
       });
       h.configStore.update({ baseUrl: 'https://maas-a.example', apiKey: 'sk-test-123456' });
-      await pipe.runVoiceClonePreview({
+      const first = await pipe.runVoiceClonePreview({
         jobId: 'job-test',
         refAudioPath: join(h.workDir, 'inputs/ref_audio.wav'),
         previewText: '试听文案',
       });
-      h.configStore.update({ baseUrl: 'https://maas-b.example', apiKey: 'sk-test-123456' });
+      // Identical repeat click reuses the cached WAV without invoking paid TTS runner again
+      const second = await pipe.runVoiceClonePreview({
+        jobId: 'job-test',
+        refAudioPath: join(h.workDir, 'inputs/ref_audio.wav'),
+        previewText: '试听文案',
+      });
+      expect(seenPaths).toHaveLength(1);
+      expect(second).toEqual(first);
+
+      // Pending .maas-job.json sidecar prevents reusing a potentially incomplete WAV
+      writeFileSync(`${seenPaths[0]}.maas-job.json`, '{"jobId":"pending"}', 'utf8');
       await pipe.runVoiceClonePreview({
         jobId: 'job-test',
         refAudioPath: join(h.workDir, 'inputs/ref_audio.wav'),
         previewText: '试听文案',
       });
       expect(seenPaths).toHaveLength(2);
-      expect(seenPaths[0]).not.toBe(seenPaths[1]);
+      rmSync(`${seenPaths[0]}.maas-job.json`, { force: true });
+
+      h.configStore.update({ baseUrl: 'https://maas-b.example', apiKey: 'sk-test-123456' });
+      await pipe.runVoiceClonePreview({
+        jobId: 'job-test',
+        refAudioPath: join(h.workDir, 'inputs/ref_audio.wav'),
+        previewText: '试听文案',
+      });
+      expect(seenPaths).toHaveLength(3);
+      expect(seenPaths[0]).not.toBe(seenPaths[2]);
+    } finally {
+      h.hub.close();
+      h.db.close();
+    }
+  });
+
+  it('[Policy] generateAnchorImage records imageModel and runProduceStage blocks reuse when models.image changes', async () => {
+    const h = createTestHarness({ withPerson: true });
+    try {
+      h.db.updateJob('job-test', {
+        status: 'awaiting_confirm',
+        anchorStrategy: 'faithful_bg',
+        models: { image: 'img-model-a', video: 'vid-1', videoResolution: '720P', llm: 'llm-1', tts: 'tts-1' },
+        plan: {
+          referenceDurationSec: 5,
+          shotCount: 1,
+          hasSplitScreen: false,
+          aspect: '9:16',
+          anchorPrompt: 'host portrait',
+          beats: [{ index: 0, startSec: 0, endSec: 5, originalText: 'a', newText: 'b' }],
+          shots: [{ id: 'host', kind: 'host_talk', seconds: 5, aspect: '9:16', prompt: 'p' }],
+        },
+      });
+      let genVideoCalls = 0;
+      const pipe = new ReplicationPipeline({
+        db: h.db,
+        configStore: h.configStore,
+        hub: h.hub,
+        runner: async (_cmd, args) => {
+          const joined = args.join(' ');
+          if (joined.includes('gen.mjs image')) {
+            writeFileSync(args[3]!, 'PNGDATA', 'utf8');
+            return { code: 0, stdout: '{}', stderr: '' };
+          }
+          if (joined.includes('gen.mjs video')) {
+            genVideoCalls += 1;
+            return { code: 1, stdout: '', stderr: 'should not reach paid video gen' };
+          }
+          return { code: 0, stdout: '{}', stderr: '' };
+        },
+      });
+      await pipe.generateAnchorImage('job-test', { strategy: 'faithful_bg', imageModel: 'img-model-a' });
+      const keyMeta = JSON.parse(readFileSync(join(h.workDir, 'inputs/host-anchor.key'), 'utf8')) as {
+        imageModel?: string;
+      };
+      expect(keyMeta.imageModel).toBe('img-model-a');
+
+      const latest = h.db.getJob('job-test')!;
+      h.db.updateJob('job-test', {
+        status: 'awaiting_confirm',
+        models: { ...latest.models, image: 'img-model-b' },
+      });
+      await pipe.runProduceStage('job-test', new AbortController().signal);
+      expect(h.db.getJob('job-test')?.status).toBe('failed');
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('生图模型已变更');
+      expect(genVideoCalls).toBe(0);
     } finally {
       h.hub.close();
       h.db.close();

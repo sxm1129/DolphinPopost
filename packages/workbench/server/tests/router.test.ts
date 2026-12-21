@@ -2707,6 +2707,30 @@ describe('Workbench HTTP Router security & API invariants', () => {
       body: JSON.stringify({ anchorStrategy: 'faithful_bg' }),
     });
     expect(await getStale()).toBeUndefined();
+    // Changing models.image against host-anchor.key imageModel marks anchorPromptStale = true
+    writeFileSync(
+      join(job.workDir, 'inputs/host-anchor.key'),
+      JSON.stringify({ key: 'k1', strategy: 'faithful_bg', aspect: '9:16', personSha256: 'abc', imageModel: 'img-a' }),
+    );
+    await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ models: { image: 'img-a' } }),
+    });
+    expect(await getStale()).toBeUndefined();
+    await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ models: { image: 'img-b' } }),
+    });
+    expect(await getStale()).toBe(true);
+    // Restore imageModel and verify aspect change sets stale = true
+    await fetch(`${h.baseUrl}/api/jobs/${job.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ models: { image: 'img-a' } }),
+    });
+    expect(await getStale()).toBeUndefined();
     const aspectChange = (await (
       await fetch(`${h.baseUrl}/api/jobs/${job.id}/plan`, {
         method: 'PATCH',
