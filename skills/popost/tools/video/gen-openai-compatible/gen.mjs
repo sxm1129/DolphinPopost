@@ -384,8 +384,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
           );
         }
       } else if (item && typeof item.b64_json === 'string' && item.b64_json) {
-        const compactB64 = item.b64_json.replace(/\s+/g, '');
-        if (!compactB64 || /^=+$/.test(compactB64)) {
+        if (!/[^\s=]/.test(item.b64_json)) {
           return errorResult('NO_RESULT', 'Image response decoded to an empty buffer', false, apiKey);
         }
         let buf;
@@ -468,6 +467,14 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         apiKey,
       );
     }
+    if (refImages.length > 1 && !hasFirstFrame && refImagesField === 'first_frame_image') {
+      return errorResult(
+        'VIDEO_REQUEST_REJECTED',
+        'MAAS_VIDEO_REF_IMAGES_FIELD=first_frame_image only accepts a single reference image',
+        false,
+        apiKey,
+      );
+    }
 
     const rawSeconds = Number(req.seconds);
     const duration = Number.isFinite(rawSeconds) && rawSeconds > 0 ? Math.max(1, Math.round(rawSeconds)) : 5;
@@ -503,10 +510,40 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
     let jobId = null;
     let jobState = null;
     if (existsSync(jobFile)) {
+      let saved;
+      let skipNonFileSidecar = false;
       try {
-        const saved = JSON.parse(readFileSync(jobFile, 'utf8'));
+        saved = JSON.parse(readFileSync(jobFile, 'utf8'));
+      } catch (err) {
+        if (err && typeof err === 'object' && err.code === 'EISDIR') {
+          skipNonFileSidecar = true;
+        } else {
+          return errorResult(
+            'OUTCOME_UNKNOWN',
+            `Existing job sidecar ${jobFile} is unreadable or corrupted (check upstream history or remove it explicitly before retrying): ${formatErrorDetail(err)}`,
+            false,
+            apiKey,
+          );
+        }
+      }
+      if (!skipNonFileSidecar) {
         const savedJobId = extractJobId({ job_id: saved?.jobId });
-        if (saved && saved.reqHash === reqHash && savedJobId) {
+        if (
+          !saved ||
+          typeof saved !== 'object' ||
+          Array.isArray(saved) ||
+          typeof saved.reqHash !== 'string' ||
+          !saved.reqHash ||
+          !savedJobId
+        ) {
+          return errorResult(
+            'OUTCOME_UNKNOWN',
+            `Existing job sidecar ${jobFile} is missing valid jobId/reqHash fields (check upstream history or remove it explicitly before retrying)`,
+            false,
+            apiKey,
+          );
+        }
+        if (saved.reqHash === reqHash) {
           jobId = savedJobId;
           const savedCreatedAtMs = Date.parse(saved.createdAt);
           const savedFirstMissAtMs = Date.parse(saved.firstMissAt);
@@ -520,8 +557,6 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
             ...(Number.isFinite(savedFirstMissAtMs) ? { firstMissAt: saved.firstMissAt } : {}),
           };
         }
-      } catch {
-        // ignore corrupted job file and submit fresh
       }
     }
 
@@ -796,10 +831,14 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         };
       }
       if (TERMINAL_SUCCESS_STATES.has(rawStatus)) {
-        removeIfExists(jobFile);
         return {
           done: true,
-          result: errorResult('NO_RESULT', `Video job ${jobId} finished (${rawStatus}) without a video_url`, false, apiKey),
+          result: errorResult(
+            'NO_RESULT',
+            `Video job ${jobId} finished (${rawStatus}) without a video_url (job state preserved; do not re-submit automatically)`,
+            false,
+            apiKey,
+          ),
         };
       }
       return { done: false, status: rawStatus || 'processing' };

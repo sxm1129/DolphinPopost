@@ -1,5 +1,5 @@
 import { constants as bufferConstants } from 'node:buffer';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -234,15 +234,18 @@ describe('gen-openai-compatible adapter', () => {
     expect(JSON.parse(r404Expired.stdout).error.retryable).toBe(false);
     expect(existsSync(`${outFile}.maas-job.json`)).toBe(false);
 
-    // 2. Terminal succeeded without video_url fails immediately and cleans up job file
+    // 2. Terminal succeeded without video_url fails immediately and preserves jobFile to prevent double-billing
     const fetchNoUrl: typeof fetch = async (_input, init) => {
       if (init?.method === 'POST') return jsonResponse({ job_id: 'vid-nourl', status: 'processing' }, 201);
       return jsonResponse({ job_id: 'vid-nourl', status: 'succeeded' });
     };
     const rNoUrl = await runGenerator(['video', reqFile, outFile], baseEnv, { fetchImpl: fetchNoUrl });
     expect(rNoUrl.exitCode).toBe(1);
-    expect(JSON.parse(rNoUrl.stdout).error.code).toBe('NO_RESULT');
-    expect(existsSync(`${outFile}.maas-job.json`)).toBe(false);
+    const noUrlErr = JSON.parse(rNoUrl.stdout).error;
+    expect(noUrlErr.code).toBe('NO_RESULT');
+    expect(noUrlErr.reason).toContain('job state preserved');
+    expect(existsSync(`${outFile}.maas-job.json`)).toBe(true);
+    rmSync(`${outFile}.maas-job.json`, { force: true });
 
     // 3. Non-JSON 200 poll response on resume returns BAD_RESPONSE
     const fetchBadJson: typeof fetch = async (_input, init) => {
@@ -2716,5 +2719,124 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
     expect(existsSync(legacyReclaim)).toBe(false);
     releaseLegacy();
     expect(existsSync(legacyLock)).toBe(false);
+  });
+
+  it('[Batch2] preserves NO_RESULT sidecar, guards heartbeat TOCTOU, reclaims dead legacy locks, protects live .reclaim, rejects corrupt sidecars & multi-image first_frame_image', async () => {
+    const dir = makeTempDir();
+    const baseEnv = {
+      MAAS_BASE_URL: 'https://maas.example.com',
+      MAAS_API_KEY: 'sk-batch2-fake',
+      MAAS_VIDEO_MODEL: 'video-test',
+      MAAS_IMAGE_MODEL: 'img-test',
+      MAAS_POLL_INTERVAL_MS: '10',
+      MAAS_RETRY_BASE_DELAY_MS: '1',
+      MAAS_RETRY_MAX_ATTEMPTS: '1',
+    };
+
+    // 1. Corrupt or incomplete sidecars fail closed with OUTCOME_UNKNOWN without POSTing
+    const reqPath = join(dir, 'vid-req.json');
+    writeFileSync(reqPath, JSON.stringify({ prompt: 'hello world' }));
+    let submitCalls = 0;
+    const countingFetch: typeof fetch = async () => {
+      submitCalls += 1;
+      return jsonResponse({ job_id: 'should-not-submit', status: 'processing' }, 201);
+    };
+    for (const [idx, raw] of ['{not-json', '{"jobId":"vid-1"}', '{"reqHash":"abc123"}'].entries()) {
+      const outPath = join(dir, `corrupt-${idx}.mp4`);
+      writeFileSync(`${outPath}.maas-job.json`, raw, 'utf8');
+      const res = await runGenerator(['video', reqPath, outPath], baseEnv, { fetchImpl: countingFetch });
+      expect(res.exitCode).toBe(1);
+      expect(JSON.parse(res.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
+      expect(existsSync(`${outPath}.maas-job.json`)).toBe(true);
+    }
+    expect(submitCalls).toBe(0);
+
+    // 2. MAAS_VIDEO_REF_IMAGES_FIELD=first_frame_image rejects multiple reference images before POST
+    const img1 = join(dir, 'r1.png');
+    const img2 = join(dir, 'r2.png');
+    writeFileSync(img1, 'PNG1');
+    writeFileSync(img2, 'PNG2');
+    const multiReq = join(dir, 'multi-img.json');
+    writeFileSync(multiReq, JSON.stringify({ prompt: 'multi', images: [img1, img2] }));
+    const rMulti = await runGenerator(
+      ['video', multiReq, join(dir, 'multi.mp4')],
+      { ...baseEnv, MAAS_VIDEO_REF_IMAGES_FIELD: 'first_frame_image' },
+      { fetchImpl: countingFetch },
+    );
+    expect(rMulti.exitCode).toBe(1);
+    expect(JSON.parse(rMulti.stdout).error).toMatchObject({ code: 'VIDEO_REQUEST_REJECTED', retryable: false });
+    expect(submitCalls).toBe(0);
+
+    // 3. Whitespace/padding-only b64_json returns NO_RESULT without decoding copy
+    const imgReq = join(dir, 'img-req.json');
+    writeFileSync(imgReq, JSON.stringify({ prompt: 'img' }));
+    const rPadOnly = await runGenerator(['image', imgReq, join(dir, 'pad.png')], baseEnv, {
+      fetchImpl: async () => jsonResponse({ data: [{ b64_json: ' = \r\n = ' }] }),
+    });
+    expect(rPadOnly.exitCode).toBe(1);
+    expect(JSON.parse(rPadOnly.stdout).error.code).toBe('NO_RESULT');
+
+    // 4. Dead legacy token-less lock file IS reclaimed cleanly on POSIX
+    if (process.platform !== 'win32') {
+      const deadLegacyLock = join(dir, 'dead-legacy.lock');
+      writeFileSync(deadLegacyLock, JSON.stringify({ pid: 999_999, createdAt: 1 }));
+      const releaseDeadLegacy = acquireJobLock(deadLegacyLock, { staleAgeMs: 60_000, heartbeat: false });
+      expect(existsSync(deadLegacyLock)).toBe(true);
+      const cur = JSON.parse(readFileSync(deadLegacyLock, 'utf8')) as { token?: string };
+      expect(typeof cur.token).toBe('string');
+      releaseDeadLegacy();
+      expect(existsSync(deadLegacyLock)).toBe(false);
+    }
+
+    // 5. Heartbeat updates within small staleAgeMs, skips while .reclaim is held, and stops after expiry without clobbering
+    const hbLock = join(dir, 'hb-toctou.lock');
+    const hbReclaim = `${hbLock}.reclaim`;
+    let clock = 10_000;
+    const releaseHb = acquireJobLock(hbLock, { staleAgeMs: 180, nowImpl: () => clock });
+    try {
+      await new Promise((r) => setTimeout(r, 110));
+      const firstBeat = JSON.parse(readFileSync(hbLock, 'utf8')) as { token: string; updatedAt?: number };
+      expect(firstBeat.updatedAt).toBe(10_000);
+
+      // Hold .reclaim and advance clock slightly (still within staleAgeMs): heartbeat must skip without clobbering
+      writeFileSync(hbReclaim, JSON.stringify({ pid: process.pid, token: 'reclaimer', createdAt: clock }));
+      clock = 10_080;
+      await new Promise((r) => setTimeout(r, 100));
+      expect((JSON.parse(readFileSync(hbLock, 'utf8')) as { updatedAt?: number }).updatedAt).toBe(10_000);
+      rmSync(hbReclaim, { force: true });
+
+      // Advance past staleAgeMs: heartbeat must stop instead of refreshing an expired lock
+      clock = 10_500;
+      await new Promise((r) => setTimeout(r, 110));
+      expect((JSON.parse(readFileSync(hbLock, 'utf8')) as { updatedAt?: number }).updatedAt).toBe(10_000);
+
+      // Even if a reclaimer swaps in token 'B', paused A never clobbers it
+      writeFileSync(hbLock, JSON.stringify({ pid: process.pid, token: 'B', createdAt: 10_500 }));
+      await new Promise((r) => setTimeout(r, 100));
+      expect((JSON.parse(readFileSync(hbLock, 'utf8')) as { token: string }).token).toBe('B');
+    } finally {
+      rmSync(hbReclaim, { force: true });
+      releaseHb();
+    }
+
+    // 6. POSIX live foreign PID holding an >10s-old .reclaim is NOT evicted by a contending reclaimer
+    if (process.platform !== 'win32') {
+      const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      try {
+        expect(sleeper.pid).toBeGreaterThan(0);
+        const liveLock = join(dir, 'live-reclaim.lock');
+        const liveReclaim = `${liveLock}.reclaim`;
+        const oldTime = new Date(Date.now() - 60_000);
+        writeFileSync(liveLock, JSON.stringify({ pid: 999_999, token: 'dead-holder', createdAt: Date.now() - 60_000 }));
+        utimesSync(liveLock, oldTime, oldTime);
+        writeFileSync(liveReclaim, JSON.stringify({ pid: sleeper.pid, token: 'live-rec', createdAt: Date.now() - 60_000 }));
+        utimesSync(liveReclaim, oldTime, oldTime);
+        expect(() => acquireJobLock(liveLock, { staleAgeMs: 1_000, heartbeat: false })).toThrow(/locked by another process/i);
+        expect(existsSync(liveReclaim)).toBe(true);
+        expect((JSON.parse(readFileSync(liveReclaim, 'utf8')) as { token: string }).token).toBe('live-rec');
+      } finally {
+        sleeper.kill('SIGKILL');
+      }
+    }
   });
 });

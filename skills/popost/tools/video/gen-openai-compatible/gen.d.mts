@@ -24,6 +24,7 @@ export interface RetryOptions {
 
 export interface JobLockOptions {
   staleAgeMs?: number;
+  heartbeat?: boolean;
   nowImpl?: () => number;
 }
 
