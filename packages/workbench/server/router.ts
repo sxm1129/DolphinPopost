@@ -39,7 +39,13 @@ import { ConfigValidationError, type ConfigStore, type ConfigUpdatePatch } from 
 import type { UpdateJobPatch, WorkbenchDb } from './db.ts';
 import type { JobEventHub } from './event-hub.ts';
 import { countTtsChars, estimateProductionCost, listGroupedModels, redactSecret } from './maas-client.ts';
-import { MAX_SINGLE_CLIP_SEC, probeMediaDuration, type ChildRunner, type ReplicationPipeline } from './pipeline.ts';
+import {
+  MAX_SINGLE_CLIP_SEC,
+  probeMediaDuration,
+  stripApiSecrets,
+  type ChildRunner,
+  type ReplicationPipeline,
+} from './pipeline.ts';
 import type { JobQueue } from './queue.ts';
 import { StudioPoolError, type StudioProcessPool } from './studio-pool.ts';
 
@@ -142,6 +148,12 @@ const MAX_SHOT_COUNT = 100;
 const MAX_PLAN_BEATS = 200;
 const MAX_PLAN_SHOTS = 50;
 const MAX_BEAT_TEXT_LEN = 1000;
+const MAX_BEAT_CAPACITY = 10_000;
+const MAX_PLAN_META_STR_LEN = 128;
+const MAX_ASPECT_LEN = 32;
+const MAX_REWRITE_WARNING_LEN = 1000;
+const MAX_CANVAS_DIM = 8192;
+const MAX_PLAN_DURATION_SEC = 86_400;
 const DEFAULT_JOB_TITLE = '新爆款视频复刻';
 const PROBE_TIMEOUT_MS = 30_000;
 const SAFE_LANGUAGE_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
@@ -158,6 +170,7 @@ function createBoundedProbeRunner(signal: AbortSignal, timeoutMs = PROBE_TIMEOUT
         cmd,
         [...args],
         {
+          env: stripApiSecrets(process.env, { includePopostHome: true }),
           signal,
           timeout: timeoutMs,
           killSignal: 'SIGKILL',
@@ -961,25 +974,24 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
       beat.shown = item.shown;
     }
     if (typeof item.speech === 'string') {
+      if (item.speech.length > MAX_BEAT_TEXT_LEN) {
+        throw new HttpError(400, `plan.beats[${idx}].speech exceeds maximum length of ${MAX_BEAT_TEXT_LEN} characters`);
+      }
       beat.speech = item.speech;
     }
-    if (item.maxChars !== undefined) {
-      if (typeof item.maxChars !== 'number' || !Number.isFinite(item.maxChars) || item.maxChars <= 0) {
-        throw new HttpError(400, `plan.beats[${idx}].maxChars must be a positive number`);
+    for (const capKey of ['maxChars', 'maxCjk', 'maxLatin'] as const) {
+      if (item[capKey] !== undefined) {
+        const capVal = item[capKey];
+        if (
+          typeof capVal !== 'number' ||
+          !Number.isSafeInteger(capVal) ||
+          capVal <= 0 ||
+          capVal > MAX_BEAT_CAPACITY
+        ) {
+          throw new HttpError(400, `plan.beats[${idx}].${capKey} must be an integer between 1 and ${MAX_BEAT_CAPACITY}`);
+        }
+        beat[capKey] = capVal;
       }
-      beat.maxChars = item.maxChars;
-    }
-    if (item.maxCjk !== undefined) {
-      if (typeof item.maxCjk !== 'number' || !Number.isFinite(item.maxCjk) || item.maxCjk <= 0) {
-        throw new HttpError(400, `plan.beats[${idx}].maxCjk must be a positive number`);
-      }
-      beat.maxCjk = item.maxCjk;
-    }
-    if (item.maxLatin !== undefined) {
-      if (typeof item.maxLatin !== 'number' || !Number.isFinite(item.maxLatin) || item.maxLatin <= 0) {
-        throw new HttpError(400, `plan.beats[${idx}].maxLatin must be a positive number`);
-      }
-      beat.maxLatin = item.maxLatin;
     }
     return beat;
   });
@@ -990,6 +1002,10 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
     }
     if (typeof item.id !== 'string' || !item.id.trim()) {
       throw new HttpError(400, `plan.shots[${idx}].id must be a non-empty string`);
+    }
+    const shotId = item.id.trim();
+    if (shotId.length > MAX_PLAN_META_STR_LEN) {
+      throw new HttpError(400, `plan.shots[${idx}].id exceeds maximum length of ${MAX_PLAN_META_STR_LEN} characters`);
     }
     if (item.kind !== 'host_talk' && item.kind !== 'broll' && item.kind !== 'split_screen') {
       throw new HttpError(400, `plan.shots[${idx}].kind must be host_talk, broll, or split_screen`);
@@ -1008,6 +1024,10 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
     if (typeof item.aspect !== 'string' || !item.aspect.trim()) {
       throw new HttpError(400, `plan.shots[${idx}].aspect must be a non-empty string`);
     }
+    const shotAspect = item.aspect.trim();
+    if (shotAspect.length > MAX_ASPECT_LEN) {
+      throw new HttpError(400, `plan.shots[${idx}].aspect exceeds maximum length of ${MAX_ASPECT_LEN} characters`);
+    }
     if (typeof item.prompt !== 'string') {
       throw new HttpError(400, `plan.shots[${idx}].prompt must be a string`);
     }
@@ -1018,21 +1038,37 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
       );
     }
     const shot: PlannedShot = {
-      id: item.id.trim(),
+      id: shotId,
       kind: item.kind,
       seconds: item.seconds,
-      aspect: item.aspect.trim(),
+      aspect: shotAspect,
       prompt: item.prompt,
     };
     if (item.splitStartSec !== undefined) {
-      if (typeof item.splitStartSec !== 'number' || !Number.isFinite(item.splitStartSec) || item.splitStartSec < 0) {
-        throw new HttpError(400, `plan.shots[${idx}].splitStartSec must be a non-negative finite number`);
+      if (
+        typeof item.splitStartSec !== 'number' ||
+        !Number.isFinite(item.splitStartSec) ||
+        item.splitStartSec < 0 ||
+        item.splitStartSec > MAX_PLAN_DURATION_SEC
+      ) {
+        throw new HttpError(
+          400,
+          `plan.shots[${idx}].splitStartSec must be a finite number between 0 and ${MAX_PLAN_DURATION_SEC}`,
+        );
       }
       shot.splitStartSec = item.splitStartSec;
     }
     if (item.splitEndSec !== undefined) {
-      if (typeof item.splitEndSec !== 'number' || !Number.isFinite(item.splitEndSec) || item.splitEndSec <= 0) {
-        throw new HttpError(400, `plan.shots[${idx}].splitEndSec must be a positive finite number`);
+      if (
+        typeof item.splitEndSec !== 'number' ||
+        !Number.isFinite(item.splitEndSec) ||
+        item.splitEndSec <= 0 ||
+        item.splitEndSec > MAX_PLAN_DURATION_SEC
+      ) {
+        throw new HttpError(
+          400,
+          `plan.shots[${idx}].splitEndSec must be a finite number in (0, ${MAX_PLAN_DURATION_SEC}]`,
+        );
       }
       shot.splitEndSec = item.splitEndSec;
     }
@@ -1046,8 +1082,14 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
     return shot;
   });
 
-  if (raw.referenceDurationSec !== undefined && (typeof raw.referenceDurationSec !== 'number' || !Number.isFinite(raw.referenceDurationSec) || raw.referenceDurationSec < 0)) {
-    throw new HttpError(400, 'plan.referenceDurationSec must be a non-negative finite number');
+  if (
+    raw.referenceDurationSec !== undefined &&
+    (typeof raw.referenceDurationSec !== 'number' ||
+      !Number.isFinite(raw.referenceDurationSec) ||
+      raw.referenceDurationSec < 0 ||
+      raw.referenceDurationSec > MAX_PLAN_DURATION_SEC)
+  ) {
+    throw new HttpError(400, `plan.referenceDurationSec must be a finite number between 0 and ${MAX_PLAN_DURATION_SEC}`);
   }
   if (
     raw.shotCount !== undefined &&
@@ -1061,11 +1103,23 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
   if (raw.hasSplitScreen !== undefined && typeof raw.hasSplitScreen !== 'boolean') {
     throw new HttpError(400, 'plan.hasSplitScreen must be a boolean');
   }
-  if (raw.splitStartSec !== undefined && (typeof raw.splitStartSec !== 'number' || !Number.isFinite(raw.splitStartSec) || raw.splitStartSec < 0)) {
-    throw new HttpError(400, 'plan.splitStartSec must be a non-negative finite number');
+  if (
+    raw.splitStartSec !== undefined &&
+    (typeof raw.splitStartSec !== 'number' ||
+      !Number.isFinite(raw.splitStartSec) ||
+      raw.splitStartSec < 0 ||
+      raw.splitStartSec > MAX_PLAN_DURATION_SEC)
+  ) {
+    throw new HttpError(400, `plan.splitStartSec must be a finite number between 0 and ${MAX_PLAN_DURATION_SEC}`);
   }
-  if (raw.splitEndSec !== undefined && (typeof raw.splitEndSec !== 'number' || !Number.isFinite(raw.splitEndSec) || raw.splitEndSec <= 0)) {
-    throw new HttpError(400, 'plan.splitEndSec must be a positive finite number');
+  if (
+    raw.splitEndSec !== undefined &&
+    (typeof raw.splitEndSec !== 'number' ||
+      !Number.isFinite(raw.splitEndSec) ||
+      raw.splitEndSec <= 0 ||
+      raw.splitEndSec > MAX_PLAN_DURATION_SEC)
+  ) {
+    throw new HttpError(400, `plan.splitEndSec must be a finite number in (0, ${MAX_PLAN_DURATION_SEC}]`);
   }
   if (
     typeof raw.splitStartSec === 'number' &&
@@ -1074,13 +1128,45 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
   ) {
     throw new HttpError(400, 'plan.splitEndSec must be > splitStartSec');
   }
-  for (const numKey of ['canvasWidth', 'canvasHeight', 'maxClipSec'] as const) {
-    if (
-      raw[numKey] !== undefined &&
-      (typeof raw[numKey] !== 'number' || !Number.isFinite(raw[numKey]) || (raw[numKey] as number) <= 0)
-    ) {
-      throw new HttpError(400, `plan.${numKey} must be a positive finite number`);
+  for (const dimKey of ['canvasWidth', 'canvasHeight'] as const) {
+    if (raw[dimKey] !== undefined) {
+      const dim = raw[dimKey];
+      if (typeof dim !== 'number' || !Number.isSafeInteger(dim) || dim < 2 || dim > MAX_CANVAS_DIM) {
+        throw new HttpError(400, `plan.${dimKey} must be an integer between 2 and ${MAX_CANVAS_DIM}`);
+      }
     }
+  }
+  if (raw.maxClipSec !== undefined) {
+    const clipSec = raw.maxClipSec;
+    if (typeof clipSec !== 'number' || !Number.isFinite(clipSec) || clipSec <= 0 || clipSec > MAX_SINGLE_CLIP_SEC) {
+      throw new HttpError(400, `plan.maxClipSec must be a positive finite number <= ${MAX_SINGLE_CLIP_SEC}`);
+    }
+  }
+  if (typeof raw.planVersion === 'string' && raw.planVersion.length > MAX_PLAN_META_STR_LEN) {
+    throw new HttpError(400, `plan.planVersion exceeds maximum length of ${MAX_PLAN_META_STR_LEN} characters`);
+  }
+  if (typeof raw.aspect === 'string' && raw.aspect.length > MAX_ASPECT_LEN) {
+    throw new HttpError(400, `plan.aspect exceeds maximum length of ${MAX_ASPECT_LEN} characters`);
+  }
+  if (typeof raw.rewriteWarning === 'string' && raw.rewriteWarning.length > MAX_REWRITE_WARNING_LEN) {
+    throw new HttpError(400, `plan.rewriteWarning exceeds maximum length of ${MAX_REWRITE_WARNING_LEN} characters`);
+  }
+  let validatedDetectedLanguage: string | undefined;
+  if (typeof raw.detectedLanguage === 'string') {
+    const trimmedLang = raw.detectedLanguage.trim();
+    const lowerLang = trimmedLang.toLowerCase();
+    if (
+      trimmedLang &&
+      lowerLang !== 'unknown' &&
+      lowerLang !== 'other' &&
+      (trimmedLang.length > 24 || !SAFE_LANGUAGE_RE.test(trimmedLang))
+    ) {
+      throw new HttpError(
+        400,
+        'plan.detectedLanguage must be a valid BCP-47 tag (<= 24 chars), unknown, other, or empty',
+      );
+    }
+    validatedDetectedLanguage = trimmedLang;
   }
 
   const plan: JobPlan & Record<string, unknown> = {
@@ -1103,10 +1189,13 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
     plan.splitEndSec = raw.splitEndSec;
   }
   // Preserve optional extended plan metadata fields (added by pipeline-eng)
-  for (const strKey of ['planVersion', 'aspect', 'rewriteWarning', 'detectedLanguage'] as const) {
+  for (const strKey of ['planVersion', 'aspect', 'rewriteWarning'] as const) {
     if (typeof raw[strKey] === 'string') {
       plan[strKey] = raw[strKey];
     }
+  }
+  if (validatedDetectedLanguage !== undefined) {
+    plan.detectedLanguage = validatedDetectedLanguage;
   }
   for (const boolKey of ['partialRewrite', 'captionShowAll'] as const) {
     if (typeof raw[boolKey] === 'boolean') {
@@ -1199,7 +1288,11 @@ async function recomputeJobEstimate(
     : job.plan.shots;
   const totalChars = job.plan.beats.reduce((sum, b) => sum + countTtsChars(b.newText), 0);
   const personAsset = deps.db.getAssetByRole(job.id, 'person_image');
-  const maxClipSec = job.plan.maxClipSec ?? 15;
+  const rawMaxClipSec = job.plan.maxClipSec;
+  const maxClipSec =
+    typeof rawMaxClipSec === 'number' && Number.isFinite(rawMaxClipSec) && rawMaxClipSec > 0
+      ? Math.min(MAX_SINGLE_CLIP_SEC, rawMaxClipSec)
+      : MAX_SINGLE_CLIP_SEC;
   const anchorSpanSec = Math.max(3, job.trimEndSec - job.trimStartSec);
   const includeAnchorImage =
     Boolean(personAsset) && job.anchorStrategy !== 'raw_original' && anchorSpanSec <= maxClipSec;

@@ -414,8 +414,9 @@ describe('ConfigStore', () => {
   describe('prepareSecureWin32WrapperDir & shouldVerifyWin32WrapperAcl (mocked Win32 cmds)', () => {
     function makeWin32CmdMock(options: {
       whoami?: string;
-      icacls?: string;
       ownerJson?: string;
+      riskyAces?: unknown;
+      omitRiskyAces?: boolean;
       setOwnerThrows?: boolean;
       powershellThrows?: boolean;
     }) {
@@ -429,22 +430,21 @@ describe('ConfigStore', () => {
             if (options.setOwnerThrows) throw new Error('privilege not held');
             return 'processed';
           }
-          return (
-            options.icacls ??
-            'C:\\popost-wb-links NT AUTHORITY\\SYSTEM:(OI)(CI)(F)\r\nBUILTIN\\Administrators:(OI)(CI)(F)\r\ndesktop\\alice:(OI)(CI)(F)\r\n'
-          );
+          throw new Error(`Unexpected icacls query: ${args.join(' ')}`);
         }
         if (file === 'powershell') {
           if (options.powershellThrows) throw new Error('powershell failed');
-          return (
-            options.ownerJson ??
-            JSON.stringify({
-              owner: 'DESKTOP\\alice',
-              ownerSid: 'S-1-5-21-100-1001',
-              userSid: 'S-1-5-21-100-1001',
-              isAdmin: false,
-            })
-          );
+          if (options.ownerJson !== undefined) return options.ownerJson;
+          const payload: Record<string, unknown> = {
+            owner: 'DESKTOP\\alice',
+            ownerSid: 'S-1-5-21-100-1001',
+            userSid: 'S-1-5-21-100-1001',
+            isAdmin: false,
+          };
+          if (!options.omitRiskyAces) {
+            payload.riskyAces = options.riskyAces ?? [];
+          }
+          return JSON.stringify(payload);
         }
         throw new Error(`Unexpected command: ${file}`);
       };
@@ -474,6 +474,11 @@ describe('ConfigStore', () => {
       expect(existsSync(target)).toBe(true);
       expect(mock.calls.some((c) => c.file === 'icacls' && c.args.includes('/inheritance:r'))).toBe(true);
       expect(mock.calls.some((c) => c.file === 'icacls' && c.args.includes('/setowner') && c.args.includes('desktop\\alice'))).toBe(true);
+      const psCall = mock.calls.find((c) => c.file === 'powershell');
+      expect(psCall?.args.join(' ')).toContain('S-1-5-18');
+      expect(psCall?.args.join(' ')).toContain('S-1-5-32-544');
+      expect(psCall?.args.join(' ')).toContain('0x520D0156');
+      expect(psCall?.args.join(' ')).toContain('riskyAces');
     });
 
     it('prevents elevated admin self-lockout when owner is BUILTIN\\Administrators or SYSTEM even if /setowner fails', () => {
@@ -487,6 +492,7 @@ describe('ConfigStore', () => {
           ownerSid: 'S-1-5-32-544',
           userSid: 'S-1-5-21-100-1001',
           isAdmin: true,
+          riskyAces: [],
         }),
       });
 
@@ -504,6 +510,7 @@ describe('ConfigStore', () => {
           ownerSid: 'S-1-5-18',
           userSid: 'S-1-5-21-100-1001',
           isAdmin: true,
+          riskyAces: [],
         }),
       });
       prepareSecureWin32WrapperDir(sysDir, {
@@ -532,6 +539,7 @@ describe('ConfigStore', () => {
                 ownerSid: 'S-1-5-32-544',
                 userSid: 'S-1-5-21-100-1001',
                 isAdmin: false,
+                riskyAces: [],
               }),
             }).runCmd,
           },
@@ -548,6 +556,7 @@ describe('ConfigStore', () => {
           ownerSid: 'S-1-5-32-544',
           userSid: 'S-1-5-21-100-1001',
           isAdmin: false,
+          riskyAces: [],
         }),
       });
       expect(() =>
@@ -575,6 +584,7 @@ describe('ConfigStore', () => {
                 ownerSid: 'S-1-5-21-100-1002',
                 userSid: 'S-1-5-21-100-1001',
                 isAdmin: true,
+                riskyAces: [],
               }),
             }).runCmd,
           },
@@ -582,27 +592,35 @@ describe('ConfigStore', () => {
       ).toThrow(/untrusted/i);
       expect(existsSync(foreignNew)).toBe(false);
 
-      // 4) Risky ACE even for elevated admin owner -> reject & remove newly created dir
-      const riskyNew = join(base, 'risky-new');
-      expect(() =>
-        prepareSecureWin32WrapperDir(riskyNew, {
-          label: 'Windows tmpdir wrapper root',
-          verifyAcl: true,
-          deps: {
-            runtimePlatform: 'win32',
-            runCmd: makeWin32CmdMock({
-              icacls: 'C:\\tmp BUILTIN\\Users:(OI)(CI)(M)\r\n',
-              ownerJson: JSON.stringify({
-                owner: 'BUILTIN\\Administrators',
-                ownerSid: 'S-1-5-32-544',
-                userSid: 'S-1-5-21-100-1001',
-                isAdmin: true,
-              }),
-            }).runCmd,
-          },
-        }),
-      ).toThrow(/untrusted/i);
-      expect(existsSync(riskyNew)).toBe(false);
+      // 4) Risky ACEs (localized group SID, arbitrary user SID, PS 5.1 single-object, UNRESOLVED, or missing field) -> reject & clean up
+      for (const badAceOpts of [
+        { riskyAces: [{ sid: 'S-1-5-32-545', rights: 0x301bf }] },
+        { riskyAces: [{ sid: 'S-1-5-21-999-1005', rights: 0x1f01ff }] },
+        { riskyAces: { sid: 'S-1-5-4', rights: 0x2 } },
+        { riskyAces: [{ sid: 'UNRESOLVED', rights: 0x40 }] },
+        { omitRiskyAces: true },
+      ]) {
+        const riskyNew = join(base, `risky-new-${Math.random().toString(16).slice(2, 8)}`);
+        expect(() =>
+          prepareSecureWin32WrapperDir(riskyNew, {
+            label: 'Windows tmpdir wrapper root',
+            verifyAcl: true,
+            deps: {
+              runtimePlatform: 'win32',
+              runCmd: makeWin32CmdMock({
+                ownerJson: JSON.stringify({
+                  owner: 'BUILTIN\\Administrators',
+                  ownerSid: 'S-1-5-32-544',
+                  userSid: 'S-1-5-21-100-1001',
+                  isAdmin: true,
+                  ...(badAceOpts.omitRiskyAces ? {} : { riskyAces: badAceOpts.riskyAces }),
+                }),
+              }).runCmd,
+            },
+          }),
+        ).toThrow(/untrusted/i);
+        expect(existsSync(riskyNew)).toBe(false);
+      }
 
       // 5) Empty whoami, malformed JSON, or PowerShell failure -> reject & remove newly created dir
       for (const opts of [

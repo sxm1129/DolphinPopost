@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -13,6 +13,7 @@ import {
   MAX_SINGLE_CLIP_SEC,
   nearestAspectRatio,
   parseTimelineMd,
+  probeMediaInfo,
   readStructuredAnalysis,
   ReplicationPipeline,
   type ChildRunner,
@@ -3073,6 +3074,212 @@ describe('ReplicationPipeline & helpers', () => {
       expect(hostSettled).toBe(true);
     } finally {
       vi.restoreAllMocks();
+      h.hub.close();
+      h.db.close();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('[Batch1][P1-1] probeMediaInfo strips API secrets and POPOST_HOME from defaultChildRunner env', async () => {
+    const dir = makeTempDir('wb-probe-env-');
+    const envDump = join(dir, 'env.json');
+    const dumpScript = join(dir, 'dump-env.mjs');
+    const fakeFfmpeg = join(dir, 'fake-ffmpeg.sh');
+    writeFileSync(
+      dumpScript,
+      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(envDump)}, JSON.stringify(Object.keys(process.env)));\nprocess.stderr.write('Duration: 00:00:05.00\\n');\n`,
+      'utf8',
+    );
+    writeFileSync(fakeFfmpeg, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(dumpScript)}\n`, 'utf8');
+    chmodSync(fakeFfmpeg, 0o755);
+    const sentinelKeys = ['MAAS_API_KEY', 'POPOST_API_KEY', 'POPOST_LLM_KEY', 'POPOST_BASE_URL', 'POPOST_HOME'] as const;
+    const saved = new Map<string, string | undefined>(sentinelKeys.map((k) => [k, process.env[k]]));
+    try {
+      for (const k of sentinelKeys) process.env[k] = `sentinel-${k}`;
+      const info = await probeMediaInfo(join(dir, 'sample.mp4'), defaultChildRunner, fakeFfmpeg);
+      expect(info.durationSec).toBe(5);
+      const childKeys = new Set((JSON.parse(readFileSync(envDump, 'utf8')) as string[]).map((k) => k.toUpperCase()));
+      expect(childKeys.size).toBeGreaterThan(0);
+      for (const k of sentinelKeys) {
+        expect(childKeys.has(k)).toBe(false);
+      }
+    } finally {
+      for (const [k, v] of saved.entries()) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it('[Batch1][P1-7] runProduceStage writes template/.speech-kind only after beat-count validation passes', async () => {
+    const h = createTestHarness({ voiceMode: 'clone_narration', withPerson: true });
+    const refAudioPath = join(h.workDir, 'inputs/ref-audio.wav');
+    mkdirSync(join(h.workDir, 'inputs'), { recursive: true });
+    writeFileSync(refAudioPath, 'WAV');
+    h.db.upsertAsset({
+      id: 'ref-audio-1',
+      jobId: 'job-test',
+      role: 'ref_audio',
+      filename: 'ref-audio.wav',
+      relPath: 'inputs/ref-audio.wav',
+      mime: 'audio/wav',
+      sizeBytes: 3,
+    });
+    h.db.updateJob('job-test', {
+      status: 'awaiting_confirm',
+      refAudioText: '参考干声文本',
+      plan: {
+        referenceDurationSec: 5,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: 'host anchor',
+        beats: [{ index: 0, startSec: 0, endSec: 5, originalText: '原句', newText: '新句' }],
+        shots: [{ id: 'host', kind: 'host_talk', seconds: 5, aspect: '9:16', prompt: 'host prompt' }],
+      },
+    });
+    mkdirSync(join(h.workDir, 'ref'), { recursive: true });
+    mkdirSync(join(h.workDir, 'template'), { recursive: true });
+    writeFileSync(join(h.workDir, 'template/.speech-kind'), 'old-key:on-camera', 'utf8');
+    let genCalls = 0;
+    let reconcileCalls = 0;
+    const pipe = new ReplicationPipeline({
+      db: h.db,
+      configStore: h.configStore,
+      hub: h.hub,
+      runner: async (_cmd, args) => {
+        const joined = args.join(' ');
+        if (joined.includes('template save')) {
+          reconcileCalls += 1;
+          // Simulate reconcile producing 2 beats instead of the planned 1 beat
+          writeFileSync(
+            join(h.workDir, 'template/template.json'),
+            JSON.stringify({
+              frames: 150,
+              canvas: { fps: 30, width: 720, height: 1280 },
+              slots: {
+                captions: [
+                  { start: 0, end: 75, text: 'a', maxChars: 10 },
+                  { start: 75, end: 150, text: 'b', maxChars: 10 },
+                ],
+              },
+            }),
+            'utf8',
+          );
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        if (joined.includes('gen.mjs video')) {
+          genCalls += 1;
+          return { code: 1, stdout: '', stderr: 'should not reach paid video gen' };
+        }
+        return { code: 0, stdout: '{}', stderr: '' };
+      },
+    });
+    try {
+      await pipe.runProduceStage('job-test', new AbortController().signal);
+      expect(h.db.getJob('job-test')?.status).toBe('failed');
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('节拍数发生变化');
+      expect(readFileSync(join(h.workDir, 'template/.speech-kind'), 'utf8')).toBe('old-key:on-camera');
+      expect(genCalls).toBe(0);
+
+      // Retry must STILL enter reconcile and fail before paid generation (marker was not poisoned)
+      h.db.updateJob('job-test', { status: 'awaiting_confirm', errorMessage: null });
+      await pipe.runProduceStage('job-test', new AbortController().signal);
+      expect(reconcileCalls).toBe(2);
+      expect(h.db.getJob('job-test')?.status).toBe('failed');
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('节拍数发生变化');
+      expect(genCalls).toBe(0);
+    } finally {
+      h.hub.close();
+      h.db.close();
+    }
+  });
+
+  it('[Batch1][P1-9] runAnalyzeStage checks ref/speech.json and rejects unverified ASR output to prevent cache poisoning', async () => {
+    const h = createTestHarness({ withPerson: false });
+    try {
+      const asrCfg = {
+        getResolved: () => ({
+          ...h.configStore.getResolved(),
+          tools: { ...h.configStore.getResolved().tools, asrCmd: 'fake-asr' },
+        }),
+      } as unknown as typeof h.configStore;
+      let describeMode: 'disk-failed' | 'missing-and-corrupt' | 'recover' = 'disk-failed';
+      let describeRuns = 0;
+      const asrPipe = new ReplicationPipeline({
+        db: h.db,
+        configStore: asrCfg,
+        hub: h.hub,
+        runner: async (cmd, args) => {
+          const joined = args.join(' ');
+          if (cmd.includes('ffmpeg')) {
+            mkdirSync(join(h.workDir, 'inputs'), { recursive: true });
+            writeFileSync(String(args[args.length - 1]), 'CLIP', 'utf8');
+            return { code: 0, stdout: '', stderr: 'Duration: 00:00:06.00' };
+          }
+          if (joined.includes('video describe')) {
+            describeRuns += 1;
+            mkdirSync(join(h.workDir, 'ref'), { recursive: true });
+            writeFileSync(join(h.workDir, 'ref/measure.json'), '{}', 'utf8');
+            writeFileSync(join(h.workDir, 'ref/timeline.md'), '# timeline\n', 'utf8');
+            if (describeMode === 'disk-failed') {
+              writeFileSync(
+                join(h.workDir, 'ref/speech.json'),
+                JSON.stringify({ status: 'failed', why: 'asr timeout on disk' }),
+                'utf8',
+              );
+              return { code: 0, stdout: 'warn: truncated { "err', stderr: '' };
+            }
+            if (describeMode === 'missing-and-corrupt') {
+              rmSync(join(h.workDir, 'ref/speech.json'), { force: true });
+              return { code: 0, stdout: 'not-json-at-all', stderr: '' };
+            }
+            writeFileSync(
+              join(h.workDir, 'ref/speech.json'),
+              JSON.stringify({ status: 'transcribed', confirmed: true, kinds: ['on-camera'], phrases: [] }),
+              'utf8',
+            );
+            return { code: 0, stdout: '{"ok":true}', stderr: '' };
+          }
+          return { code: 0, stdout: '{}', stderr: '' };
+        },
+      });
+
+      // 1) Truncated stdout + ref/speech.json status='failed' must NOT cache ref/.describe-key
+      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      expect(existsSync(join(h.workDir, 'ref/.describe-key'))).toBe(false);
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('asr timeout on disk');
+
+      // 2) Truncated stdout + missing ref/speech.json must NOT cache ref/.describe-key
+      describeMode = 'missing-and-corrupt';
+      h.db.updateJob('job-test', { status: 'queued', errorMessage: null });
+      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      expect(existsSync(join(h.workDir, 'ref/.describe-key'))).toBe(false);
+      expect(h.db.getJob('job-test')?.errorMessage).toContain('缺少 ref/speech.json');
+
+      // 3) Seed a real matching ref/.describe-key via a valid describe run, verify cache hit, then poison ref/speech.json
+      describeMode = 'recover';
+      h.db.updateJob('job-test', { status: 'queued', errorMessage: null });
+      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      const markerPath = join(h.workDir, 'ref/.describe-key');
+      expect(existsSync(markerPath)).toBe(true);
+      const realKey = readFileSync(markerPath, 'utf8');
+      const runsAfterSeed = describeRuns;
+
+      // Healthy cache hit keeps describeRuns unchanged
+      h.db.updateJob('job-test', { status: 'queued', errorMessage: null });
+      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      expect(describeRuns).toBe(runsAfterSeed);
+
+      // Now keep the exact matching ref/.describe-key while poisoning ref/speech.json on disk
+      writeFileSync(
+        join(h.workDir, 'ref/speech.json'),
+        JSON.stringify({ status: 'failed', why: 'stale poisoned' }),
+        'utf8',
+      );
+      h.db.updateJob('job-test', { status: 'queued', errorMessage: null });
+      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      expect(describeRuns).toBe(runsAfterSeed + 1);
+      expect(readFileSync(markerPath, 'utf8')).toBe(realKey);
+    } finally {
       h.hub.close();
       h.db.close();
     }

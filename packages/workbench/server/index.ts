@@ -122,7 +122,7 @@ const closeDbOnce = () => {
 server.on('error', (err) => {
   console.error(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
   hub.close();
-  studioPool.closeAll();
+  studioPool.closeAllSync();
   closeDbOnce();
   process.exit(1);
 });
@@ -178,5 +178,5 @@ if (process.platform !== 'win32') {
 }
 process.once('exit', () => {
   closeDbOnce();
-  studioPool.closeAll();
+  studioPool.closeAllSync();
 });

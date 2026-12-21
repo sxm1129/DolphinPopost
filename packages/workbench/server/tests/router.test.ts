@@ -2270,4 +2270,160 @@ describe('Workbench HTTP Router security & API invariants', () => {
     });
     expect(patchRes.status).toBe(200);
   });
+
+  it.skipIf(process.platform === 'win32')('[Batch1][P1-2] createBoundedProbeRunner strips API secrets and POPOST_HOME on ref_video upload', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'wb-router-probe-env-'));
+    const envDump = join(tmp, 'probe-env.json');
+    const dumpScript = join(tmp, 'dump-env.mjs');
+    const fakeFfmpeg = join(tmp, 'fake-ffmpeg.sh');
+    writeFileSync(
+      dumpScript,
+      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(envDump)}, JSON.stringify(Object.keys(process.env)));\nprocess.stderr.write('Duration: 00:00:05.00\\n');\n`,
+      'utf8',
+    );
+    writeFileSync(fakeFfmpeg, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(dumpScript)}\n`, 'utf8');
+    chmodSync(fakeFfmpeg, 0o755);
+    const sentinelKeys = ['MAAS_API_KEY', 'POPOST_API_KEY', 'POPOST_LLM_KEY', 'POPOST_BASE_URL', 'POPOST_HOME'] as const;
+    const saved = new Map<string, string | undefined>(sentinelKeys.map((k) => [k, process.env[k]]));
+    try {
+      for (const k of sentinelKeys) process.env[k] = `sentinel-${k}`;
+      const h = await startHarness({ env: { POPOST_FFMPEG: fakeFfmpeg } });
+      const created = (await (
+        await fetch(`${h.baseUrl}/api/jobs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ topic: 'probe env test' }),
+        })
+      ).json()) as { job: { id: string } };
+      const uploadRes = await fetch(`${h.baseUrl}/api/jobs/${created.job.id}/upload?role=ref_video&filename=ref.mp4`, {
+        method: 'POST',
+        body: Buffer.from('FAKE_MP4'),
+      });
+      expect(uploadRes.status).toBe(200);
+      const childKeys = new Set((JSON.parse(readFileSync(envDump, 'utf8')) as string[]).map((k) => k.toUpperCase()));
+      expect(childKeys.size).toBeGreaterThan(0);
+      for (const k of sentinelKeys) {
+        expect(childKeys.has(k)).toBe(false);
+      }
+    } finally {
+      for (const [k, v] of saved.entries()) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('[Batch1][P1-8] validateJobPlan bounds plan fields and recomputeJobEstimate clamps persisted maxClipSec', async () => {
+    const h = await startHarness({
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    });
+    h.configStore.update({
+      baseUrl: 'https://maas.example.com',
+      apiKey: 'sk-test-fake',
+    });
+    const created = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ topic: 'bounds test' }),
+      })
+    ).json()) as { job: { id: string; workDir: string } };
+    const basePlan = {
+      referenceDurationSec: 5,
+      shotCount: 1,
+      hasSplitScreen: false,
+      canvasWidth: 1080,
+      canvasHeight: 1920,
+      maxClipSec: 15,
+      detectedLanguage: 'unknown',
+      anchorPrompt: 'host',
+      beats: [{ index: 0, startSec: 0, endSec: 5, originalText: 'a', newText: 'b' }],
+      shots: [{ id: 'h', kind: 'host_talk', seconds: 5, aspect: '9:16', prompt: 'p' }],
+    };
+
+    const badPlans: Array<Record<string, unknown>> = [
+      { ...basePlan, canvasWidth: 1e9 },
+      { ...basePlan, canvasHeight: 1 },
+      { ...basePlan, canvasWidth: 720.5 },
+      { ...basePlan, maxClipSec: 9999 },
+      { ...basePlan, detectedLanguage: 'a'.repeat(500) },
+      { ...basePlan, detectedLanguage: 'not a valid lang' },
+      { ...basePlan, planVersion: 'v'.repeat(129) },
+      { ...basePlan, aspect: 'a'.repeat(33) },
+      { ...basePlan, rewriteWarning: 'w'.repeat(1001) },
+      { ...basePlan, referenceDurationSec: 100_000 },
+      { ...basePlan, splitStartSec: 0, splitEndSec: 100_000 },
+      { ...basePlan, beats: [{ ...basePlan.beats[0], speech: 's'.repeat(1001) }] },
+      { ...basePlan, beats: [{ ...basePlan.beats[0], maxChars: 10_001 }] },
+      { ...basePlan, beats: [{ ...basePlan.beats[0], maxCjk: 10.5 }] },
+      { ...basePlan, shots: [{ ...basePlan.shots[0], id: 'i'.repeat(129) }] },
+      { ...basePlan, shots: [{ ...basePlan.shots[0], aspect: '9:16'.repeat(10) }] },
+      { ...basePlan, shots: [{ ...basePlan.shots[0], splitStartSec: 0, splitEndSec: 100_000 }] },
+    ];
+    for (const plan of badPlans) {
+      const res = await fetch(`${h.baseUrl}/api/jobs/${created.job.id}/plan`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plan }),
+      });
+      expect(res.status, JSON.stringify(plan)).toBe(400);
+    }
+
+    for (const detectedLanguage of ['unknown', 'other', 'zh-CN', '']) {
+      const okRes = await fetch(`${h.baseUrl}/api/jobs/${created.job.id}/plan`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plan: { ...basePlan, detectedLanguage } }),
+      });
+      expect(okRes.status, `detectedLanguage=${detectedLanguage}`).toBe(200);
+    }
+
+    // Persisted oversized maxClipSec must still be clamped to MAX_SINGLE_CLIP_SEC (15) in recomputeJobEstimate
+    h.db.upsertAsset({
+      id: 'person-clamp-1',
+      jobId: created.job.id,
+      role: 'person_image',
+      filename: 'person.png',
+      relPath: 'inputs/person.png',
+      mime: 'image/png',
+      sizeBytes: 1,
+    });
+    h.db.updateJob(created.job.id, {
+      trimStartSec: 0,
+      trimEndSec: 20,
+      anchorStrategy: 'faithful_bg',
+      estimate: null,
+      plan: { ...basePlan, maxClipSec: 9999 } as never,
+    });
+    const patchRes = await fetch(`${h.baseUrl}/api/jobs/${created.job.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ models: { videoResolution: '720P' } }),
+    });
+    expect(patchRes.status).toBe(200);
+    const updated = h.db.getJob(created.job.id);
+    expect(updated?.estimate).not.toBeNull();
+    expect(updated!.estimate!.items.some((item) => /定妆|anchor|image/i.test(item.label))).toBe(false);
+
+    // Positive control: within 15s cap, recomputeJobEstimate DOES include the anchor image
+    h.db.updateJob(created.job.id, {
+      trimStartSec: 0,
+      trimEndSec: 15,
+      estimate: null,
+    });
+    const posRes = await fetch(`${h.baseUrl}/api/jobs/${created.job.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ models: { videoResolution: '1080P' } }),
+    });
+    expect(posRes.status).toBe(200);
+    const posUpdated = h.db.getJob(created.job.id);
+    expect(posUpdated?.estimate).not.toBeNull();
+    expect(posUpdated!.estimate!.items.some((item) => /定妆|anchor|image/i.test(item.label))).toBe(true);
+  });
 });

@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { StudioSessionInfo } from '../shared/types.ts';
@@ -111,7 +111,53 @@ function runWindowsTaskkill(pid: number, timeoutMs = 3000): Promise<boolean> {
   });
 }
 
-// POSIX-only; win32 terminates the full process tree via taskkill /PID <pid> /T /F in terminateChildAndWait.
+export interface TerminateChildSyncDeps {
+  platform?: NodeJS.Platform;
+  runTaskkillSync?: (pid: number, timeoutMs: number) => boolean;
+  signalProcessGroup?: (pid: number, sig: NodeJS.Signals) => boolean;
+}
+
+function runWindowsTaskkillSync(pid: number, timeoutMs = 2000): boolean {
+  if (process.platform !== 'win32' || !pid || pid <= 0) return false;
+  try {
+    execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+      timeout: timeoutMs,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function terminateChildSync(proc: ChildProcess, deps?: TerminateChildSyncDeps): void {
+  const platform = deps?.platform ?? process.platform;
+  const plan = getInitialTerminatePlan(platform);
+  if (plan === 'win32-taskkill-tree') {
+    const pid = proc.pid;
+    const runTaskkillSync = deps?.runTaskkillSync ?? runWindowsTaskkillSync;
+    let ok = false;
+    if (pid && pid > 0) {
+      try {
+        ok = runTaskkillSync(pid, 2000);
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok && isProcessAlive(proc)) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore already exited
+      }
+    }
+    return;
+  }
+  signalPosixProcess(proc, 'SIGTERM', deps?.signalProcessGroup ?? signalProcessGroup);
+}
+
+// POSIX-only; win32 terminates the full process tree via taskkill /PID <pid> /T /F in terminateChildAndWait / terminateChildSync.
 function signalPosixProcess(
   proc: ChildProcess,
   sig: NodeJS.Signals,
@@ -802,6 +848,21 @@ export class StudioProcessPool {
     const ids = new Set<string>([...this.sessions.keys(), ...this.openingProcs.keys()]);
     for (const jobId of ids) {
       this.closeJob(jobId);
+    }
+  }
+
+  closeAllSync(deps?: TerminateChildSyncDeps): void {
+    this.closed = true;
+    clearInterval(this.sweeper);
+    for (const [jobId, openingEntry] of this.openingProcs.entries()) {
+      this.openingProcs.delete(jobId);
+      this.opening.delete(jobId);
+      openingEntry.cancelled = true;
+      terminateChildSync(openingEntry.proc, deps);
+    }
+    for (const [jobId, entry] of this.sessions.entries()) {
+      this.sessions.delete(jobId);
+      terminateChildSync(entry.proc, deps);
     }
   }
 

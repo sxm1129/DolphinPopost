@@ -393,32 +393,29 @@ export function prepareSecureWin32WrapperDir(
         }
       }
 
-      const icacls = runCmd('icacls', [dirPath]);
-      const riskyAclRights = new Set(['f', 'm', 'w', 'wd', 'ad', 'dc', 'wa', 'd', 'wo', 'ga', 'gw', 'wdac', 'de', 'wea']);
-      const grantsEveryoneOrUsers = icacls.split(/\r?\n/).some((line) => {
-        if (!/(?:everyone|authenticated users|builtin\\users):/i.test(line)) return false;
-        for (const match of line.matchAll(/\(([^)]*)\)/g)) {
-          const tokens = (match[1] ?? '').toLowerCase().split(/[,;\s]+/);
-          if (tokens.some((tok) => riskyAclRights.has(tok))) return true;
-        }
-        return false;
-      });
-
       const escapedPath = dirPath.replace(/'/g, "''");
+      // Check ACEs by SID allowlist (locale-independent) rather than English icacls group names.
       const ownerRaw = runCmd('powershell', [
         '-NoProfile',
         '-NonInteractive',
         '-Command',
-        `$id=[System.Security.Principal.WindowsIdentity]::GetCurrent();$p=New-Object System.Security.Principal.WindowsPrincipal($id);$acl=Get-Acl -LiteralPath '${escapedPath}';$ownerSid=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;[pscustomobject]@{owner=$acl.Owner;ownerSid=$ownerSid;userSid=$id.User.Value;isAdmin=[bool]$p.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)}|ConvertTo-Json -Compress`,
+        `$id=[System.Security.Principal.WindowsIdentity]::GetCurrent();$p=New-Object System.Security.Principal.WindowsPrincipal($id);$acl=Get-Acl -LiteralPath '${escapedPath}';$ownerSid=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;$allowed=@('S-1-5-18','S-1-5-32-544',$id.User.Value);$riskyMask=0x520D0156;$riskyAces=@();foreach($ace in $acl.Access){if($ace.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Deny){continue};$rights=[int64]$ace.FileSystemRights;if(($rights -band $riskyMask) -eq 0){continue};$sid=$null;try{$sid=$ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value}catch{$sid='UNRESOLVED'};if($allowed -notcontains $sid){$riskyAces+=[pscustomobject]@{sid=$sid;rights=$rights}}};[pscustomobject]@{owner=$acl.Owner;ownerSid=$ownerSid;userSid=$id.User.Value;isAdmin=[bool]$p.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator);riskyAces=@($riskyAces)}|ConvertTo-Json -Compress`,
       ]);
 
-      let ownerInfo: { owner?: unknown; ownerSid?: unknown; userSid?: unknown; isAdmin?: unknown };
+      let ownerInfo: {
+        owner?: unknown;
+        ownerSid?: unknown;
+        userSid?: unknown;
+        isAdmin?: unknown;
+        riskyAces?: unknown;
+      };
       try {
         ownerInfo = JSON.parse(ownerRaw.trim()) as {
           owner?: unknown;
           ownerSid?: unknown;
           userSid?: unknown;
           isAdmin?: unknown;
+          riskyAces?: unknown;
         };
       } catch {
         throw new WrapperDirRejectError(`Refusing to reuse shared or untrusted ${label}: "${dirPath}"`);
@@ -426,6 +423,14 @@ export function prepareSecureWin32WrapperDir(
       if (!ownerInfo || typeof ownerInfo !== 'object' || Array.isArray(ownerInfo)) {
         throw new WrapperDirRejectError(`Refusing to reuse shared or untrusted ${label}: "${dirPath}"`);
       }
+
+      const hasRiskyField = Object.prototype.hasOwnProperty.call(ownerInfo, 'riskyAces');
+      const riskyAcesList = Array.isArray(ownerInfo.riskyAces)
+        ? ownerInfo.riskyAces
+        : ownerInfo.riskyAces && typeof ownerInfo.riskyAces === 'object'
+          ? [ownerInfo.riskyAces]
+          : null;
+      const grantsUntrustedPrincipal = !hasRiskyField || riskyAcesList === null || riskyAcesList.length > 0;
 
       const ownerLine = typeof ownerInfo.owner === 'string' ? ownerInfo.owner.trim().toLowerCase() : '';
       const ownerSid = typeof ownerInfo.ownerSid === 'string' ? ownerInfo.ownerSid.trim().toUpperCase() : '';
@@ -440,7 +445,7 @@ export function prepareSecureWin32WrapperDir(
         : ownerLine === 'builtin\\administrators' || ownerLine === 'nt authority\\system';
       const ownerTrusted = ownerMatchesUser || (isAdmin && ownerIsAdminOrSystem);
 
-      if (!whoami || !ownerTrusted || grantsEveryoneOrUsers) {
+      if (!whoami || !ownerTrusted || grantsUntrustedPrincipal) {
         throw new WrapperDirRejectError(`Refusing to reuse shared or untrusted ${label}: "${dirPath}"`);
       }
     }

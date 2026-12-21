@@ -3,7 +3,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getInitialTerminatePlan, StudioProcessPool, terminateChildAndWait } from '../studio-pool.ts';
+import {
+  getInitialTerminatePlan,
+  StudioProcessPool,
+  terminateChildAndWait,
+  terminateChildSync,
+} from '../studio-pool.ts';
 
 const dirs: string[] = [];
 const pools: StudioProcessPool[] = [];
@@ -743,6 +748,77 @@ setTimeout(() => {}, 30000);
       expect(runTaskkill).toHaveBeenCalledTimes(1);
       expect(mock.signals).toEqual(['SIGKILL']);
       expect(mock.signals).not.toContain('SIGTERM');
+    });
+
+    it('[Batch1][P1-3] terminateChildSync runs synchronous taskkill /T /F on win32 without SIGTERM and falls back to SIGKILL', () => {
+      const okMock = makeMockProc(8181);
+      const runTaskkillSync = vi.fn(() => true);
+      terminateChildSync(okMock.proc, { platform: 'win32', runTaskkillSync });
+      expect(runTaskkillSync).toHaveBeenCalledWith(8181, 2000);
+      expect(okMock.signals).toEqual([]);
+
+      const failMock = makeMockProc(8282);
+      const failingTaskkill = vi.fn(() => false);
+      terminateChildSync(failMock.proc, { platform: 'win32', runTaskkillSync: failingTaskkill });
+      expect(failingTaskkill).toHaveBeenCalledWith(8282, 2000);
+      expect(failMock.signals).toEqual(['SIGKILL']);
+      expect(failMock.signals).not.toContain('SIGTERM');
+
+      const throwMock = makeMockProc(8383);
+      const throwingTaskkill = vi.fn(() => {
+        throw new Error('taskkill ENOENT');
+      });
+      terminateChildSync(throwMock.proc, { platform: 'win32', runTaskkillSync: throwingTaskkill });
+      expect(throwMock.signals).toEqual(['SIGKILL']);
+      expect(throwMock.signals).not.toContain('SIGTERM');
+
+      const noPidMock = makeMockProc(undefined);
+      const neverCalled = vi.fn(() => true);
+      terminateChildSync(noPidMock.proc, { platform: 'win32', runTaskkillSync: neverCalled });
+      expect(neverCalled).not.toHaveBeenCalled();
+      expect(noPidMock.signals).toEqual(['SIGKILL']);
+    });
+
+    it.skipIf(process.platform === 'win32')('[Batch1][P1-3] closeAllSync synchronously terminates real opening Studio process on POSIX', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'wb-studio-sync-'));
+      dirs.push(dir);
+      const pidFile = join(dir, 'sync.pid');
+      const cliPath = join(dir, 'slow-sync.mjs');
+      writeFileSync(
+        cliPath,
+        [
+          "import { writeFileSync } from 'node:fs';",
+          `writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), 'utf8');`,
+          'setInterval(() => {}, 1000);',
+        ].join('\n'),
+        'utf8',
+      );
+      const pool = new StudioProcessPool(60_000, 10_000);
+      pools.push(pool);
+      const openPromise = pool.open({ jobId: 'job-sync', cliPath, projectDir: dir }).catch((err: unknown) => err);
+      const pid = Number(await waitForFile(pidFile));
+      expect(isPidAlive(pid)).toBe(true);
+
+      const signalCalls: Array<{ pid: number; sig: NodeJS.Signals }> = [];
+      pool.closeAllSync({
+        signalProcessGroup: (targetPid, sig) => {
+          signalCalls.push({ pid: targetPid, sig });
+          try {
+            process.kill(-targetPid, sig);
+            return true;
+          } catch {
+            return false;
+          }
+        },
+      });
+      expect(signalCalls).toEqual([{ pid, sig: 'SIGTERM' }]);
+
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && isPidAlive(pid)) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(isPidAlive(pid)).toBe(false);
+      await openPromise;
     });
   });
 });

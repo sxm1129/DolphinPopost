@@ -73,8 +73,14 @@ export type ChildRunner = (cmd: string, args: readonly string[], opts?: ChildRun
 
 const redact = (text: string, secret?: string): string => redactSecret(text, secret);
 
-function stripApiSecrets(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function stripApiSecrets(
+  env: NodeJS.ProcessEnv,
+  opts?: { includePopostHome?: boolean },
+): NodeJS.ProcessEnv {
   const secretNames = new Set(['MAAS_API_KEY', 'POPOST_LLM_KEY', 'POPOST_API_KEY', 'POPOST_BASE_URL']);
+  if (opts?.includePopostHome) {
+    secretNames.add('POPOST_HOME');
+  }
   const next: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(env)) {
     if (secretNames.has(k.toUpperCase())) continue;
@@ -889,7 +895,9 @@ export async function probeMediaInfo(
   runner: ChildRunner = defaultChildRunner,
   ffmpegBin = 'ffmpeg',
 ): Promise<ProbedMediaInfo> {
-  const res = await runner(ffmpegBin, ['-i', filePath]).catch(() => null);
+  const res = await runner(ffmpegBin, ['-i', filePath], {
+    env: stripApiSecrets(process.env, { includePopostHome: true }),
+  }).catch(() => null);
   if (!res) return { durationSec: null, width: null, height: null, fps: null, tbr: null, isVfr: false, hasAudio: false };
 
   const durMatch = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(res.stderr);
@@ -1630,11 +1638,16 @@ export class ReplicationPipeline {
       const speechKind = job.voiceMode === 'clone_narration' ? 'narration' : 'on-camera';
       const speechKindMarker = join(job.workDir, 'template/.speech-kind');
 
+      const speechFilePath = join(job.workDir, 'ref/speech.json');
+      const isBadSpeechStatus = (status: unknown): status is string =>
+        status === 'failed' || status === 'no-tool' || status === 'skipped';
+      const cachedSpeech = readOptionalJson<{ status?: unknown; why?: unknown }>(speechFilePath);
       const needDescribe =
         !reuseTrim ||
         !existsSync(measurePath) ||
         !existsSync(timelinePath) ||
-        cachedDescribeKey !== expectedDescribeKey;
+        cachedDescribeKey !== expectedDescribeKey ||
+        (hasAsr && isBadSpeechStatus(cachedSpeech?.status));
       if (needDescribe) {
         // Remove stale ref/text.json before describe because Popost read.ts does not delete it when OCR is disabled.
         rmSync(join(job.workDir, 'ref/text.json'), { force: true });
@@ -1674,14 +1687,25 @@ export class ReplicationPipeline {
           speechKind?: { status?: string };
           leftOut?: Array<{ part?: string; because?: string }>;
         }>(descRes.stdout);
+        const diskSpeech = readOptionalJson<{ status?: unknown; why?: unknown }>(speechFilePath);
+        const diskSpeechBad = hasAsr && isBadSpeechStatus(diskSpeech?.status);
+        const unverifiedMissingSpeech = hasAsr && diskSpeech === null && parsedDesc === null;
         const speechFailed =
-          hasAsr &&
-          (parsedDesc?.speechKind?.status === 'failed' ||
-            parsedDesc?.leftOut?.some((item) => item?.part === 'speech') === true);
+          diskSpeechBad ||
+          unverifiedMissingSpeech ||
+          (hasAsr &&
+            (parsedDesc?.speechKind?.status === 'failed' ||
+              parsedDesc?.leftOut?.some((item) => item?.part === 'speech') === true));
         if (speechFailed) {
+          const diskWhy = typeof diskSpeech?.why === 'string' && diskSpeech.why.trim() ? diskSpeech.why.trim() : '';
           const reason =
+            diskWhy ||
             parsedDesc?.leftOut?.find((item) => item?.part === 'speech')?.because ||
-            '本地 ASR 语音转写失败';
+            (unverifiedMissingSpeech
+              ? 'describe 输出无法解析且缺少 ref/speech.json，无法确认语音转写成功'
+              : diskSpeechBad
+                ? `ref/speech.json 状态异常 (${String(diskSpeech?.status)})`
+                : '本地 ASR 语音转写失败');
           rmSync(describeMarker, { force: true });
           throw new Error(`视频拆解中语音转写失败（未缓存残缺结果）: ${reason}`);
         }
@@ -2082,8 +2106,6 @@ export class ReplicationPipeline {
         if (tplRes.code !== 0) {
           throw new Error(`同步刷新模板失败: ${tplRes.stderr || tplRes.stdout.slice(-300)}`);
         }
-        mkdirSync(join(job.workDir, 'template'), { recursive: true });
-        atomicWriteFsync(speechKindMarker, expectedTemplateKey, 0o600);
 
         // Fail fast before paid video generation if reconcile altered beat count vs plan (including empty captions).
         const tplAfter = readOptionalJson<RawTemplateJson>(join(job.workDir, 'template/template.json'));
@@ -2096,8 +2118,11 @@ export class ReplicationPipeline {
           }
         }
 
-        // Re-validate capacities against freshly updated slots.json
+        // Re-validate capacities against freshly updated slots.json before persisting the template marker.
         validateBeatCapacities(job.plan.beats, job.workDir);
+
+        mkdirSync(join(job.workDir, 'template'), { recursive: true });
+        atomicWriteFsync(speechKindMarker, expectedTemplateKey, 0o600);
       }
 
       // Clean stale speech/voice artifacts when switching between modes
