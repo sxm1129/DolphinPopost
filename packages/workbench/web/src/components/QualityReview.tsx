@@ -13,7 +13,7 @@ const dimensions = {
   rhythm: '节奏', colour: '色彩', picture: '画面',
 } satisfies Record<keyof NonNullable<QualityReport['dimensions']>, string>;
 
-const pct = (score: number) => `${Number((score * 100).toFixed(1))}%`;
+const pct = (score: number) => `${Number((score * 100).toFixed(2))}%`;
 const seconds = (at: number) => `${Number(at.toFixed(2))}s`;
 type SeekPair = (atSec: number, outputAtSec?: number) => void;
 function seekLabel(reference: number, output?: number) {
@@ -70,10 +70,13 @@ function ShotDiagnosis({ shot, issues, onSeek }: {
             定位片段 {index + 1} · {seekLabel(check.atSec, check.outputAtSec)}
           </button>
           <span className={scoreClass('subject', check.subject)}>
-            主体外观 {pct(check.subject)}（{check.target === 'anchor' ? '指定人物图' : '参考片'}）
+            主体外观 {pct(check.subject)}（{check.target === 'anchor' ? check.clipId === 'source-edit' ? '目标图' : '指定人物图' : '参考片'}）
           </span>
           <span className={scoreClass('semantic', check.semantic)}>场景语义 {pct(check.semantic)}</span>
           {check.reversed && <strong className="wb-quality-low">起止顺序相反</strong>}
+          {check.temporal === 'frozen' && <strong className="wb-quality-low">成片定格</strong>}
+          {check.temporal === 'mirrored' && <strong className="wb-quality-low">左右镜像</strong>}
+          {check.temporal === 'aligned' && <span>运动时序一致</span>}
           {check.continuity !== undefined && <span className={scoreClass('subject', check.continuity)}>跨段主体 {pct(check.continuity)}</span>}
           <span className={check.direction !== check.otherDirection ? 'wb-quality-borderline' : undefined}>
             动作方向 {MOTION_LABELS[check.direction]} → {MOTION_LABELS[check.otherDirection]}
@@ -94,6 +97,7 @@ function ShotDiagnosis({ shot, issues, onSeek }: {
 
 interface Props {
   report?: QualityReport;
+  sourceEdit?: boolean;
   disabled: boolean;
   pending: 'recheck' | 'approve' | null;
   onCheck: (action: 'recheck' | 'approve') => void;
@@ -101,7 +105,7 @@ interface Props {
   onEdit?: () => void;
 }
 
-export function QualityReview({ report, disabled, pending, onCheck, onSeek, onEdit }: Props) {
+export function QualityReview({ report, sourceEdit, disabled, pending, onCheck, onSeek, onEdit }: Props) {
   const badge = qualityBadge(report);
   const cuts = report?.cuts;
   const events = report?.motionEvents;
@@ -190,7 +194,7 @@ export function QualityReview({ report, disabled, pending, onCheck, onSeek, onEd
       )}
       <div className="wb-row">
         {onEdit && <button type="button" className="wb-btn wb-btn-sm" disabled={disabled} onClick={onEdit}>
-          返回②修改分镜或指定重做
+          {sourceEdit ? '返回②修改整段编辑指令' : '返回②修改分镜或指定重做'}
         </button>}
         {report?.status === 'needs_review' && report.canApprove && report.artifactHash && (
           <button type="button" className="wb-btn wb-btn-sm wb-btn-primary" disabled={disabled}

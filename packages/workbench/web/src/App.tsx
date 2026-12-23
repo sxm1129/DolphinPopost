@@ -823,7 +823,7 @@ export function App() {
                   aria-current={step === 1 ? 'step' : undefined}
                   onClick={() => void handleStepChange(1)}
                 >
-                  ① 素材与克隆试听
+                  {activeJob.anchorStrategy === 'source_edit' ? '① 原视频与目标图' : '① 素材与克隆试听'}
                 </button>
                 <button
                   type="button"
@@ -831,7 +831,7 @@ export function App() {
                   aria-current={step === 2 ? 'step' : undefined}
                   onClick={() => void handleStepChange(2)}
                 >
-                  ② 拆解与定妆确认
+                  {activeJob.anchorStrategy === 'source_edit' ? '② 编辑指令与费用' : '② 拆解与定妆确认'}
                 </button>
                 <button
                   type="button"

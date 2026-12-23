@@ -1,9 +1,14 @@
 // @vitest-environment happy-dom
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { productionQuoteKey, type JobRecord } from '../../../shared/types.ts';
-import { Step1Inputs } from '../components/Step1Inputs.tsx';
+import { sourceEditPlan } from '../../../server/source-edit.ts';
+import { getAssetReplaceConfirmMessage, Step1Inputs } from '../components/Step1Inputs.tsx';
+import { getTrimInvalidationWarning } from '../hooks/useJobDraft.ts';
 import { Step2ReviewPlan } from '../components/Step2ReviewPlan.tsx';
 import { Step3Progress } from '../components/Step3Progress.tsx';
 import { Step4Deliver } from '../components/Step4Deliver.tsx';
@@ -112,6 +117,245 @@ it('retains direct single-shot retry', async () => {
   act(() => root.render(createElement(Step3Progress, { ...props, job })));
   await click('重试');
   expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/produce']);
+});
+
+function withSourceEdit() {
+  job.anchorStrategy = 'source_edit';
+  job.autoRun = true;
+  job.models.video = 'video-edit';
+  const ref = job.assets![0]!;
+  job.assets!.push(
+    { ...ref, role: 'ref_clip', id: 'trimmed', filename: 'trim.mp4', url: '/trim.mp4' },
+    { ...ref, role: 'person_image', id: 'target', filename: 'target.png', url: '/target.png', mime: 'image/png' },
+  );
+  job.plan!.shots[0]!.id = 'source-edit';
+  job.plan!.editInputKey = 'inputs-a';
+  job.plan!.planVersion = 'version-a';
+}
+
+it('opts in only in Step 1, warns in both directions and switches from clone narration atomically', async () => {
+  job.voiceMode = 'clone_narration';
+  const render = () => act(() => root.render(createElement(Step1Inputs, { ...props, job })));
+  const toggle = () => container.querySelector<HTMLInputElement>('#step1-source-edit')!;
+  render();
+  expect(toggle()?.checked).toBe(false);
+  await act(async () => toggle().click());
+  expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/清空.*重新分析/));
+  expect(request).not.toHaveBeenCalled();
+  confirm.mockReturnValue(true);
+  await act(async () => toggle().click());
+  expect(JSON.parse(request.mock.calls[0]![1].body)).toEqual({ anchorStrategy: 'source_edit', voiceMode: 'native_host' });
+  job = { ...job, anchorStrategy: 'source_edit', voiceMode: 'native_host' };
+  render();
+  expect(toggle().checked).toBe(true);
+  await act(async () => toggle().click());
+  expect(confirm).toHaveBeenCalledTimes(3);
+  expect(JSON.parse(request.mock.calls[1]![1].body)).toMatchObject({ anchorStrategy: 'faithful_bg' });
+});
+
+it.each([3, 4, 15, 15.1])('checks the target and the %ss edit window before analysis, even with auto-run', async (seconds) => {
+  withSourceEdit();
+  job.status = 'draft';
+  job.plan = null;
+  job.refVideoDurationSec = 30;
+  job.trimEndSec = seconds;
+  const render = () => act(() => root.render(createElement(Step1Inputs, { ...props, job })));
+  const analyze = () => Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('分析原视频'));
+  render();
+  expect(container.textContent).toContain('人物或商品');
+  expect(container.textContent).toContain('确认费用');
+  expect(container.textContent).not.toMatch(/定妆照|克隆试听|改编 LLM|逐镜生成|自动付费/);
+  expect(analyze()?.disabled).toBe(seconds < 4 || seconds > 15);
+  job = { ...job, assets: job.assets!.filter(a => a.role !== 'person_image') };
+  render();
+  expect(analyze()?.disabled).toBe(true);
+});
+
+it('warns before invalidating a bound edit, including a sub-frame trim change or target replacement', async () => {
+  withSourceEdit();
+  job.result = { studioModifiedAt: job.updatedAt };
+  expect(getTrimInvalidationWarning(job, 0.005, 10)).toMatch(/清空.*Studio/);
+  expect(getTrimInvalidationWarning(job, 0, 10)).toBeNull();
+  expect(getAssetReplaceConfirmMessage(job, 'person_image')).toMatch(/目标图.*重新分析/);
+  act(() => root.render(createElement(Step1Inputs, { ...props, job })));
+  await click('分析原视频');
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining('Studio'));
+  expect(confirm.mock.calls[0]![0]).toMatch(/旧成片.*质检.*下载/);
+  expect(confirm.mock.calls[0]![0]).not.toMatch(/脚本|定妆/);
+  expect(request).not.toHaveBeenCalled();
+  confirm.mockReturnValue(true);
+  await click('分析原视频');
+  expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/analyze']);
+});
+
+it.each([1, 8])('confirms a single source edit for %i reference shots, including the edited prompt and assets', async count => {
+  withSourceEdit();
+  job.plan!.shotCount = count;
+  job.result = { outputMp4Url: '/final.mp4' };
+  if (count > 1) job.estimate = { currency: 'CNY', totalCny: 1000, items: [
+    { clipId: 'source-edit', label: '整段编辑', model: job.models.video, detail: '10s', estimatedCny: 1000 },
+  ] };
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  expect(container.textContent).not.toMatch(/定妆|克隆旁白|重做所选|分屏|逐句/);
+  expect(container.textContent).toContain(`原片 ${count} 镜`);
+  expect(container.querySelectorAll('textarea')).toHaveLength(1);
+  expect(container.querySelector('select, input[type="radio"], input[type="checkbox"]')).toBeNull();
+  const prompt = container.querySelector('textarea')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(prompt, '替换商品');
+    prompt.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const edited = { ...job.plan!, shots: [{ ...job.plan!.shots[0]!, prompt: '替换商品' }] };
+  await click('确认整段编辑');
+  const dialog = container.querySelector('[role=dialog]');
+  for (const s of ['裁切原片', '原声', 'trim.mp4', 'target.png', job.models.video, '10s',
+    count === 1 ? '以平台账单为准' : '¥1000.00']) expect(dialog?.textContent).toContain(s);
+  await click('返回修改');
+  expect(request).not.toHaveBeenCalled();
+  await click('确认整段编辑');
+  request.mockResolvedValueOnce(Response.json({ job: { ...job, plan: { ...edited, planVersion: 'version-b' } } }));
+  await click('确认并开始付费生成');
+  expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/plan', '/api/jobs/j/produce']);
+  expect(JSON.parse(request.mock.calls[0]![1].body)).toEqual({ plan: edited, voiceMode: 'native_host' });
+  expect(JSON.parse(request.mock.calls[1]![1].body)).toEqual({
+    planVersion: 'version-b', confirmClips: true, confirmSourceEdit: true,
+    confirmedPlan: { ...edited, planVersion: 'version-b' }, confirmedQuote: productionQuoteKey(job),
+  });
+});
+
+it('waits for a new source edit version before accepting another prompt', async () => {
+  withSourceEdit();
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  const prompt = container.querySelector('textarea')!;
+  const change = (value: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(prompt, value);
+    prompt.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  let finish!: (response: Response) => void;
+  request.mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+  change('指令 A');
+  await click('保存修改');
+  expect(prompt.disabled).toBe(true);
+  const submitted = JSON.parse(request.mock.calls[0]![1].body).plan;
+  expect(submitted).toMatchObject({ planVersion: 'version-a', shots: [{ prompt: '指令 A' }] });
+  job = { ...job, plan: { ...submitted, planVersion: 'version-b' } };
+  await act(async () => finish(Response.json({ job })));
+  expect(prompt.disabled).toBe(false);
+  change('指令 B');
+  await click('保存修改');
+  expect(JSON.parse(request.mock.calls[1]![1].body).plan).toMatchObject({
+    planVersion: 'version-b', shots: [{ prompt: '指令 B' }],
+  });
+});
+
+it.each([false, true])('closes edit confirmation on a concurrent save and preserves local changes (dirty=%s)', async dirty => {
+  withSourceEdit();
+  const render = () => act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  render();
+  if (dirty) {
+    const prompt = container.querySelector('textarea')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(prompt, '本地修改');
+      prompt.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+  await click('确认整段编辑');
+  expect(container.querySelector('[role=dialog]')).not.toBeNull();
+  job = { ...job, plan: { ...job.plan!, planVersion: 'window-b', shots: [{ ...job.plan!.shots[0]!, prompt: '他处修改' }] } };
+  render();
+  expect(container.querySelector('[role=dialog]')).toBeNull();
+  expect(container.querySelector('textarea')!.value).toBe(dirty ? '本地修改' : '他处修改');
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('blocks an edit if the confirmed source or target changes on save', async () => {
+  withSourceEdit();
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  await click('确认整段编辑');
+  request.mockResolvedValueOnce(Response.json({ job: { ...job, plan: { ...job.plan, editInputKey: 'inputs-b' } } }));
+  await click('确认并开始付费生成');
+  expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/plan']);
+  expect(props.onError).toHaveBeenCalledWith(expect.stringContaining('重新确认'));
+});
+
+it('round-trips a measured server plan and applies only the requested repair to its single prompt', async () => {
+  withSourceEdit();
+  job.workDir = mkdtempSync(join(tmpdir(), 'workbench-edit-ui-'));
+  try {
+    mkdirSync(join(job.workDir, 'inputs'));
+    for (const [role, path] of [['ref_clip', 'inputs/ref-clip.mp4'], ['person_image', 'inputs/target.png']] as const) {
+      job.assets!.find(a => a.role === role)!.relPath = path;
+      writeFileSync(join(job.workDir, path), role);
+    }
+    job.trimEndSec = 9.4;
+    job.topic = '替换左侧商品';
+    job.plan = JSON.parse(JSON.stringify(sourceEditPlan(job, job.trimEndSec, 3, 1080, 1920, '9:16')));
+    job.estimate = { currency: 'CNY', totalCny: null, omittedCosts: ['原视频输入'], items: [
+      { clipId: 'source-edit', label: '视频输出', model: job.models.video, detail: '10s', estimatedCny: 678 },
+    ] };
+    const repair = '第 2 镜 4–6 秒，瓶子随手向右移动';
+    job.result = { outputMp4Url: '/final.mp4', quality: {
+      status: 'needs_iteration', checkedAt: job.updatedAt, reasons: [],
+      issues: [{ shot: 2, fromSec: 4, toSec: 6, reason: '商品静止', repairs: { 'source-edit': repair } }],
+    } };
+    act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+    expect(container.textContent).toContain('商品静止');
+    await click('应用修复建议');
+    const edited = structuredClone(job.plan!);
+    edited.shots[0]!.prompt += '\n' + repair;
+    expect(container.querySelector('textarea')!.value).toBe(edited.shots[0]!.prompt);
+    expect(container.textContent).toContain('已应用修复建议');
+    await click('确认整段编辑');
+    const dialog = container.querySelector('[role=dialog]')!;
+    expect(dialog.textContent).toContain('¥678.00');
+    expect(dialog.textContent).toContain('原视频输入');
+    expect(dialog.textContent).toContain('以平台账单为准');
+    expect(dialog.querySelector('video')?.getAttribute('src')).toContain('/trim.mp4');
+    expect(dialog.querySelector('img')?.getAttribute('src')).toContain('/target.png');
+    expect(request).not.toHaveBeenCalled();
+    const saved = { ...edited, planVersion: 'saved-edit' };
+    request.mockResolvedValueOnce(Response.json({ job: { ...job, plan: saved } }));
+    await click('确认并开始付费生成');
+    expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/plan', '/api/jobs/j/produce']);
+    expect(JSON.parse(request.mock.calls[0]![1].body).plan).toStrictEqual(edited);
+    expect(JSON.parse(request.mock.calls[1]![1].body)).toStrictEqual({
+      planVersion: saved.planVersion, confirmClips: true, confirmSourceEdit: true,
+      confirmedPlan: saved, confirmedQuote: productionQuoteKey(job),
+    });
+  } finally {
+    rmSync(job.workDir, { recursive: true, force: true });
+  }
+});
+
+it('blocks an overlong source repair and dismisses the open confirmation when the target changes', async () => {
+  withSourceEdit();
+  job.plan!.shots[0]!.prompt = '左'.repeat(1999);
+  job.result = { quality: { status: 'needs_iteration', checkedAt: job.updatedAt, reasons: [],
+    issues: [{ shot: 1, fromSec: 0, toSec: 10, reason: '方向错误', repairs: { 'source-edit': '向右' } }] } };
+  const render = () => act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  render();
+  expect(Array.from(container.querySelectorAll('button')).find(b => b.textContent === '应用修复建议')?.disabled).toBe(true);
+  await click('确认整段编辑');
+  expect(container.querySelector('[role=dialog]')).not.toBeNull();
+  job = { ...job, assets: job.assets!.map(a => a.role === 'person_image' ? { ...a, id: 'other' } : a) };
+  render();
+  expect(container.querySelector('[role=dialog]')).toBeNull();
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('routes a failed edit through confirmation and only offers whole-video revision after delivery', async () => {
+  withSourceEdit();
+  const onGoStep = vi.fn();
+  act(() => root.render(createElement(Step3Progress, { ...props, job, onGoStep })));
+  expect(container.textContent).not.toMatch(/定妆|LLM|分屏/);
+  await click('重试');
+  expect(onGoStep).toHaveBeenCalledWith(2);
+  job.result = { outputMp4Url: '/final.mp4' };
+  act(() => root.render(createElement(Step4Deliver, { ...props, job, onGoStep })));
+  expect(container.textContent).not.toContain('指定重做');
+  await click('修改整段');
+  expect(onGoStep).toHaveBeenCalledTimes(2);
+  expect(request).not.toHaveBeenCalled();
 });
 
 function withOutput() {
@@ -306,6 +550,23 @@ it('explains paired visual evidence and seeks directly to the affected clip', as
   await click('定位片段');
   expect(Array.from(container.querySelectorAll('video'), v => v.currentTime)).toEqual([5.1, 4.6]);
   expect(request).not.toHaveBeenCalled();
+});
+
+it('distinguishes verified motion order from an unmeasured direction and flags a frozen output', async () => {
+  withOutput();
+  job.result!.quality = {
+    status: 'needs_iteration', checkedAt: job.updatedAt, reasons: [], issues: [],
+    shots: [{ shot: 1, fromSec: 0, toSec: 4, atSec: 2, scores: {}, score: .96, status: 'needs_iteration',
+      visual: (['aligned', 'frozen', 'mirrored'] as const).map(temporal => ({
+        target: 'reference', subject: .97, semantic: .94, direction: 'unknown', otherDirection: 'unknown',
+        temporal, reversed: false, status: temporal === 'aligned' ? 'accepted' : 'needs_iteration', atSec: 2, outputAtSec: 2,
+      })) }],
+  };
+  act(() => root.render(createElement(Step4Deliver, { ...props, job })));
+  const text = container.querySelector('[aria-label="成片质检"]')!.textContent;
+  expect(text).toContain('运动时序一致');
+  expect(text).toContain('成片定格');
+  expect(text).toContain('左右镜像');
 });
 
 it('keeps separate diagnostic positions after delayed seek events and clears the offset on restart', async () => {

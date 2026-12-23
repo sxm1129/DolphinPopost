@@ -120,7 +120,17 @@ const toBoundary = (t: Thumbs, sg: Signals, c: Candidate, lo: number, hi: number
 /** The merged candidate spans before they are described (for inspection and tests). */
 export const candidates = (t: Thumbs, sg: Signals): Candidate[] => {
   const chains = cutChains(sg, findCuts(sg));
-  const ramps: Candidate[] = findRamps(t, sg).map((r) => ({ s: r.s, e: r.e, cuts: [], ramp: true }));
+  // A busy middle shot can keep an entire ramp window moving. Keep two
+  // isolated hard cuts at least half a second apart instead of merging them.
+  const jumps = chains.flatMap(chain => chain.length === 1 ? chain : []).filter(c =>
+    !c.returns && c.strength >= 0.5 && dist(sg, c.frame - 1, c.frame) >= CUT_CARRIES *
+      dist(sg, Math.max(0, c.frame - 3), Math.min(sg.n - 1, c.frame + 2)));
+  const ramps: Candidate[] = findRamps(t, sg).filter(({ s, e }) => {
+    const inside = jumps.filter(c => c.frame > s && c.frame <= e);
+    if (inside.length < 2) return true;
+    const a = inside[0]!.frame, b = inside[inside.length - 1]!.frame;
+    return b - a < 0.5 * sg.fps || viaOf(sg, (a + b) >> 1) !== undefined;
+  }).map((r) => ({ s: r.s, e: r.e, cuts: [], ramp: true }));
   return mergeAll(sg, [...widen(sg, chains, ramps), ...ramps]);
 };
 

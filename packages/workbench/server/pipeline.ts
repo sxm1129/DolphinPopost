@@ -11,7 +11,6 @@ import {
   openSync,
   readdirSync,
   readFileSync,
-  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -52,7 +51,9 @@ import {
 import { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
 import { addSingleShotCues, checkReferenceTiming, mapReferenceShots, type ShotTemplate } from './reference-shots.ts';
 import { selectSourceFrame, type WindowMeasure } from './shot-window.ts';
-import { assessQuality } from './quality.ts';
+import { assessQuality, CUT_ANALYSIS_PREFIX } from './quality.ts';
+import { sha256File } from './file-hash.ts';
+import { checkEditInputs, sourceEditPlan, sourceEditRequest } from './source-edit.ts';
 import { expireVisual, layoutStamp, localVision, stageSubjects, visualStamp } from './vision.ts';
 export { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
 import { composeMasterClip, normalizeClip, type HostClipInput, type SecondaryClipInput } from './composer.ts';
@@ -1012,21 +1013,6 @@ export function parseAnchorKeyFile(raw: string): AnchorKeyMeta | null {
   return { key: trimmed };
 }
 
-function sha256File(filePath: string): string {
-  const hash = createHash('sha256');
-  const fd = openSync(filePath, 'r');
-  try {
-    const buf = Buffer.allocUnsafe(65_536);
-    let bytesRead = 0;
-    while ((bytesRead = readSync(fd, buf, 0, buf.length, null)) > 0) {
-      hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
-    }
-  } finally {
-    closeSync(fd);
-  }
-  return hash.digest('hex');
-}
-
 function sha256Json(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
 }
@@ -1527,6 +1513,7 @@ export class ReplicationPipeline {
     if (!existsSync(personAbs)) throw new Error('人物参考图文件不存在，请重新上传');
 
     const strategy = opts.strategy ?? job.anchorStrategy;
+    if (strategy === 'source_edit' || job.anchorStrategy === 'source_edit') throw new Error('原视频编辑直接使用目标图，无需生成定妆照。');
     const imageModel = opts.imageModel?.trim() || job.models.image || resolved.defaults.image;
     const hasExplicitPrompt = opts.prompt !== undefined;
     const effectivePrompt = hasExplicitPrompt ? opts.prompt!.trim() : (job.plan?.anchorPrompt ?? '').trim();
@@ -1676,6 +1663,7 @@ export class ReplicationPipeline {
       const clipTmpAbs = `${clipAbs}.tmp`;
       const startSec = Math.max(0, job.trimStartSec);
       const rawSpanSec = Math.max(0, job.trimEndSec - startSec);
+      if (job.anchorStrategy === 'source_edit') checkEditInputs(job, rawSpanSec);
       const spanSec = Math.max(3, rawSpanSec);
       if (rawSpanSec < 3) {
         this.log(
@@ -1707,7 +1695,9 @@ export class ReplicationPipeline {
       }
 
       const refVideoSha256 = sha256File(refVideoAbs);
-      const trimKey = sha256Json({ refVideoSha256, startSec, spanSec, trimSpec: 'v2' });
+      const editTrim = job.anchorStrategy === 'source_edit';
+      const trimSpec = editTrim ? 'source-edit-cfr-v1' : 'v2';
+      const trimKey = sha256Json({ refVideoSha256, startSec, spanSec, trimSpec });
       const trimKeyFile = join(job.workDir, 'inputs/ref-clip.key');
 
       const reuseTrim =
@@ -1718,6 +1708,10 @@ export class ReplicationPipeline {
         rmSync(clipTmpAbs, { force: true });
         const refInfo = await probeMediaInfo(refVideoAbs, this.runner, ffmpegBin, resolved.apiKey);
         assertNotAborted(signal);
+        const editFps = Math.round(safeFpsFromProbe(refInfo.fps));
+        const clock = editTrim
+          ? `,fps=${editFps},tpad=stop_mode=clone:stop=1,trim=end_frame=${Math.round(spanSec * editFps)}`
+          : '';
         const trimArgs = [
           '-y',
           '-loglevel',
@@ -1735,10 +1729,10 @@ export class ReplicationPipeline {
           '-sn',
           '-dn',
           '-vf',
-          'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+          'scale=trunc(iw/2)*2:trunc(ih/2)*2' + clock,
           '-pix_fmt',
           'yuv420p',
-          ...(refInfo.isVfr ? ['-fps_mode', 'cfr', '-r', String(safeFpsFromProbe(refInfo.fps))] : []),
+          ...(!editTrim && refInfo.isVfr ? ['-fps_mode', 'cfr', '-r', String(safeFpsFromProbe(refInfo.fps))] : []),
           '-c:v',
           'libx264',
           '-crf',
@@ -1795,7 +1789,7 @@ export class ReplicationPipeline {
       const hasOcr = Boolean(resolved.tools.ocrCmd);
       const asrKey = resolved.tools.asrCmd ? sha256Json(resolved.tools.asrCmd) : 'none';
       const ocrKey = resolved.tools.ocrCmd ? sha256Json(resolved.tools.ocrCmd) : 'none';
-      const expectedDescribeKey = `${trimKey}:${hasAsr ? 1 : 0}:${hasOcr ? 1 : 0}:${asrKey}:${ocrKey}`;
+      const expectedDescribeKey = `${CUT_ANALYSIS_PREFIX}${trimKey}:${hasAsr ? 1 : 0}:${hasOcr ? 1 : 0}:${asrKey}:${ocrKey}`;
       const cachedDescribeKey = existsSync(describeMarker) ? readFileSync(describeMarker, 'utf8').trim() : '';
       const speechKind = job.voiceMode === 'clone_narration' ? 'narration' : 'on-camera';
       const speechKindMarker = join(job.workDir, 'template/.speech-kind');
@@ -1811,6 +1805,8 @@ export class ReplicationPipeline {
         cachedDescribeKey !== expectedDescribeKey ||
         (hasAsr && isBadSpeechStatus(cachedSpeech?.status));
       if (needDescribe) {
+        // A failed template save after describe must not revive the previous shot map.
+        rmSync(speechKindMarker, { force: true });
         // Remove stale ref/text.json before describe because Popost read.ts does not delete it when OCR is disabled.
         rmSync(join(job.workDir, 'ref/text.json'), { force: true });
         const describeArgs = [
@@ -1918,6 +1914,20 @@ export class ReplicationPipeline {
         canvasHeight = canvasHeight ?? probed.height ?? 1920;
       }
       const targetAspect = nearestAspectRatio(canvasWidth, canvasHeight);
+      const refDurationSec = Number((structured.durationSec ?? spanSec).toFixed(2));
+      if (job.anchorStrategy === 'source_edit') {
+        const current = this.db.getJob(jobId);
+        if (!current) return;
+        const plan = sourceEditPlan(current, refDurationSec, structured.shotCount, canvasWidth, canvasHeight, targetAspect);
+        validateTemplateForPlan(plan, job.workDir);
+        const estimate = await estimateProductionCost(resolved.baseUrl, resolved.apiKey, effectiveModels,
+          plan.shots, job.voiceMode, 0, this.fetchImpl, signal, { sourceEdit: true });
+        assertNotAborted(signal);
+        this.db.updateJob(jobId, { models: effectiveModels, plan, estimate, result: { refClipMp4Url: clipAsset.url } });
+        this.setStage(jobId, 'awaiting_confirm', 'plan', signal);
+        this.log(jobId, 'info', 'plan', `已拆解 ${plan.shotCount} 镜。确认后将发送裁切原片（含原声）和目标图，整段编辑一次。`);
+        return;
+      }
       const personAsset = this.db.getAssetByRole(jobId, 'person_image');
 
       this.log(
@@ -1954,7 +1964,6 @@ export class ReplicationPipeline {
         this.log(jobId, 'warn', 'plan', `文案改写已回退或存在告警：${rewritten.fallbackReason}`);
       }
 
-      const refDurationSec = Number((structured.durationSec ?? spanSec).toFixed(2));
       const orientationDesc =
         targetAspect === '16:9' || targetAspect === '4:3'
           ? `横屏 ${targetAspect}`
@@ -2238,6 +2247,9 @@ export class ReplicationPipeline {
       const ffmpegBin = resolved.tools.ffmpegBin;
       assertNotAborted(signal);
       if (!job.plan) throw new Error('请先完成拆解与脚本规划');
+      const editing = job.anchorStrategy === 'source_edit';
+      if (editing !== !!job.plan.editInputKey) throw new Error('生成方式已变化，请重新拆解。');
+      if (editing && !stillConfirmed) throw new Error('请先确认发送原片和目标图及本次生成费用。');
       if (stillConfirmed && !stillConfirmed(job, resolved)) {
         this.setStage(jobId, 'awaiting_confirm', 'anchor', signal);
         this.log(jobId, 'warn', 'video_gen', '排队期间供应商、账户或报价发生变化，未提交生成。请核对设置并重新确认。');
@@ -2259,7 +2271,7 @@ export class ReplicationPipeline {
         if (!hasSpokenLine) {
           throw new Error('克隆旁白模式至少需要 1 条非空字幕台词，请补充文案后再生成。');
         }
-      } else {
+      } else if (!editing) {
         const refAudio = this.db.getAssetByRole(jobId, 'ref_audio');
         const candidate = refAudio ? join(job.workDir, refAudio.relPath) : null;
         refAudioAbs = candidate && existsSync(candidate) ? candidate : null;
@@ -2301,7 +2313,8 @@ export class ReplicationPipeline {
         if (refVideoAbs && existsSync(refVideoAbs)) {
           const startSec = Math.max(0, job.trimStartSec);
           const spanSec = Math.max(3, job.trimEndSec - startSec);
-          currentTrimKey = sha256Json({ refVideoSha256: sha256File(refVideoAbs), startSec, spanSec, trimSpec: 'v2' });
+          currentTrimKey = sha256Json({ refVideoSha256: sha256File(refVideoAbs), startSec, spanSec,
+            trimSpec: editing ? 'source-edit-cfr-v1' : 'v2' });
         }
       }
       const expectedSpeechKind = job.voiceMode === 'clone_narration' ? 'narration' : 'on-camera';
@@ -2379,9 +2392,10 @@ export class ReplicationPipeline {
       mkdirSync(assetsDir, { recursive: true });
       mkdirSync(join(job.workDir, 'inputs'), { recursive: true });
 
-      const anchorAsset = this.db.getAssetByRole(jobId, 'anchor_image');
+      const edit = editing ? sourceEditRequest(job, plan) : undefined;
+      const anchorAsset = editing ? null : this.db.getAssetByRole(jobId, 'anchor_image');
       const personAsset = this.db.getAssetByRole(jobId, 'person_image');
-      if (personAsset && !anchorAsset && job.anchorStrategy !== 'raw_original') {
+      if (!editing && personAsset && !anchorAsset && job.anchorStrategy !== 'raw_original') {
         throw new Error('定妆照缺失，请返回第 2 步重新生成定妆照，或将定妆策略切换为原图直出');
       }
       if (personAsset && anchorAsset && job.anchorStrategy !== 'raw_original') {
@@ -2427,7 +2441,7 @@ export class ReplicationPipeline {
           }
         }
       }
-      const firstFramePath = anchorAsset
+      const firstFramePath = editing ? undefined : anchorAsset
         ? join(job.workDir, anchorAsset.relPath)
         : personAsset
           ? join(job.workDir, personAsset.relPath)
@@ -2445,7 +2459,7 @@ export class ReplicationPipeline {
         detectScriptLanguage(job.language, job.plan.beats, readTranscriptLanguage(job.workDir));
       const cleanedLines = job.plan.beats.map((b) => unmarkCaptionText(b.newText)).filter(Boolean);
       const hasSpokenBeats = cleanedLines.length > 0;
-      const hostOut = join(assetsDir, 'host-talk.mp4');
+      const hostOut = join(assetsDir, editing ? 'source-edit.mp4' : 'host-talk.mp4');
       const useVoiceRef = job.voiceMode === 'native_host' && Boolean(refAudioAbs);
       const refAudioSha256 = useVoiceRef && refAudioAbs && existsSync(refAudioAbs) ? sha256File(refAudioAbs) : null;
       const hostOutPaths: Array<{ shot: PlannedShot; path: string }> = hostShots.map((shot, idx) => {
@@ -2493,7 +2507,9 @@ export class ReplicationPipeline {
         const segLines = segBeats.map((b) => unmarkCaptionText(b.newText)).filter(Boolean);
         const segScript = effectiveLanguage === 'zh' ? segLines.join('，') : segLines.join(', ');
         let promptText: string;
-        if (job.voiceMode !== 'native_host') {
+        if (edit) {
+          promptText = edit.prompt;
+        } else if (job.voiceMode !== 'native_host') {
           promptText = `${shot.prompt} ${measuredStaging ? '' : '人物自然微笑互动展示，'}无口播台词，无字幕，无水印。`;
         } else if (segLines.length === 0) {
           const direction = !measuredStaging && (hasSpokenBeats || firstFramePath) ? '人物自然面对镜头展示与互动，' : '';
@@ -2506,7 +2522,7 @@ export class ReplicationPipeline {
           promptText = `${shot.prompt} Speak the following lines naturally with synchronized lip movement: "${segScript}". No subtitles, no watermark.`;
         }
 
-        const hostReqPayload: Record<string, unknown> = {
+        const hostReqPayload: Record<string, unknown> = edit ?? {
           prompt: promptText,
           seconds: shot.seconds,
           aspect: shot.aspect,
@@ -2523,7 +2539,8 @@ export class ReplicationPipeline {
           prompt: promptText,
           seconds: shot.seconds,
           aspect: shot.aspect,
-          audio: job.voiceMode === 'clone_narration' ? false : true,
+          audio: !editing && job.voiceMode !== 'clone_narration',
+          ...(edit ? { editInputKey: plan.editInputKey } : {}),
           firstFrameSha256,
           refAudioSha256,
           refClipSha256,
@@ -2648,6 +2665,22 @@ export class ReplicationPipeline {
       this.setStage(jobId, 'rendering', 'speech_check', signal);
       let activeClipRel = 'assets/host-talk.mp4';
       let activeClipAbs = hostOut;
+      if (edit) {
+        // Keep the actual source audio. The video model only supplies picture.
+        activeClipRel = 'assets/source-edit-mux.mp4';
+        activeClipAbs = join(job.workDir, 'project', activeClipRel);
+        // Resolve "continue" in the template clock so per-cut rounding cannot
+        // demand an extra frame at the end of a full-length 24 fps response.
+        const fps = safeFpsFromProbe(template?.canvas?.fps);
+        const frames = template?.frames ?? Math.round(plan.referenceDurationSec * fps);
+        const mux = await this.runner(ffmpegBin, [
+          '-y', '-v', 'error', '-i', hostOut, '-i', refClipAbs, '-map', '0:v:0', '-map', '1:a:0?',
+          '-vf', `setpts=PTS-STARTPTS,fps=${fps},tpad=stop_mode=clone:stop=1,trim=end_frame=${frames}`,
+          '-t', String(frames / fps), '-c:v', 'libx264', '-crf', '16', '-pix_fmt', 'yuv420p', '-c:a', 'copy', activeClipAbs,
+        ], { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey });
+        assertNotAborted(signal);
+        if (mux.code !== 0 || !existsSync(activeClipAbs)) throw new Error('原视频编辑结果无法与原声合并，请检查视频输出。');
+      }
       // Independent materials stay editable. Native speech needs a continuous audio receipt,
       // and secondary windows or long shots need a master track on the template's exact clock.
       const direct = plan.referenceShots?.every(ref => ref.clipIds.length === 1) &&
@@ -2951,7 +2984,7 @@ export class ReplicationPipeline {
       }));
       const fillJson = {
         shots: fillShots,
-        ...(plan.referenceShots ? { keepCuts: true } : {}),
+        ...(plan.referenceShots || edit ? { keepCuts: true } : {}),
         // One continuous bed carries the speech receipt. Following each line separately
         // would shorten a shot with a quiet tail and shift the cuts that follow it.
         ...(plan.referenceShots && job.voiceMode === 'native_host' && hasSpokenBeats

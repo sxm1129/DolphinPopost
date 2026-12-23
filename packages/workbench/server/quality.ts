@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { complete, inspectComparison, type FidelityComparison } from './fidelity.ts';
 import { inspectVisual } from './visual-review.ts';
@@ -9,6 +9,7 @@ import { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
 import type { ChildRunner, ChildRunResult } from './pipeline.ts';
 
 const OUTPUT = 'project/out/final.mp4';
+export const CUT_ANALYSIS_PREFIX = 'cuts-v2:';
 const MIN_SPEECH_SHARE = 0.7;
 
 interface Verdict {
@@ -85,13 +86,17 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
   };
   const quality: QualityReport = { policyVersion: QUALITY_POLICY_VERSION, status: 'needs_review', checkedAt: new Date().toISOString(), reasons: [], issues: [], basis };
 
-  const comparison = await run<Comparison>('compare', 'ref/measure.json', OUTPUT);
+  const marker = join(workDir, 'ref/.describe-key');
+  const remeasure = existsSync(marker) ? !readFileSync(marker, 'utf8').startsWith(CUT_ANALYSIS_PREFIX)
+    : existsSync(join(workDir, 'inputs/ref-clip.mp4'));
+  const comparison = await run<Comparison>('compare', remeasure ? 'inputs/ref-clip.mp4' : 'ref/measure.json', OUTPUT);
   const compared = comparison.ok && comparison.body && complete(comparison.body, basis.shotCount) ? comparison.body : null;
   if (compared) {
     inspectComparison(compared, quality, { failures, review, missing }, plan, input.templateFps);
     await inspectVisual(job, compared, quality, { failures, review, missing }, input.vision, signal);
   }
-  else missing.push('未取得完整的逐镜对比结果，请检查参考片测量文件后重新验收。');
+  else missing.push(remeasure ? '旧版分镜与当前测量未能对齐，请重新拆解参考片后再验收。'
+    : '未取得完整的逐镜对比结果，请检查参考片测量文件后重新验收。');
 
   // Always keep the overview. Ask the CLI for extra samples only when the overview missed a required unit.
   const look = await run<Verdict & { pictures?: unknown[] }>('look', OUTPUT, '--out', 'review/shots');

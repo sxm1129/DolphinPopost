@@ -12,6 +12,7 @@ import {
 import { api, isAbortError, type PlanWithMeta, withCacheBuster } from '../api.ts';
 import {
   computeUploadPreflight,
+  EDIT_RESET_WARNING,
   getAnchorStrategyBoundaryConfirmMessage,
   getReanalyzeWarning,
   getTrimInvalidationWarning,
@@ -56,6 +57,9 @@ export function getAssetReplaceConfirmMessage(
       job.result?.clonedWavUrl,
   );
 
+  if (job.anchorStrategy === 'source_edit' && role !== 'ref_audio' && hasExistingPlanOrResult) {
+    return (role === 'ref_video' ? '替换原视频' : '更换目标图') + EDIT_RESET_WARNING + '确定继续吗？';
+  }
   if (role === 'ref_video' && refVideo && hasExistingPlanOrResult) {
     if (hasDeliverables) {
       return '替换参考视频将清空当前的拆解结果、脚本方案、预估费用、定妆照，并永久删除 final.mp4、project/.studio/exports 与 project/out.mp4（含整个 project/ 工程目录与 Studio 精修导出），任务状态将回退至草稿，需重新执行拆解。确定继续替换吗？';
@@ -137,6 +141,7 @@ export function Step1Inputs({
   const [uploadProgress, setUploadProgress] = useState<number>(0);
   const [cloning, setCloning] = useState(false);
   const [starting, setStarting] = useState(false);
+  const [switchingMode, setSwitchingMode] = useState(false);
   const [previewText, setPreviewText] = useState(DEFAULT_PREVIEW_TEXT);
   const [previewResultUrl, setPreviewResultUrl] = useState<string | null>(null);
 
@@ -155,6 +160,7 @@ export function Step1Inputs({
   startingRef.current = starting;
 
   const isLocked = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
+  const sourceEdit = job.anchorStrategy === 'source_edit';
   const hasExistingPlanOrResult = Boolean(job.plan || hasJobDeliverables(job));
 
   const {
@@ -367,8 +373,23 @@ export function Step1Inputs({
     }
   };
 
+  const switchEditMode = async (enable: boolean) => {
+    if (controlsDisabled) return;
+    const anchorWarning = hasJobAnchorAsset(job) ? '现有定妆照也会永久删除。' : '';
+    if ((hasExistingPlanOrResult || anchorWarning) &&
+      !window.confirm('切换原视频编辑模式' + EDIT_RESET_WARNING + anchorWarning + '确定继续吗？')) return;
+    setSwitchingMode(true);
+    try {
+      await commitImmediate(enable
+        ? { anchorStrategy: 'source_edit', voiceMode: 'native_host' }
+        : { anchorStrategy: 'faithful_bg' });
+    } finally {
+      if (mountedRef.current) setSwitchingMode(false);
+    }
+  };
+
   const handleStartAnalyze = async () => {
-    if (isLocked || starting || uploading || cloning) return;
+    if (controlsDisabled || editError) return;
     const jobIdAtStart = job.id;
     const trimWarning = trimDirty ? getTrimInvalidationWarning(job, draft.trimStartSec, draft.trimEndSec) : null;
     const warning = trimWarning ?? getReanalyzeWarning(job);
@@ -413,17 +434,20 @@ export function Step1Inputs({
   const clampedStart = Math.max(0, Math.min(draft.trimStartSec, startMax));
   const endMin = Math.min(maxDur, Number((clampedStart + minGap).toFixed(1)));
   const clampedEnd = Math.max(endMin, Math.min(draft.trimEndSec, maxDur));
-  const clipSec = Math.max(0, clampedEnd - clampedStart);
+  const clipSec = Number(Math.max(0, clampedEnd - clampedStart).toFixed(6));
 
   const planMeta = job.plan as PlanWithMeta | null;
   const maxClipSec = planMeta?.maxClipSec ?? 15;
-  const maxTotalSec = 60;
+  const maxTotalSec = sourceEdit ? maxClipSec : 60;
   const willAutoSegment = clipSec > maxClipSec && clipSec <= maxTotalSec;
   const exceedsMaxClip = clipSec > maxTotalSec;
   const missingCloneAudio = job.voiceMode === 'clone_narration' && !refAudio;
+  const editRangeInvalid = sourceEdit && (clipSec < 4 || exceedsMaxClip);
+  const editError = editRangeInvalid ? `原视频编辑仅支持 4–${maxClipSec} 秒，请调整裁切区间`
+    : sourceEdit && !personImage ? '请上传人物或商品目标图' : null;
 
   const uploadBusy = Boolean(uploading);
-  const controlsDisabled = isLocked || uploadBusy || cloning || starting;
+  const controlsDisabled = isLocked || uploadBusy || cloning || starting || switchingMode;
   const videoUploadDisabled = controlsDisabled;
   const personUploadDisabled = controlsDisabled;
   const audioUploadDisabled = controlsDisabled;
@@ -440,7 +464,7 @@ export function Step1Inputs({
         </div>
       )}
 
-      {config && (!config.tools.genAdapter || !config.tools.ttsAdapter) && (
+      {!sourceEdit && config && (!config.tools.genAdapter || !config.tools.ttsAdapter) && (
         <div className="wb-alert-warn" role="status">
           <strong>适配器提醒：</strong>
           检测到 {!config.tools.genAdapter ? '生图/视频适配器' : ''}
@@ -451,7 +475,7 @@ export function Step1Inputs({
 
       <div className="wb-card">
         <div className="wb-card-title">
-          <span>1. 上传爆款参考视频 &amp; 选择复刻区间</span>
+          <span>{sourceEdit ? '1. 上传原视频，选择编辑区间' : '1. 上传爆款参考视频 & 选择复刻区间'}</span>
           <div className="wb-row">
             {(savingDraft || isDirty) && (
               <span className="wb-badge wb-badge-muted">
@@ -461,6 +485,12 @@ export function Step1Inputs({
             {refVideo && <span className="wb-badge wb-badge-ok">已上传 · {refVideo.filename}</span>}
           </div>
         </div>
+        <label className="wb-row">
+          <input id="step1-source-edit" type="checkbox" checked={sourceEdit} disabled={controlsDisabled}
+            onChange={(e) => void switchEditMode(e.target.checked)} />
+          <strong>原视频整段编辑</strong>
+          <span className="wb-muted">用目标图替换人物或商品，保留原声和台词。切换会清空旧方案，需重新分析。</span>
+        </label>
         <input
           ref={videoRef}
           type="file"
@@ -518,7 +548,7 @@ export function Step1Inputs({
               max={startMax}
               step={0.1}
               value={clampedStart}
-              disabled={isLocked || uploadBusy || cloning || starting}
+              disabled={controlsDisabled}
               onFocus={() => onFieldFocus('trimStartSec')}
               onBlur={() => {
                 endTrimDrag();
@@ -548,7 +578,7 @@ export function Step1Inputs({
               max={maxDur}
               step={0.1}
               value={clampedEnd}
-              disabled={isLocked || uploadBusy || cloning || starting}
+              disabled={controlsDisabled}
               onFocus={() => onFieldFocus('trimEndSec')}
               onBlur={() => {
                 endTrimDrag();
@@ -568,7 +598,7 @@ export function Step1Inputs({
           </div>
         </div>
 
-        {isShortVideo && (
+        {!sourceEdit && isShortVideo && (
           <div className="wb-alert-warn" role="status">
             当前视频时长 {job.refVideoDurationSec!.toFixed(1)}s，最小裁切长度 3.0s，后端将自动扩展。
           </div>
@@ -577,7 +607,7 @@ export function Step1Inputs({
         {trimPendingConfirm && (
           <div className="wb-alert-warn wb-alert-dismissible" role="status">
             <span>
-              {hasJobDeliverables(job)
+              {sourceEdit ? '修改裁切区间' + EDIT_RESET_WARNING : hasJobDeliverables(job)
                 ? '当前任务已有成片或 Studio 导出，修改裁切区间将关闭 Studio，清空方案与预估费用，并永久删除定妆照、final.mp4、project/.studio/exports、project/out.mp4 及整个 project/ 工程目录（含 Studio 精修导出、ref/、template/、generated/ 与 inputs/ref-clip.*），任务回退至草稿并需重新拆解。'
                 : `当前任务已有拆解方案${hasJobAnchorAsset(job) ? '与定妆照' : ''}，修改裁切区间将关闭 Studio，清空方案与预估费用，并永久删除整个 project/ 工程目录（含定妆照、ref/、template/、generated/ 与 inputs/ref-clip.*），任务回退至草稿并需重新拆解。`}
             </span>
@@ -602,7 +632,11 @@ export function Step1Inputs({
           </div>
         )}
 
-        {exceedsMaxClip ? (
+        {sourceEdit ? (
+          <div className={editRangeInvalid ? 'wb-alert-err' : 'wb-muted'} role="status">
+            已选 {clipSec.toFixed(1)}s。{editRangeInvalid ? editError : '支持 4–15 秒，所有镜头合为一次编辑请求。'}
+          </div>
+        ) : exceedsMaxClip ? (
           <div className="wb-alert-err" role="alert">
             当前选取片段长达 {clipSec.toFixed(1)}s，超过成片时长上限 {maxTotalSec}s，请缩短区间。
           </div>
@@ -620,14 +654,14 @@ export function Step1Inputs({
 
       <div className="wb-card">
         <div className="wb-card-title">
-          <span>2. 复刻新主题 &amp; 人物参考图</span>
+          <span>{sourceEdit ? '2. 替换指令与目标图' : '2. 复刻新主题 & 人物参考图'}</span>
           {personImage && <span className="wb-badge wb-badge-ok">已上传 · {personImage.filename}</span>}
         </div>
-        <div className="wb-grid-2">
+        <div className={sourceEdit ? 'wb-field' : 'wb-grid-2'}>
           <div className="wb-field">
             <div className="wb-row" style={{ justifyContent: 'space-between' }}>
               <label className="wb-label" htmlFor="step1-topic">
-                改编新主题 / 产品卖点（将由 MaaS LLM 自动生成等字数卡点新文案）
+                {sourceEdit ? '替换指令（在步骤②可修改）' : '改编新主题 / 产品卖点（将由 MaaS LLM 自动生成等字数卡点新文案）'}
               </label>
               <span
                 className={draft.topic.length > MAX_TOPIC_LEN ? 'wb-char-over' : 'wb-muted'}
@@ -645,7 +679,7 @@ export function Step1Inputs({
               onFocus={() => onFieldFocus('topic')}
               onBlur={() => onFieldBlur('topic')}
               onChange={(e) => setTextField('topic', e.target.value)}
-              placeholder="例如：新能源家庭 SUV / 家用全自动咖啡机 / AI 智能眼镜"
+              placeholder={sourceEdit ? '把左侧的水杯换为目标图里的保温瓶' : '例如：新能源家庭 SUV / 家用全自动咖啡机 / AI 智能眼镜'}
             />
             {draft.topic.trim().length > MAX_TITLE_LEN && (
               <span className="wb-muted" style={{ fontSize: 11 }}>
@@ -653,7 +687,7 @@ export function Step1Inputs({
               </span>
             )}
           </div>
-          <div className="wb-field">
+          {!sourceEdit && <div className="wb-field">
             <label className="wb-label" htmlFor="step1-language">
               目标口播语言（可选）
             </label>
@@ -672,10 +706,10 @@ export function Step1Inputs({
               <option value="ja">日本語 (ja)</option>
               <option value="other">其他</option>
             </select>
-          </div>
+          </div>}
         </div>
 
-        <div className="wb-grid-2">
+        <div className={sourceEdit ? 'wb-field' : 'wb-grid-2'}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <input
               ref={personRef}
@@ -696,22 +730,23 @@ export function Step1Inputs({
             >
               <strong>
                 {uploading === 'person_image'
-                  ? `正在上传人物图 (${uploadProgress}%)...`
+                  ? `正在上传${sourceEdit ? '目标图' : '人物图'} (${uploadProgress}%)...`
                   : personImage
-                    ? `人物图：${personImage.filename}`
-                    : '上传出镜人物参考图（可选，PNG/JPG/WebP，≤ 500 MB）'}
+                    ? `${sourceEdit ? '目标图' : '人物图'}：${personImage.filename}`
+                    : sourceEdit ? '上传人物或商品目标图（必填，PNG/JPG/WebP，≤ 500 MB）'
+                      : '上传出镜人物参考图（可选，PNG/JPG/WebP，≤ 500 MB）'}
               </strong>
-              <span className="wb-muted">用于生成室内定妆首帧，锁死人物长相与穿搭（不支持 SVG）</span>
+              <span className="wb-muted">{sourceEdit ? '请选用有权使用的人物或商品图片。更换目标图后需重新分析。' : '用于生成室内定妆首帧，锁死人物长相与穿搭（不支持 SVG）'}</span>
             </button>
             {personThumbSrc && (
               <div className="wb-field">
-                <span className="wb-label">人物参考图预览</span>
-                <img className="wb-thumb-preview" src={personThumbSrc} alt="出镜人物参考图" />
+                <span className="wb-label">{sourceEdit ? '目标图预览' : '人物参考图预览'}</span>
+                <img className="wb-thumb-preview" src={personThumbSrc} alt={sourceEdit ? '目标图' : '出镜人物参考图'} />
               </div>
             )}
           </div>
 
-          <div className="wb-field">
+          {!sourceEdit && <div className="wb-field">
             <label className="wb-label" htmlFor="step1-anchor-strategy">
               定妆照保真策略
             </label>
@@ -737,11 +772,11 @@ export function Step1Inputs({
               <option value="creative">创意重绘（自由适配场景光影与造型）</option>
               <option value="raw_original">直接使用原图作首帧（跳过生图）</option>
             </select>
-          </div>
+          </div>}
         </div>
       </div>
 
-      <div className="wb-card">
+      {!sourceEdit && <div className="wb-card">
         <div className="wb-card-title">
           <span>3. 参考声音上传 &amp; 实时克隆试听</span>
           {refAudio && <span className="wb-badge wb-badge-ok">已上传 · {refAudio.filename}</span>}
@@ -881,11 +916,11 @@ export function Step1Inputs({
             )}
           </div>
         )}
-      </div>
+      </div>}
 
       <div className="wb-card">
         <div className="wb-card-title">
-          <span>4. 单任务模型与启动模式</span>
+          <span>{sourceEdit ? '3. 选择支持参考视频和图片的 MaaS 视频模型' : '4. 单任务模型与启动模式'}</span>
         </div>
         <div className="wb-grid-2">
           <div className="wb-field">
@@ -934,6 +969,7 @@ export function Step1Inputs({
               );
             })()}
           </div>
+          {!sourceEdit && <>
           <div className="wb-field">
             <label className="wb-label" htmlFor="step1-model-llm">
               剧本改编 LLM / VLM 模型
@@ -985,10 +1021,13 @@ export function Step1Inputs({
               onChange={(nextValue) => setModelField('tts', nextValue)}
             />
           </div>
+          </>}
         </div>
 
         <div className="wb-row" style={{ justifyContent: 'space-between', marginTop: 4 }}>
-          <label className="wb-row" style={{ cursor: controlsDisabled ? 'not-allowed' : 'pointer' }}>
+          {sourceEdit ? (
+            <span className="wb-muted">在步骤②确认费用后，才会向视频模型发送裁切原片（含原声）和目标图。</span>
+          ) : <label className="wb-row" style={{ cursor: controlsDisabled ? 'not-allowed' : 'pointer' }}>
             <input
               type="checkbox"
               checked={job.autoRun}
@@ -996,15 +1035,16 @@ export function Step1Inputs({
               onChange={(e) => void commitImmediate({ autoRun: e.target.checked })}
             />
             <span className="wb-label">拆解后自动付费生成。多段素材或文案需复核时，暂停在步骤②确认</span>
-          </label>
+          </label>}
 
           <button
             type="button"
             className="wb-btn wb-btn-primary"
-            disabled={!refVideo || missingCloneAudio || exceedsMaxClip || isLocked || starting || uploadBusy || cloning}
+            disabled={!refVideo || missingCloneAudio || exceedsMaxClip || controlsDisabled || Boolean(editError)}
             title={
               !refVideo
                 ? '请先上传参考视频'
+                : editError ? editError
                 : uploadBusy
                   ? '请等待素材上传完成后再启动'
                   : cloning
@@ -1017,7 +1057,7 @@ export function Step1Inputs({
             }
             onClick={() => void handleStartAnalyze()}
           >
-            {starting ? '启动中...' : job.autoRun ? '开始自动复刻' : '开始第一步：拆解与规划'}
+            {starting ? '启动中...' : sourceEdit ? '分析原视频' : job.autoRun ? '开始自动复刻' : '开始第一步：拆解与规划'}
           </button>
         </div>
       </div>

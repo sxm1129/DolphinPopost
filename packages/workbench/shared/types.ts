@@ -23,7 +23,7 @@ export type JobStage =
 
 export type VoiceMode = 'native_host' | 'clone_narration';
 
-export type AnchorStrategy = 'faithful_bg' | 'creative' | 'raw_original';
+export type AnchorStrategy = 'faithful_bg' | 'creative' | 'raw_original' | 'source_edit';
 
 export type AssetRole =
   | 'ref_video'
@@ -87,6 +87,8 @@ export interface ReferenceShot {
 export const MAX_PLANNED_CLIPS = 50;
 
 export interface JobPlan {
+  /** Server-bound fingerprint of the trimmed source and target image for one video edit. */
+  editInputKey?: string;
   referenceShots?: ReferenceShot[];
   measuredSingleShot?: boolean;
   mappingWarning?: string;
@@ -126,11 +128,14 @@ export interface CostEstimate {
 }
 
 /** Include unpriced requests: switching models or voice mode also needs fresh confirmation. */
-export function productionQuoteKey(job: Pick<JobRecord, 'models' | 'voiceMode' | 'estimate'>,
+export function productionQuoteKey(job: Pick<JobRecord, 'models' | 'voiceMode' | 'estimate'> &
+  Partial<Pick<JobRecord, 'anchorStrategy' | 'plan' | 'assets'>>,
   config?: Pick<WorkbenchPublicConfig, 'defaults' | 'baseUrl'> | null): string {
   const { models, estimate, voiceMode } = job;
   const defaults = config?.defaults;
   return JSON.stringify([
+    ...(job.anchorStrategy === 'source_edit' ? ['source_edit', job.plan?.editInputKey,
+      job.assets?.find(a => a.role === 'person_image')?.id, job.assets?.find(a => a.role === 'ref_clip')?.id] : []),
     config?.baseUrl,
     models.video || defaults?.video, models.videoResolution || defaults?.videoResolution,
     voiceMode, voiceMode === 'clone_narration' ? models.tts || defaults?.tts : null,
@@ -146,11 +151,13 @@ export const FIDELITY_LIMITS = {
   motion: [0.35, 0.65], camera: [0.35, 0.65], transitions: [0.50, 0.75],
   rhythm: [0.45, 0.70], structure: [0.80, 0.90],
 } as const;
-export const QUALITY_POLICY_VERSION = 3;
+export const QUALITY_POLICY_VERSION = 4;
 
 // Cosine similarities of foreground crops and whole frames. Kept separate
 // from the CLI composite, so a cut/colour match cannot mask a wrong subject.
 export const VISUAL_LIMITS = { subject: [0.72, 0.84], semantic: [0.72, 0.87] } as const;
+// Both scores must fall below this line on the same frame, with no subject override.
+export const JOINT_VISUAL_MIN = 0.8;
 export const MOTION_LABELS = {
   left: '向左', right: '向右', up: '向上', down: '向下', still: '静止', unknown: '方向不确定',
 };
@@ -164,6 +171,9 @@ export interface VisualCheck {
   action?: string;
   otherAction?: string;
   reversed: boolean;
+  temporal?: 'aligned' | 'frozen' | 'mirrored';
+  /** Minimum over time of the higher of the two paired visual scores. */
+  pairedFloor?: number;
   continuity?: number;
   atSec: number;
   outputAtSec: number;

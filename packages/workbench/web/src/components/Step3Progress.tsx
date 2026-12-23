@@ -17,6 +17,16 @@ const STAGES: Array<{ id: JobStage; label: string }> = [
 
 const STAGE2_STAGES: ReadonlySet<JobStage> = new Set(['video_gen', 'speech_check', 'fill', 'render']);
 
+const EDIT_STAGES: typeof STAGES = [
+  { id: 'trim', label: '区间裁切' },
+  { id: 'describe', label: '本地分析原视频' },
+  { id: 'plan', label: '编辑指令与费用确认' },
+  { id: 'video_gen', label: 'MaaS 原视频整段编辑' },
+  { id: 'speech_check', label: '保留裁切原声' },
+  { id: 'fill', label: '对齐时间轴' },
+  { id: 'render', label: '渲染 MP4 与成片质检' },
+];
+
 const STATUS_BADGE: Record<JobStatus, { label: string; cls: string }> = {
   draft: { label: '草稿', cls: 'wb-badge-muted' },
   queued: { label: '排队中', cls: 'wb-badge-accent' },
@@ -70,13 +80,16 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
     };
   }, []);
 
-  const activeIdx = STAGES.findIndex((s) => s.id === job.stage);
+  const sourceEdit = job.anchorStrategy === 'source_edit';
+  const stages = sourceEdit ? EDIT_STAGES : STAGES;
+  const activeIdx = stages.findIndex((s) => s.id === job.stage);
   const isRunning = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
   const isFailed = job.status === 'failed';
   const isCancelled = job.status === 'cancelled';
   const canRetry = isFailed || isCancelled;
   const shouldRetryProduce = STAGE2_STAGES.has(job.stage) && Boolean(job.plan);
-  const reviewRetryCost = shouldRetryProduce && job.plan && requiresMultiShotCostConfirm(job.plan);
+  const reviewRetryCost = shouldRetryProduce && job.plan && (sourceEdit || requiresMultiShotCostConfirm(job.plan));
+  const reviewRetryHint = sourceEdit ? '返回步骤②核对整段编辑费用后重试' : '返回步骤②核对多镜头生成费用后重试';
   const hasRefVideo = Boolean(job.assets?.some((a) => a.role === 'ref_video'));
   const hasPersonImage = Boolean(job.assets?.some((a) => a.role === 'person_image'));
   const hasRefAudio = Boolean(job.assets?.some((a) => a.role === 'ref_audio'));
@@ -128,7 +141,7 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
     if (actionBusy) return;
     if (reviewRetryCost) {
       if (onGoStep) onGoStep(2);
-      else onError('请返回步骤②核对多镜头生成费用后再重试');
+      else onError('请' + reviewRetryHint);
       return;
     }
     const confirmMsg = getStep3ActionConfirmMessage(
@@ -208,7 +221,7 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
                   disabled={actionBusy}
                   onClick={() => onGoStep(2)}
                 >
-                  返回 ② 修改脚本
+                  {sourceEdit ? '返回②修改整段编辑指令' : '返回 ② 修改脚本'}
                 </button>
               )}
               {shouldRetryProduce && (
@@ -222,7 +235,7 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
                       ? '请先上传参考视频'
                       : missingCloneAudio
                         ? '克隆旁白模式需要先上传参考人声'
-                        : '从阶段一重新拆解参考视频、改编脚本与定妆照'
+                        : sourceEdit ? '重新分析原视频与目标图' : '从阶段一重新拆解参考视频、改编脚本与定妆照'
                   }
                 >
                   {reanalyzing ? '重新拆解中...' : '重新拆解规划'}
@@ -239,7 +252,7 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
                     : !shouldRetryProduce && !hasRefVideo
                       ? '请先上传参考视频'
                       : reviewRetryCost
-                        ? '返回步骤②核对多镜头生成费用后重试'
+                        ? reviewRetryHint
                         : shouldRetryProduce
                           ? '从阶段二断点续跑生视频与渲染'
                           : '从阶段一重试拆解与规划'
@@ -255,7 +268,7 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
               className="wb-btn wb-btn-primary wb-btn-sm"
               onClick={() => onGoStep(2)}
             >
-              前往②核对脚本与定妆照
+              {sourceEdit ? '前往②核对编辑指令与费用' : '前往②核对脚本与定妆照'}
             </button>
           )}
         </div>
@@ -295,7 +308,7 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
       )}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        {STAGES.map((st, idx) => {
+        {stages.map((st, idx) => {
           const isCurrent = st.id === job.stage;
           const isDone = (job.stage === 'done' && job.status === 'completed') || (activeIdx >= 0 && idx < activeIdx);
           const isStageRunning = isCurrent && isRunning;

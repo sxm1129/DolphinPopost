@@ -1,4 +1,4 @@
-import { MOTION_LABELS, VISUAL_LIMITS, type JobRecord, type QualityReport, type VisualCheck } from '../shared/types.ts';
+import { JOINT_VISUAL_MIN, MOTION_LABELS, VISUAL_LIMITS, type JobRecord, type QualityReport, type VisualCheck } from '../shared/types.ts';
 import type { FidelityComparison } from './fidelity.ts';
 import { isActiveSecondaryShot } from './storyboard.ts';
 import { CUT_ROUNDING_SEC, readEvidence, subjectAnchor, visibleParts, type Evidence, type VisionReader } from './vision.ts';
@@ -12,7 +12,7 @@ const time = (span: Shot['reference'], phase: number) => span.from + phase * (sp
 function intervals(s: Shot, plan: JobRecord['plan']) {
   const ref = plan?.referenceShots?.find(r => r.shot === s.shot);
   const hosts = plan?.shots.filter(c => c.kind === 'host_talk' &&
-    (ref ? ref.clipIds.includes(c.id) : plan.shotCount === 1)) ?? [];
+    (ref ? ref.clipIds.includes(c.id) : plan.shotCount === 1 || !!plan.editInputKey)) ?? [];
   const start = ref?.fromSec ?? s.reference.from;
   const end = ref?.toSec ?? s.reference.to;
   const other = s.other;
@@ -43,19 +43,24 @@ function intervals(s: Shot, plan: JobRecord['plan']) {
   });
 }
 
-function verdict(row: Evidence, anchored: boolean) {
+export function visualVerdict(row: Evidence, anchored: boolean, sourceEdit = false) {
   const failures: string[] = [], review: string[] = [], hints: string[] = [];
   for (const key of ['subject', 'semantic'] as const) {
     const [min, auto] = VISUAL_LIMITS[key];
     const score = row[key];
     if (score >= auto) continue;
     const label = key === 'subject' ? '主体外观' : '场景语义';
-    (score < min ? failures : review).push(`${label}相似度 ${Math.round(score * 100)}%，低于${score < min ? '最低要求' : '自动通过线'} ${Math.round((score < min ? min : auto) * 100)}%`);
-    if (key === 'subject') hints.push(anchored ? '按指定人物图还原主体外观、发型与服装，全段避免人物变化'
+    (score < min ? failures : review).push(`${label}相似度 ${Number((score * 100).toFixed(2))}%，低于${score < min ? '最低要求' : '自动通过线'} ${Math.round((score < min ? min : auto) * 100)}%`);
+    if (key === 'subject') hints.push(sourceEdit ? '将指定主体替换成目标图中的人物或物品，保持外形、材质和颜色一致'
+      : anchored ? '按指定人物图还原主体外观、发型与服装，全段避免人物变化'
       : `保持${row.subjectLabel ?? '主体'}的外形、配色与画面占比，避免中途更换主体`);
     else hints.push(`还原参考镜头的语义，保持${row.action ?? '主体与场景的交互'}的起始状态、过程和结果`);
   }
   const a = row.direction, b = row.otherDirection;
+  const joint = !anchored && !failures.length && row.pairedFloor !== undefined && row.pairedFloor < JOINT_VISUAL_MIN;
+  if (joint) {
+    failures.push(`同一帧的主体外观和场景语义均低于 ${JOINT_VISUAL_MIN * 100}%`);
+  }
   if (row.reversed) {
     failures.push('语义顺序相反，起始和结果画面倒置');
     hints.push('严格按参考镜头的先后顺序呈现动作，保留起始状态与完成结果，不要倒放');
@@ -64,8 +69,15 @@ function verdict(row: Evidence, anchored: boolean) {
     (row.continuity < VISUAL_LIMITS.subject[0] ? failures : review).push('原片重复出镜的主体在成片中外观不连贯');
     hints.push('沿用前一处相同主体的轮廓、材质与配色，不要更换角色');
   }
-  if (a === 'unknown' || b === 'unknown') review.push('主体动作方向不确定，请对照起止画面');
-  else if (a !== b) {
+  if (row.temporal === 'mirrored') {
+    failures.push('成片的运动轨迹与参考画面水平镜像');
+    hints.push('按原片保留主体左右位置、移动方向和构图，不要水平镜像');
+  } else if (row.temporal === 'frozen') {
+    failures.push('参考片持续变化，成片定格');
+    hints.push('按原片的动作节奏连续推进，避免中途定格或用静帧代替动作');
+  } else if (a === 'unknown' || b === 'unknown') {
+    if (row.temporal !== 'aligned' || a === 'still' || b === 'still') review.push('主体动作方向不确定，请对照起止画面');
+  } else if (a !== b) {
     const reason = `动作方向不符，参考${MOTION_LABELS[a]}，成片${MOTION_LABELS[b]}`;
     (a === 'still' ? review : failures).push(reason);
     hints.push(a === 'still' ? '保持主体位置稳定' : `主体按观众视角${MOTION_LABELS[a]}运动，保持起止位置与动作方向，不要镜像`);
@@ -76,7 +88,7 @@ function verdict(row: Evidence, anchored: boolean) {
     hints.push(`镜头围绕${row.action}展开，保持动作对象和因果顺序`);
   }
   const status = failures.length ? 'needs_iteration' : review.length ? 'needs_review' : 'accepted';
-  return { status, reason: [...failures, ...review].join('，'), hints } as const;
+  return { status, reason: [...failures, ...review].join('，'), hints, joint } as const;
 }
 
 export async function inspectVisual(job: JobRecord, comparison: FidelityComparison, report: QualityReport,
@@ -85,9 +97,10 @@ export async function inspectVisual(job: JobRecord, comparison: FidelityComparis
   const windows = comparison.shots.map(s => intervals(s, job.plan));
   const pairs = windows.flat();
   const anchor = subjectAnchor(job);
+  const editing = job.anchorStrategy === 'source_edit';
   const requests = pairs.map(({ reference, other, host, mixed, exactStart, exactEnd }) =>
     ({ reference, other, mixed, exactStart, exactEnd, useAnchor: !!anchor && host }));
-  const rows = reader && pairs.length ? await readEvidence(reader, requests, signal,
+  const rows = reader && pairs.length && (!editing || anchor) ? await readEvidence(reader, requests, signal,
     pairs.some(p => p.host) ? anchor?.relPath : undefined) : undefined;
   let index = 0, missing = 0, failed = 0, pending = 0;
   for (const [i, group] of windows.entries()) {
@@ -109,21 +122,22 @@ export async function inspectVisual(job: JobRecord, comparison: FidelityComparis
       const row = rows?.[index++];
       if (!row) continue;
       const anchored = !!anchor && span.host;
-      const { status, hints, reason } = span.mixed
-        ? { status: 'needs_review' as const, hints: [], reason: '画面有多层素材，请分别核对主轨和副轨，无法自动指定重做素材' }
-        : verdict(row, anchored);
-      const atSec = row.atSec ?? time(span.reference, row.phase);
-      const outputAtSec = row.outputAtSec ?? time(span.other, row.phase);
-      const { direction, otherDirection, action, otherAction, subject, semantic, reversed, continuity } = row;
+      const { status, hints, reason, joint } = span.mixed
+        ? { status: 'needs_review' as const, hints: [], joint: false, reason: '画面有多层素材，请分别核对主轨和副轨，无法自动指定重做素材' }
+        : visualVerdict(row, anchored, editing);
+      const atSec = (joint ? row.pairedAtSec : undefined) ?? row.atSec ?? time(span.reference, row.phase);
+      const outputAtSec = (joint ? row.pairedOutputAtSec : undefined) ?? row.outputAtSec ?? time(span.other, row.phase);
+      const { direction, otherDirection, action, otherAction, subject, semantic, reversed, continuity, temporal, pairedFloor } = row;
       checks.push({ clipId: span.clipId, target: anchored ? 'anchor' : 'reference', status, subject, semantic, direction,
-        otherDirection, action, otherAction, reversed, continuity, atSec, outputAtSec });
+        otherDirection, action, otherAction, reversed, continuity, temporal, pairedFloor, atSec, outputAtSec });
       if (status === 'accepted') continue;
       if (status === 'needs_iteration') failed++;
       else pending++;
       if (shot.status === 'accepted' || (status === 'needs_iteration' && shot.status === 'needs_review')) {
         Object.assign(shot, { status, atSec, outputAtSec });
       }
-      const repairs = span.clipId && hints.length ? { [span.clipId]: '本次修正：' + hints.join('。') + '。' } : undefined;
+      const scope = editing ? `第${shot.shot}镜（${span.reference.from}–${span.reference.to} 秒）` : '';
+      const repairs = span.clipId && hints.length ? { [span.clipId]: scope + '本次修正：' + hints.join('。') + '。' } : undefined;
       report.issues.push({ shot: shot.shot, fromSec: span.reference.from, toSec: span.reference.to,
         reason, atSec, outputAtSec, repairs });
     }
@@ -134,7 +148,7 @@ export async function inspectVisual(job: JobRecord, comparison: FidelityComparis
   }
   if (failed) findings.failures.push(`${failed} 段主体、方向或语义未通过，请查看分镜诊断。`);
   if (pending) findings.review.push(`${pending} 段视觉判断存在不确定性，请核对实际画面。`);
-  if (missing) findings.missing.push(reader
+  if (missing) findings.missing.push(editing && !anchor ? '缺少编辑目标图，请重新上传并拆解后验收。' : reader
     ? `${missing} 镜缺少完整视觉证据，请检查本地视觉模型、素材和逐镜时间后重新质检。`
     : '未配置本地视觉分析，主体、动作方向和语义尚未验证。请设置 POPOST_VISION_PYTHON 后重新质检。');
 }

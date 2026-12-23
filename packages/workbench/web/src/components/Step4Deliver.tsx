@@ -488,6 +488,7 @@ export function Step4Deliver({
       {hasOutput && (
         <QualityReview
           report={job.result?.quality}
+          sourceEdit={job.anchorStrategy === 'source_edit'}
           disabled={isLocked || syncingStudio || openingStudio || Boolean(checking)}
           pending={checking}
           onCheck={(action) => void handleQuality(action)}
@@ -638,7 +639,7 @@ export function Step4Deliver({
                 下载克隆音频 ({deliveredVoiceExt.toUpperCase()})
               </a>
             )}
-            {previewVoiceDownloadHref && (
+            {job.anchorStrategy !== 'source_edit' && previewVoiceDownloadHref && (
               <a
                 className="wb-btn"
                 href={previewVoiceDownloadHref}

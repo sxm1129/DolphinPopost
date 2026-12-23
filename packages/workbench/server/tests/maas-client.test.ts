@@ -1,6 +1,6 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   classifyModels,
   detectScriptLanguage,
@@ -25,6 +25,14 @@ const baseRewriteInput: RewriteScriptInput = {
 };
 
 describe('maas-client classifyModels & listGroupedModels', () => {
+  it('keeps expensive and unpriced editing models in video while honoring explicit output types', () => {
+    expect(classifyModels([
+      { id: 'a', task: 'video_edit', pricing_unit: 'video_second', unit_price: 9999 },
+      { id: 'b', task: 'video_edit' },
+      { id: 'c', task: 'video_edit', output_modalities: ['text'] },
+    ]).video).toEqual(['a', 'b']);
+  });
+
   it('classifies models using structured /v1/models metadata before regex fallback', () => {
     const grouped = classifyModels([
       // Opaque IDs that have NO hint in name — rely purely on metadata
@@ -614,6 +622,21 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
         async () => new Response(`bad key ${secret} ${'z'.repeat(250)}`, { status: 500 }),
       ),
     ).rejects.toThrow(/HTTP 500: bad key \[REDACTED\]/);
+  });
+
+  it.each([9999, null, 'invalid'])('estimates only source edit output for price %s', async (price) => {
+    const pricing = price === 'invalid' ? { pricing_unit: 42 } : { pricing_unit: 'video_second', unit_price: price };
+    const fetchPrice = vi.fn(async () => Response.json({ data: { currency: 'CNY', ...pricing } }));
+    const estimate = await estimateProductionCost(
+      'https://example.invalid', 'fixture', { llm: 'l', image: 'i', video: 'v', videoResolution: '720P', tts: 't' },
+      ['old', 'source-edit'].map(id => ({ id, kind: 'host_talk' as const, seconds: 6, aspect: '9:16', prompt: 'p' })),
+      'clone_narration', 100, fetchPrice, undefined, { sourceEdit: true, includeAnchorImage: true },
+    );
+    expect(fetchPrice).toHaveBeenCalledExactlyOnceWith('https://example.invalid/v1/models/v', expect.anything());
+    const estimatedCny = price === 9999 ? 59994 : null;
+    expect(estimate.items).toMatchObject([{ clipId: 'source-edit', label: '原视频编辑输出', estimatedCny }]);
+    expect(estimate.omittedCosts).toEqual(estimatedCny === null ? ['原视频输入', '原视频编辑输出'] : ['原视频输入']);
+    expect(estimate.totalCny).toBeNull();
   });
 
   it('computes accurate estimateProductionCost with strict currency, pricing_unit, case-insensitive tiers, numeric strings, anchor image, TTS unmark, and omittedCosts', async () => {

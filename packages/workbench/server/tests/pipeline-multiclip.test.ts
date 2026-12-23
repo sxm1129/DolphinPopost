@@ -50,7 +50,7 @@ describe('pipeline multi-clip orchestration', () => {
     while (cleanups.length > 0) cleanups.pop()!();
   });
 
-  function setupSilentJob(generatedVideo?: Buffer, onVideo?: ChildRunner) {
+  function setupSilentJob(generatedVideo?: Buffer, onVideo?: ChildRunner, source?: Buffer) {
     const { root, db, workDir, configStore, hub } = setupEnv();
     cleanups.push(() => {
       hub.close();
@@ -62,7 +62,7 @@ describe('pipeline multi-clip orchestration', () => {
       voiceMode: 'native_host', trimStartSec: 0, trimEndSec: 8, anchorStrategy: 'faithful_bg',
       models: { llm: 'llm-a', image: 'img-a', video: 'vid-a', videoResolution: '480P', tts: 'tts-a' },
     });
-    writeFileSync(join(workDir, 'inputs/ref.mp4'), 'ref');
+    writeFileSync(join(workDir, 'inputs/ref.mp4'), source ?? 'ref');
     db.upsertAsset({
       id: 'ref', jobId: job.id, role: 'ref_video', filename: 'ref.mp4', relPath: 'inputs/ref.mp4',
       mime: 'video/mp4', sizeBytes: 3,
@@ -70,7 +70,9 @@ describe('pipeline multi-clip orchestration', () => {
     const template = { canvas: { width: 576, height: 1024, fps: 30 }, frames: 240, shots: [{ frames: 240 }] };
     const paid: Array<{ kind: string; prompt: string }> = [];
     const runner: ChildRunner = async (cmd, args, opts) => {
+      if (cmd === 'ffmpeg' && source) return defaultChildRunner(cmd, args, opts);
       if (cmd === 'ffmpeg' && args.includes('-ss')) writeFileSync(args.at(-1)!, 'trim');
+      else if (cmd === 'ffmpeg' && args.includes('1:a:0?')) writeFileSync(args.at(-1)!, 'edited');
       else if (cmd === 'ffmpeg' && generatedVideo) return defaultChildRunner(cmd, args, opts);
       if (args[2] === 'template' && args[3] === 'save') {
         writeFileSync(join(workDir, 'template/template.json'), JSON.stringify(template));
@@ -91,6 +93,92 @@ describe('pipeline multi-clip orchestration', () => {
     });
     return { db, workDir, job, paid, pipeline, template, signal: new AbortController().signal };
   }
+
+  function editFixture(onVideo?: ChildRunner, source?: Buffer) {
+    const h = setupSilentJob(undefined, onVideo, source);
+    h.db.updateJob(h.job.id, { anchorStrategy: 'source_edit' });
+    const target = join(h.workDir, 'inputs/target.png');
+    writeFileSync(target, 'target');
+    h.db.upsertAsset({ id: 'target', jobId: h.job.id, role: 'person_image', relPath: 'inputs/target.png',
+      filename: 'target.png', mime: 'image/png', sizeBytes: 6 });
+    Object.assign(h.template, { format: 'popost-video-template', shots: [{ frames: 120 }, { frames: 120 }] });
+    return { ...h, target };
+  }
+
+  it('confirms one original-video edit for two shots and sends only the trim and target via the actual adapter', async () => {
+    const requests: Record<string, unknown>[] = [];
+    const fetchImpl: typeof fetch = async (url, init) => {
+      if (init?.method === 'POST') {
+        requests.push(JSON.parse(String(init.body)));
+        return Response.json({ job_id: 'edit', status: 'processing' });
+      }
+      if (!String(url).endsWith('.mp4')) return Response.json({ status: 'succeeded', video_url: 'https://cdn.example/clip.mp4' });
+      return new Response(new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 2, 0]),
+        { headers: { 'Content-Type': 'video/mp4' } });
+    };
+    const { db, job, pipeline, workDir, signal, paid } = editFixture(async (_, args, opts) => {
+      const reply = await runGenerator(args.slice(1), { ...opts?.env, MAAS_RETRY_MAX_ATTEMPTS: '1' },
+        { fetchImpl, sleepImpl: async () => {} });
+      return { ...reply, code: reply.exitCode };
+    });
+    await pipeline.runAnalyzeStage(job.id, signal);
+    const analyzed = db.getJob(job.id)!;
+    expect(analyzed.status).toBe('awaiting_confirm');
+    expect(analyzed.plan).toMatchObject({ shotCount: 2, shots: [{ id: 'source-edit', seconds: 8 }], beats: [] });
+    expect(analyzed.plan?.editInputKey).toBeTruthy();
+    expect(analyzed.estimate?.items).toHaveLength(1);
+    expect(paid).toEqual([]);
+    expect(requests).toEqual([]);
+    await pipeline.runProduceStage(job.id, signal, [], () => true);
+    expect(db.getJob(job.id)?.errorMessage).toBeNull();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ duration: 8, generate_audio: false,
+      prompt: expect.stringContaining('红色列车'),
+      reference_videos: ['data:video/mp4;base64,' + Buffer.from('trim').toString('base64')],
+      reference_images: ['data:image/png;base64,' + Buffer.from('target').toString('base64')] });
+    expect(requests[0]).not.toHaveProperty('first_frame_image');
+    expect(requests[0]).not.toHaveProperty('reference_audios');
+    const fill = JSON.parse(readFileSync(join(workDir, 'fill.json'), 'utf8'));
+    expect(fill).toMatchObject({ keepCuts: true, shots: [{ in: 0 }, { in: 'continue' }] });
+    expect(fill.shots[0].footage).toBe(fill.shots[1].footage);
+    await pipeline.runProduceStage(job.id, signal, [], () => true);
+    expect(requests).toHaveLength(1);
+  });
+
+  it.skipIf(spawnSync('ffmpeg', ['-version']).status !== 0).each([4, 8, 15])('matches the original frame clock for a %is 24 fps edit across a cut at frame 92', async seconds => {
+    const source = execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', `testsrc2=s=160x90:r=30000/1001:d=${seconds + 0.4}`,
+      '-f', 'lavfi', '-i', `sine=frequency=440:duration=${seconds + 0.4}`, '-c:v', 'libx264', '-c:a', 'aac', '-f', 'matroska', 'pipe:1']);
+    const { db, workDir, job, pipeline, signal, template } = editFixture(async (_, args) => {
+      execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', `testsrc2=s=160x90:r=24:d=${seconds}`, '-c:v', 'libx264', args[3]!]);
+      return { code: 0, stdout: '', stderr: '' };
+    }, source);
+    db.updateJob(job.id, { trimEndSec: seconds });
+    template.frames = seconds * 30;
+    template.shots = [{ frames: 92 }, { frames: template.frames - 92 }];
+    await pipeline.runAnalyzeStage(job.id, signal);
+    expect(db.getJob(job.id)?.plan?.shots[0]?.seconds).toBe(seconds);
+    await pipeline.runProduceStage(job.id, signal, [], () => true);
+    expect(db.getJob(job.id)?.errorMessage).toBeNull();
+    for (const file of ['inputs/ref-clip.mp4', 'project/assets/source-edit-mux.mp4']) {
+      const report = execFileSync('ffmpeg', ['-v', 'error', '-i', join(workDir, file), '-map', '0:v', '-map', '0:a',
+        '-f', 'framemd5', 'pipe:1'], { encoding: 'utf8' });
+      expect(report).toContain('#tb 0: 1/30');
+      expect(report.match(/^0,/gm)).toHaveLength(seconds * 30);
+      expect(report).toMatch(/^1,/m);
+    }
+  });
+
+  it.each(['approval', 'target', 'clip', 'strategy', 'duration'])('does not post edits with invalid %s', async fault => {
+    const { db, job, target, pipeline, workDir, signal, paid } = editFixture();
+    if (fault === 'duration') db.updateJob(job.id, { trimEndSec: 16 });
+    await pipeline.runAnalyzeStage(job.id, signal);
+    if (fault === 'target') writeFileSync(target, 'other!');
+    if (fault === 'clip') writeFileSync(join(workDir, 'inputs/ref-clip.mp4'), 'fake');
+    if (fault === 'strategy') db.updateJob(job.id, { anchorStrategy: 'raw_original' });
+    if (fault !== 'duration') await pipeline.runProduceStage(job.id, signal, [], fault === 'approval' ? undefined : () => true);
+    expect(db.getJob(job.id)?.status).toBe('failed');
+    expect(paid).toEqual([]);
+  });
 
   it('maps each measured cut to its own footage, confirms once and dispatches only a selected redo', async () => {
     const { db, job, workDir, pipeline, signal, paid, template } = setupSilentJob();

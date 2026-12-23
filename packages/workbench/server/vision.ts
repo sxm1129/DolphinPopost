@@ -16,7 +16,8 @@ export type VisionReader = (windows: WindowPair[], anchor?: string) => Promise<u
 type Direction = VisualCheck['direction'];
 
 export const subjectAnchor = (job: JobRecord) =>
-  job.assets?.find(a => a.role === 'anchor_image') ?? job.assets?.find(a => a.role === 'person_image');
+  (job.anchorStrategy === 'source_edit' ? undefined : job.assets?.find(a => a.role === 'anchor_image')) ??
+  job.assets?.find(a => a.role === 'person_image');
 
 // Only rendering changes which layer owns the pixels in the final file.
 export function layoutStamp(plan: JobRecord['plan']) {
@@ -55,8 +56,9 @@ export function expireVisual(report: QualityReport, reason = '视觉参考已变
     reasons: [reason] };
 }
 type Cue = { direction: Direction; action?: string; subjectLabel?: string };
-export type Evidence = Cue & Pick<VisualCheck, 'otherDirection' | 'otherAction' | 'subject' | 'semantic' | 'reversed' | 'continuity'>
-  & { phase: number; atSec?: number; outputAtSec?: number };
+export type Evidence = Cue & Pick<VisualCheck, 'otherDirection' | 'otherAction' | 'subject' | 'semantic' |
+  'reversed' | 'continuity' | 'temporal' | 'pairedFloor'>
+  & { phase: number; atSec?: number; outputAtSec?: number; pairedAtSec?: number; pairedOutputAtSec?: number };
 
 // The adapter receives local times, never captions, topic, prompt text or credentials.
 export function localVision(tools: ResolvedToolPaths, cwd: string, runner: ChildRunner, signal: AbortSignal): VisionReader | null {
@@ -98,10 +100,18 @@ function evidence(row: Record<string, unknown>, window: WindowPair): Evidence | 
     if (!within(row.atSec, window.reference) || !within(row.outputAtSec, window.other)) return;
     times = { atSec: row.atSec, outputAtSec: row.outputAtSec };
   }
+  let pairedTimes;
+  if (row.pairedAtSec !== undefined || row.pairedOutputAtSec !== undefined) {
+    if (!within(row.pairedAtSec, window.reference) || !within(row.pairedOutputAtSec, window.other)) return;
+    pairedTimes = { pairedAtSec: row.pairedAtSec, pairedOutputAtSec: row.pairedOutputAtSec };
+  }
   if (!reference || !isDirection(row.otherDirection) || !similarity(row.subject) || !similarity(row.semantic) ||
       !similarity(row.phase) || row.phase >= 1 || typeof row.reversed !== 'boolean' ||
+      (row.temporal !== undefined && row.temporal !== 'aligned' && row.temporal !== 'frozen' && row.temporal !== 'mirrored') ||
+      (row.pairedFloor !== undefined && (!similarity(row.pairedFloor) || row.pairedFloor < Math.max(row.subject, row.semantic))) ||
       (row.continuity !== undefined && !similarity(row.continuity))) return;
-  return { ...reference, ...times, otherDirection: row.otherDirection, otherAction: label(row.otherAction),
+  return { ...reference, ...times, ...pairedTimes, otherDirection: row.otherDirection, otherAction: label(row.otherAction),
+    temporal: row.temporal, pairedFloor: row.pairedFloor,
     subject: row.subject, semantic: row.semantic, phase: row.phase, reversed: row.reversed, continuity: row.continuity };
 }
 

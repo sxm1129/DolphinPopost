@@ -50,6 +50,7 @@ interface ModelDetailResponse {
 
 export interface EstimateCostOptions {
   includeAnchorImage?: boolean;
+  sourceEdit?: boolean;
   ttsText?: string;
 }
 
@@ -780,7 +781,7 @@ function matchGroupsFromMetadata(
         isTextToVideo ||
         isImageToVideo ||
         isVideoToVideo ||
-        /(?:^|[^a-z])(?:r2v|v2v|video[-_ ]?gen|video[-_ ]?generation|video[-_ ]?second|videos\/generations)(?:$|[^a-z])|\/videos(?:\/|$)/.test(
+        /(?:^|[^a-z])(?:r2v|v2v|video[-_ ]?(?:gen|generation|edit|editing|second)|videos\/generations)(?:$|[^a-z])|\/videos(?:\/|$)/.test(
           tok,
         ))
     ) {
@@ -1090,7 +1091,7 @@ function estimateVideoClipPrice(
     return { amountCny: Number((cnyPerSec * seconds).toFixed(2)), currency: 'CNY' };
   }
 
-  const unit = (detail.data.pricing_unit ?? '').trim().toLowerCase();
+  const unit = typeof detail.data.pricing_unit === 'string' ? detail.data.pricing_unit.trim().toLowerCase() : '';
   if (unit === 'video_second' || unit === 'per_video_second' || unit === 'per_second') {
     const perSec = parsePositiveNumber(tier?.unit_price ?? detail.data.unit_price);
     if (perSec !== null) {
@@ -1227,10 +1228,12 @@ export async function estimateProductionCost(
 ): Promise<CostEstimate> {
   if (signal?.aborted) throw createCancelledError();
   const normalizedBase = normalizeMaasBaseUrl(baseUrl);
-  const includeAnchorImage = options?.includeAnchorImage === true;
+  const sourceEdit = options?.sourceEdit === true;
+  const includeAnchorImage = !sourceEdit && options?.includeAnchorImage === true;
+  const includeNarration = !sourceEdit && voiceMode === 'clone_narration';
   const [videoDetail, ttsDetail, imageDetail] = await Promise.all([
     fetchModelDetail(normalizedBase, apiKey, models.video, fetchImpl, signal),
-    voiceMode === 'clone_narration'
+    includeNarration
       ? fetchModelDetail(normalizedBase, apiKey, models.tts, fetchImpl, signal)
       : Promise.resolve(null),
     includeAnchorImage && models.image
@@ -1240,10 +1243,11 @@ export async function estimateProductionCost(
   if (signal?.aborted) throw createCancelledError();
 
   const items: CostEstimateItem[] = [];
-  const omittedCosts: string[] = ['LLM 文案改写'];
+  const omittedCosts: string[] = sourceEdit ? ['原视频输入'] : ['LLM 文案改写'];
   const noteParts: string[] = [
     '预估费用基于 MaaS 平台公开模型单价估算，实际扣费以平台账单为准；本地拆解、OCR、ASR 与渲染均为免费。',
   ];
+  if (sourceEdit) noteParts.push('仅估算视频输出费用，未含原视频输入费用。');
   const seenCurrencies = new Set<string>();
   let sawUnknownCurrency = false;
   let sawNonCny = false;
@@ -1273,12 +1277,15 @@ export async function estimateProductionCost(
     });
   }
 
-  const hostShotsCount = shots.filter((s) => s.kind === 'host_talk').length;
+  const videoShots = sourceEdit ? shots.filter(s => s.id === 'source-edit' && s.kind === 'host_talk').slice(0, 1) : shots;
+  const hostShotsCount = videoShots.filter((s) => s.kind === 'host_talk').length;
   let hostSeen = 0;
   let secondarySeen = 0;
-  for (const shot of shots) {
+  for (const shot of videoShots) {
     let label: string;
-    if (shot.kind === 'host_talk') {
+    if (sourceEdit) {
+      label = '原视频编辑输出';
+    } else if (shot.kind === 'host_talk') {
       hostSeen += 1;
       label = hostShotsCount > 1 ? `主口播 第 ${hostSeen} 段` : '主口播/主体视频';
     } else {
@@ -1302,7 +1309,7 @@ export async function estimateProductionCost(
     });
   }
 
-  if (voiceMode === 'clone_narration') {
+  if (includeNarration) {
     const label = '声音克隆旁白';
     const effectiveChars = options?.ttsText !== undefined ? countTtsChars(options.ttsText) : Math.max(0, Math.floor(totalChars));
     // Voice covers the edited timeline, independent of each generated clip's minimum charge.
@@ -1341,7 +1348,7 @@ export async function estimateProductionCost(
 
   const known = items.map((i) => i.estimatedCny).filter((v): v is number => typeof v === 'number');
   const totalCny =
-    currency === 'CNY' && known.length === items.length && items.length > 0
+    !sourceEdit && currency === 'CNY' && known.length === items.length && items.length > 0
       ? Number(known.reduce((sum, v) => sum + v, 0).toFixed(2))
       : null;
 

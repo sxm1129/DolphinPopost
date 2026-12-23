@@ -355,6 +355,7 @@ export const api = {
   startProduce: (jobId: string, confirmation?: {
     planVersion?: string;
     confirmClips: true;
+    confirmSourceEdit?: true;
     confirmedPlan: JobPlan;
     confirmedQuote: string;
     redoClipIds?: string[];

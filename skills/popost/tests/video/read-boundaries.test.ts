@@ -7,6 +7,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDiskRuntime, type DiskRuntime } from '../../src/testing/disk';
 import type { Boundary } from '../../src/video/types';
 import { measureVideo } from '../../src/video/measure/index';
+import { detectBoundaries } from '../../src/video/measure/boundaries';
+import { thumbsOf } from '../../src/video/measure/pixels';
 import { kindCredit } from '../../src/video/score/weights';
 import { encode, ffmpegReady, H, pool, sourceFrames, W, xfadeClip } from './read-clips';
 import type { XShot } from './read-clips';
@@ -89,6 +91,21 @@ const match = (truth: Boundary[], got: Boundary[]): Array<[Boundary, Boundary | 
     return [t, best >= 0 ? got[best] : undefined];
   });
 };
+
+it('keeps both hard cuts around a moving shot inside a longer candidate ramp', () => {
+  const width = 80, height = 48;
+  const frames = Array.from({ length: 108 }, (_, i) => {
+    const frame = new Uint8Array(width * height * 3);
+    for (let j = 0; j < width * height; j++) {
+      const stripe = ((j % width) + i * 2) % 29 < 13 ? 188 : 222;
+      const pan = [stripe, 125 + Math.floor(j / width) % 10, 38];
+      frame.set(i < 36 ? [62, 45, 110] : i >= 72 ? [32, 165, 90] : pan, j * 3);
+    }
+    return frame;
+  });
+  const cuts = detectBoundaries(thumbsOf({ frames, width, height, fps: 24 }));
+  expect(cuts.map(b => [b.kind, b.frame])).toEqual([['cut', 36], ['cut', 72]]);
+});
 
 describe.skipIf(!ok)('read: boundaries on synthetic clips', () => {
   let dir = '';

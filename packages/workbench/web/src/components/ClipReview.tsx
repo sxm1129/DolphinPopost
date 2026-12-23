@@ -1,5 +1,5 @@
-import type { CostEstimate, JobPlan, PlannedShot, QualityReport } from '../../../shared/types.ts';
-import { formatEstimatePrice } from '../api.ts';
+import type { CostEstimate, JobPlan, JobRecord, PlannedShot, QualityReport } from '../../../shared/types.ts';
+import { formatEstimatePrice, withCacheBuster } from '../api.ts';
 
 export function isActiveClip(plan: JobPlan, clip: PlannedShot): boolean {
   return clip.kind !== 'broll' || plan.hasSplitScreen || clip.mode !== undefined;
@@ -76,6 +76,38 @@ export function ClipReference({ plan, clip, quality, disabled, maxLength, onEdit
           </div>
         );
       })}
+    </div>
+  );
+}
+
+export function SourceEditCostReview({ job, plan, model }: { job: JobRecord; plan: JobPlan; model: string }) {
+  const source = job.assets?.find(a => a.role === 'ref_clip');
+  const target = job.assets?.find(a => a.role === 'person_image');
+  const { estimate } = job;
+  const output = estimate?.items[0]?.estimatedCny;
+  const complete = typeof estimate?.totalCny === 'number';
+  return (
+    <div className="wb-field" style={{ overflowWrap: 'anywhere' }}>
+      <strong>向 MaaS 视频模型 {model} 发送以下素材和编辑指令</strong>
+      <div className="wb-grid-2">
+        <div className="wb-field">
+          <span>裁切原片（含原声） · {source?.filename}</span>
+          <video className="wb-thumb-preview" controls preload="metadata"
+            src={withCacheBuster(source?.url ?? job.result?.refClipMp4Url, source?.createdAt)} />
+          <span className="wb-muted">{seconds(job.trimStartSec)} – {seconds(job.trimEndSec)}</span>
+        </div>
+        <div className="wb-field">
+          <span>目标图 · {target?.filename}</span>
+          <img className="wb-thumb-preview" alt="目标图" src={withCacheBuster(target?.url, target?.createdAt)} />
+        </div>
+      </div>
+      <span>{plan.shots[0]?.prompt}</span>
+      <strong>整段编辑 1 次 · {seconds(plan.shots[0]!.seconds)} · {job.models.videoResolution}</strong>
+      <span>{complete ? '单次预估' : '单次视频输出预估'} · {formatEstimatePrice(
+        complete ? estimate.totalCny : output ?? null, estimate?.currency, '暂无报价',
+      )}</span>
+      {estimate?.omittedCosts?.length ? <span>未计入项 · {estimate.omittedCosts.join('、')}</span> : null}
+      {!complete && <div className="wb-alert-warn" role="status">报价不完整，实际费用以平台账单为准。</div>}
     </div>
   );
 }

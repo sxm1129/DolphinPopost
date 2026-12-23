@@ -91,9 +91,68 @@ def video_windows(file, windows, key):
                 yield None
                 continue
             samples = [min(frames, key=lambda pair: abs(pair[0] - start - p * (end-start))) for p in PHASES]
-            yield [f for _, f in samples], motion([f for _, f in frames]), [t for t, _ in samples]
+            yield [f for _, f in samples], motion([f for _, f in frames]), [t for t, _ in samples], frames
     finally:
         capture.release()
+
+
+def trajectory(ref, other):
+    """Compare changes over time without letting a shared static background dominate."""
+    n = min(len(ref), len(other))
+    if n < 6:
+        return None, None
+
+    def trace(frames):
+        times = [t for t, _ in frames]
+        targets = np.linspace(times[0], times[-1], n)
+        indices = np.abs(np.subtract.outer(targets, times)).argmin(axis=1)
+        small = np.array([cv2.resize(frames[i][1], (48, 28), interpolation=cv2.INTER_AREA)
+                          for i in indices], dtype=np.float32)
+        return small, indices
+
+    a, left = trace(ref)
+    b, right = trace(other)
+    # Check the most conspicuous local disagreement even between CLIP probes.
+    # Allow small editing offsets so fast movement alone won't choose the probe.
+    lag = min(2, n // 7)
+    errors = np.array([np.abs(a[max(0, i-lag):i+lag+1] - frame).mean(axis=(1, 2, 3)).min()
+                       for i, frame in enumerate(b)])
+    pos = int(errors.argmax())
+    extra = (ref[left[pos]], other[right[pos]]) if errors[pos] > max(18, np.median(errors) + 8) else None
+
+    def changes(rgb):
+        gray = rgb.mean(axis=3)
+        centered = gray - gray.mean(axis=(1, 2), keepdims=True)
+        return centered - centered.mean(axis=0)
+
+    x, y = changes(a), changes(b)
+    if x.std() >= 5 and y.std() < .75:
+        return "frozen", extra
+    if min(x.std(), y.std()) < 3:
+        return None, extra
+
+    def agreement(first, second):
+        scores = []
+        for shift in range(-lag, lag + 1):
+            u = first[max(0, shift):n + min(0, shift)]
+            v = second[max(0, -shift):n - max(0, shift)]
+            scores.append((u*v).mean() / max(.01, np.sqrt((u*u).mean() * (v*v).mean())))
+        return max(scores)
+
+    # Also test a mild centre crop, common after reframing a shot.
+    cropped = np.array([cv2.resize(frame[1:-1, 2:-2], (48, 28)) for frame in x])
+    forward = max(agreement(x, y), agreement(cropped, y))
+    backward = max(agreement(x, y[::-1]), agreement(cropped, y[::-1]))
+    # A flip preserves the order of motion. Require a clear advantage over
+    # both unflipped timelines so symmetric action stays ambiguous.
+    mirrored = max(agreement(x, y[:, :, ::-1]), agreement(cropped, y[:, :, ::-1]))
+    if mirrored >= .8 and mirrored - max(forward, backward) >= .25:
+        return "mirrored", extra
+    if backward >= .6 and backward - forward >= .25:
+        return "reversed", extra
+    if forward >= .65 and forward - backward >= .25:
+        return "aligned", extra
+    return None, extra
 
 
 def motion(frames):
@@ -102,7 +161,7 @@ def motion(frames):
         return "unknown"
     gray = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames]
     h, w = gray[0].shape
-    vectors, change = [], []
+    vectors, change, central = [], [], []
     for a, b in zip(gray, gray[1:]):
         change.append(np.mean(cv2.absdiff(a, b) > 14))
         points = cv2.goodFeaturesToTrack(a, 180, .01, 5)
@@ -112,13 +171,19 @@ def motion(frames):
         back, valid, _ = cv2.calcOpticalFlowPyrLK(b, a, moved, None)
         keep = (good & valid).ravel().astype(bool) & (np.linalg.norm(back - points, axis=2).ravel() < 1.5)
         origin = points[keep, 0] / [w, h]
-        delta = (moved[keep, 0] - points[keep, 0]) / [w, h]
+        screen = (moved[keep, 0] - points[keep, 0]) / [w, h]
+        delta = screen.copy()
         border = np.max(abs(origin - .5), axis=1) > .38
         if border.sum() >= 6 and np.ptp(origin[border], axis=0).min() > .55:
             delta -= np.median(delta[border], axis=0)
         active = delta[np.linalg.norm(delta, axis=1) > .003]
         if len(active) >= 2:
             vectors.append(np.median(active, axis=0))
+        # Recover a subject moving against a moving background only when
+        # both relative movement and on-screen displacement agree.
+        core = (np.max(abs(origin - .5), axis=1) < .35) & (np.linalg.norm(delta, axis=1) > .006)
+        if core.sum() >= 3:
+            central.append([np.median(field[core], axis=0) for field in (screen, delta)])
     if len(vectors) >= 2:
         total = np.sum(vectors, axis=0)
         distance = np.linalg.norm(total)
@@ -129,6 +194,15 @@ def motion(frames):
                 return "right" if x > 0 else "left"
             if abs(y) > abs(x) * 1.25:
                 return "down" if y > 0 else "up"
+    if len(central) >= max(4, len(change) * .6):
+        total = np.sum(central, axis=0)
+        axis = int(np.abs(total[0]).argmax())
+        displacement = total[:, axis]
+        travel = np.linalg.norm(central, axis=2).sum(axis=0)
+        if (displacement.prod() > 0 and np.all(abs(displacement) > .1)
+                and np.all(abs(displacement) > .65 * travel)
+                and np.all(abs(displacement) > 1.5 * abs(total[:, 1-axis]))):
+            return (("left", "right"), ("up", "down"))[axis][int(displacement[0] > 0)]
     return "still" if max(change) < .005 else "unknown"
 
 
@@ -192,13 +266,19 @@ def inspect(request):
         if sample is None or (paired and other_sample is None):
             results.append(None)
             continue
-        ref, direction, times = sample
+        ref, direction, times, ref_frames = sample
+        if paired:
+            other, other_direction, other_times, other_frames = other_sample
+            temporal, extra = trajectory(ref_frames, other_frames)
+            if extra and extra[1][0] not in other_times:
+                for (t, frame), images, stamps in zip(extra, (ref, other), (times, other_times)):
+                    images.append(frame)
+                    stamps.append(t)
         full = encode(ref)
         crops = encode([foreground(frame) for frame in ref])
-        row = dict(index=index, direction=direction, subjectLabel=classify(crops, SUBJECTS, text[:len(SUBJECTS)]),
-                   action=classify(full, ACTIONS, text[len(SUBJECTS):]))
+        row = dict(index=index, direction=direction, subjectLabel=classify(crops[:len(PHASES)], SUBJECTS, text[:len(SUBJECTS)]),
+                   action=classify(full[:len(PHASES)], ACTIONS, text[len(SUBJECTS):]))
         if paired:
-            other, other_direction, other_times = other_sample
             scenes = encode(other)
             subjects = encode([foreground(frame) for frame in other])
             semantic = (full * scenes).sum(axis=1).clip(0, 1)
@@ -206,12 +286,20 @@ def inspect(request):
             subject = ((anchor if anchored else crops) * subjects).sum(axis=1).clip(0, 1)
             # Demand both a substantial state change and a better match at
             # *both* ends when swapped. Static scenes have no testable order.
-            swapped = np.array([full[0] @ scenes[-1], full[-1] @ scenes[0]])
-            reversed_order = (full[0] @ full[-1] < .88 and scenes[0] @ scenes[-1] < .88 and
-                              np.all(swapped > .86) and np.all(swapped > semantic[[0, -1]] + .09))
+            last = len(PHASES) - 1
+            swapped = np.array([full[0] @ scenes[last], full[last] @ scenes[0]])
+            reversed_order = (full[0] @ full[last] < .88 and scenes[0] @ scenes[last] < .88 and
+                              np.all(swapped > .86) and np.all(swapped > semantic[[0, last]] + .09))
+            if temporal == "mirrored":
+                reversed_order = False
+                row["temporal"] = temporal
+            elif temporal == "reversed":
+                reversed_order = True
+            elif temporal and not reversed_order:
+                row["temporal"] = temporal
             # Only compare against a previous good rendition of the same
             # reference appearance. A deliberate cut to another subject is fine.
-            middle = len(crops) // 2
+            middle = len(PHASES) // 2
             if not anchored and not windows[index].get("mixed", False):
                 for earlier, rendered in recurring:
                     if earlier @ crops[middle] >= .94:
@@ -220,10 +308,16 @@ def inspect(request):
                 if subject.min() >= .84:
                     recurring.append((crops[middle], subjects[middle]))
             worst = int(np.minimum(semantic, subject).argmin())
+            paired_worst = int(np.maximum(semantic, subject).argmin())
+            span = windows[index]["reference"]
+            phase = PHASES[worst] if worst < len(PHASES) else float(np.clip(
+                (times[worst] - span["from"]) / (span["to"] - span["from"]), 0, .999999))
             row.update(subject=round(float(subject.min()), 4), semantic=round(float(semantic.min()), 4),
+                       pairedFloor=round(float(np.maximum(subject, semantic).min()), 4),
+                       pairedAtSec=times[paired_worst], pairedOutputAtSec=other_times[paired_worst],
                        atSec=times[worst], outputAtSec=other_times[worst],
-                       reversed=bool(reversed_order), phase=PHASES[worst], otherDirection=other_direction,
-                       otherAction=classify(scenes, ACTIONS, text[len(SUBJECTS):]))
+                       reversed=bool(reversed_order), phase=phase, otherDirection=other_direction,
+                       otherAction=classify(scenes[:len(PHASES)], ACTIONS, text[len(SUBJECTS):]))
         results.append(row)
     return results
 

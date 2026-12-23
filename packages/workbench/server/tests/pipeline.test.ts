@@ -1547,6 +1547,8 @@ describe('ReplicationPipeline & helpers', () => {
 
     let trimCount = 0;
     let describeCount = 0;
+    let failSave = false;
+    let saves = 0;
     const runner: ChildRunner = async (cmd, args) => {
       const joined = args.join(' ');
       if (cmd === 'ffmpeg' && joined.includes('ref-clip.mp4.tmp')) {
@@ -1565,6 +1567,8 @@ describe('ReplicationPipeline & helpers', () => {
         return { code: 0, stdout: '{}', stderr: '' };
       }
       if (joined.includes('template save')) {
+        saves++;
+        if (failSave) return { code: 1, stdout: '', stderr: 'interrupted' };
         mkdirSync(join(workDir, 'template'), { recursive: true });
         writeFileSync(join(workDir, 'template/template.json'), JSON.stringify({ canvas: { width: 1080, height: 1920, fps: 30 }, shots: [{ frames: 240 }] }));
         return { code: 0, stdout: '{}', stderr: '' };
@@ -1620,6 +1624,18 @@ describe('ReplicationPipeline & helpers', () => {
     expect(trimCount).toBe(1);
     expect(describeCount).toBe(4);
     expect(existsSync(join(workDir, 'template/template.json'))).toBe(true);
+
+    const key = join(workDir, 'ref/.describe-key');
+    writeFileSync(key, readFileSync(key, 'utf8').replace(/^cuts-v2:/, ''));
+    failSave = true;
+    const previousSaves = saves;
+    await pipeOtherAsr.runAnalyzeStage('job-test', new AbortController().signal);
+    expect(db.getJob('job-test')?.status).toBe('failed');
+    failSave = false;
+    await pipeOtherAsr.runAnalyzeStage('job-test', new AbortController().signal);
+    expect(trimCount).toBe(1);
+    expect(describeCount).toBe(5);
+    expect(saves).toBe(previousSaves + 2);
 
     hub.close();
     db.close();

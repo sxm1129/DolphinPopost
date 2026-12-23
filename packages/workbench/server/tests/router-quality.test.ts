@@ -13,6 +13,7 @@ import { ReplicationPipeline } from '../pipeline.ts';
 import { JobQueue } from '../queue.ts';
 import { mapReferenceShots } from '../reference-shots.ts';
 import { createRequestHandler } from '../router.ts';
+import { sourceEditPlan } from '../source-edit.ts';
 import { StudioProcessPool } from '../studio-pool.ts';
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -78,8 +79,148 @@ async function setup(composite = 0.8, vision = { reverse: false }) {
   const call = (path: string, body: object = {}, method = 'POST') => fetch(`${jobs}/${job.id}/${path}`, {
     method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
-  return { db, job, plan, call, out, produce, runner, queue, configStore, jobs };
+  return { db, job, plan, call, out, produce, runner, queue, configStore, jobs, pipeline };
 }
+
+function addInput(db: WorkbenchDb, job: JobRecord, role: 'person_image' | 'ref_clip' | 'ref_video' | 'anchor_image') {
+  const image = role.endsWith('image');
+  const filename = role === 'ref_clip' ? 'ref-clip.mp4' : role + (image ? '.png' : '.mp4');
+  const relPath = 'inputs/' + filename;
+  writeFileSync(join(job.workDir, relPath), 'input');
+  db.upsertAsset({ id: role, jobId: job.id, role, filename, relPath, mime: image ? 'image/png' : 'video/mp4', sizeBytes: 5 });
+}
+
+async function setupEdit() {
+  const h = await setup();
+  const { db, job, configStore } = h;
+  for (const role of ['person_image', 'ref_video', 'ref_clip'] as const) addInput(db, job, role);
+  const editing = db.updateJob(job.id, { anchorStrategy: 'source_edit', trimEndSec: 6,
+    status: 'awaiting_confirm', stage: 'plan', result: null })!;
+  const plan = sourceEditPlan(editing, 6, 2, 1080, 1920, '9:16');
+  const saved = db.updateJob(job.id, { plan })!;
+  const confirmation = { confirmSourceEdit: true, confirmClips: true, confirmedPlan: plan, planVersion: plan.planVersion,
+    confirmedQuote: productionQuoteKey(saved, configStore.getResolved()) };
+  return { ...h, plan, confirmation, ordinary: h.plan };
+}
+
+it('requires explicit source edit selection and prevents switching via paid anchor regeneration', async () => {
+  const { db, job, call, jobs, plan, configStore, pipeline } = await setup();
+  expect(job.anchorStrategy).toBe('faithful_bg');
+  const create = (voiceMode: string) => fetch(jobs, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ anchorStrategy: 'source_edit', autoRun: true, voiceMode }) });
+  expect((await create('clone_narration')).status).toBe(400);
+  const created = await create('native_host');
+  expect(created.status).toBe(201);
+  expect(await created.json()).toMatchObject({ job: { anchorStrategy: 'source_edit', autoRun: false } });
+  const generate = vi.spyOn(pipeline, 'generateAnchorImage').mockRejectedValue(new Error('unexpected anchor'));
+  expect((await call('anchor/regenerate', { strategy: 'source_edit' })).status).toBe(400);
+  expect((await call('produce', { confirmSourceEdit: true, confirmClips: true, confirmedPlan: plan,
+    planVersion: plan.planVersion, confirmedQuote: productionQuoteKey(db.getJob(job.id)!, configStore.getResolved()) })).status).toBe(409);
+  addInput(db, job, 'anchor_image');
+  addInput(db, job, 'ref_video');
+  expect((await call('plan', { plan }, 'PATCH')).status).toBe(200);
+  expect(db.getJob(job.id)!.estimate).toBeTruthy();
+  expect((await call('', { anchorStrategy: 'source_edit', autoRun: true }, 'PATCH')).status).toBe(200);
+  expect(db.getJob(job.id)).toMatchObject({ anchorStrategy: 'source_edit', autoRun: false, plan: null,
+    estimate: null, result: null, status: 'draft' });
+  expect(db.getAssetByRole(job.id, 'anchor_image')).toBeNull();
+  expect((await call('plan', { plan }, 'PATCH')).status).toBe(409);
+  expect((await call('anchor/regenerate', { strategy: 'creative' })).status).toBe(400);
+  expect(generate).not.toHaveBeenCalled();
+  const analyze = vi.spyOn(pipeline, 'runAnalyzeStage').mockResolvedValue();
+  expect((await call('analyze')).status).toBe(400);
+  expect(analyze).not.toHaveBeenCalled();
+  addInput(db, job, 'person_image');
+  for (const trimEndSec of [3.9, 15.1]) {
+    expect((await call('', { trimEndSec }, 'PATCH')).status).toBe(200);
+    expect((await call('analyze')).status).toBe(400);
+  }
+  expect((await call('', { trimEndSec: 15 }, 'PATCH')).status).toBe(200);
+  expect((await call('analyze')).status).toBe(202);
+  expect(analyze).toHaveBeenCalledTimes(1);
+});
+
+it.each([[.1, 4.1], [1.1, 16.1]])('accepts an exact edit boundary from %s to %s', async (trimStartSec, trimEndSec) => {
+  const { db, job, call, pipeline } = await setup();
+  addInput(db, job, 'ref_video');
+  addInput(db, job, 'person_image');
+  const analyze = vi.spyOn(pipeline, 'runAnalyzeStage').mockResolvedValue();
+  expect((await call('', { anchorStrategy: 'source_edit', trimStartSec, trimEndSec }, 'PATCH')).status).toBe(200);
+  expect((await call('analyze')).status).toBe(202);
+  expect(analyze).toHaveBeenCalledTimes(1);
+});
+
+it('preserves the bound source edit inputs and measured shot count when editing only the prompt', async () => {
+  const { db, job, call, plan, confirmation, configStore } = await setupEdit();
+  const shot = plan.shots[0]!;
+  for (const patch of [{ shotCount: 1 }, { referenceDurationSec: 5 }, { editInputKey: 'b'.repeat(64) },
+    { shots: [{ ...shot, seconds: 5 }] }, { shots: [shot, { ...shot, id: 'extra' }] }, { referenceShots: [] }]) {
+    expect((await call('plan', { plan: { ...plan, ...patch } }, 'PATCH')).status).toBe(409);
+  }
+  expect((await call('plan', { plan, voiceMode: 'clone_narration' }, 'PATCH')).status).toBe(400);
+  expect((await call('', { voiceMode: 'clone_narration' }, 'PATCH')).status).toBe(400);
+  const changed = { ...plan, shots: [{ ...shot, prompt: '只替换杯子' }] };
+  expect((await call('plan', { plan: { ...changed, editInputKey: undefined } }, 'PATCH')).status).toBe(200);
+  const saved = db.getJob(job.id)!;
+  expect(saved.plan?.planVersion).not.toBe(plan.planVersion);
+  expect(saved.plan).toEqual({ ...changed, planVersion: saved.plan!.planVersion });
+  expect((await call('plan', { plan }, 'PATCH')).status).toBe(409);
+  expect(saved.estimate?.items).toHaveLength(1);
+  expect(saved.estimate?.items[0]).toMatchObject({ clipId: 'source-edit', estimatedCny: null });
+  expect(saved.estimate?.omittedCosts?.join('')).not.toMatch(/LLM|定妆/);
+  const confirmedQuote = productionQuoteKey(saved, configStore.getResolved());
+  expect((await call('produce', { ...confirmation, confirmedQuote })).status).toBe(409);
+  expect((await call('produce', { ...confirmation, confirmedQuote, confirmedPlan: saved.plan,
+    planVersion: saved.plan!.planVersion })).status).toBe(202);
+});
+
+it('checks every source edit confirmation and binds the queued job to the confirmed plan and quote', async () => {
+  const { call, confirmation, plan, produce, db, job, configStore } = await setupEdit();
+  for (const key of Object.keys(confirmation)) {
+    expect((await call('produce', { ...confirmation, [key]: undefined })).status, key).toBe(409);
+  }
+  expect((await call('produce', { ...confirmation, confirmedPlan: { ...plan, editInputKey: 'b'.repeat(64) } })).status).toBe(409);
+  expect(produce).not.toHaveBeenCalled();
+  expect((await call('produce', confirmation)).status).toBe(202);
+  expect(produce).toHaveBeenCalledTimes(1);
+  const confirmed = produce.mock.calls[0]![3]!;
+  const queued = db.getJob(job.id)!;
+  const config = configStore.getResolved();
+  expect(confirmed(queued, config)).toBe(true);
+  expect(confirmed({ ...queued, anchorStrategy: 'raw_original' }, config)).toBe(false);
+  expect(confirmed({ ...queued, models: { ...queued.models, video: 'changed' } }, config)).toBe(false);
+  expect(confirmed({ ...queued, plan: { ...plan, shots: [{ ...plan.shots[0]!, prompt: 'changed' }] } }, config)).toBe(false);
+  expect(confirmed({ ...queued, assets: queued.assets!.filter(a => a.role !== 'person_image') }, config)).toBe(false);
+});
+
+it('keeps a reviewed edit for a repeated selection and accepts a newly confirmed quote without a price cap', async () => {
+  const { db, job, call, plan, confirmation, configStore } = await setupEdit();
+  expect((await call('', { anchorStrategy: 'source_edit', trimEndSec: 6.001 }, 'PATCH')).status).toBe(200);
+  expect(db.getJob(job.id)).toMatchObject({ plan, trimEndSec: 6 });
+  const expensive = db.updateJob(job.id, { estimate: { currency: 'CNY', items: [
+    { clipId: 'source-edit', label: '编辑', model: 'video', detail: '6s', estimatedCny: 100000 },
+  ], totalCny: 100000 } })!;
+  expect((await call('produce', confirmation)).status).toBe(409);
+  const confirmedQuote = productionQuoteKey(expensive, configStore.getResolved());
+  expect((await call('produce', { ...confirmation, confirmedQuote })).status).toBe(202);
+});
+
+it('invalidates edits on a missing or replaced target and on changing back to replication', async () => {
+  const { db, job, call, plan, confirmation, produce, ordinary } = await setupEdit();
+  rmSync(join(job.workDir, 'inputs/person_image.png'));
+  expect((await call('produce', confirmation)).status).toBe(409);
+  expect((await call('upload?role=person_image&filename=target.png', { image: 'new' })).status).toBe(200);
+  expect(db.getJob(job.id)).toMatchObject({ plan: null, estimate: null, status: 'draft' });
+  expect(db.getAssetByRole(job.id, 'ref_video')).toBeTruthy();
+  expect(db.getAssetByRole(job.id, 'person_image')).toBeTruthy();
+  expect((await call('plan', { plan }, 'PATCH')).status).toBe(409);
+  db.updateJob(job.id, { plan });
+  expect((await call('', { anchorStrategy: 'creative' }, 'PATCH')).status).toBe(200);
+  expect(db.getJob(job.id)).toMatchObject({ anchorStrategy: 'creative', plan: null, estimate: null, status: 'draft' });
+  expect((await call('plan', { plan }, 'PATCH')).status).toBe(409);
+  expect((await call('plan', { plan: ordinary }, 'PATCH')).status).toBe(409);
+  expect(produce).not.toHaveBeenCalled();
+});
 
 it('keeps the measured map on save and rejects stale or missing cost confirmation before queuing', async () => {
   const { job, plan, call, produce, db, configStore } = await setup();
@@ -214,7 +355,11 @@ it('expires approvals and pending review permissions made under the old threshol
   db.updateJob(job.id, { result: { ...prior, quality: stale } });
   expect((await call('quality/approve', stale)).status).toBe(409);
   expect((await call('quality/recheck')).status).toBe(200);
-  expect(db.getJob(job.id)!.result?.quality?.policyVersion).toBe(3);
+  expect(db.getJob(job.id)!.result?.quality?.policyVersion).toBe(4);
+  db.updateJob(job.id, { result: { ...prior, quality: { ...prior.quality!, policyVersion: 3, status: 'accepted' } } });
+  const previous = await (await fetch(jobs + '/' + job.id)).json() as { job: JobRecord };
+  expect(previous.job.result!.quality!.status).toBe('needs_review');
+  expect(previous.job.result!.quality!.canApprove).toBeFalsy();
 });
 
 it('expires visual approval on a same-path anchor replacement, removal and composition change', async () => {

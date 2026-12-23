@@ -94,7 +94,12 @@ export function getAnchorStrategyBoundaryConfirmMessage(
   return `${direction}会立即关闭当前任务正在运行的 Popost Video Studio 会话，并永久删除已付费生成的定妆照（host-anchor.png、相关标记文件与定妆照记录）。确定继续切换吗？`;
 }
 
+export const EDIT_RESET_WARNING = '将清空当前方案和费用预估，关闭 Studio 并永久删除已有成片及工程（含 Studio 精修导出）。请重新分析素材后再生成。';
+
 export function getReanalyzeWarning(job: Pick<JobRecord, 'plan' | 'status' | 'result' | 'assets'>): string | null {
+  if (job.plan?.editInputKey) {
+    return '重新分析将关闭 Studio，替换编辑方案和费用预估。分析成功后旧成片、质检和精修入口将不可用，请先下载要保留的版本。确定继续吗？';
+  }
   if (job.result?.studioModifiedAt) {
     return '检测到该任务已在 Popost Video Studio 中手动修改过，重新拆解规划将清空当前脚本方案、定妆照与已有成片，并覆盖 Studio 的手动修改。确定继续吗？';
   }
@@ -108,15 +113,18 @@ export function getReanalyzeWarning(job: Pick<JobRecord, 'plan' | 'status' | 're
 
 export function getTrimInvalidationWarning(
   job: Pick<JobRecord, 'trimStartSec' | 'trimEndSec' | 'plan' | 'status' | 'result'> &
-    Partial<Pick<JobRecord, 'assets'>>,
+    Partial<Pick<JobRecord, 'assets' | 'anchorStrategy'>>,
   nextStartSec: number,
   nextEndSec: number,
 ): string | null {
+  const sourceEdit = job.anchorStrategy === 'source_edit';
+  const tolerance = sourceEdit ? 0 : 0.01;
   const changed =
-    Math.abs(nextStartSec - job.trimStartSec) > 0.01 ||
-    Math.abs(nextEndSec - job.trimEndSec) > 0.01;
+    Math.abs(nextStartSec - job.trimStartSec) > tolerance ||
+    Math.abs(nextEndSec - job.trimEndSec) > tolerance;
   if (!changed) return null;
   const hasDeliverables = hasJobDeliverables(job);
+  if (sourceEdit && (hasDeliverables || job.plan)) return '修改裁切区间' + EDIT_RESET_WARNING + '确定继续吗？';
   const hasAnchor = hasJobAnchorAsset(job);
   if (hasDeliverables) {
     const anchorClause = hasAnchor

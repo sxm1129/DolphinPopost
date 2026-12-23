@@ -109,11 +109,44 @@ it.runIf(tools.vision && tools.ffmpegAvailable)('measures a moving foreground an
       reference: { from, to: from + 2 }, other: { from, to: from + 2 },
     })), signal);
     expect(rows?.[0]).toMatchObject({ direction: 'right', otherDirection: 'left' });
+    expect(rows?.[0]?.reversed).toBe(true);
     expect(rows?.[1]).toMatchObject({ direction: 'still', otherDirection: 'still' });
     expect(rows?.[1]?.semantic).toBeGreaterThan(.98);
     expect(rows?.[1]?.subject).toBeGreaterThan(.98);
+    expect(rows?.[1]?.temporal).toBeUndefined();
     expect(rows?.[0]?.atSec).toBeDefined();
     expect(rows?.[0]?.outputAtSec).toBeDefined();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 190_000);
+
+it.runIf(tools.vision && tools.ffmpegAvailable)('distinguishes temporal agreement, a freeze, an off-grid substitution and a mirror', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-temporal-'));
+  try {
+    mkdirSync(join(dir, 'inputs'));
+    mkdirSync(join(dir, 'project/out'), { recursive: true });
+    const ref = join(dir, 'inputs/ref-clip.mp4');
+    execFileSync(tools.ffmpegBin, ['-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+      'testsrc2=s=320x180:r=24:d=6', '-c:v', 'libx264', ref]);
+    execFileSync(tools.ffmpegBin, ['-nostdin', '-v', 'error', '-i', ref, '-filter_complex',
+      "[0:v]split=3[a][b][c];[c]hflip[m];[a][b]freezeframes=first=36:last=71:replace=48," +
+      "drawbox=color=blue:t=fill:enable='between(n,92,96)'[d];[d][m]overlay=enable='gte(t,4.5)'",
+      '-c:v', 'libx264', join(dir, 'project/out/final.mp4')]);
+    const signal = new AbortController().signal;
+    const reader = localVision(tools, dir, defaultChildRunner, signal)!;
+    const rows = await readEvidence(reader, [0, 1.5, 3, 4.5].map(from => ({
+      reference: { from, to: from + 1.5 }, other: { from, to: from + 1.5 },
+    })), signal);
+    expect(rows?.[0]?.temporal).toBe('aligned');
+    expect(rows?.[1]?.temporal).toBe('frozen');
+    expect(rows?.[2]?.outputAtSec).toBeGreaterThanOrEqual(3 + 20/24);
+    expect(rows?.[2]?.outputAtSec).toBeLessThan(3 + 25/24);
+    expect(rows?.[2]?.semantic).toBeLessThan(.87);
+    expect(rows?.[2]?.pairedOutputAtSec).toBeGreaterThanOrEqual(3 + 20/24);
+    expect(rows?.[2]?.pairedAtSec).toBeLessThan(3 + 25/24);
+    expect(rows?.[3]?.temporal).toBe('mirrored');
+    expect(rows?.[3]?.reversed).toBe(false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

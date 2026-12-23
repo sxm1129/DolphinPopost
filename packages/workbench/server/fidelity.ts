@@ -106,7 +106,7 @@ function describeEvent(e: MissedEvent, start: number, end: number) {
 // Repair hints are optional edits. A long shot may contain multiple separately billed clips.
 function clipRepairs(plan: JobPlan | null, s: Shot, actions: string[], missed: MissedEvent[], fps?: number) {
   const ref = plan?.referenceShots?.find(r => r.shot === s.shot);
-  if (!plan || (!ref && plan.shotCount !== 1)) return;
+  if (!plan || (!ref && plan.shotCount !== 1 && !plan.editInputKey)) return;
   // The single-shot speech planner can split between frames. Quantize both
   // the split and the events on the template clock, just like the original cues.
   const rate = fps && Number.isFinite(fps) && fps >= 1 && fps <= 120 ? fps : undefined;
@@ -124,7 +124,8 @@ function clipRepairs(plan: JobPlan | null, s: Shot, actions: string[], missed: M
     if (end <= start) continue;
     const events = timed.filter(e => e.toSec > start && e.fromSec < end).slice(0, 3);
     const hints = [...events.map(e => describeEvent(e, start, end)), ...actions];
-    if (hints.length) repairs[clip.id] = '本次修正：' + hints.join('。') + '。';
+    const scope = plan.editInputKey ? `第${s.shot}镜（${s.reference.from}–${s.reference.to} 秒）` : '';
+    if (hints.length) repairs[clip.id] = scope + '本次修正：' + hints.join('。') + '。';
   }
   return Object.keys(repairs).length ? repairs : undefined;
 }
@@ -133,9 +134,15 @@ function clipRepairs(plan: JobPlan | null, s: Shot, actions: string[], missed: M
 // Flag the ambiguity for side-by-side inspection without relaxing acceptance.
 function possibleMiss(shot: Shot) {
   const ratio = shot.motionAmount?.ratio;
-  return validEvents(shot.motionEvents) && shot.motionEvents.missed.length > 0 &&
-    (shot.scores?.picture ?? 0) >= 0.98 && (shot.scores?.colour ?? 0) >= 0.95 &&
-    ratio !== undefined && ratio >= 0.9 && ratio <= 1.1;
+  if (!validEvents(shot.motionEvents) || !shot.motionEvents.missed.length ||
+      ratio === undefined || ratio < .9 || ratio > 1.1) return false;
+  const { picture = 0, colour = 0 } = shot.scores ?? {};
+  if (picture >= .98 && colour >= .95) return true;
+  // A transcode can shift the palette even when the motion is unchanged.
+  // Only suppress retry prompts for small changes, never appearances or exits.
+  return picture >= .99 && colour >= .9 && ratio >= .95 && ratio <= 1.05 &&
+    shot.motionEvents.missed.every(({ kind, box }) => kind === 'change' && Array.isArray(box) &&
+      box.length === 4 && box.every(score) && box[2]! > 0 && box[3]! > 0 && box[2]! * box[3]! <= .02);
 }
 
 function checkMotionTotals(c: FidelityComparison, report: QualityReport, findings: Findings) {

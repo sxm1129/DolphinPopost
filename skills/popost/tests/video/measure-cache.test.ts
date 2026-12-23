@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestRuntime } from '../../src/testing/memory';
 import type { Runtime } from '../../src/runtime';
 import type { Measure } from '../../src/video/types';
+import { sha256 } from '../../src/core/util';
+import { VERSION } from '../../src/version';
 
 const computed = vi.hoisted(() => vi.fn());
 vi.mock('../../src/video/measure/index', () => ({ measureVideo: computed }));
@@ -30,6 +32,19 @@ describe('content-bound video measurement cache', () => {
     expect(computed).toHaveBeenCalledTimes(1);
     second.shots.length = 0;
     expect((await measureCached(rt, '/reference.mp4')).shots).toHaveLength(1);
+  });
+
+  it('does not trust cached boundaries from before the hard-cut fix', async () => {
+    const rt = runtime();
+    await rt.fs.writeFile('/reference.mp4', 'same input');
+    const format = 'popost-video-measure@2';
+    const key = sha256(JSON.stringify({ format, version: VERSION, source: sha256('same input'),
+      tool: sha256('ffmpeg test version 1'), maxSeconds: null }));
+    const measure = reading();
+    await rt.fs.writeFile(rt.path.join(rt.cwd, '.popost/video-cache/measure', key + '.json'),
+      JSON.stringify({ format, key, checksum: sha256(JSON.stringify(measure)), measure }));
+    await measureCached(rt, '/reference.mp4');
+    expect(computed).toHaveBeenCalledTimes(1);
   });
 
   it('invalidates changed bytes even when their length and path stay the same', async () => {

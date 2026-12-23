@@ -19,7 +19,7 @@ import {
 } from '../api.ts';
 import { getAnchorStrategyBoundaryConfirmMessage } from '../hooks/useJobDraft.ts';
 import { ModelPicker } from './SettingsDrawer.tsx';
-import { ClipCostReview, ClipReference, isActiveClip } from './ClipReview.tsx';
+import { ClipCostReview, ClipReference, SourceEditCostReview, isActiveClip } from './ClipReview.tsx';
 
 export const MAX_ANCHOR_PROMPT_LEN = 2000;
 
@@ -87,6 +87,7 @@ export function getBeatCapacityStatus(beat: BeatWithMeta): { charCount: number; 
 
 export interface ConfirmBlockersInput {
   hasPersonImage: boolean;
+  hasRefClip?: boolean;
   hasAnchorAsset: boolean;
   anchorStrategy: AnchorStrategy;
   savedAnchorStrategy?: AnchorStrategy;
@@ -106,7 +107,7 @@ export const MAX_HOST_SEGMENTS = 6;
 export const MAX_BROLL_CLIPS = 5;
 
 export function requiresMultiShotCostConfirm(plan: JobPlan): boolean {
-  return Boolean(plan.referenceShots?.length) ||
+  return Boolean(plan.editInputKey || plan.referenceShots?.length) ||
     plan.shots.filter((s) => s.kind === 'host_talk').length > 1 ||
     plan.shots.some((s) => s.kind !== 'host_talk' && isActiveClip(plan, s));
 }
@@ -178,6 +179,7 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
   requiresStudioOverwriteConfirm: boolean;
 } {
   const blockers: string[] = [];
+  const sourceEdit = input.anchorStrategy === 'source_edit';
   const maxClipSec = input.plan.maxClipSec ?? 15;
   const hostShots = input.plan.shots.filter((s) => s.kind === 'host_talk');
   const hostTotalSec = hostShots.reduce(
@@ -203,16 +205,31 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
   const switchingFromRawOriginal =
     input.savedAnchorStrategy === 'raw_original' && input.anchorStrategy !== 'raw_original';
   const missingAnchor =
+    !sourceEdit &&
     input.hasPersonImage &&
     input.anchorStrategy !== 'raw_original' &&
     (!input.hasAnchorAsset || switchingFromRawOriginal);
   const anchorPromptStale =
+    !sourceEdit &&
     input.hasPersonImage &&
     input.hasAnchorAsset &&
     !switchingFromRawOriginal &&
     input.anchorStrategy !== 'raw_original' &&
     Boolean(input.anchorPromptStale);
 
+  if (sourceEdit) {
+    const shot = hostShots[0];
+    if (!input.hasPersonImage || !input.hasRefClip || !input.plan.editInputKey ||
+      !input.plan.planVersion || input.voiceMode !== 'native_host' ||
+      input.plan.shots.length !== 1 || shot?.id !== 'source-edit' ||
+      input.plan.referenceShots || input.plan.hasSplitScreen || input.plan.beats.length ||
+      shot.seconds !== Math.ceil(input.plan.referenceDurationSec) ||
+      input.plan.referenceDurationSec < 4 || input.plan.referenceDurationSec > maxClipSec) {
+      blockers.push('请返回步骤①检查原视频与目标图，重新分析后再编辑');
+    } else if (!shot.prompt.trim() || shot.prompt.length > MAX_ANCHOR_PROMPT_LEN) {
+      blockers.push(`请填写 1–${MAX_ANCHOR_PROMPT_LEN} 字的整段编辑指令`);
+    }
+  }
   if (missingAnchor) {
     blockers.push('请先重新生成定妆照，或将定妆策略切换为原图直出');
   }
@@ -337,6 +354,8 @@ export function Step2ReviewPlan({
   registerDiscardChanges,
 }: Props) {
   const serverPlan = job.plan as PlanWithMeta | null;
+  const sourceEdit = job.anchorStrategy === 'source_edit';
+  const editQuote = sourceEdit ? productionQuoteKey(job, config) : null;
 
   const [plan, setPlan] = useState<PlanWithMeta | null>(serverPlan);
   const [isDirty, setIsDirty] = useState(false);
@@ -355,7 +374,7 @@ export function Step2ReviewPlan({
   const costPrevFocusRef = useRef<HTMLElement | null>(null);
 
   const isLocked = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
-  const editDisabled = isLocked || producing || showCostConfirm;
+  const editDisabled = isLocked || producing || showCostConfirm || (sourceEdit && saving);
   const hasPersonImage = Boolean(job.assets?.some((a) => a.role === 'person_image'));
   const hasRefAudio = Boolean(job.assets?.some((a) => a.role === 'ref_audio'));
   const anchorAsset = job.assets?.find((a) => a.role === 'anchor_image');
@@ -436,6 +455,12 @@ export function Step2ReviewPlan({
   useEffect(() => {
     const nextFp = getPlanFingerprint(serverPlan);
     if (nextFp !== lastServerFpRef.current) {
+      if (serverPlan?.editInputKey && serverPlan.editInputKey === planRef.current?.editInputKey &&
+          isDirtyRef.current && serverPlan.shots[0]?.prompt !== planRef.current.shots[0]?.prompt) {
+        setShowCostConfirm(false);
+        onErrorRef.current('编辑指令已在其他窗口更新。请复制保留本地修改，刷新后重新核对。');
+        return;
+      }
       lastServerFpRef.current = nextFp;
       planRef.current = serverPlan;
       setPlan(serverPlan);
@@ -446,6 +471,10 @@ export function Step2ReviewPlan({
       setRedoSelection([]);
     }
   }, [serverPlan]);
+
+  useEffect(() => {
+    setShowCostConfirm(false);
+  }, [editQuote]);
 
   // Modal a11y: focus-in, Escape dismiss, Tab trap, and focus restore
   useEffect(() => {
@@ -621,7 +650,9 @@ export function Step2ReviewPlan({
             }
             if (res.job) onJobUpdatedRef.current(res.job);
             if (opts?.confirmedQuote !== undefined && res.job && opts.confirmedQuote !== productionQuoteKey(res.job, config)) {
-              onErrorRef.current('费用预估已更新，请核对新报价后重新确认。尚未提交视频生成。');
+              onErrorRef.current(res.job.anchorStrategy === 'source_edit'
+                ? '素材、模型或费用预估已更新，请重新确认。尚未提交视频生成。'
+                : '费用预估已更新，请核对新报价后重新确认。尚未提交视频生成。');
               return false;
             }
             return true;
@@ -721,7 +752,7 @@ export function Step2ReviewPlan({
   if (!plan) {
     return (
       <div className="wb-card">
-        <div className="wb-muted">请先在「① 素材与克隆试听」中完成视频拆解与脚本生成。</div>
+        <div className="wb-muted">{sourceEdit ? '请先回到步骤①分析原视频。' : '请先在「① 素材与克隆试听」中完成视频拆解与脚本生成。'}</div>
       </div>
     );
   }
@@ -820,10 +851,10 @@ export function Step2ReviewPlan({
   const maxClipSec = plan.maxClipSec ?? 15;
   const hostShots = plan.shots.filter((s) => s.kind === 'host_talk');
   const hostShot = hostShots[0];
-  const canRedo = Boolean(job.result?.outputMp4Url);
+  const canRedo = !sourceEdit && Boolean(job.result?.outputMp4Url);
   const activeClips = plan.shots.filter((s) => isActiveClip(plan, s));
   const redoClipIds = canRedo ? activeClips.filter((s) => redoSelection.includes(s.id)).map((s) => s.id) : [];
-  const needsCostConfirmModal = requiresMultiShotCostConfirm(plan) || redoClipIds.length > 0;
+  const needsCostConfirmModal = sourceEdit || requiresMultiShotCostConfirm(plan) || redoClipIds.length > 0;
   const hasAnchorAsset = Boolean(anchorAsset);
   const anchorPromptStale =
     hasPersonImage &&
@@ -834,6 +865,7 @@ export function Step2ReviewPlan({
       plan.anchorPrompt.trim() !== (serverPlan?.anchorPrompt?.trim() ?? ''));
   const gate = computeConfirmBlockers({
     hasPersonImage,
+    hasRefClip: Boolean(job.assets?.some((a) => a.role === 'ref_clip')),
     hasAnchorAsset,
     anchorStrategy,
     savedAnchorStrategy: job.anchorStrategy,
@@ -866,11 +898,12 @@ export function Step2ReviewPlan({
       });
       if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
       if (!saved || isLockedRef.current) return;
-      const confirmation = plan.referenceShots?.length || redoClipIds.length
+      const confirmation = sourceEdit || plan.referenceShots?.length || redoClipIds.length
         ? {
             planVersion: planRef.current?.planVersion,
             confirmClips: true as const,
-            confirmedPlan: plan,
+            ...(sourceEdit ? { confirmSourceEdit: true as const } : {}),
+            confirmedPlan: sourceEdit ? { ...plan, planVersion: planRef.current?.planVersion } : plan,
             confirmedQuote,
             ...(redoClipIds.length ? { redoClipIds } : {}),
           }
@@ -930,7 +963,7 @@ export function Step2ReviewPlan({
 
       {(isDirty || metaDirty) && !isLocked && (
         <div className="wb-alert-warn wb-alert-dismissible">
-          <span>当前文案、提示词或定妆配置存在未保存修改（切换步骤时将自动保存，也可手动点击「保存修改」）。</span>
+          <span>{sourceEdit ? '编辑指令尚未保存，切换步骤时将自动保存。' : '当前文案、提示词或定妆配置存在未保存修改（切换步骤时将自动保存，也可手动点击「保存修改」）。'}</span>
           <button
             type="button"
             className="wb-btn wb-btn-sm"
@@ -942,6 +975,25 @@ export function Step2ReviewPlan({
         </div>
       )}
 
+      {sourceEdit ? (
+        <div className="wb-card">
+          <div className="wb-card-title">
+            <span>整段编辑 · 原片 {plan.shotCount} 镜 · {plan.referenceDurationSec.toFixed(1)}s</span>
+            <button type="button" className="wb-btn wb-btn-sm"
+              onClick={() => void savePlanInternal()} disabled={saving || editDisabled}>
+              {saving ? '保存中...' : '保存修改'}
+            </button>
+          </div>
+          <label className="wb-label" htmlFor="step2-edit-prompt">整段编辑指令</label>
+          {hostShot && <textarea id="step2-edit-prompt" className="wb-textarea" rows={5}
+            value={hostShot.prompt} maxLength={MAX_ANCHOR_PROMPT_LEN} disabled={editDisabled}
+            onChange={(e) => updateShotPrompt(hostShot.id, e.target.value)} />}
+          {hostShot && <ClipReference plan={plan} clip={hostShot} quality={job.result?.quality}
+            disabled={editDisabled} maxLength={MAX_ANCHOR_PROMPT_LEN}
+            onEdit={(prompt) => updateShotPrompt(hostShot.id, prompt)} />}
+          <span className="wb-muted">保留原声和台词，全部镜头一次编辑。如需切换模式或更换目标图，请回到步骤①重新分析。</span>
+        </div>
+      ) : <>
       <div className="wb-card">
         <div className="wb-card-title">
           <div className="wb-row">
@@ -1315,10 +1367,11 @@ export function Step2ReviewPlan({
           </button>
         </div>
       </div>
+      </>}
 
       <div className="wb-card">
         <div className="wb-card-title">
-          <span>配音模式 &amp; MaaS 生视频预估费用</span>
+          <span>{sourceEdit ? 'MaaS 整段编辑预估费用' : '配音模式 & MaaS 生视频预估费用'}</span>
           {job.estimate && (
             <span className="wb-badge wb-badge-warn">
               {job.estimate.totalCny !== null
@@ -1328,7 +1381,7 @@ export function Step2ReviewPlan({
           )}
         </div>
 
-        <div className="wb-radio-group">
+        {!sourceEdit && <div className="wb-radio-group">
           <label className={`wb-radio-card ${voiceMode === 'native_host' ? 'active' : ''}`}>
             <input
               type="radio"
@@ -1351,7 +1404,7 @@ export function Step2ReviewPlan({
             />
             <span>克隆旁白模式（全程用克隆声音配音）</span>
           </label>
-        </div>
+        </div>}
 
         {gate.missingCloneAudio && (
           <div className="wb-alert-warn">
@@ -1398,7 +1451,7 @@ export function Step2ReviewPlan({
             disabled={producing || saving || regenLoading || isLocked || confirmBlocked}
             title={confirmBlockedTitle}
           >
-            {producing ? '提交中...' : redoClipIds.length ? `重做所选 ${redoClipIds.length} 段并生成成片` : '确认脚本与定妆照，一键生成成片'}
+            {producing ? '提交中...' : sourceEdit ? '确认整段编辑与费用' : redoClipIds.length ? `重做所选 ${redoClipIds.length} 段并生成成片` : '确认脚本与定妆照，一键生成成片'}
           </button>
         </div>
       </div>
@@ -1414,12 +1467,12 @@ export function Step2ReviewPlan({
             className="wb-drawer"
             role="dialog"
             aria-modal="true"
-            aria-label={redoClipIds.length ? '指定重做费用确认' : '多段/多镜生成费用确认'}
+            aria-label={sourceEdit ? '原视频编辑费用确认' : redoClipIds.length ? '指定重做费用确认' : '多段/多镜生成费用确认'}
             style={{ maxWidth: 520, margin: 'auto', height: 'auto', maxHeight: '80vh', borderRadius: 12 }}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="wb-card-title">
-              <span>{redoClipIds.length ? '指定重做费用确认' : '多段 / 多镜生成费用确认'}</span>
+              <span>{sourceEdit ? '原视频编辑费用确认' : redoClipIds.length ? '指定重做费用确认' : '多段 / 多镜生成费用确认'}</span>
               <button type="button" className="wb-btn wb-btn-sm" onClick={() => setShowCostConfirm(false)}>
                 取消
               </button>
@@ -1429,7 +1482,9 @@ export function Step2ReviewPlan({
                 当前有未保存的修改，下方预估为保存前报价。若保存后报价变化，需要再次确认。
               </div>
             )}
-            <ClipCostReview plan={plan} activeClips={activeClips} estimate={job.estimate} redoClipIds={redoClipIds} />
+            {sourceEdit
+              ? <SourceEditCostReview job={job} plan={plan} model={job.models.video || config?.defaults.video || ''} />
+              : <ClipCostReview plan={plan} activeClips={activeClips} estimate={job.estimate} redoClipIds={redoClipIds} />}
             <div className="wb-row" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
               <button type="button" className="wb-btn" onClick={() => setShowCostConfirm(false)}>
                 返回修改

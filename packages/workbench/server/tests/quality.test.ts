@@ -66,6 +66,9 @@ it.each([
   [{ otherDirection: 'left' }, '向右'],
   [{ semantic: 0.45 }, '语义'],
   [{ reversed: true }, '先后顺序'],
+  [{ temporal: 'frozen', direction: 'unknown', otherDirection: 'still' }, '定格'],
+  [{ temporal: 'mirrored', direction: 'unknown', otherDirection: 'unknown' }, '镜像'],
+  [{ subject: .77, semantic: .79, pairedFloor: .79 }, '主体'],
   [{ continuity: 0.56 }, '沿用'],
 ] as const)('rejects an isolated visual mismatch despite an excellent overall score: %j', async (delta, hint) => {
   const { run, success, compare, job } = fixture();
@@ -90,6 +93,8 @@ it('fails closed on missing, duplicate, invalid or incomplete visual evidence wi
   const { run, success } = fixture();
   for (const result of [null, [], [0, 0, 2].map(index => ({ index, ...match })),
     [0, 1, 2].map(index => ({ index, ...match, semantic: NaN })),
+    [0, 1, 2].map(index => ({ index, ...match, temporal: 'unsafe payload' })),
+    [0, 1, 2].map(index => ({ index, ...match, pairedFloor: .2 })),
     [0, 1, 2].map(index => ({ index, ...match, otherDirection: 'unsafe payload' }))]) {
     const { quality } = await run(success, { vision: result && (async () => result) });
     expect(quality.status).toBe('needs_review');
@@ -97,6 +102,88 @@ it('fails closed on missing, duplicate, invalid or incomplete visual evidence wi
     expect(quality.shots!.some(s => s.status === 'needs_review')).toBe(true);
     expect(JSON.stringify(quality)).not.toContain('unsafe payload');
   }
+});
+
+it('uses measured temporal agreement only to resolve ambiguous motion, preserving independent gates', async () => {
+  const { run, success } = fixture();
+  for (const [change, expected] of [
+    [{}, 'accepted'], [{ temporal: undefined }, 'needs_review'],
+    [{ otherDirection: 'still' }, 'needs_review'],
+    [{ subject: .77, semantic: .79, pairedFloor: .92 }, 'needs_review'],
+    [{ subject: .77, semantic: .8, pairedFloor: .8 }, 'needs_review'],
+    [{ direction: 'right', otherDirection: 'left' }, 'needs_iteration'],
+    [{ semantic: .62 }, 'needs_iteration'], [{ reversed: true }, 'needs_iteration'],
+    [{ action: '行走', otherAction: '跑步' }, 'needs_review'],
+  ] as const) {
+    const { quality } = await run(success, {
+      vision: async spans => spans.map((_, index) => ({
+        index, ...match, direction: 'unknown', otherDirection: 'unknown', temporal: 'aligned', ...change,
+      })),
+    });
+    expect(quality.status, JSON.stringify(change)).toBe(expected);
+    expect(quality.shots![0]!.status).toBe(expected);
+  }
+});
+
+it('uses the uploaded target for every original edit cut and limits repairs to the affected interval', async () => {
+  const { job, run, compare, success } = fixture();
+  job.anchorStrategy = 'source_edit';
+  job.plan!.editInputKey = 'bound';
+  job.plan!.shots = [{ id: 'source-edit', kind: 'host_talk', prompt: '更换商品', seconds: 6,
+    timelineStartSec: 0, timelineEndSec: 6, aspect: '9:16' }];
+  job.assets = (['anchor_image', 'person_image'] as const).map(role => ({
+    id: role, role, relPath: role + '.png', createdAt: '', url: '', sizeBytes: 1, filename: role, mime: 'image/png', jobId: job.id,
+  }));
+  compare.shots[1]!.scores.picture = .2;
+  const { quality } = await run(success, { vision: async (spans, target) => {
+    if (target !== 'person_image.png' || spans.some(s => !s.useAnchor)) return [];
+    return spans.map((_, index) => ({ ...match, index, subject: index === 1 ? .5 : .95 }));
+  } });
+  expect(quality.shots?.[1]?.visual?.[0]).toMatchObject({ target: 'anchor', clipId: 'source-edit', status: 'needs_iteration' });
+  expect(quality.issues).toHaveLength(2);
+  for (const issue of quality.issues) expect(issue.repairs?.['source-edit']).toContain('第2镜');
+  const hints = quality.issues.map(i => i.repairs?.['source-edit']).join('');
+  expect(hints).toContain('目标图');
+  expect(hints).not.toContain('发型');
+  job.assets = [];
+  const missing = (await run(success)).quality;
+  expect(missing.shots?.[0]?.status).toBe('needs_review');
+  expect(missing.canApprove).toBeFalsy();
+});
+
+it('rechecks an old cut analysis against the actual clip and explains a changed shot count', async () => {
+  const { job, run, success, compare, calls } = fixture();
+  mkdirSync(join(job.workDir, 'ref'));
+  writeFileSync(join(job.workDir, 'ref/.describe-key'), 'legacy:0:0:none:none');
+  compare.shots.pop();
+  const { quality } = await run(success);
+  expect(calls[0]).toEqual(['compare', 'inputs/ref-clip.mp4', output]);
+  expect(quality.canApprove).toBeFalsy();
+  expect(quality.reasons.join(' ')).toContain('重新拆解');
+});
+
+it('seeks to the joint failure on both clocks unless an individual score already failed', async () => {
+  const { run, success } = fixture();
+  for (const subject of [.73, .69]) {
+    const { quality } = await run(success, { vision: async spans => spans.map((_, index) => ({
+      index, ...match, ...(index ? {} : { subject, semantic: .78, pairedFloor: .79, atSec: .2, outputAtSec: .3,
+        pairedAtSec: 1.2, pairedOutputAtSec: 1.3 }),
+    })) });
+    const times = subject === .73 ? { atSec: 1.2, outputAtSec: 1.3 } : { atSec: .2, outputAtSec: .3 };
+    expect(quality.issues[0]).toMatchObject(times);
+    expect(quality.shots?.[0]?.visual?.[0]).toMatchObject({ ...times, status: 'needs_iteration' });
+  }
+});
+
+it('preserves precision at the visual gate and separates independent reference targets', async () => {
+  const { run, success, job } = fixture();
+  const low = await run(success, { vision: async spans => spans.map((_, index) => ({ index, ...match, semantic: .7192 })) });
+  expect(low.quality.issues[0]!.reason).toContain('71.92%');
+  job.assets = [{ id: 'a', jobId: 'j', role: 'anchor_image', filename: 'a.png', relPath: 'a.png', mime: 'image/png',
+    sizeBytes: 1, url: '', createdAt: '' }];
+  const anchored = await run(success, { vision: async spans => spans.map((_, index) =>
+    ({ index, ...match, subject: .77, semantic: .79, pairedFloor: .79 })) });
+  expect(anchored.quality.status).toBe('needs_review');
 });
 
 it('distinguishes static pairs, uncertain direction and a missing action', async () => {
@@ -479,6 +566,27 @@ it('warns about a possible re-encoding miss without clearing the motion gate or 
   expect(quality.reasons.join(' ')).toContain('漏检');
   expect(quality.issues[0]?.reason).toContain('先对照');
   expect(quality.issues[0]?.repairs).toBeUndefined();
+});
+
+it('withholds a paid wipe correction for a tiny uncertain event after transcoding, but keeps the motion failure', async () => {
+  const { run, compare, success, job } = fixture();
+  compare.dimensions.motion = { score: 0, n: 1, detail: { reference: 1, other: 0 } };
+  compare.shots[0]!.motionEvents = compare.shots[2]!.motionEvents;
+  const event = { fromSec: 2.04, toSec: 2.71, kind: 'change', how: 'wipe', box: [0, .153, .133, .097] };
+  Object.assign(compare.shots[1]!, {
+    scores: { picture: 1, colour: .929, motion: .495 },
+    motionAmount: { reference: 3, other: 2.97, ratio: .99 },
+    motionEvents: { reference: 1, other: 0, matched: 0, missed: [event] },
+  });
+  job.plan!.referenceShots = [{ shot: 2, fromSec: 2, toSec: 4, cue: '', clipIds: ['host'] }];
+  job.plan!.shots = [{ id: 'host', kind: 'host_talk', seconds: 4, aspect: '9:16', prompt: '' }];
+  const { quality } = await run(success);
+  expect(quality.status).toBe('needs_iteration');
+  expect(quality.canApprove).toBeFalsy();
+  expect(quality.reasons.join(' ')).toContain('漏检');
+  expect(quality.issues[0]?.repairs).toBeUndefined();
+  event.box = [0, .1, .45, .3];
+  expect((await run(success)).quality.issues[0]?.repairs?.host).toBeDefined();
 });
 
 it('checks individual events, motion amount, camera and image quality even on a high average', async () => {
