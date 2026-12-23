@@ -23,9 +23,9 @@ export function ClipReference({ plan, clip, quality, disabled, maxLength, onEdit
   onEdit: (prompt: string) => void;
 }) {
   const shots = plan.referenceShots?.filter((s) => s.clipIds.includes(clip.id)) ?? [];
-  if (!plan.referenceShots?.length && plan.shotCount === 1) {
-    const issue = quality?.issues.find((i) => i.repairs && Object.hasOwn(i.repairs, clip.id));
-    if (issue) shots.push({ shot: issue.shot, fromSec: issue.fromSec, toSec: issue.toSec, cue: '', clipIds: [clip.id] });
+  for (const issue of quality?.issues ?? []) {
+    if (!issue.repairs || !Object.hasOwn(issue.repairs, clip.id) || shots.some(s => s.shot === issue.shot)) continue;
+    shots.push({ shot: issue.shot, fromSec: issue.fromSec, toSec: issue.toSec, cue: '', clipIds: [clip.id] });
   }
   if (!shots.length) return null;
   return (

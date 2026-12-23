@@ -1,4 +1,4 @@
-import { FIDELITY_LIMITS, type EventCounts, type QualityReport, type ShotQuality } from '../../../shared/types.ts';
+import { FIDELITY_LIMITS, MOTION_LABELS, VISUAL_LIMITS, type EventCounts, type QualityReport, type ShotQuality } from '../../../shared/types.ts';
 
 export function qualityBadge(report?: Pick<QualityReport, 'status' | 'manual'>) {
   if (report?.status === 'accepted') {
@@ -23,8 +23,8 @@ function seekLabel(reference: number, output?: number) {
 const shotMetrics = ['picture', 'colour', 'motion', 'camera', 'transition'] as const;
 const priority = { needs_iteration: 0, needs_review: 1, accepted: 2 };
 
-function scoreClass(key: keyof typeof FIDELITY_LIMITS, value: number) {
-  const [minimum, automatic] = FIDELITY_LIMITS[key];
+function scoreClass(key: keyof typeof FIDELITY_LIMITS | keyof typeof VISUAL_LIMITS, value: number) {
+  const [minimum, automatic] = key === 'subject' || key === 'semantic' ? VISUAL_LIMITS[key] : FIDELITY_LIMITS[key];
   return value < minimum ? 'wb-quality-low' : value < automatic ? 'wb-quality-borderline' : undefined;
 }
 
@@ -40,8 +40,7 @@ function ShotDiagnosis({ shot, issues, onSeek }: {
   onSeek: SeekPair;
 }) {
   const badge = shot.status === 'accepted' ? { cls: 'wb-badge-muted', label: '单镜达标' } : qualityBadge(shot);
-  const at = issues[0]?.atSec ?? shot.atSec;
-  const outputAt = issues[0]?.outputAtSec ?? shot.outputAtSec;
+  const { atSec: at, outputAtSec: outputAt } = shot;
   const weak = shotMetrics.flatMap((key) => {
     const metric = key === 'transition' ? 'transitions' : key;
     const score = shot.scores?.[key];
@@ -64,6 +63,25 @@ function ShotDiagnosis({ shot, issues, onSeek }: {
         {shot.motionRatio !== undefined && <span>运动量为参考片的 {Number(shot.motionRatio.toFixed(2))} 倍</span>}
         {shot.motionEvents && <span>{motionSummary(shot.motionEvents)}</span>}
       </div>
+      {shot.visual?.map((check, index) => (
+        <div className="wb-row wb-label" key={index}>
+          <button type="button" className="wb-btn wb-btn-sm"
+            onClick={() => onSeek(check.atSec, check.outputAtSec)}>
+            定位片段 {index + 1} · {seekLabel(check.atSec, check.outputAtSec)}
+          </button>
+          <span className={scoreClass('subject', check.subject)}>
+            主体外观 {pct(check.subject)}（{check.target === 'anchor' ? '指定人物图' : '参考片'}）
+          </span>
+          <span className={scoreClass('semantic', check.semantic)}>场景语义 {pct(check.semantic)}</span>
+          {check.reversed && <strong className="wb-quality-low">起止顺序相反</strong>}
+          {check.continuity !== undefined && <span className={scoreClass('subject', check.continuity)}>跨段主体 {pct(check.continuity)}</span>}
+          <span className={check.direction !== check.otherDirection ? 'wb-quality-borderline' : undefined}>
+            动作方向 {MOTION_LABELS[check.direction]} → {MOTION_LABELS[check.otherDirection]}
+          </span>
+          {(check.action || check.otherAction) && <span>动作 {check.action ?? '未识别'} → {check.otherAction ?? '未识别'}</span>}
+        </div>
+      ))}
+      {shot.visual && !shot.visual.length && <div className="wb-label">主体、动作方向和语义待验证</div>}
       {issues.length > 0 && (
         <details className="wb-label">
           <summary>判定依据</summary>
@@ -147,6 +165,9 @@ export function QualityReview({ report, disabled, pending, onCheck, onSeek, onEd
                 分镜诊断 · {shots.length} 镜{flagged > 0 && ` · ${flagged} 镜需检查`}
                 <span className="wb-label">单镜自动通过线 {pct(FIDELITY_LIMITS.shot[1])}</span>
               </summary>
+              {shots.some(s => s.visual?.length) && (
+                <p className="wb-label">本地视觉对比（参考 → 成片） · 主体外观 ≥ {pct(VISUAL_LIMITS.subject[1])} · 场景语义 ≥ {pct(VISUAL_LIMITS.semantic[1])} · 分数为抽帧相似度，人物身份和复杂情节请结合画面核实。</p>
+              )}
               <ol>
                 {shots.map((shot) => <ShotDiagnosis key={shot.shot} shot={shot}
                   issues={report.issues.filter((issue) => issue.shot === shot.shot)} onSeek={onSeek} />)}

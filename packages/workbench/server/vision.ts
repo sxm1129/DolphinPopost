@@ -1,0 +1,167 @@
+import { createHash } from 'node:crypto';
+import { statSync } from 'node:fs';
+import { join } from 'node:path';
+import { MOTION_LABELS, type JobPlan, type JobRecord, type PlannedShot, type QualityReport, type VisualCheck } from '../shared/types.ts';
+import { isActiveSecondaryShot, resolveShotMode } from './storyboard.ts';
+import type { ResolvedToolPaths } from './config.ts';
+import type { ChildRunner } from './pipeline.ts';
+
+type Span = { from: number; to: number };
+export type WindowPair = {
+  reference: Span; other?: Span; useAnchor?: boolean; mixed?: boolean;
+  exactStart?: boolean; exactEnd?: boolean;
+};
+export const CUT_ROUNDING_SEC = .005001;
+export type VisionReader = (windows: WindowPair[], anchor?: string) => Promise<unknown>;
+type Direction = VisualCheck['direction'];
+
+export const subjectAnchor = (job: JobRecord) =>
+  job.assets?.find(a => a.role === 'anchor_image') ?? job.assets?.find(a => a.role === 'person_image');
+
+// Only rendering changes which layer owns the pixels in the final file.
+export function layoutStamp(plan: JobRecord['plan']) {
+  const layers = plan?.shots.flatMap(c => {
+    if (c.kind === 'host_talk') return [[c.id, c.kind, c.timelineStartSec, c.timelineEndSec]];
+    if (!isActiveSecondaryShot(c, plan.hasSplitScreen)) return [];
+    return [[c.id, resolveShotMode(c), c.splitStartSec ?? plan.splitStartSec ?? 1.5, c.splitEndSec ?? plan.splitEndSec ?? 5.2]];
+  });
+  return createHash('sha256').update(JSON.stringify(layers ?? [])).digest('hex');
+}
+
+export function layoutChanged(job: JobRecord) {
+  return !!job.result?.renderedLayout && job.result.renderedLayout !== layoutStamp(job.plan);
+}
+
+// Prompt edits alone must not invalidate the evidence used to apply a correction.
+export function visualStamp(job: JobRecord) {
+  const anchor = subjectAnchor(job);
+  const stamp = (file: string) => {
+    try {
+      const s = statSync(join(job.workDir, file));
+      return [s.size, s.mtimeMs, s.ctimeMs];
+    } catch { return null; }
+  };
+  return createHash('sha256').update(JSON.stringify([
+    stamp('inputs/ref-clip.mp4'), anchor && [anchor.id, stamp(anchor.relPath)],
+    layoutStamp(job.plan),
+  ])).digest('hex');
+}
+
+export const LAYOUT_CHANGED = '分镜布局与当前成片不一致，请恢复原布局或重新渲染后再质检。';
+
+export function expireVisual(report: QualityReport, reason = '视觉参考已变更，请重新质检后再确认。'): QualityReport {
+  const { policyVersion, basis, checkedAt, source, fileStamp } = report;
+  return { policyVersion, basis, checkedAt, source, fileStamp, status: 'needs_review', issues: [],
+    reasons: [reason] };
+}
+type Cue = { direction: Direction; action?: string; subjectLabel?: string };
+export type Evidence = Cue & Pick<VisualCheck, 'otherDirection' | 'otherAction' | 'subject' | 'semantic' | 'reversed' | 'continuity'>
+  & { phase: number; atSec?: number; outputAtSec?: number };
+
+// The adapter receives local times, never captions, topic, prompt text or credentials.
+export function localVision(tools: ResolvedToolPaths, cwd: string, runner: ChildRunner, signal: AbortSignal): VisionReader | null {
+  const config = tools.vision;
+  if (!config) return null;
+  return async (windows, anchor) => {
+    const script = join(tools.repoRoot, 'packages/workbench/tools/vision.py');
+    const { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE } = process.env;
+    const result = await runner(config.python, ['-I', script, JSON.stringify({ windows, anchor })], {
+      cwd, signal: AbortSignal.any([signal, AbortSignal.timeout(180_000)]),
+      env: { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE,
+        HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_TELEMETRY: '1', POPOST_VISION_MODEL: config.model },
+    });
+    signal.throwIfAborted();
+    return result.code === 0 ? JSON.parse(result.stdout) : null;
+  };
+}
+
+function isDirection(value: unknown): value is Direction {
+  return typeof value === 'string' && Object.hasOwn(MOTION_LABELS, value);
+}
+function similarity(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+function label(value: unknown) {
+  return typeof value === 'string' && /^[\u4e00-\u9fff]{1,16}$/u.test(value) ? value : undefined;
+}
+function cue(row: Record<string, unknown>): Cue | undefined {
+  if (!isDirection(row.direction)) return;
+  return { direction: row.direction, action: label(row.action), subjectLabel: label(row.subjectLabel) };
+}
+function evidence(row: Record<string, unknown>, window: WindowPair): Evidence | undefined {
+  const reference = cue(row);
+  const within = (t: unknown, span?: Span): t is number => !!span && typeof t === 'number' && Number.isFinite(t) &&
+    t >= 0 && t >= span.from - (window.exactStart ? 1e-6 : CUT_ROUNDING_SEC) &&
+    t < span.to + (window.exactEnd ? 0 : CUT_ROUNDING_SEC);
+  let times;
+  if (row.atSec !== undefined || row.outputAtSec !== undefined) {
+    if (!within(row.atSec, window.reference) || !within(row.outputAtSec, window.other)) return;
+    times = { atSec: row.atSec, outputAtSec: row.outputAtSec };
+  }
+  if (!reference || !isDirection(row.otherDirection) || !similarity(row.subject) || !similarity(row.semantic) ||
+      !similarity(row.phase) || row.phase >= 1 || typeof row.reversed !== 'boolean' ||
+      (row.continuity !== undefined && !similarity(row.continuity))) return;
+  return { ...reference, ...times, otherDirection: row.otherDirection, otherAction: label(row.otherAction),
+    subject: row.subject, semantic: row.semantic, phase: row.phase, reversed: row.reversed, continuity: row.continuity };
+}
+
+async function readVisual<T>(reader: VisionReader, windows: WindowPair[], signal: AbortSignal,
+  parse: (row: Record<string, unknown>, window: WindowPair) => T | undefined, anchor?: string) {
+  signal.throwIfAborted();
+  try {
+    const rows = await reader(windows, anchor);
+    signal.throwIfAborted();
+    if (!Array.isArray(rows) || rows.length !== windows.length) return;
+    return windows.map((window, i) => rows[i]?.index === i ? parse(rows[i], window) : undefined);
+  } catch {
+    signal.throwIfAborted();
+    return;
+  }
+}
+export const readEvidence = (reader: VisionReader, windows: WindowPair[], signal: AbortSignal, anchor?: string) =>
+  readVisual(reader, windows, signal, evidence, anchor);
+
+// Intersect with the same enabled layers and defaults used by composeMasterClip.
+// A composite view has no single safe target for a paid redo.
+export function visibleParts(plan: JobPlan | null, host: PlannedShot | undefined, from: number, to: number) {
+  const layers = plan?.shots.filter(s => isActiveSecondaryShot(s, plan.hasSplitScreen)).map(clip => ({
+    clip, start: Math.max(from, clip.splitStartSec ?? plan.splitStartSec ?? 1.5),
+    end: Math.min(to, clip.splitEndSec ?? plan.splitEndSec ?? 5.2),
+  })).filter(s => s.end - s.start > CUT_ROUNDING_SEC) ?? [];
+  const edges = [...new Set([from, to, ...layers.flatMap(s => [s.start, s.end])])].sort((a, b) => a - b);
+  return edges.slice(1).map((end, i) => {
+    const start = edges[i]!;
+    const active = layers.filter(s => s.start < end && s.end > start);
+    const mixed = active.length > 1 || (active.length === 1 && resolveShotMode(active[0]!.clip) !== 'cutaway');
+    return { start, end, mixed, clip: mixed ? undefined : active[0]?.clip ?? host };
+  }).filter(part => part.end - part.start > CUT_ROUNDING_SEC);
+}
+
+// Add these during analysis only, before editing and cost confirmation. An old
+// plan or a paid retry keeps its original prompt and generation fingerprint.
+export async function stageSubjects(plan: JobPlan, reader: VisionReader, anchored: boolean, signal: AbortSignal) {
+  const clips = plan.shots.filter(c => c.kind === 'host_talk');
+  if (!clips.length) return false;
+  const parts = clips.flatMap(c => visibleParts(plan, c, c.timelineStartSec ?? 0,
+    c.timelineEndSec ?? plan.referenceDurationSec)).filter(p => p.clip);
+  if (!parts.length) return false;
+  const windows = parts.map(p => ({ reference: { from: p.start, to: p.end } }));
+  const rows = await readVisual(reader, windows, signal, cue);
+  if (!rows) return false;
+  for (const [i, part] of parts.entries()) {
+    const c = part.clip!;
+    const row = rows[i];
+    if (!row) continue;
+    const subject = anchored && c.kind === 'host_talk' ? '以指定人物图为准，保持发型、服装和配饰一致'
+      : `保留原镜${row.subjectLabel ?? '主体'}的构图与角色关系，同一主体跨镜保持外观一致`;
+    const motion = row.direction !== 'unknown' && row.direction !== 'still'
+      ? `主体按观众视角${MOTION_LABELS[row.direction]}运动，不要镜像反转` : '';
+    const intent = row.action ? `按新主题还原原镜的${row.action}动作与结果` : '';
+    const origin = c.kind === 'host_talk' ? c.timelineStartSec ?? 0 : c.splitStartSec ?? plan.splitStartSec ?? 1.5;
+    const timing = parts.some(p => p !== part && p.clip === c)
+      ? `本段 ${(part.start - origin).toFixed(2)}–${(part.end - origin).toFixed(2)} 秒，` : '';
+    const suffix = timing + [subject, motion, intent].filter(Boolean).join('。') + '。';
+    if (c.prompt.length + suffix.length <= 2000 && !c.prompt.endsWith(suffix)) c.prompt += suffix;
+  }
+  return rows.every(Boolean);
+}

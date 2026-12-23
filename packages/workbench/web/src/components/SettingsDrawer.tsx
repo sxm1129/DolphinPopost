@@ -632,7 +632,15 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
             <span className={`wb-badge ${config.tools.ocr ? 'wb-badge-ok' : 'wb-badge-warn'}`}>
               本地 OCR {config.tools.ocr ? '就绪' : '未配置'}
             </span>
+            <span className={`wb-badge ${config.tools.vision ? 'wb-badge-muted' : 'wb-badge-warn'}`}>
+              本地视觉分析 {config.tools.vision ? '已配置' : '未配置'}
+            </span>
           </div>
+          <details className="wb-label">
+            <summary>逐镜视觉质检配置</summary>
+            <p>设置 POPOST_VISION_PYTHON 为安装了 PyTorch、Transformers、OpenCV、NumPy 和 Pillow 的 Python 路径。POPOST_VISION_MODEL 指向本机 CLIP ViT-B/32 模型目录（含 model.safetensors 和处理器）。也可使用已缓存的 sentence-transformers/clip-ViT-B-32。</p>
+            <p>保存环境变量后重启工作台并重新质检。不会自动下载权重或上传视频，缺少视觉证据时无法验收。</p>
+          </details>
           {toolHints.length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
               {toolHints.map((hint) => (

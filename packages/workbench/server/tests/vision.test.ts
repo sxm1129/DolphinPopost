@@ -1,0 +1,148 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { expect, it } from 'vitest';
+import { detectTools } from '../config.ts';
+import { defaultChildRunner } from '../pipeline.ts';
+import { mapReferenceShots } from '../reference-shots.ts';
+import { localVision, readEvidence, stageSubjects } from '../vision.ts';
+
+const tools = detectTools(resolve(import.meta.dirname, '../../../..'));
+
+it('resolves relative adapter settings before changing to the job directory', () => {
+  const env = { POPOST_VISION_PYTHON: './.venv/bin/python', POPOST_VISION_MODEL: './models/clip' };
+  expect(detectTools('.', env).vision).toEqual({ python: resolve('.venv/bin/python'), model: resolve('models/clip') });
+  expect(detectTools('.', { ...env, POPOST_VISION_PYTHON: 'python3' }).vision?.python).toBe('python3');
+  expect(detectTools('.', { HOME: '/home/creator', POPOST_VISION_MODEL: '~/models/clip', POPOST_VISION_PYTHON: '~/bin/python' }).vision)
+    .toEqual({ python: resolve('/home/creator/bin/python'), model: resolve('/home/creator/models/clip') });
+});
+
+it('stages each paid segment before confirmation, respecting the chosen subject and excluding unrelated text', async () => {
+  const plan = {
+    ...mapReferenceShots({ format: 'popost-video-template', canvas: { fps: 30 }, shots: [{ frames: 540 }, { frames: 30 }] }, [], '茶', '16:9'),
+    shotCount: 2, referenceDurationSec: 19, beats: [], anchorPrompt: '', hasSplitScreen: false,
+  };
+  const before = plan.shots.map(({ prompt: _, ...rest }) => rest);
+  const signal = new AbortController().signal;
+  const reader = localVision({ ...tools, vision: { python: 'python', model: 'local model' } }, '/work', async (cmd, args, opts) => {
+    expect(cmd).toBe('python');
+    expect(args[0]).toBe('-I');
+    expect(opts?.env).toMatchObject({ HF_HUB_OFFLINE: '1', POPOST_VISION_MODEL: 'local model' });
+    expect(opts?.env).not.toHaveProperty('MAAS_API_KEY');
+    expect(JSON.parse(args[2]!)).toEqual({ windows: [
+      { reference: { from: 0, to: 9 } }, { reference: { from: 9, to: 18 } }, { reference: { from: 18, to: 19 } },
+    ] });
+    return { code: 0, stderr: '', stdout: JSON.stringify([
+      { index: 0, direction: 'left', subjectLabel: '车辆', action: '行走' },
+      { index: 1, direction: 'right', action: 'do not copy me' },
+      { index: 2, direction: 'unknown' },
+    ]) };
+  }, signal)!;
+  expect(await stageSubjects(plan, reader, true, signal)).toBe(true);
+  expect(plan.shots[0]!.prompt).toMatch(/指定人物图.*向左.*行走/);
+  expect(plan.shots[0]!.prompt).not.toContain('车辆');
+  expect(plan.shots[1]!.prompt).toContain('向右');
+  expect(plan.shots[1]!.prompt).not.toContain('copy');
+  expect(plan.shots[2]!.prompt).not.toContain('运动，不要镜像');
+  expect(plan.shots.map(({ prompt: _, ...rest }) => rest)).toEqual(before);
+});
+
+it('propagates cancellation and discards local reader failures without leaking process output', async () => {
+  const controller = new AbortController();
+  const windows = [{ reference: { from: 0, to: 1 }, other: { from: 0, to: 1 } }];
+  expect(await readEvidence(async () => { throw Error('private'); }, windows, controller.signal)).toBeUndefined();
+  await expect(readEvidence(async () => {
+    controller.abort();
+    return [];
+  }, windows, controller.signal)).rejects.toThrow();
+});
+
+it('stages the visible insert independently of the main anchor and uses only decoded in-window timestamps', async () => {
+  const plan = {
+    ...mapReferenceShots({ format: 'popost-video-template', canvas: { fps: 30 }, shots: [{ frames: 60 }, { frames: 60 }] }, [], '茶', '16:9'),
+    shotCount: 2, referenceDurationSec: 4, beats: [], anchorPrompt: '', hasSplitScreen: false,
+  };
+  plan.shots.push({ id: 'insert', kind: 'broll', mode: 'cutaway', splitStartSec: 2, splitEndSec: 4,
+    prompt: '展示。', seconds: 4, aspect: '16:9' });
+  const original = plan.shots[1]!.prompt;
+  const signal = new AbortController().signal;
+  await stageSubjects(plan, async spans => spans.map((_, index) => ({ index, direction: 'up', subjectLabel: '花草' })), true, signal);
+  expect(plan.shots[0]!.prompt).toContain('指定人物图');
+  expect(plan.shots[1]!.prompt).toBe(original);
+  expect(plan.shots[2]!.prompt).toMatch(/花草.*向上/);
+  expect(plan.shots[2]!.prompt).not.toContain('指定人物图');
+  const results = await readEvidence(async () => [{ index: 0, atSec: 1, outputAtSec: 7, phase: .5,
+    direction: 'right', otherDirection: 'left', semantic: 1, subject: 1, reversed: false,
+  }], [{ reference: { from: 0, to: 2 }, other: { from: 0, to: 2 } }], signal);
+  expect(results?.[0]).toBeUndefined();
+});
+
+it('eliminates sub-frame windows at rounded and floating point boundaries before vision analysis', async () => {
+  const plan = {
+    ...mapReferenceShots({ format: 'popost-video-template', canvas: { fps: 30 }, shots: [{ frames: 70 }, { frames: 50 }] }, [], '茶', '16:9'),
+    shotCount: 2, referenceDurationSec: 4, beats: [], anchorPrompt: '', hasSplitScreen: false,
+  };
+  plan.shots.push({ id: 'cut', kind: 'broll', mode: 'cutaway', splitStartSec: 2.33, splitEndSec: 4,
+    prompt: '', seconds: 4, aspect: '16:9' });
+  const windows: number[][] = [];
+  await stageSubjects(plan, async spans => spans.map(({ reference: s }, index) => {
+    windows.push([s.from, s.to]);
+    return { index, direction: 'up' };
+  }), false, new AbortController().signal);
+  expect(windows).toEqual([[0, 70 / 30], [70 / 30, 4]]);
+});
+
+it.runIf(tools.vision && tools.ffmpegAvailable)('measures a moving foreground and its reversed and stationary controls offline', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-vision-'));
+  try {
+    mkdirSync(join(dir, 'inputs'));
+    mkdirSync(join(dir, 'project/out'), { recursive: true });
+    for (const [name, x] of [['inputs/ref-clip.mp4', '10+100*t'], ['project/out/final.mp4', '210-100*t']] as const) {
+      execFileSync(tools.ffmpegBin, ['-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=gray:s=320x180:d=4:r=24',
+        '-f', 'lavfi', '-i', 'color=red:s=80x80:d=4:r=24', '-filter_complex',
+        `[0:v][1:v]overlay=x='if(lt(t,2),${x},120)':y=50`, '-c:v', 'libx264', join(dir, name)]);
+    }
+    const signal = new AbortController().signal;
+    const reader = localVision(tools, dir, defaultChildRunner, signal)!;
+    const rows = await readEvidence(reader, [0, 2].map(from => ({
+      reference: { from, to: from + 2 }, other: { from, to: from + 2 },
+    })), signal);
+    expect(rows?.[0]).toMatchObject({ direction: 'right', otherDirection: 'left' });
+    expect(rows?.[1]).toMatchObject({ direction: 'still', otherDirection: 'still' });
+    expect(rows?.[1]?.semantic).toBeGreaterThan(.98);
+    expect(rows?.[1]?.subject).toBeGreaterThan(.98);
+    expect(rows?.[0]?.atSec).toBeDefined();
+    expect(rows?.[0]?.outputAtSec).toBeDefined();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 190_000);
+
+it.runIf(tools.vision && tools.ffmpegAvailable)('keeps rounded cuts half-open on each clock and accepts the final frame at 2 fps', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-vision-cut-'));
+  try {
+    mkdirSync(join(dir, 'inputs'));
+    mkdirSync(join(dir, 'project/out'), { recursive: true });
+    const signal = new AbortController().signal;
+    const reader = localVision(tools, dir, defaultChildRunner, signal)!;
+    for (const [name, fps, frames] of [['inputs/ref-clip.mp4', 24, 10], ['project/out/final.mp4', 2, 1]] as const) {
+      execFileSync(tools.ffmpegBin, ['-nostdin', '-v', 'error', '-f', 'lavfi', '-i', `color=red:s=160x90:r=${fps}:d=4`,
+        '-vf', `drawbox=color=blue:t=fill:enable='gte(n,${frames})'`, '-c:v', 'libx264', join(dir, name)]);
+    }
+    const rows = await readEvidence(reader, [
+      { reference: { from: 0, to: .42 }, other: { from: 0, to: .5 } },
+      { reference: { from: .42, to: 4 }, other: { from: .5, to: 4 } },
+      { reference: { from: .44, to: .45 }, other: { from: .5, to: 1 }, exactStart: true, exactEnd: true },
+      { reference: { from: .42, to: .47 }, other: { from: .5, to: 1 }, exactStart: true, exactEnd: true },
+    ], signal);
+    expect(rows?.[0]?.outputAtSec).toBe(0);
+    expect(rows?.[0]?.atSec).toBeLessThan(10 / 24);
+    expect(rows?.[0]?.semantic).toBeGreaterThan(.99);
+    expect(rows?.[1]?.semantic).toBeGreaterThan(.99);
+    expect(rows?.[2]).toBeUndefined();
+    expect(rows?.[3]?.atSec).toBeCloseTo(11 / 24);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 190_000);

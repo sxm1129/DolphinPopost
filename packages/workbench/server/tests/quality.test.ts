@@ -16,6 +16,7 @@ const hash = createHash('sha256').update('render').digest('hex');
 const output = 'project/out/final.mp4';
 const ok = (data: object, code = 0) => ({ code, stderr: '', stdout: 'diagnostic\n' + JSON.stringify({ ok: true, ...data }) });
 const reviewed = { deliverable: true, review: { unseen: [], worstUnseen: [], compared: true } };
+const match = { subject: 0.96, semantic: 0.97, direction: 'right', otherDirection: 'right', phase: 0.5, reversed: false };
 
 function fixture() {
   const workDir = root();
@@ -47,7 +48,8 @@ function fixture() {
   const controller = new AbortController();
   const env = { POPOST_API_KEY: 'test-sentinel', MAAS_API_KEY: 'test-sentinel', popost_llm_key: 'test-sentinel' };
   const run = (runner: ChildRunner, extra: Partial<Parameters<typeof assessQuality>[0]> = {}) => assessQuality({
-    job, cliPath: 'cli', durationSec: 6, env, signal: controller.signal, ...extra,
+    job, cliPath: 'cli', durationSec: 6, env, signal: controller.signal,
+    vision: async spans => spans.map((_, index) => ({ index, ...match })), ...extra,
     runner: (cmd, args, opts) => {
       calls.push(args.slice(2));
       expect(opts?.cwd).toBe(workDir);
@@ -58,6 +60,113 @@ function fixture() {
   const success: ChildRunner = async (_, args) => ok(args[2] === 'compare' ? compare : reviewed);
   return { run, success, job, compare, controller, calls };
 }
+
+it.each([
+  [{ subject: 0.52 }, '主体'],
+  [{ otherDirection: 'left' }, '向右'],
+  [{ semantic: 0.45 }, '语义'],
+  [{ reversed: true }, '先后顺序'],
+  [{ continuity: 0.56 }, '沿用'],
+] as const)('rejects an isolated visual mismatch despite an excellent overall score: %j', async (delta, hint) => {
+  const { run, success, compare, job } = fixture();
+  job.plan!.referenceShots = [{ shot: 2, fromSec: 2, toSec: 4, clipIds: ['a', 'b'], cue: '' }];
+  job.plan!.shots = ['a', 'b'].map((id, i) => ({
+    id, kind: 'host_talk', seconds: 4, aspect: '9:16', prompt: '', timelineStartSec: 2 + i, timelineEndSec: 3 + i,
+  }));
+  compare.shots[1]!.other = { from: 2, to: 3.6 };
+  const { quality } = await run(success, {
+    vision: async spans => spans.map((_, index) => ({ index, ...match, ...(index === 2 ? delta : {}) })),
+  });
+  expect(quality.status).toBe('needs_iteration');
+  expect(quality.canApprove).toBeFalsy();
+  expect(quality.shots?.map(s => s.status)).toEqual(['accepted', 'needs_iteration', 'accepted']);
+  expect(quality.issues[0]).toMatchObject({ shot: 2, atSec: 3.5, outputAtSec: 3.2 });
+  expect(Object.keys(quality.issues[0]!.repairs!)).toEqual(['b']);
+  expect(quality.issues[0]!.repairs!.b).toContain(hint);
+  expect((await run(success)).quality.status).toBe('accepted');
+});
+
+it('fails closed on missing, duplicate, invalid or incomplete visual evidence without leaking child errors', async () => {
+  const { run, success } = fixture();
+  for (const result of [null, [], [0, 0, 2].map(index => ({ index, ...match })),
+    [0, 1, 2].map(index => ({ index, ...match, semantic: NaN })),
+    [0, 1, 2].map(index => ({ index, ...match, otherDirection: 'unsafe payload' }))]) {
+    const { quality } = await run(success, { vision: result && (async () => result) });
+    expect(quality.status).toBe('needs_review');
+    expect(quality.canApprove).toBeFalsy();
+    expect(quality.shots!.some(s => s.status === 'needs_review')).toBe(true);
+    expect(JSON.stringify(quality)).not.toContain('unsafe payload');
+  }
+});
+
+it('distinguishes static pairs, uncertain direction and a missing action', async () => {
+  const { run, success } = fixture();
+  for (const [direction, otherDirection, expected] of [
+    ['still', 'still', 'accepted'], ['right', 'unknown', 'needs_review'], ['right', 'still', 'needs_iteration'],
+  ]) {
+    const { quality } = await run(success, {
+      vision: async spans => spans.map((_, index) => ({ index, ...match, direction, otherDirection })),
+    });
+    expect(quality.status).toBe(expected);
+  }
+});
+
+it('targets the visible cutaway, not a hidden anchored host, and isolates mixed-layer uncertainty', async () => {
+  const { run, success, job, compare } = fixture();
+  job.assets = [{ id: 'a', jobId: 'j', role: 'anchor_image', filename: 'a.png', relPath: 'a.png', mime: 'image/png',
+    sizeBytes: 2, url: '', createdAt: '' }];
+  job.plan!.referenceShots = [{ shot: 2, fromSec: 2, toSec: 4, cue: '', clipIds: ['host'] }];
+  job.plan!.shots = [
+    { id: 'host', kind: 'host_talk', seconds: 4, aspect: '9:16', prompt: '', timelineStartSec: 2, timelineEndSec: 4 },
+    { id: 'insert', kind: 'broll', mode: 'cutaway', seconds: 4, aspect: '9:16', prompt: '', splitStartSec: 2.5, splitEndSec: 4 },
+  ];
+  const options = { vision: async (windows: { reference: { from: number } }[]) =>
+    windows.map(({ reference }, index) => ({ index, ...match, ...(reference.from === 2.5
+      ? { otherDirection: 'left', atSec: 2.75, outputAtSec: 2.72 } : {}) })) };
+  const cut = (await run(success, options)).quality;
+  const checks = cut.shots![1]!.visual!;
+  expect(checks.map(c => [c.clipId, c.target])).toEqual([['host', 'anchor'], ['insert', 'reference']]);
+  expect(cut.issues[0]).toMatchObject({ atSec: 2.75, outputAtSec: 2.72 });
+  expect(Object.keys(cut.issues[0]!.repairs!)).toEqual(['insert']);
+  expect(cut.issues[0]!.repairs!.insert).toContain('向右');
+  job.plan!.shots[1]!.mode = 'overlay';
+  const mixed = (await run(success, options)).quality;
+  expect(mixed.status).toBe('needs_review');
+  expect(mixed.issues.some(i => i.repairs)).toBe(false);
+  job.plan!.shots[1]!.mode = 'cutaway';
+  job.plan!.shots[1]!.splitStartSec = 2;
+  compare.shots[1]!.scores.picture = .2;
+  const hidden = (await run(success, options)).quality;
+  expect(hidden.issues.some(i => i.repairs?.host)).toBe(false);
+  Object.assign(compare.shots[1]!, { other: undefined });
+  const legacy = (await run(success, options)).quality;
+  expect(legacy.issues.some(i => i.repairs?.host)).toBe(false);
+});
+
+it('keeps exact layer boundaries inside rounded measured cuts and isolates one empty window', async () => {
+  const { run, success, job, compare } = fixture();
+  const edge = 10 / 24;
+  job.plan!.referenceShots = [{ shot: 2, fromSec: edge, toSec: 4, cue: '', clipIds: ['host'] }];
+  job.plan!.shots = [
+    { id: 'host', kind: 'host_talk', seconds: 4, aspect: '9:16', prompt: '', timelineStartSec: edge, timelineEndSec: 4 },
+    { id: 'insert', kind: 'broll', mode: 'cutaway', seconds: 4, aspect: '9:16', prompt: '', splitStartSec: .42, splitEndSec: .92 },
+  ];
+  compare.shots[0]!.reference.to = compare.shots[0]!.other.to = .42;
+  compare.shots[1]!.reference.from = compare.shots[1]!.other.from = .42;
+  const inputs: unknown[] = [];
+  const { quality } = await run(success, { vision: async windows => {
+    inputs.push(...windows);
+    return windows.map((_, index) => index === 1 ? null : { index, ...match });
+  } });
+  expect(inputs).toHaveLength(4);
+  expect(inputs[0]).toMatchObject({ exactEnd: false, other: { to: .42 } });
+  expect(inputs[1]).toMatchObject({ exactStart: true, exactEnd: true,
+    reference: { from: .42, to: .92 }, other: { from: .42, to: .92 } });
+  expect(inputs[2]).toMatchObject({ exactStart: true, exactEnd: false, other: { from: .92, to: 4 } });
+  expect(quality.shots!.map(s => s.status)).toEqual(['accepted', 'needs_review', 'accepted']);
+  expect(quality.shots![1]!.visual![0]!.clipId).toBe('host');
+  expect(quality.canApprove).toBeFalsy();
+});
 
 it('compares the measured reference, keeps the original sheet and covers remaining review moments without running CLI text', async () => {
   const { run, calls, compare } = fixture();

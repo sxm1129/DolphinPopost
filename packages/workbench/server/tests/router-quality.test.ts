@@ -18,20 +18,26 @@ import { StudioProcessPool } from '../studio-pool.ts';
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
-async function setup(composite = 0.8) {
+async function setup(composite = 0.8, vision = { reverse: false }) {
   const dir = mkdtempSync(join(tmpdir(), 'wb-qa-'));
   const cliPath = join(dir, 'cli.js');
   writeFileSync(cliPath, '');
   const configStore = new ConfigStore({ workbenchHome: dir, env: {
     HOME: dir, MAAS_BASE_URL: 'https://example.invalid', MAAS_API_KEY: 'fixture', POPOST_CLI_PATH: cliPath,
+    POPOST_VISION_PYTHON: 'local-python',
   } });
   const db = new WorkbenchDb(':memory:');
   const hub = new JobEventHub();
   const runner = vi.fn(async (_: string, args: readonly string[]) => {
+    if (args[0] === '-I') return { code: 0, stdout: JSON.stringify([0, 1].map(index => ({
+      index, subject: 1, semantic: 1, direction: 'right', otherDirection: index && vision.reverse ? 'left' : 'right',
+      phase: 0.5, reversed: false,
+    }))), stderr: '' };
     if (args[0] === '-i') return { code: 1, stdout: '', stderr: 'Duration: 00:00:06.00' };
     const dimensions = Object.fromEntries(['structure', 'transitions', 'rhythm', 'camera', 'motion', 'picture', 'colour']
       .map(k => [k, { score: 1, n: 1, detail: { reference: 1, other: 1, paired: 1 } }]));
     const shots = [1, 2].map(shot => ({ shot, paired: 'cuts', score: 0.8, reference: { from: 3 * (shot - 1), to: shot * 3 },
+      other: { from: 3 * (shot - 1), to: shot * 3 },
       scores: { picture: 0.9, colour: 0.8 }, ...(shot === 1 ? { cameraScore: 1 } : {}),
       motionEvents: { reference: 2 - shot, other: 2 - shot, matched: 2 - shot, missed: [] } }));
     const stdout = JSON.stringify({
@@ -139,6 +145,49 @@ it('checks the rendered script despite later edits and evicts evidence from repl
   expect(fresh.quality?.reasons.join('')).not.toContain('覆盖率低于');
 });
 
+it('blocks an opposite direction on list, detail and approval, then remeasures on correction without generating', async () => {
+  const vision = { reverse: true };
+  const { job, db, jobs, call, produce, out } = await setup(0.99, vision);
+  expect((await call('quality/recheck')).status).toBe(200);
+  const failed = db.getJob(job.id)!.result!.quality!;
+  const list = await (await fetch(jobs)).json() as { jobs: JobRecord[] };
+  const detail = await (await fetch(jobs + '/' + job.id)).json() as { job: JobRecord };
+  for (const q of [failed, list.jobs[0]!.result!.quality!, detail.job.result!.quality!]) {
+    expect(q.status).toBe('needs_iteration');
+    expect(q.shots![1]!.visual?.[0]?.otherDirection).toBe('left');
+    expect(q.issues[0]?.repairs?.['host-seg-02']).toContain('向右');
+    expect(q.canApprove).toBeFalsy();
+  }
+  expect((await call('quality/approve', failed)).status).toBe(409);
+  writeFileSync(out, 'corrected');
+  vision.reverse = false;
+  expect((await call('quality/recheck')).status).toBe(200);
+  expect(db.getJob(job.id)!.result!.quality).toMatchObject({ status: 'accepted', issues: [] });
+  expect(produce).not.toHaveBeenCalled();
+});
+
+it('never assigns a previously rendered host to an insert moved after export', async () => {
+  const { job, plan, db, call, runner } = await setup(.99);
+  const insert = { id: 'insert', kind: 'broll' as const, mode: 'cutaway' as const, seconds: 4, aspect: '9:16',
+    prompt: '茶', splitStartSec: 0, splitEndSec: 3 };
+  plan.shots.push(insert);
+  db.updateJob(job.id, { plan });
+  expect((await call('quality/recheck')).status).toBe(200);
+  const prior = db.getJob(job.id)!.result!.quality!;
+  expect(prior.shots![0]!.visual![0]!.clipId).toBe('insert');
+  Object.assign(insert, { splitStartSec: 3, splitEndSec: 6 });
+  expect((await call('plan', { plan }, 'PATCH')).status).toBe(200);
+  runner.mockClear();
+  const review = await call('quality/recheck');
+  expect(review.status).toBe(409);
+  expect(await review.text()).toContain('重新渲染');
+  expect((await call('quality/approve', prior)).status).toBe(409);
+  expect(runner).not.toHaveBeenCalled();
+  Object.assign(insert, { splitStartSec: 0, splitEndSec: 3 });
+  expect((await call('plan', { plan }, 'PATCH')).status).toBe(200);
+  expect((await call('quality/recheck')).status).toBe(200);
+});
+
 it('refuses manual approval of hard similarity failures even for a current report and unchanged file', async () => {
   const { job, db, call } = await setup(0.5);
   expect((await call('quality/recheck')).status).toBe(200);
@@ -160,11 +209,40 @@ it('expires approvals and pending review permissions made under the old threshol
     expect(row.result?.quality?.status).toBe('needs_review');
     expect(row.result?.quality?.canApprove).toBeFalsy();
     expect(row.result?.quality?.reasons.join('')).toContain('重新质检');
+    expect(row.result?.quality?.shots?.some(s => s.status === 'accepted')).toBe(false);
   }
   db.updateJob(job.id, { result: { ...prior, quality: stale } });
   expect((await call('quality/approve', stale)).status).toBe(409);
   expect((await call('quality/recheck')).status).toBe(200);
-  expect(db.getJob(job.id)!.result?.quality?.policyVersion).toBe(2);
+  expect(db.getJob(job.id)!.result?.quality?.policyVersion).toBe(3);
+});
+
+it('expires visual approval on a same-path anchor replacement, removal and composition change', async () => {
+  const { job, db, call, jobs, plan } = await setup();
+  const relPath = 'anchor.png';
+  const register = (id: string) => {
+    writeFileSync(join(job.workDir, relPath), id);
+    db.upsertAsset({ id, role: 'anchor_image', relPath, jobId: job.id, filename: relPath, mime: 'image/png', sizeBytes: id.length });
+  };
+  register('first');
+  for (const change of [
+    () => register('second'), () => db.deleteAssetsByRoles(job.id, ['anchor_image']),
+    () => db.updateJob(job.id, { plan: { ...plan, shots: [...plan.shots, {
+      id: 'insert', kind: 'broll', mode: 'cutaway', seconds: 4, aspect: '9:16', prompt: '', splitStartSec: 3, splitEndSec: 6,
+    }] } }),
+  ]) {
+    expect((await call('quality/recheck')).status).toBe(200);
+    const report = db.getJob(job.id)!.result!.quality!;
+    expect(report.canApprove).toBe(true);
+    change();
+    const list = await (await fetch(jobs)).json() as { jobs: JobRecord[] };
+    const detail = await (await fetch(jobs + '/' + job.id)).json() as { job: JobRecord };
+    for (const row of [list.jobs[0]!, detail.job]) {
+      expect(row.result!.quality?.canApprove).toBeFalsy();
+      expect(row.result!.quality?.basis).toEqual(report.basis);
+    }
+    expect((await call('quality/approve', report)).status).toBe(409);
+  }
 });
 
 it('rechecks locally and accepts a manual verdict only once for the reviewed bytes', async () => {
@@ -185,7 +263,8 @@ it('rechecks locally and accepts a manual verdict only once for the reviewed byt
   expect(db.getJob(job.id)!.result?.quality).toMatchObject({ status: 'accepted', manual: true });
   expect((await call('quality/approve', after)).status).toBe(409);
   expect(produce).not.toHaveBeenCalled();
-  expect(runner.mock.calls.map(([, args]) => args[2]).filter(Boolean)).toEqual(['compare', 'look', 'compare', 'look']);
+  expect(runner.mock.calls.map(([, args]) => args[0] === '-I' ? 'vision' : args[2]).filter(Boolean))
+    .toEqual(['compare', 'vision', 'look', 'compare', 'vision', 'look']);
 });
 
 it('keeps a pending Studio sync reason on sync, list and detail when automatic review is unavailable', async ctx => {

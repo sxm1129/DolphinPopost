@@ -47,6 +47,7 @@ import {
 } from './storyboard.ts';
 import { artifactHash } from './quality.ts';
 import { reviewStoredShots } from './fidelity.ts';
+import { expireVisual, LAYOUT_CHANGED, layoutChanged, layoutStamp, visualStamp } from './vision.ts';
 import {
   parseAnchorKeyFile,
   probeMediaDuration,
@@ -947,9 +948,14 @@ function studioExportIsStale(projectDir: string, candidate: StudioExportCandidat
   }
 }
 
-function invalidateChangedOutput(job: JobRecord): JobRecord {
+function invalidateChangedOutput(job: JobRecord, db: WorkbenchDb): JobRecord {
   const stored = job.result?.quality;
-  const report = stored && reviewStoredShots(stored);
+  let report = stored && reviewStoredShots(stored);
+  if (report && layoutChanged(job)) {
+    report = expireVisual(report, LAYOUT_CHANGED);
+  } else if (report?.visualStamp && report.visualStamp !== visualStamp(job.assets ? job : { ...job, assets: db.listAssets(job.id) })) {
+    report = expireVisual(report);
+  }
   if (report !== stored) job = { ...job, result: { ...job.result, quality: report } };
   // Before versioning, an interrupted review could leave only a reason and no verdict.
   const pending = report?.status === 'needs_review' && !report.canApprove && !report.manual &&
@@ -957,6 +963,8 @@ function invalidateChangedOutput(job: JobRecord): JobRecord {
   if (report && !pending && report.policyVersion !== QUALITY_POLICY_VERSION) {
     job = { ...job, result: { ...job.result, quality: {
       ...report, status: report.status === 'needs_iteration' ? 'needs_iteration' : 'needs_review',
+      shots: report.shots?.map(s => s.status === 'accepted' ? { ...s, status: 'needs_review' } : s),
+      issues: report.issues.map(issue => ({ ...issue, repairs: undefined })),
       manual: false, canApprove: false, reasons: ['逐镜验收标准已升级，请重新质检后再确认。'],
     } } };
   }
@@ -982,7 +990,7 @@ function enrichJobWithStudioState(
   db: WorkbenchDb,
   getDefaultImageModel?: () => string,
 ): JobRecord {
-  job = invalidateChangedOutput(job);
+  job = invalidateChangedOutput(job, db);
   try {
     const projectDir = resolveInside(job.workDir, 'project');
     if (!projectDir) return job;
@@ -1860,7 +1868,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
         const limit = parsePaginationParam(url.searchParams.get('limit'), 50, 1, 200);
         const offset = parsePaginationParam(url.searchParams.get('offset'), 0, 0, Number.MAX_SAFE_INTEGER);
         const total = deps.db.countJobs();
-        const jobs = deps.db.listJobs(limit, offset).map(invalidateChangedOutput);
+        const jobs = deps.db.listJobs(limit, offset).map(job => invalidateChangedOutput(job, deps.db));
         sendJson(res, 200, { jobs, total, limit, offset });
         return;
       }
@@ -2104,6 +2112,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                 const nextResult: JobResult = { ...currentJob.result };
                 delete nextResult.anchorImageUrl;
                 delete nextResult.anchorPromptStale;
+                if (nextResult.quality?.visualStamp) nextResult.quality = expireVisual(nextResult.quality);
                 safePatch.result = Object.keys(nextResult).length > 0 ? nextResult : null;
               }
             }
@@ -2477,6 +2486,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
 
             let updated: JobRecord | null = deps.db.updateJob(jobId, {
               plan: validatedPlan,
+              // Capture the last known layout before the first edit of a legacy export.
+              ...(currentJob.result?.outputMp4Url && !currentJob.result.renderedLayout && currentJob.plan
+                ? { result: { ...currentJob.result, renderedLayout: layoutStamp(currentJob.plan) } } : {}),
               ...(nextVoiceMode ? { voiceMode: nextVoiceMode } : {}),
             });
             if (!updated) {
@@ -2711,7 +2723,8 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             if (!current.result?.outputMp4Url || !file || !existsSync(file)) {
               throw new HttpError(409, '没有可供质检的成片。');
             }
-            const result = { ...invalidateChangedOutput(current).result };
+            if (layoutChanged(current)) throw new HttpError(409, LAYOUT_CHANGED);
+            const result = { ...invalidateChangedOutput(current, deps.db).result };
             const report = result.quality;
             if (sub === 'quality/approve') {
               if (report?.policyVersion !== QUALITY_POLICY_VERSION || report.status !== 'needs_review' || !report.canApprove || !report.artifactHash ||
@@ -2847,7 +2860,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             }
             // The file has already changed. Invalidate the previous verdict even if the review is interrupted.
             let updated = deps.db.updateJob(jobId, { result: nextResult });
-            if (updated?.plan && resolved.tools.ffmpegAvailable && existsSync(resolved.tools.cliPath)) {
+            if (updated?.plan && !layoutChanged(updated) && resolved.tools.ffmpegAvailable && existsSync(resolved.tools.cliPath)) {
               deps.hub.emit(jobId, 'job', updated);
               const reviewed = await deps.pipeline.reviewOutput(updated, op.signal, { studio: true, basis: nextResult.quality?.basis });
               op.signal.throwIfAborted();

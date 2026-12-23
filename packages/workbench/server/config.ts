@@ -47,6 +47,7 @@ export interface ResolvedToolPaths {
   ttsAdapterPath: string;
   asrCmd: string | null;
   ocrCmd: string | null;
+  vision?: { python: string; model: string };
   ffmpegBin: string;
   ffmpegAvailable: boolean;
 }
@@ -633,6 +634,11 @@ export function detectTools(
     env.HOME ?? '',
     env.POPOST_ASR_CMD ?? '',
     env.POPOST_OCR_CMD ?? '',
+    env.POPOST_VISION_PYTHON ?? '',
+    env.POPOST_VISION_MODEL ?? '',
+    env.CONDA_PREFIX ?? '',
+    env.HF_HOME ?? '',
+    env.HF_HUB_CACHE ?? '',
     env.POPOST_FFMPEG ?? '',
     env.PATH ?? '',
   ]);
@@ -649,6 +655,7 @@ export function detectTools(
   const ttsAdapterPath = join(repoRoot, 'skills/popost/tools/video/tts-openai-compatible/tts.mjs');
 
   const home = asTrimmedString(env.HOME) || homedir();
+  const localPath = (path: string) => /^~([\\/]|$)/.test(path) ? resolve(home, path.slice(2)) : resolve(path);
   const defaultAsrPy = findVenvPython(home, 'popost-asr');
   const defaultAsrScript = join(repoRoot, 'skills/popost/tools/video/asr-faster-whisper/asr.py');
   const asrCmd =
@@ -666,6 +673,12 @@ export function detectTools(
       : null);
 
   const ffmpegBin = asTrimmedString(env.POPOST_FFMPEG) || 'ffmpeg';
+  const model = asTrimmedString(env.POPOST_VISION_MODEL) || '';
+  const cache = env.HF_HUB_CACHE || join(env.HF_HOME || join(home, '.cache/huggingface'), 'hub');
+  const cached = existsSync(join(cache, 'models--sentence-transformers--clip-ViT-B-32/refs/main'));
+  const conda = join(env.CONDA_PREFIX || join(home, 'miniconda3'), process.platform === 'win32' ? 'python.exe' : 'bin/python');
+  const python = asTrimmedString(env.POPOST_VISION_PYTHON) || findVenvPython(home, 'popost-vision') ||
+    ((model || cached) && existsSync(conda) ? conda : null);
   const ffmpegAvailable = detectCommand(ffmpegBin, ['-version']);
 
   const value: ResolvedToolPaths = {
@@ -675,6 +688,10 @@ export function detectTools(
     ttsAdapterPath,
     asrCmd,
     ocrCmd,
+    ...(python ? { vision: {
+      python: /[\\/]/.test(python) ? localPath(python) : python,
+      model: model ? localPath(model) : '',
+    } } : {}),
     ffmpegBin,
     ffmpegAvailable,
   };
@@ -848,6 +865,7 @@ export class ConfigStore {
         ffmpeg: resolved.tools.ffmpegAvailable,
         asr: Boolean(resolved.tools.asrCmd),
         ocr: Boolean(resolved.tools.ocrCmd),
+        vision: Boolean(resolved.tools.vision),
         genAdapter: existsSync(resolved.tools.genAdapterPath),
         ttsAdapter: existsSync(resolved.tools.ttsAdapterPath),
       },

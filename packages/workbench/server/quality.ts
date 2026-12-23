@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { complete, inspectComparison, type FidelityComparison } from './fidelity.ts';
+import { inspectVisual } from './visual-review.ts';
+import type { VisionReader } from './vision.ts';
 import { QUALITY_POLICY_VERSION, type JobRecord, type QualityReport } from '../shared/types.ts';
 import { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
 import type { ChildRunner, ChildRunResult } from './pipeline.ts';
@@ -24,6 +26,7 @@ interface Verdict {
 
 interface Input {
   job: JobRecord;
+  vision: VisionReader | null;
   runner: ChildRunner;
   cliPath: string;
   env: NodeJS.ProcessEnv;
@@ -84,7 +87,10 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
 
   const comparison = await run<Comparison>('compare', 'ref/measure.json', OUTPUT);
   const compared = comparison.ok && comparison.body && complete(comparison.body, basis.shotCount) ? comparison.body : null;
-  if (compared) inspectComparison(compared, quality, { failures, review, missing }, plan, input.templateFps);
+  if (compared) {
+    inspectComparison(compared, quality, { failures, review, missing }, plan, input.templateFps);
+    await inspectVisual(job, compared, quality, { failures, review, missing }, input.vision, signal);
+  }
   else missing.push('未取得完整的逐镜对比结果，请检查参考片测量文件后重新验收。');
 
   // Always keep the overview. Ask the CLI for extra samples only when the overview missed a required unit.

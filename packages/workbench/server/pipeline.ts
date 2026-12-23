@@ -53,6 +53,7 @@ import { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
 import { addSingleShotCues, checkReferenceTiming, mapReferenceShots, type ShotTemplate } from './reference-shots.ts';
 import { selectSourceFrame, type WindowMeasure } from './shot-window.ts';
 import { assessQuality } from './quality.ts';
+import { expireVisual, layoutStamp, localVision, stageSubjects, visualStamp } from './vision.ts';
 export { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
 import { composeMasterClip, normalizeClip, type HostClipInput, type SecondaryClipInput } from './composer.ts';
 import {
@@ -1629,7 +1630,8 @@ export class ReplicationPipeline {
           anchorStrategy: strategy,
           models: { ...latest.models, image: imageModel },
           plan: nextPlan,
-          result: { ...(latest.result ?? {}), anchorImageUrl: anchorUrl },
+          result: { ...(latest.result ?? {}), anchorImageUrl: anchorUrl,
+            ...(latest.result?.quality?.visualStamp ? { quality: expireVisual(latest.result.quality) } : {}) },
         });
         if (updated && !opts.skipJobEmit) this.emitJob(jobId, updated);
       }
@@ -2026,6 +2028,11 @@ export class ReplicationPipeline {
         ...mapping,
       };
 
+      const vision = localVision(resolved.tools, job.workDir, this.runner, signal);
+      if (vision && (plan.referenceShots || measuredSingleShot)) {
+        const staged = await stageSubjects(plan, vision, !!personAsset, signal);
+        if (!staged) this.log(jobId, 'warn', 'plan', '未取得完整的本地视觉提示，请核对主体与动作。');
+      }
       const totalChars = rewritten.beats.reduce((sum, b) => sum + countTtsChars(b.newText), 0);
       const includeAnchorImage =
         Boolean(personAsset) && job.anchorStrategy !== 'raw_original' && spanSec <= MAX_TOTAL_DURATION_SEC;
@@ -2190,6 +2197,7 @@ export class ReplicationPipeline {
       return [stat.size, stat.mtimeMs, stat.ctimeMs].join('/');
     };
     const before = stamp();
+    const inputs = visualStamp(job);
     const reviewDir = 'review/shots';
     const env = stripApiSecrets(process.env, { includePopostHome: true });
     env.POPOST_FFMPEG = tools.ffmpegBin;
@@ -2200,11 +2208,14 @@ export class ReplicationPipeline {
     rmSync(join(job.workDir, reviewDir), { recursive: true, force: true });
     const { quality, lookStdout } = await assessQuality({
       job, signal, env, runner: this.runner, cliPath: tools.cliPath, durationSec, hasAudio, ...options,
+      vision: localVision(tools, job.workDir, this.runner, signal),
       templateFps: readOptionalJson<RawTemplateJson>(join(job.workDir, 'template/template.json'))?.canvas?.fps,
     });
     assertNotAborted(signal);
     if (!existsSync(file) || stamp() !== before) throw new Error('质检时成片已更改，请重新质检。');
     quality.fileStamp = before;
+    if (inputs !== visualStamp(this.db.getJob(job.id) ?? job)) throw new Error('质检时视觉参考已更改，请重新质检。');
+    quality.visualStamp = inputs;
     quality.source = options.studio ? 'studio' : 'render';
     const sheet = findReviewSheetRelPath(job.workDir, reviewDir, lookStdout);
     return {
@@ -3074,6 +3085,7 @@ export class ReplicationPipeline {
         ...prevResult,
         outputMp4Url: `${finalAsset.url}?v=${Date.now()}`,
         renderedVoiceMode: job.voiceMode,
+        renderedLayout: layoutStamp(plan),
         ...(producedNarrationUrl ? { clonedWavUrl: producedNarrationUrl } : {}),
         ...reviewed,
         ...(speechShare !== undefined ? { speechShare } : {}),

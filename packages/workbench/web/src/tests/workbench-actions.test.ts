@@ -289,6 +289,25 @@ it('separates missed events from motion amount and seeks both players to the wor
   expect(request).not.toHaveBeenCalled();
 });
 
+it('explains paired visual evidence and seeks directly to the affected clip', async () => {
+  withOutput();
+  job.result!.quality = {
+    status: 'needs_iteration', checkedAt: job.updatedAt, reasons: ['视觉检查未通过'], issues: [],
+    shots: [{ shot: 2, fromSec: 2, toSec: 6, atSec: 3, outputAtSec: 2.9, status: 'needs_iteration',
+      score: 0.96, scores: {}, visual: [{ clipId: 'host-seg-02', target: 'anchor', subject: 0.53, semantic: 0.89,
+        direction: 'right', otherDirection: 'left', action: '行走', otherAction: '跑步', atSec: 5.1, outputAtSec: 4.6, reversed: false,
+        status: 'needs_iteration' }] }],
+  };
+  act(() => root.render(createElement(Step4Deliver, { ...props, job })));
+  const text = container.querySelector('[aria-label="成片质检"]')!.textContent;
+  for (const label of ['主体外观 53%', '指定人物图', '场景语义 89%', '向右 → 向左', '行走 → 跑步']) {
+    expect(text).toContain(label);
+  }
+  await click('定位片段');
+  expect(Array.from(container.querySelectorAll('video'), v => v.currentTime)).toEqual([5.1, 4.6]);
+  expect(request).not.toHaveBeenCalled();
+});
+
 it('keeps separate diagnostic positions after delayed seek events and clears the offset on restart', async () => {
   withOutput();
   job.result!.quality = {
@@ -387,6 +406,22 @@ it('appends only the mapped repair to the edited prompt once and leaves paid red
   await click('确认并开始付费生成');
   expect(JSON.parse(request.mock.calls[0]![1].body).plan.shots[1].prompt).toBe('手动编辑\n手臂继续向右移动');
   expect(JSON.parse(request.mock.calls[1]![1].body).redoClipIds).toEqual(['second']);
+});
+
+it('offers a cutaway correction only on its visible secondary clip across multiple shots', async () => {
+  withOutput();
+  job.plan!.shotCount = 2;
+  job.plan!.shots.push({ id: 'insert', kind: 'broll', mode: 'cutaway', seconds: 4, aspect: '9:16', prompt: '产品',
+    splitStartSec: 2, splitEndSec: 6 });
+  job.result!.quality = {
+    status: 'needs_iteration', checkedAt: job.updatedAt, reasons: [],
+    issues: [{ shot: 1, fromSec: 2, toSec: 6, reason: '运动反向', repairs: { insert: '向右横移' } }],
+  };
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  await click('应用修复建议');
+  expect(container.querySelector<HTMLTextAreaElement>('#step2-shot-insert')!.value).toBe('产品\n向右横移');
+  expect(container.querySelector<HTMLTextAreaElement>('#step2-shot-host')!.value).toBe('已修改');
+  expect(request).not.toHaveBeenCalled();
 });
 
 it('respects the exact prompt limit on a single-shot job without a reference map', async () => {

@@ -146,7 +146,29 @@ export const FIDELITY_LIMITS = {
   motion: [0.35, 0.65], camera: [0.35, 0.65], transitions: [0.50, 0.75],
   rhythm: [0.45, 0.70], structure: [0.80, 0.90],
 } as const;
-export const QUALITY_POLICY_VERSION = 2;
+export const QUALITY_POLICY_VERSION = 3;
+
+// Cosine similarities of foreground crops and whole frames. Kept separate
+// from the CLI composite, so a cut/colour match cannot mask a wrong subject.
+export const VISUAL_LIMITS = { subject: [0.72, 0.84], semantic: [0.72, 0.87] } as const;
+export const MOTION_LABELS = {
+  left: '向左', right: '向右', up: '向上', down: '向下', still: '静止', unknown: '方向不确定',
+};
+export interface VisualCheck {
+  clipId?: string;
+  target: 'anchor' | 'reference';
+  subject: number;
+  semantic: number;
+  direction: keyof typeof MOTION_LABELS;
+  otherDirection: keyof typeof MOTION_LABELS;
+  action?: string;
+  otherAction?: string;
+  reversed: boolean;
+  continuity?: number;
+  atSec: number;
+  outputAtSec: number;
+  status: 'accepted' | 'needs_review' | 'needs_iteration';
+}
 
 export interface EventCounts {
   reference: number;
@@ -164,6 +186,7 @@ export interface ShotQuality {
   score: number;
   scores: Partial<Record<'motion' | 'picture' | 'colour' | 'camera' | 'transition', number>>;
   motionRatio?: number;
+  visual?: VisualCheck[];
   motionEvents?: EventCounts;
   status: 'accepted' | 'needs_review' | 'needs_iteration';
 }
@@ -175,6 +198,7 @@ export interface QualityReport {
   basis?: { shotCount: number; referenceDurationSec: number; spoken: boolean; strict: boolean };
   source?: 'render' | 'studio';
   fileStamp?: string;
+  visualStamp?: string;
   canApprove?: boolean;
   manual?: boolean;
   status: 'accepted' | 'needs_review' | 'needs_iteration';
@@ -192,6 +216,7 @@ export interface QualityReport {
 
 export interface JobResult {
   quality?: QualityReport;
+  renderedLayout?: string;
   outputMp4Url?: string;
   refClipMp4Url?: string;
   anchorImageUrl?: string;
@@ -263,6 +288,7 @@ export interface WorkbenchPublicConfig {
     ffmpeg: boolean;
     asr: boolean;
     ocr: boolean;
+    vision?: boolean;
     genAdapter: boolean;
     ttsAdapter: boolean;
   };
