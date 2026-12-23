@@ -18,7 +18,7 @@ import { StudioProcessPool } from '../studio-pool.ts';
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
-async function setup() {
+async function setup(composite = 0.8) {
   const dir = mkdtempSync(join(tmpdir(), 'wb-qa-'));
   const cliPath = join(dir, 'cli.js');
   writeFileSync(cliPath, '');
@@ -31,10 +31,12 @@ async function setup() {
     if (args[0] === '-i') return { code: 1, stdout: '', stderr: 'Duration: 00:00:06.00' };
     const dimensions = Object.fromEntries(['structure', 'transitions', 'rhythm', 'camera', 'motion', 'picture', 'colour']
       .map(k => [k, { score: 1, n: 1, detail: { reference: 1, other: 1, paired: 1 } }]));
-    const shots = [1, 2].map(shot => ({ shot, paired: 'cuts', score: 0.8, reference: { from: 3 * (shot - 1), to: shot * 3 } }));
+    const shots = [1, 2].map(shot => ({ shot, paired: 'cuts', score: 0.8, reference: { from: 3 * (shot - 1), to: shot * 3 },
+      scores: { picture: 0.9, colour: 0.8 }, ...(shot === 1 ? { cameraScore: 1 } : {}),
+      motionEvents: { reference: 2 - shot, other: 2 - shot, matched: 2 - shot, missed: [] } }));
     const stdout = JSON.stringify({
       ok: true, deliverable: true, review: { unseen: [], worstUnseen: [], compared: true },
-      ...(args[2] === 'compare' ? { composite: 0.5, dimensions, shots } : {}),
+      ...(args[2] === 'compare' ? { composite, dimensions, shots } : {}),
     });
     return { code: 0, stdout, stderr: '' };
   });
@@ -137,13 +139,41 @@ it('checks the rendered script despite later edits and evicts evidence from repl
   expect(fresh.quality?.reasons.join('')).not.toContain('覆盖率低于');
 });
 
+it('refuses manual approval of hard similarity failures even for a current report and unchanged file', async () => {
+  const { job, db, call } = await setup(0.5);
+  expect((await call('quality/recheck')).status).toBe(200);
+  const report = db.getJob(job.id)!.result!.quality!;
+  expect(report).toMatchObject({ status: 'needs_iteration', composite: 0.5 });
+  expect(report.canApprove).toBeFalsy();
+  expect((await call('quality/approve', report)).status).toBe(409);
+});
+
+it('expires approvals and pending review permissions made under the old thresholds on list, detail and approve', async () => {
+  const { job, db, call, jobs } = await setup();
+  expect((await call('quality/recheck')).status).toBe(200);
+  const prior = db.getJob(job.id)!.result!;
+  const stale = { ...prior.quality!, policyVersion: undefined, composite: 0.646 };
+  db.updateJob(job.id, { result: { ...prior, quality: { ...stale, status: 'accepted' } } });
+  const list = await (await fetch(jobs)).json() as { jobs: JobRecord[] };
+  const detail = await (await fetch(jobs + '/' + job.id)).json() as { job: JobRecord };
+  for (const row of [list.jobs[0]!, detail.job]) {
+    expect(row.result?.quality?.status).toBe('needs_review');
+    expect(row.result?.quality?.canApprove).toBeFalsy();
+    expect(row.result?.quality?.reasons.join('')).toContain('重新质检');
+  }
+  db.updateJob(job.id, { result: { ...prior, quality: stale } });
+  expect((await call('quality/approve', stale)).status).toBe(409);
+  expect((await call('quality/recheck')).status).toBe(200);
+  expect(db.getJob(job.id)!.result?.quality?.policyVersion).toBe(2);
+});
+
 it('rechecks locally and accepts a manual verdict only once for the reviewed bytes', async () => {
   const { job, db, call, out, runner, produce } = await setup();
   const recheck = async () => {
     const res = await call('quality/recheck');
     expect(res.status).toBe(200);
     const { quality } = db.getJob(job.id)!.result!;
-    expect(quality).toMatchObject({ status: 'needs_review', canApprove: true, composite: 0.5 });
+    expect(quality).toMatchObject({ status: 'needs_review', canApprove: true, composite: 0.8 });
     return { checkedAt: quality!.checkedAt, artifactHash: quality!.artifactHash };
   };
   const before = await recheck();
@@ -170,7 +200,7 @@ it('invalidates the old acceptance and reviews the actual Studio export on sync'
   execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=120x200:d=6', join(exports, 'fresh.mp4')]);
   expect((await call('studio/sync')).status).toBe(200);
   const quality = db.getJob(job.id)!.result!.quality!;
-  expect(quality).toMatchObject({ status: 'needs_review', source: 'studio', composite: 0.5 });
+  expect(quality).toMatchObject({ status: 'needs_review', source: 'studio', composite: 0.8 });
   expect(quality.artifactHash).not.toBe(old.artifactHash);
   expect(quality.manual).toBeUndefined();
   expect((await call('quality/approve', receipt)).status).toBe(409);

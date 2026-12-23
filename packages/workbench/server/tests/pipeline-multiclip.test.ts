@@ -132,6 +132,63 @@ describe('pipeline multi-clip orchestration', () => {
     expect(paid).toHaveLength(4);
   });
 
+  it.skipIf(spawnSync('ffmpeg', ['-version']).status !== 0).each(['native_host', 'clone_narration'] as const)(
+    'aligns delayed action only on fixed timelines, reserving the entire tail for voice reflow (%s)', async voiceMode => {
+      const video = execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i',
+        "color=black:s=160x284:r=24:d=4,drawbox=w=iw:h=ih:color=white:t=fill:enable='gte(t,1.5)'",
+        '-c:v', 'libx264', '-f', 'matroska', 'pipe:1']);
+      const { db, job, paid, workDir, pipeline, signal, template } = setupSilentJob(video);
+      const clone = voiceMode === 'clone_narration';
+      Object.assign(template, { format: 'popost-video-template', shots: [{ frames: 60 }, { frames: 60 }, { frames: 120 }],
+        ...(clone ? { captions: { beats: [{ start: 0, end: 60 }] } } : {}) });
+      await pipeline.runAnalyzeStage(job.id, signal);
+      if (clone) {
+        const plan = db.getJob(job.id)!.plan!;
+        plan.beats = [{ index: 0, startSec: 0, endSec: 2, originalText: '茶', newText: '茶' }];
+        db.updateJob(job.id, { plan, voiceMode });
+        writeFileSync(join(workDir, 'inputs/ref.wav'), 'audio');
+        db.upsertAsset({ id: 'voice', jobId: job.id, role: 'ref_audio', filename: 'ref.wav', relPath: 'inputs/ref.wav',
+          mime: 'audio/wav', sizeBytes: 5 });
+      }
+      const data = Buffer.alloc(16 * 16 * 8 * 30);
+      data.fill(255, 15 * 256, 60 * 256);
+      data.fill(255, 105 * 256, 120 * 256);
+      const ref = join(workDir, 'ref');
+      mkdirSync(ref, { recursive: true });
+      writeFileSync(join(ref, 'measure.json'), JSON.stringify({
+        source: { fps: 30, frames: 240 },
+        shots: [{ start: 0, end: 60 }, { start: 60, end: 120 }, { start: 120, end: 240 }],
+        signature: { every: 1, width: 16, height: 16, count: 240, data: data.toString('base64') },
+      }));
+      await pipeline.runProduceStage(job.id, signal);
+      expect(db.getJob(job.id)?.errorMessage).toBeNull();
+      const fill = JSON.parse(readFileSync(join(workDir, 'fill.json'), 'utf8'));
+      expect(fill.keepCuts).toBe(true);
+      expect(fill.shots.map((s: { in: number }) => s.in)).toEqual(clone ? [0, 0, 0] : [24, 0, 0]);
+      expect(paid).toHaveLength(3);
+      writeFileSync(join(ref, 'measure.json'), '{"signature":{}}');
+      await pipeline.runProduceStage(job.id, signal);
+      expect(JSON.parse(readFileSync(join(workDir, 'fill.json'), 'utf8')).shots[0].in).toBe(0);
+      expect(paid).toHaveLength(3);
+    });
+
+  it('keeps the measured single-shot staging when supplying native speech directions', async () => {
+    const { db, job, workDir, paid, pipeline, signal, template } = setupSilentJob();
+    Object.assign(template, { format: 'popost-video-template', captions: { beats: [{ start: 0, end: 30 }] } });
+    mkdirSync(join(workDir, 'ref'), { recursive: true });
+    writeFileSync(join(workDir, 'ref/measure.json'), JSON.stringify({
+      source: { fps: 30 }, shots: [{ start: 0, end: 240, camera: { kind: 'static' } }],
+    }));
+    await pipeline.runAnalyzeStage(job.id, signal);
+    const plan = db.getJob(job.id)!.plan!;
+    plan.detectedLanguage = 'zh';
+    plan.beats = [{ index: 0, startSec: 0, endSec: 1, originalText: '茶', newText: '茶' }];
+    db.updateJob(job.id, { plan });
+    await pipeline.runProduceStage(job.id, signal);
+    expect(paid[0]!.prompt).toMatch(/固定机位.*在本镜有效时长内.*茶/);
+    expect(paid[0]!.prompt).not.toContain('全程');
+  });
+
   it('resumes an already paid redo after a download failure without damaging the last clip', async () => {
     let submissions = 0;
     const { db, job, workDir, pipeline, signal, template } = setupSilentJob(undefined, async (_, args) => {

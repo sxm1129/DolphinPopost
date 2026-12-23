@@ -50,7 +50,8 @@ import {
 } from './maas-client.ts';
 
 import { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
-import { checkReferenceTiming, mapReferenceShots, type ShotTemplate } from './reference-shots.ts';
+import { addSingleShotCues, checkReferenceTiming, mapReferenceShots, type ShotTemplate } from './reference-shots.ts';
+import { selectSourceFrame, type WindowMeasure } from './shot-window.ts';
 import { assessQuality } from './quality.ts';
 export { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
 import { composeMasterClip, normalizeClip, type HostClipInput, type SecondaryClipInput } from './composer.ts';
@@ -1981,8 +1982,9 @@ export class ReplicationPipeline {
           : {}),
       });
 
-      const mapping = mapReferenceShots(readOptionalJson<RawTemplateJson>(join(job.workDir, 'template/template.json')),
-        legacyShots, job.topic, targetAspect);
+      const sourceTemplate = readOptionalJson<RawTemplateJson>(templateFile);
+      const measurement = readOptionalJson<RawMeasureJson>(measurePath);
+      const mapping = mapReferenceShots(sourceTemplate, legacyShots, job.topic, targetAspect, measurement);
       const { shots } = mapping;
       const noScript = !rewritten.beats.some((beat) => unmarkCaptionText(beat.newText).trim());
       const rewriteWarning = noScript
@@ -1999,6 +2001,7 @@ export class ReplicationPipeline {
           shot.prompt = `${orientationDesc}，${segment}围绕「${subject}」展示相关场景和自然动作，保持主体和画面风格连贯。`;
         }
       }
+      const measuredSingleShot = addSingleShotCues(sourceTemplate, shots, measurement, job.topic);
       const captionShowAll =
         rewritten.beats.length > 0 && rewritten.beats.some((b) => b.shown === false);
       const plan: JobPlan = {
@@ -2019,6 +2022,7 @@ export class ReplicationPipeline {
         detectedLanguage,
         ...(captionShowAll ? { captionShowAll: true } : {}),
         beats: rewritten.beats,
+        ...(measuredSingleShot ? { measuredSingleShot } : {}),
         ...mapping,
       };
 
@@ -2196,6 +2200,7 @@ export class ReplicationPipeline {
     rmSync(join(job.workDir, reviewDir), { recursive: true, force: true });
     const { quality, lookStdout } = await assessQuality({
       job, signal, env, runner: this.runner, cliPath: tools.cliPath, durationSec, hasAudio, ...options,
+      templateFps: readOptionalJson<RawTemplateJson>(join(job.workDir, 'template/template.json'))?.canvas?.fps,
     });
     assertNotAborted(signal);
     if (!existsSync(file) || stamp() !== before) throw new Error('质检时成片已更改，请重新质检。');
@@ -2469,6 +2474,7 @@ export class ReplicationPipeline {
         doneMsg: string;
       }
       const pendingTasks: GenTaskSpec[] = [];
+      const measuredStaging = plan.referenceShots || plan.measuredSingleShot;
 
       for (let idx = 0; idx < hostOutPaths.length; idx++) {
         const { shot, path: outPath } = hostOutPaths[idx]!;
@@ -2477,12 +2483,12 @@ export class ReplicationPipeline {
         const segScript = effectiveLanguage === 'zh' ? segLines.join('，') : segLines.join(', ');
         let promptText: string;
         if (job.voiceMode !== 'native_host') {
-          promptText = `${shot.prompt} ${plan.referenceShots ? '' : '人物自然微笑互动展示，'}无口播台词，无字幕，无水印。`;
+          promptText = `${shot.prompt} ${measuredStaging ? '' : '人物自然微笑互动展示，'}无口播台词，无字幕，无水印。`;
         } else if (segLines.length === 0) {
-          const direction = !plan.referenceShots && (hasSpokenBeats || firstFramePath) ? '人物自然面对镜头展示与互动，' : '';
+          const direction = !measuredStaging && (hasSpokenBeats || firstFramePath) ? '人物自然面对镜头展示与互动，' : '';
           promptText = `${shot.prompt} ${direction}无口播台词，无字幕，无水印。`;
         } else if (effectiveLanguage === 'zh') {
-          promptText = `${shot.prompt} ${plan.referenceShots ? '在本镜有效时长内' : '全程'}用普通话自然流畅说出以下台词：「${segScript}」口型与语音自然同步，无字幕，无水印。`;
+          promptText = `${shot.prompt} ${measuredStaging ? '在本镜有效时长内' : '全程'}用普通话自然流畅说出以下台词：「${segScript}」口型与语音自然同步，无字幕，无水印。`;
         } else if (effectiveLanguage !== 'unknown') {
           promptText = `${shot.prompt} Speak the following ${effectiveLanguage} lines naturally with synchronized lip movement: "${segScript}". No subtitles, no watermark.`;
         } else {
@@ -2635,13 +2641,29 @@ export class ReplicationPipeline {
       // and secondary windows or long shots need a master track on the template's exact clock.
       const direct = plan.referenceShots?.every(ref => ref.clipIds.length === 1) &&
         !(job.voiceMode === 'native_host' && hasSpokenBeats) && secondaryOutPaths.length === 0;
+      const sourceFrames: number[] = [];
       if (direct && template?.canvas?.fps) {
         const slots = readOptionalJson<RawSlotsJson>(join(job.workDir, 'template/slots.json'));
+        // --speak can lengthen shots after synthesis. Preserve all available tail frames for it.
+        const measure = job.voiceMode === 'native_host' && !firstFramePath &&
+          readOptionalJson<WindowMeasure>(join(job.workDir, 'ref/measure.json'));
         for (const [i, item] of hostOutPaths.entries()) {
           const frames = template.shots?.[i]?.frames ?? 0;
           const transition = template.shots?.[i + 1]?.in?.frames ?? 0;
           const needed = slots?.shots?.[i]?.footage?.frames ?? frames + Math.ceil(transition / 2);
-          if (needed <= frames) continue;
+          if (needed <= frames) {
+            const ref = plan.referenceShots?.[i];
+            if (ref && measure && measure.signature && item.shot.seconds - frames / template.canvas.fps >= 0.25) {
+              const info = await probeMediaInfo(item.path, this.runner, ffmpegBin);
+              const start = await selectSourceFrame({
+                measure, ref, info, frames, fps: template.canvas.fps,
+                path: item.path, workDir: job.workDir, runner: this.runner, ffmpegBin, ffmpegEnv, signal,
+              });
+              sourceFrames[i] = start;
+              if (start) this.log(jobId, 'info', 'fill', `第 ${i + 1} 镜按画面和动作对齐，从素材第 ${start + 1} 帧开始。`);
+            }
+            continue;
+          }
           // A dissolve consumes the outgoing shot past its cut. Use real surplus frames first,
           // padding only its own tail when the paid clip ends exactly at the cut.
           const info = await probeMediaInfo(item.path, this.runner, ffmpegBin, resolved.apiKey);
@@ -2912,7 +2934,7 @@ export class ReplicationPipeline {
       }
       const fillShots = Array.from({ length: job.plan.shotCount }, (_, idx) => ({
         footage: direct ? `assets/${basename(hostOutPaths[idx]!.path)}` : activeClipRel,
-        in: direct || idx === 0 ? 0 : 'continue',
+        in: direct ? sourceFrames[idx] ?? 0 : idx === 0 ? 0 : 'continue',
         speed: 1,
         ...(job.voiceMode === 'clone_narration' ? { audio: false } : {}),
       }));

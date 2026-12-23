@@ -14,17 +14,32 @@ function usedDuration(plan: JobPlan, clip: PlannedShot): number | undefined {
   return start !== undefined && end !== undefined ? end - start : undefined;
 }
 
-export function ClipReference({ plan, clip, quality }: {
+export function ClipReference({ plan, clip, quality, disabled, maxLength, onEdit }: {
   plan: JobPlan;
   clip: PlannedShot;
   quality?: QualityReport;
+  disabled: boolean;
+  maxLength: number;
+  onEdit: (prompt: string) => void;
 }) {
-  const shots = plan.referenceShots?.filter((s) => s.clipIds.includes(clip.id));
-  if (!shots?.length) return null;
+  const shots = plan.referenceShots?.filter((s) => s.clipIds.includes(clip.id)) ?? [];
+  if (!plan.referenceShots?.length && plan.shotCount === 1) {
+    const issue = quality?.issues.find((i) => i.repairs && Object.hasOwn(i.repairs, clip.id));
+    if (issue) shots.push({ shot: issue.shot, fromSec: issue.fromSec, toSec: issue.toSec, cue: '', clipIds: [clip.id] });
+  }
+  if (!shots.length) return null;
   return (
     <div className="wb-field">
       {shots.map((shot) => {
-        const issues = quality?.issues.filter((issue) => issue.shot === shot.shot);
+        const issues = quality?.issues.filter((issue) => issue.shot === shot.shot &&
+          (!issue.repairs || !Object.keys(issue.repairs).length || Object.hasOwn(issue.repairs, clip.id))) ?? [];
+        const repairs = [...new Set(issues.flatMap(({ repairs }) => {
+          const suggestion = repairs?.[clip.id];
+          return typeof suggestion === 'string' && suggestion.trim() ? [suggestion.trim()] : [];
+        }))];
+        const additions = repairs.filter((text) => !clip.prompt.includes(text));
+        const next = clip.prompt + (clip.prompt && !clip.prompt.endsWith('\n') ? '\n' : '') + additions.join('\n');
+        const overLimit = next.length > maxLength;
         return (
           <div key={shot.shot} className="wb-field">
             <div className="wb-row">
@@ -37,9 +52,27 @@ export function ClipReference({ plan, clip, quality }: {
               )}
             </div>
             {shot.cue && <span className="wb-label">{shot.cue}</span>}
-            {issues?.length ? (
-              <div className="wb-alert-warn">上次质检 · {issues.map((issue) => issue.reason).join('；')}</div>
-            ) : null}
+            {issues.length > 0 && (
+              <div className="wb-alert-warn wb-field">
+                {issues.map((issue, index) => (
+                  <strong key={index}>上次质检{issue.atSec !== undefined && ` · ${seconds(issue.atSec)}`} · {issue.reason}</strong>
+                ))}
+                {repairs.length > 0 && (
+                  <div className="wb-row">
+                    {additions.length ? (
+                      <>
+                        <span className="wb-label">{additions.join(' ')}</span>
+                        <button type="button" className="wb-btn wb-btn-sm"
+                          disabled={disabled || overLimit} onClick={() => onEdit(next)}>
+                          应用修复建议
+                        </button>
+                        <span role="status">{overLimit ? `追加后超过 ${maxLength} 字，请先精简提示词。` : '仅追加到本段提示词'}</span>
+                      </>
+                    ) : <span role="status">已应用修复建议，可继续编辑提示词。</span>}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         );
       })}

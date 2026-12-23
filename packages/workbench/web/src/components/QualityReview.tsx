@@ -1,6 +1,6 @@
-import type { QualityReport } from '../../../shared/types.ts';
+import { FIDELITY_LIMITS, type EventCounts, type QualityReport, type ShotQuality } from '../../../shared/types.ts';
 
-export function qualityBadge(report?: QualityReport) {
+export function qualityBadge(report?: Pick<QualityReport, 'status' | 'manual'>) {
   if (report?.status === 'accepted') {
     return { label: report.manual ? '人工验收通过' : '质检通过', cls: 'wb-badge-ok' };
   }
@@ -9,11 +9,64 @@ export function qualityBadge(report?: QualityReport) {
 }
 
 const dimensions = {
-  structure: '结构', transitions: '转场', camera: '运镜', motion: '运动',
+  structure: '结构', transitions: '转场', camera: '运镜', motion: '运动事件',
   rhythm: '节奏', colour: '色彩', picture: '画面',
 } satisfies Record<keyof NonNullable<QualityReport['dimensions']>, string>;
 
 const pct = (score: number) => `${Number((score * 100).toFixed(1))}%`;
+const seconds = (at: number) => `${Number(at.toFixed(2))}s`;
+const shotMetrics = ['picture', 'colour', 'motion', 'camera', 'transition'] as const;
+const priority = { needs_iteration: 0, needs_review: 1, accepted: 2 };
+
+function scoreClass(key: keyof typeof FIDELITY_LIMITS, value: number) {
+  const [minimum, automatic] = FIDELITY_LIMITS[key];
+  return value < minimum ? 'wb-quality-low' : value < automatic ? 'wb-quality-borderline' : undefined;
+}
+
+function motionSummary({ reference, other, matched }: EventCounts) {
+  if (!reference && !other) return '两片均未检测到运动事件';
+  const matches = reference ? `运动事件命中 ${matched}/${reference}` : '参考片无运动事件';
+  return `${matches} · 成片 ${other} 个`;
+}
+
+function ShotDiagnosis({ shot, issues, onSeek }: {
+  shot: ShotQuality;
+  issues: QualityReport['issues'];
+  onSeek: (at: number) => void;
+}) {
+  const badge = shot.status === 'accepted' ? { cls: 'wb-badge-muted', label: '单镜达标' } : qualityBadge(shot);
+  const at = issues[0]?.atSec ?? shot.atSec;
+  const weak = shotMetrics.flatMap((key) => {
+    const metric = key === 'transition' ? 'transitions' : key;
+    const score = shot.scores[key];
+    if (score === undefined || score >= FIDELITY_LIMITS[metric][1]) return [];
+    const label = metric === 'motion' ? '镜内运动' : dimensions[metric];
+    return <span key={key} className={scoreClass(metric, score)}>{label} {pct(score)}</span>;
+  });
+  return (
+    <li className="wb-quality-shot">
+      <div className="wb-row">
+        <button type="button" className="wb-btn wb-btn-sm" title="对照两片的最大差异时刻" onClick={() => onSeek(at)}>
+          定位镜头 {shot.shot} · {seconds(at)}
+        </button>
+        <strong className={scoreClass('shot', shot.score)}>{pct(shot.score)}</strong>
+        <span className={`wb-badge ${badge.cls}`}>{badge.label}</span>
+        {weak.length > 0 && <span className="wb-row wb-label">弱项 {weak}</span>}
+      </div>
+      <div className="wb-row wb-label">
+        <span>{seconds(shot.fromSec)} – {seconds(shot.toSec)}</span>
+        {shot.motionRatio !== undefined && <span>运动量为参考片的 {Number(shot.motionRatio.toFixed(2))} 倍</span>}
+        {shot.motionEvents && <span>{motionSummary(shot.motionEvents)}</span>}
+      </div>
+      {issues.length > 0 && (
+        <details className="wb-label">
+          <summary>判定依据</summary>
+          {issues.map((issue, i) => <div key={i}>{issue.reason}</div>)}
+        </details>
+      )}
+    </li>
+  );
+}
 
 interface Props {
   report?: QualityReport;
@@ -27,6 +80,15 @@ interface Props {
 export function QualityReview({ report, disabled, pending, onCheck, onSeek, onEdit }: Props) {
   const badge = qualityBadge(report);
   const cuts = report?.cuts;
+  const events = report?.motionEvents;
+  const shots = [...(report?.shots ?? [])].sort((a, b) => priority[a.status] - priority[b.status]);
+  const flagged = shots.filter((shot) => shot.status !== 'accepted').length;
+  const standalone = report?.issues.filter((issue) => !shots.some((s) => s.shot === issue.shot)) ?? [];
+  const metrics = (Object.keys(dimensions) as (keyof typeof dimensions)[]).flatMap((key) => {
+    const score = report?.dimensions?.[key];
+    if (score === undefined || (key === 'motion' && events && !events.reference && !events.other)) return [];
+    return { key, score };
+  });
   return (
     <section className="wb-card wb-quality" aria-label="成片质检" aria-busy={Boolean(pending)}>
       <div className="wb-card-title">
@@ -44,25 +106,28 @@ export function QualityReview({ report, disabled, pending, onCheck, onSeek, onEd
       {report && (
         <>
           <div className="wb-row">
-            {typeof report.composite === 'number' && <strong>综合相似度 {pct(report.composite)}</strong>}
+            {typeof report.composite === 'number' && (
+              <>
+                <strong className={scoreClass('composite', report.composite)}>综合相似度 {pct(report.composite)}</strong>
+                <span className="wb-label">自动通过线 {pct(FIDELITY_LIMITS.composite[1])}</span>
+              </>
+            )}
             {cuts && (
               <span className="wb-label">
                 {cuts.reference ? `切点命中 ${cuts.matched}/${cuts.reference}` : '参考片无切点'} · 成片 {cuts.actual} 个切点
               </span>
             )}
+            {events && <span className="wb-label">{motionSummary(events)}</span>}
           </div>
-          {report.dimensions && (
+          {metrics.length > 0 && (
             <div className="wb-quality-metrics">
-              {(Object.keys(dimensions) as (keyof typeof dimensions)[]).map((key) => {
-                const score = report.dimensions?.[key];
-                if (typeof score !== 'number') return null;
-                return (
-                  <div key={key} className="wb-field">
-                    <span className="wb-label">{dimensions[key]}</span>
-                    <strong>{pct(score)}</strong>
-                  </div>
-                );
-              })}
+              {metrics.map(({ key, score }) => (
+                <div key={key} className="wb-field">
+                  <span className="wb-label">{dimensions[key]}</span>
+                  <strong className={scoreClass(key, score)}>{pct(score)}</strong>
+                  <span className="wb-label" title="自动通过线">≥ {pct(FIDELITY_LIMITS[key][1])}</span>
+                </div>
+              ))}
             </div>
           )}
           {report.reasons.length > 0 && (
@@ -70,12 +135,24 @@ export function QualityReview({ report, disabled, pending, onCheck, onSeek, onEd
               {report.reasons.map((reason, i) => <li key={i}>{reason}</li>)}
             </ul>
           )}
-          {report.issues.length > 0 && (
+          {shots.length > 0 && (
+            <details className="wb-quality-shots" key={report.checkedAt} open={flagged > 0}>
+              <summary>
+                分镜诊断 · {shots.length} 镜{flagged > 0 && ` · ${flagged} 镜需检查`}
+                <span className="wb-label">单镜自动通过线 {pct(FIDELITY_LIMITS.shot[1])}</span>
+              </summary>
+              <ol>
+                {shots.map((shot) => <ShotDiagnosis key={shot.shot} shot={shot}
+                  issues={report.issues.filter((issue) => issue.shot === shot.shot)} onSeek={onSeek} />)}
+              </ol>
+            </details>
+          )}
+          {standalone.length > 0 && (
             <div className="wb-quality-issues">
-              {report.issues.map((issue, i) => (
+              {standalone.map((issue, i) => (
                 <div key={i} className="wb-row">
-                  <button type="button" className="wb-btn wb-btn-sm" onClick={() => onSeek(issue.fromSec)}>
-                    定位镜头 {issue.shot} · {Number(issue.fromSec.toFixed(2))}–{Number(issue.toSec.toFixed(2))}s
+                  <button type="button" className="wb-btn wb-btn-sm" onClick={() => onSeek(issue.atSec ?? issue.fromSec)}>
+                    定位镜头 {issue.shot} · {issue.atSec !== undefined ? seconds(issue.atSec) : `${seconds(issue.fromSec)}–${seconds(issue.toSec)}`}
                   </button>
                   <span>{issue.reason}{typeof issue.score === 'number' && ` · ${pct(issue.score)}`}</span>
                 </div>

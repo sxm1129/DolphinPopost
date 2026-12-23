@@ -23,6 +23,7 @@ import {
   MAX_TITLE_LEN,
   MAX_TOPIC_LEN,
   productionQuoteKey,
+  QUALITY_POLICY_VERSION,
   type AnchorStrategy,
   type AssetRole,
   type JobModels,
@@ -947,6 +948,12 @@ function studioExportIsStale(projectDir: string, candidate: StudioExportCandidat
 
 function invalidateChangedOutput(job: JobRecord): JobRecord {
   const report = job.result?.quality;
+  if (report && report.policyVersion !== QUALITY_POLICY_VERSION) {
+    job = { ...job, result: { ...job.result, quality: {
+      ...report, status: report.status === 'needs_iteration' ? 'needs_iteration' : 'needs_review',
+      manual: false, canApprove: false, reasons: ['逐镜验收标准已升级，请重新质检后再确认。'],
+    } } };
+  }
   if (!report?.fileStamp) return job;
   try {
     const path = resolveInside(job.workDir, 'project/out/final.mp4');
@@ -1458,6 +1465,7 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
     plan.referenceShots = fallbackPlan.referenceShots;
   }
   if (fallbackPlan?.mappingWarning) plan.mappingWarning = fallbackPlan.mappingWarning;
+  if (fallbackPlan?.measuredSingleShot) plan.measuredSingleShot = true;
   const constraintCheck = validateStoryboardConstraints(plan);
   if (!constraintCheck.ok) {
     throw new HttpError(400, constraintCheck.error);
@@ -2700,7 +2708,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             const result = { ...invalidateChangedOutput(current).result };
             const report = result.quality;
             if (sub === 'quality/approve') {
-              if (report?.status !== 'needs_review' || !report.canApprove || !report.artifactHash ||
+              if (report?.policyVersion !== QUALITY_POLICY_VERSION || report.status !== 'needs_review' || !report.canApprove || !report.artifactHash ||
                   body.checkedAt !== report.checkedAt || body.artifactHash !== report.artifactHash ||
                   await artifactHash(file, op.signal) !== report.artifactHash) {
                 throw new HttpError(409, '质检结果已变更或尚有未通过的检查，请重新质检。');

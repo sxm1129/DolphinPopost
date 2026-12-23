@@ -259,6 +259,106 @@ it('does not apply a late quality response to a different job', async () => {
   expect(container.textContent).toContain('重新质检');
 });
 
+it('separates missed events from motion amount and seeks both players to the worst moment', async () => {
+  withOutput();
+  const motionEvents = { reference: 3, other: 2, matched: 0 };
+  job.result!.quality = {
+    status: 'needs_iteration', canApprove: true, artifactHash: 'film-a', checkedAt: job.updatedAt,
+    composite: 0.646, dimensions: { motion: 0, picture: 0.71 }, motionEvents,
+    reasons: ['运动事件未命中'],
+    shots: [{ shot: 1, fromSec: 0, toSec: 10, atSec: 6.25, score: 0.48, status: 'needs_iteration',
+      scores: { motion: 0.42, picture: 0.31 }, motionRatio: 1.03, motionEvents }],
+    issues: [{ shot: 1, fromSec: 0, toSec: 10, atSec: 6.25, reason: '抬手过早' }],
+  };
+  act(() => root.render(createElement(Step4Deliver, { ...props, job })));
+  const review = container.querySelector('[aria-label="成片质检"]')!;
+  expect(review.textContent).toContain('综合相似度 64.6%');
+  expect(review.textContent).toContain('自动通过线 85%');
+  expect(review.textContent).toContain('运动事件命中 0/3');
+  expect(review.textContent).toContain('运动事件未命中');
+  expect(review.textContent).not.toContain('验收通过');
+  const shots = review.querySelector('details')!;
+  expect(shots.textContent).toContain('分镜诊断');
+  expect(shots.textContent).toContain('画面 31%');
+  expect(shots.textContent).toContain('运动量为参考片的 1.03 倍');
+  expect(shots.textContent).toContain('运动事件命中 0/3');
+  expect(review.textContent?.match(/抬手过早/g)).toHaveLength(1);
+  expect(shots.textContent).toContain('定位镜头 1 · 6.25s');
+  await click('定位镜头 1');
+  expect(Array.from(container.querySelectorAll('video'), (video) => video.currentTime)).toEqual([6.25, 6.25]);
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('does not show a zero match score when neither video has motion events', () => {
+  withOutput();
+  job.result!.quality = {
+    status: 'needs_review', checkedAt: job.updatedAt, dimensions: { motion: 0 },
+    motionEvents: { reference: 0, other: 0, matched: 0 }, reasons: ['请复核画面'], issues: [],
+  };
+  act(() => root.render(createElement(Step4Deliver, { ...props, job })));
+  const review = container.querySelector('[aria-label="成片质检"]')!;
+  expect(review.textContent).toContain('两片均未检测到运动事件');
+  expect(review.textContent).not.toContain('0/0');
+  expect(review.textContent).not.toContain('0%');
+  expect(review.textContent).toContain('待复核');
+});
+
+it('appends only the mapped repair to the edited prompt once and leaves paid redo to the user', async () => {
+  withOutput();
+  job.plan!.shots.push({ id: 'second', kind: 'host_talk', seconds: 5, aspect: '9:16', prompt: '原文' });
+  job.plan!.shots[0]!.seconds = 5;
+  job.plan!.referenceShots![0]!.clipIds.push('second');
+  job.result!.quality = {
+    status: 'needs_iteration', checkedAt: job.updatedAt, reasons: [],
+    issues: [{ shot: 1, fromSec: 0, toSec: 10, atSec: 8, reason: '动作中断', repairs: { second: '手臂继续向右移动' } }],
+  };
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  const prompt = container.querySelector<HTMLTextAreaElement>('#step2-shot-second')!;
+  const redo = container.querySelector<HTMLInputElement>('[aria-label="重做 second"]')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(prompt, '手动编辑');
+    prompt.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(container.textContent).toContain('动作中断');
+  expect(container.textContent).toContain('手臂继续向右移动');
+  await click('应用修复建议');
+  expect(prompt.value).toBe('手动编辑\n手臂继续向右移动');
+  expect(container.querySelector<HTMLTextAreaElement>('#step2-shot-host')!.value).toBe('已修改');
+  expect(container.textContent).toContain('已应用');
+  expect(Array.from(container.querySelectorAll('button'), (b) => b.textContent)).not.toContain('应用修复建议');
+  expect(redo.checked).toBe(false);
+  expect(request).not.toHaveBeenCalled();
+  act(() => redo.click());
+  await click('重做所选');
+  expect(request).not.toHaveBeenCalled();
+  await click('确认并开始付费生成');
+  expect(JSON.parse(request.mock.calls[0]![1].body).plan.shots[1].prompt).toBe('手动编辑\n手臂继续向右移动');
+  expect(JSON.parse(request.mock.calls[1]![1].body).redoClipIds).toEqual(['second']);
+});
+
+it('respects the exact prompt limit on a single-shot job without a reference map', async () => {
+  withOutput();
+  delete job.plan!.referenceShots;
+  const original = '左'.repeat(1998);
+  job.plan!.shots[0]!.prompt = original;
+  job.result!.quality = { status: 'needs_review', checkedAt: job.updatedAt, reasons: [],
+    issues: [{ shot: 1, fromSec: 0, toSec: 10, reason: '方向有误', repairs: { host: '向右' } }] };
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  const button = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '应用修复建议');
+  expect(button?.disabled).toBe(true);
+  expect(container.textContent).toContain('超过 2000 字');
+  const prompt = container.querySelector<HTMLTextAreaElement>('#step2-shot-host')!;
+  expect(prompt.value).toBe(original);
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(prompt, original.slice(1));
+    prompt.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await click('应用修复建议');
+  expect(prompt.value).toBe(original.slice(1) + '\n向右');
+  expect(prompt.value.length).toBe(2000);
+  expect(request).not.toHaveBeenCalled();
+});
+
 it('invalidates the playback and inspection URLs after an in-place recheck without a new asset row', () => {
   withOutput();
   job.assets!.push({ ...job.assets![0]!, id: 'film', role: 'final_mp4' });

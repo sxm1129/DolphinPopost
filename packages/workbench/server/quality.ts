@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import type { JobRecord, QualityReport } from '../shared/types.ts';
+import { complete, inspectComparison, type FidelityComparison } from './fidelity.ts';
+import { QUALITY_POLICY_VERSION, type JobRecord, type QualityReport } from '../shared/types.ts';
 import { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
 import type { ChildRunner, ChildRunResult } from './pipeline.ts';
 
 const OUTPUT = 'project/out/final.mp4';
-const DIMENSIONS = ['structure', 'transitions', 'camera', 'motion', 'rhythm', 'colour', 'picture'] as const;
 const MIN_SPEECH_SHARE = 0.7;
 
 interface Verdict {
@@ -29,6 +29,7 @@ interface Input {
   env: NodeJS.ProcessEnv;
   signal: AbortSignal;
   durationSec: number | null;
+  templateFps?: number;
   hasAudio?: boolean;
   speechShare?: number;
   basis?: QualityReport['basis'];
@@ -36,37 +37,9 @@ interface Input {
   studio?: boolean;
 }
 
-interface Comparison extends Verdict {
-  composite: number;
-  dimensions: Record<string, { score: number; n: number; detail?: { paired: number; reference: number; other: number; offset?: number } }>;
-  shots: {
-    shot: number;
-    score: number;
-    paired: 'cuts' | 'share';
-    reference: { from: number; to: number };
-    at: { other: number };
-    change?: { other: { from: number; to: number } };
-  }[];
-  stillShots?: { shots: { shot: number }[] };
-}
+type Comparison = Verdict & FidelityComparison;
 
-const count = (v: number) => Number.isSafeInteger(v) && v >= 0;
 const score = (v: number) => Number.isFinite(v) && v >= 0 && v <= 1;
-
-/** A truncated compare or a result for only a subset of the plan cannot establish a pass. */
-function complete(c: Comparison, expected: number): boolean {
-  const cuts = c.dimensions?.structure?.detail;
-  return !!cuts && count(cuts.reference) && count(cuts.other) && count(cuts.paired) &&
-    cuts.paired <= Math.min(cuts.reference, cuts.other) && Number.isFinite(cuts.offset ?? 0) &&
-    score(c.composite) && DIMENSIONS.every(key => {
-      const part = c.dimensions[key];
-      return part && score(part.score) && count(part.n);
-    }) && Array.isArray(c.shots) && c.shots.length === expected && expected > 0 &&
-    c.shots.every((s, i) => s?.shot === i + 1 && score(s.score) &&
-      (s.paired === 'cuts' || s.paired === 'share') && Number.isFinite(s.reference?.from) &&
-      Number.isFinite(s.reference.to) && s.reference.from >= 0 && s.reference.to > s.reference.from) &&
-    (!c.stillShots || Array.isArray(c.stillShots.shots) && c.stillShots.shots.every(s => count(s?.shot) && s.shot > 0 && s.shot <= expected));
-}
 
 export async function artifactHash(file: string, signal?: AbortSignal): Promise<string | undefined> {
   try {
@@ -78,40 +51,6 @@ export async function artifactHash(file: string, signal?: AbortSignal): Promise<
     signal?.throwIfAborted();
     return undefined;
   }
-}
-
-interface Findings {
-  failures: string[];
-  review: string[];
-}
-
-function inspectComparison(c: Comparison, quality: QualityReport, { failures, review }: Findings) {
-  const { paired, reference, other, offset } = c.dimensions.structure!.detail!;
-  quality.composite = c.composite;
-  quality.cuts = { matched: paired, reference, actual: other };
-  quality.dimensions = {};
-  for (const key of DIMENSIONS) {
-    const part = c.dimensions[key]!;
-    if (part.n) quality.dimensions[key] = part.score;
-  }
-
-  // The CLI can match boundaries after shifting the whole video. Such a shift exceeds its two-frame tolerance.
-  const misaligned = paired !== reference || paired !== other || !!offset;
-  if (misaligned) failures.push(offset
-    ? '切点整体偏移 ' + Math.abs(offset).toFixed(2) + ' 秒，请按参考片校准时间轴。'
-    : '切点未对齐，参考片 ' + reference + ' 处，成片 ' + other + ' 处，匹配 ' + paired + ' 处。');
-
-  const still = new Set(c.stillShots?.shots.map(s => s.shot));
-  if (still.size) failures.push('参考镜头持续运动，成片出现长时间静止，请补足动作。');
-  const unpaired = c.shots.some(s => s.paired === 'share');
-  for (const s of c.shots) {
-    const reason = still.has(s.shot) ? '画面静止，检查动作是否持续'
-      : misaligned && (s.paired === 'share' || !unpaired || offset) ? '对照参考片核准切镜时刻'
-      : s.score < 0.4 ? '画面差异较大，核对构图和动作' : undefined;
-    if (reason) quality.issues.push({ shot: s.shot, fromSec: s.reference.from, toSec: s.reference.to, reason, score: s.score });
-  }
-  // Similarity guides human inspection only. A changed subject or palette can legitimately score low.
-  if (c.composite < 0.6 || c.shots.some(s => s.score < 0.4)) review.push('相似度偏低，请对照参考片确认画面差异是否符合改编意图。');
 }
 
 export async function assessQuality(input: Input): Promise<{ quality: QualityReport; lookStdout: string }> {
@@ -141,11 +80,11 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
     spoken: input.basis?.spoken ?? (input.speechShare !== undefined || !!plan?.beats.some(b => b.newText.trim())),
     strict: !!input.basis?.strict || existsSync(join(workDir, 'project/replication.json')) || render?.qualityStatus !== undefined,
   };
-  const quality: QualityReport = { status: 'needs_review', checkedAt: new Date().toISOString(), reasons: [], issues: [], basis };
+  const quality: QualityReport = { policyVersion: QUALITY_POLICY_VERSION, status: 'needs_review', checkedAt: new Date().toISOString(), reasons: [], issues: [], basis };
 
   const comparison = await run<Comparison>('compare', 'ref/measure.json', OUTPUT);
   const compared = comparison.ok && comparison.body && complete(comparison.body, basis.shotCount) ? comparison.body : null;
-  if (compared) inspectComparison(compared, quality, { failures, review });
+  if (compared) inspectComparison(compared, quality, { failures, review, missing }, plan, input.templateFps);
   else missing.push('未取得完整的逐镜对比结果，请检查参考片测量文件后重新验收。');
 
   // Always keep the overview. Ask the CLI for extra samples only when the overview missed a required unit.

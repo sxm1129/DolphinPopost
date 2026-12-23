@@ -1,4 +1,5 @@
-import { MAX_PLANNED_CLIPS, type JobPlan, type PlannedShot, type ReferenceShot } from '../shared/types.ts';
+import { MAX_PLANNED_CLIPS, MAX_TOPIC_LEN, type JobPlan, type PlannedShot, type ReferenceShot } from '../shared/types.ts';
+import { shotCues } from './reference-shot-cues.ts';
 import { isHostShot, MAX_SINGLE_CLIP_SEC, MAX_TOTAL_DURATION_SEC } from './storyboard.ts';
 
 export interface ShotTemplate {
@@ -10,29 +11,17 @@ export interface ShotTemplate {
     source?: string;
     note?: string;
     camera?: { zoom?: number; pan?: number[] };
-    elements?: { layout?: string; job?: string };
+    aim?: { at?: string; box?: number[] };
+    fill?: number;
+    elements?: { frame?: string; layout?: string; job?: string };
     in?: { transition?: string; direction?: string; frames?: number };
     effect?: { description?: string };
   }>;
 }
 
-type Slot = NonNullable<ShotTemplate['shots']>[number];
-
-function visualCue(slot: Slot, index: number, count: number): string {
-  const { zoom = 0, pan = [] } = slot.camera ?? {};
-  const composition = slot.source === 'picture' ? '保持静态构图' : slot.source === 'colour' ? '简洁色块构图' : '连续实拍动作';
-  const color = typeof slot.note === 'string' ? /ground (#[a-f\d]{6})/i.exec(slot.note)?.[1] : undefined;
-  const cues = [
-    index === 0 ? '开场' : index === count - 1 ? '收尾' : '展开',
-    slot.elements?.layout, slot.elements?.job, composition,
-    color && `背景主色 ${color}`,
-    zoom > 0 ? '镜头推进' : zoom < 0 ? '镜头拉远' : '',
-    pan[0] && Number.isFinite(pan[0]) ? `横向运镜 ${pan[0]}` : '',
-    pan[1] && Number.isFinite(pan[1]) ? `纵向运镜 ${pan[1]}` : '',
-    slot.in?.transition && `承接 ${slot.in.transition} ${slot.in.direction ?? ''}`,
-    slot.effect?.description,
-  ];
-  return cues.filter(v => typeof v === 'string' && v.trim()).join('，').slice(0, 320);
+function clipPrompt(aspect: string, topic: string, position: string, cue: string, seconds: number) {
+  const subject = topic.trim().slice(0, MAX_TOPIC_LEN) || '参考片主题';
+  return `${aspect}，${position}。围绕「${subject}」，${cue}。保持画面风格连贯，单镜到底，无转场、无字幕、无水印。在前 ${seconds.toFixed(2)} 秒内完成本段内容，之后保持画面。`;
 }
 
 // Keep every boundary on the template clock. Rounding seconds is only for the provider's billable duration.
@@ -51,7 +40,30 @@ function timeline(template: ShotTemplate) {
   return { fps, spans };
 }
 
-export function mapReferenceShots(template: ShotTemplate | null, legacy: PlannedShot[], topic: string, aspect: string):
+// A single shot keeps the original speech-aware partitions and their billable durations.
+export function addSingleShotCues(template: ShotTemplate | null, shots: PlannedShot[], measured: unknown, topic: string): boolean {
+  if (template?.format !== 'popost-video-template' || template.shots?.length !== 1) return false;
+  const clock = timeline(template);
+  if (!clock) return false;
+  const span = clock.spans[0]!;
+  const cues = shotCues(span, 0, 1, clock.fps, measured);
+  if (!cues.matched) return false;
+  const hosts = shots.filter(isHostShot);
+  let applied = false;
+  hosts.forEach((host, i) => {
+    const start = Math.round((host.timelineStartSec ?? 0) * clock.fps);
+    const end = Math.min(span.frames, Math.round((host.timelineEndSec ?? host.seconds) * clock.fps));
+    if (end <= start) return;
+    const cue = cues.clip(start, end);
+    if (!cue) return;
+    const position = hosts.length === 1 ? '单镜头' : `第 ${i + 1}/${hosts.length} 段，延续同一镜头`;
+    host.prompt = clipPrompt(host.aspect, topic, position, cue, (end - start) / clock.fps);
+    applied = true;
+  });
+  return applied;
+}
+
+export function mapReferenceShots(template: ShotTemplate | null, legacy: PlannedShot[], topic: string, aspect: string, measured?: unknown):
   Pick<JobPlan, 'referenceShots' | 'mappingWarning' | 'shots'> {
   if (!template?.shots || template.shots.length < 2) return { shots: legacy };
   // Old unversioned templates lack shot provenance. Never multiply their paid requests on an upgrade.
@@ -64,7 +76,7 @@ export function mapReferenceShots(template: ShotTemplate | null, legacy: Planned
   const secondary = legacy.filter(s => !isHostShot(s));
   const hosts: PlannedShot[] = [];
   const referenceShots: ReferenceShot[] = spans.map(({ slot, frame, frames }, index) => {
-    const cue = visualCue(slot, index, spans.length);
+    const cues = shotCues({ slot, frame, frames }, index, spans.length, fps, measured);
     const parts = Math.ceil(frames / Math.floor(MAX_SINGLE_CLIP_SEC * fps));
     const clipIds: string[] = [];
     for (let i = 0; i < parts; i++) {
@@ -77,11 +89,11 @@ export function mapReferenceShots(template: ShotTemplate | null, legacy: Planned
         id, kind: 'host_talk', segmentIndex: hosts.length, aspect,
         timelineStartSec: start / fps, timelineEndSec: end / fps,
         seconds: Math.max(4, Math.ceil(seconds)),
-        prompt: `${aspect}，第 ${index + 1}/${spans.length} 镜${part}。围绕「${topic.trim() || '参考片主题'}」，${cue}。保持主体与风格连贯，单镜到底，在前 ${seconds.toFixed(2)} 秒内完成本镜内容，之后保持画面。`,
+        prompt: clipPrompt(aspect, topic, `第 ${index + 1}/${spans.length} 镜${part}`, cues.clip(start, end), seconds),
       });
       clipIds.push(id);
     }
-    return { shot: index + 1, fromSec: frame / fps, toSec: (frame + frames) / fps, cue, clipIds };
+    return { shot: index + 1, fromSec: frame / fps, toSec: (frame + frames) / fps, cue: cues.summary, clipIds };
   });
   if (hosts.length + secondary.length > MAX_PLANNED_CLIPS) {
     throw new Error(`逐镜生成需要 ${hosts.length + secondary.length} 个素材，超过单次上限 ${MAX_PLANNED_CLIPS}。请缩短裁切区间后再拆解。`);

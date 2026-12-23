@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { createDiskRuntime } from '../../src/testing/disk';
-import type { Measure, ShotMeasure } from '../../src/video/types';
+import { runCli } from '../../src/testing/memory';
+import type { Measure, MotionEvent, ShotMeasure } from '../../src/video/types';
 import { describeReference } from '../../src/video/describe/index';
 import { hasFfmpeg, runFfmpegOk } from '../../src/video/media/ffmpeg';
 import { amountIn, measureAmount, shotAmount, videoAmount } from '../../src/video/measure/amount';
@@ -8,6 +9,7 @@ import { clipAmount, measureVideo } from '../../src/video/measure/index';
 import { checkProject } from '../../src/video/project/check';
 import { shotItemProblems } from '../../src/video/retarget/items';
 import { amountRatio, compareShots } from '../../src/video/score/shots';
+import { scoreMeasures } from '../../src/video/score/index';
 import { motionNote } from '../../src/video/commands/read';
 
 const flat = (level: number): Uint8Array => new Uint8Array(64).fill(level);
@@ -80,6 +82,62 @@ describe('the motion amount', () => {
 
 const rt = await createDiskRuntime();
 afterAll(async () => { await rt.cleanup(); });
+
+describe('video compare motion evidence', () => {
+  const event = (start: number, x = 0.1): MotionEvent => ({
+    start, end: start + 3, box: [x, 0.2, 0.3, 0.4], kind: 'appear', how: 'slide', direction: 'left', confidence: 1,
+  });
+  const compare = async (ref: Measure, other: Measure) => {
+    await rt.fs.writeFile(rt.path.join(rt.dir, 'ref.json'), JSON.stringify(ref));
+    await rt.fs.writeFile(rt.path.join(rt.dir, 'other.json'), JSON.stringify(other));
+    expect((await runCli(rt, ['video', 'compare', 'ref.json', 'other.json'])).code).toBe(0);
+    const out = rt.json() as { shots: { motionEvents: unknown; cameraScore?: number; scores: unknown }[] };
+    expect(out).toMatchObject(scoreMeasures(ref, other));
+    const original = compareShots(ref, other).shots;
+    expect(out.shots).toMatchObject(original);
+    expect(out.shots.map((s) => s.scores)).toEqual(original.map((s) => s.scores));
+    return out.shots;
+  };
+
+  it('keeps empty counts explicit and only scores camera pairs that can be measured', async () => {
+    const ref = measured(0, 0), other = measured(0, 0);
+    other.shots[0]!.camera = { kind: 'move', zoomPerS: 0.03, panPerS: [0, 0], confidence: 1 };
+    other.shots[1]!.camera.kind = 'unknown';
+    const shots = await compare(ref, other);
+    for (const s of shots) expect(s.motionEvents).toEqual({ reference: 0, other: 0, matched: 0, missed: [] });
+    expect(shots[0]?.cameraScore).toBe(0.258);
+    expect(shots[1]).not.toHaveProperty('cameraScore');
+  });
+
+  it('counts a match across a cut once, and locates the missed event in absolute reference seconds', async () => {
+    const ref = measured(1, 2), other = measured(1, 2);
+    ref.shots[0]!.events = [event(54)];
+    ref.shots[1]!.events = [event(75)];
+    other.shots[0]!.events = [event(21)];
+    other.shots[1]!.events = [event(60), event(75, 0.6)];
+    const shots = await compare(ref, other);
+    expect(shots.map((s) => s.motionEvents)).toEqual([
+      { reference: 1, other: 2, matched: 1, missed: [] },
+      { reference: 1, other: 1, matched: 0, missed: [
+        { fromSec: 2.5, toSec: 2.6, kind: 'appear', how: 'slide', direction: 'left', box: [0.1, 0.2, 0.3, 0.4] },
+      ] },
+    ]);
+    expect(scoreMeasures(ref, other).dimensions.motion.detail).toMatchObject({ reference: 2, other: 3, recall: 0.5, precision: 0.333 });
+  });
+
+  it('matches the original exactly but reports absolute-time misses even when the mapped shot agrees', async () => {
+    const ref = measured(1, 2);
+    ref.shots[1]!.events = [event(75)];
+    expect((await compare(ref, ref))[1]).toMatchObject({ cameraScore: 1, motionEvents: { reference: 1, other: 1, matched: 1, missed: [] } });
+    const slower = measured(1, 2);
+    slower.source = { ...slower.source, fps: 10, duration: 12 };
+    slower.shots[1]!.events = [{ ...event(75), end: 76 }]; // same 0.1 s event, at 7.5 s
+    const shots = await compare(ref, slower);
+    expect(shots[1]?.scores).toMatchObject({ motion: 1 });
+    expect(shots[1]?.motionEvents).toMatchObject({ reference: 1, other: 1, matched: 0, missed: [{ fromSec: 2.5 }] });
+    expect(shots[1]).not.toHaveProperty('cameraScore');
+  });
+});
 
 describe.skipIf(!(await hasFfmpeg(rt)))('the motion amount of a file (ffmpeg)', () => {
   it('doubles when the same clip plays twice as fast, and a still picture has none', async () => {

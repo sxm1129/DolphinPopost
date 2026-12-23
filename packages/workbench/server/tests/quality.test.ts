@@ -31,11 +31,13 @@ function fixture() {
     ...reviewed, composite: 0.96,
     dimensions: {
       structure: { score: 1, n: 2, detail: { reference: 2, other: 2, paired: 2, offset: 0 } },
-      transitions: { score: 1, n: 2 }, motion: { score: 0.7, n: 2 }, camera: { score: 0, n: 0 },
+      transitions: { score: 1, n: 2 }, motion: { score: 0.7, n: 2, detail: { reference: 2, other: 2 } }, camera: { score: 0, n: 0 },
       picture: { score: 0.9, n: 144 }, colour: { score: 0.8, n: 3 }, rhythm: { score: 1, n: 61 },
     },
     shots: [1, 2, 3].map(shot => ({
       shot, score: 0.9, paired: 'cuts', by: 'picture', at: { other: shot * 2 - 1 },
+      scores: { picture: 0.9, colour: 0.9, motion: 0.9 },
+      motionEvents: { reference: Number(shot < 3), other: Number(shot < 3), matched: Number(shot < 3), missed: [] as object[] },
       reference: { from: shot * 2 - 2, to: shot * 2 }, other: { from: shot * 2 - 2, to: shot * 2 },
     })),
   };
@@ -170,14 +172,139 @@ it('requires the strict contract check on the actual final artifact even for a v
   expect((await strict(hash)).quality.status).toBe('accepted');
 });
 
-it('requires human review of low similarity or an unrecorded Studio export', async () => {
+it('requires human review of borderline similarity or an unrecorded Studio export and blocks extremely low similarity', async () => {
   const { run, compare, success } = fixture();
   const { quality } = await run(async (_, args) => ok(args[2] === 'compare' ? compare : { pictures: [{}] }), { studio: true });
   expect(quality).toMatchObject({ status: 'needs_review', canApprove: true });
   const blank = await run(async (_, args) => ok(args[2] === 'compare' ? compare : {}), { studio: true });
   expect(blank.quality.canApprove).toBeFalsy();
-  compare.composite = 0.21;
+  compare.composite = 0.79;
   expect((await run(success)).quality).toMatchObject({ status: 'needs_review', canApprove: true });
+  compare.composite = 0.21;
+  const low = (await run(success)).quality;
+  expect(low.status).toBe('needs_iteration');
+  expect(low.canApprove).toBeFalsy();
+});
+
+it('blocks the 64.6% reproduction and points at the missed event despite nearly identical motion amount', async () => {
+  const { run, compare, success, job } = fixture();
+  compare.composite = 0.646;
+  compare.dimensions.motion = { score: 0, n: 1, detail: { reference: 1, other: 0 } };
+  compare.dimensions.rhythm.score = 0.998;
+  compare.dimensions.colour.score = 0.324;
+  compare.dimensions.picture.score = 0.554;
+  const [first, middle, last] = compare.shots;
+  Object.assign(first!, { score: 0.474, scores: { picture: 0.42, colour: 0.003, motion: 0.998 }, motionEvents: last!.motionEvents });
+  Object.assign(middle!, { score: 0.621, scores: { picture: 0.418, colour: 0.969, motion: 0.475 },
+    motionAmount: { reference: 3.26, other: 3.37, ratio: 1.03 },
+    motionEvents: { reference: 1, other: 0, matched: 0,
+      missed: [{ fromSec: 2.125, toSec: 3.208, kind: 'change', how: 'fade', box: [0.222, 0, 0.167, 0.07] }] } });
+  Object.assign(last!, { score: 0.608, scores: { picture: 0.824, colour: 0, motion: 1 } });
+  job.plan!.referenceShots = [{ shot: 2, fromSec: 2, toSec: 4, cue: '运动', clipIds: ['host-seg-02'] }];
+  job.plan!.shots = [{ id: 'host-seg-02', kind: 'host_talk', timelineStartSec: 2, timelineEndSec: 4, prompt: '', seconds: 4, aspect: '9:16' }];
+  const { quality } = await run(success);
+  expect(quality).toMatchObject({ status: 'needs_iteration', composite: 0.646, motionEvents: { reference: 1, matched: 0, other: 0 } });
+  expect(quality.canApprove).toBeFalsy();
+  expect(quality.reasons.join(' ')).toMatch(/运动事件/);
+  expect(quality.issues.map(i => i.shot)).toEqual([1, 2, 3]);
+  expect(quality.shots?.[1]?.motionRatio).toBe(1.03);
+  const issue = quality.issues[1]!;
+  expect(issue.atSec).toBeCloseTo(2.125);
+  expect(issue.repairs?.['host-seg-02']).toMatch(/渐/);
+  expect(issue.repairs?.['host-seg-02']).toContain('0.13');
+});
+
+it.each([
+  ['composite', 0.699, 'needs_iteration'], ['composite', 0.7, 'needs_review'],
+  ['composite', 0.849, 'needs_review'], ['composite', 0.85, 'accepted'],
+  ['motion', 0, 'needs_iteration'], ['motion', 0.64, 'needs_review'],
+  ['picture', 0.39, 'needs_iteration'], ['transitions', 0.72, 'needs_review'],
+  ['rhythm', 0.1, 'needs_iteration'], ['colour', 0.32, 'needs_review'],
+  ['shot', 0.49, 'needs_iteration'], ['shot', 0.71, 'needs_review'],
+] as const)('checks %s independently of the other high scores at %s', async (key, value, expected) => {
+  const { run, compare, success } = fixture();
+  if (key === 'composite') compare.composite = value;
+  else if (key === 'shot') compare.shots[2]!.score = value;
+  else compare.dimensions[key].score = value;
+  const { quality } = await run(success);
+  expect(quality.status).toBe(expected);
+  expect(!!quality.canApprove).toBe(expected === 'needs_review');
+});
+
+it('distinguishes a static reference from zero motion correspondence and rejects incomplete event evidence', async () => {
+  const { run, compare, success } = fixture();
+  compare.dimensions.motion = { score: 0, n: 0, detail: { reference: 0, other: 0 } };
+  for (const shot of compare.shots) shot.motionEvents = { reference: 0, other: 0, matched: 0, missed: [] };
+  const bothStill = (await run(success)).quality;
+  expect(bothStill.status).toBe('accepted');
+  expect(bothStill.dimensions?.motion).toBeUndefined();
+  expect(bothStill.motionEvents).toEqual({ reference: 0, other: 0, matched: 0 });
+  compare.dimensions.motion = { score: 0.96, n: 2, detail: { reference: 2, other: 2 } };
+  const missing = (await run(success)).quality;
+  expect(missing.status).toBe('needs_review');
+  expect(missing.canApprove).toBeFalsy();
+});
+
+it('assigns missed actions to the same template frames as the original prompt at a split', async () => {
+  const { run, compare, success, job } = fixture();
+  const shot = compare.shots[1]!;
+  compare.dimensions.motion = { score: 0, n: 1, detail: { reference: 1, other: 0 } };
+  compare.shots[0]!.motionEvents = compare.shots[2]!.motionEvents;
+  job.plan!.referenceShots = [{ shot: 2, fromSec: 2, toSec: 4, cue: '', clipIds: ['a', 'b'] }];
+  job.plan!.shots = ['a', 'b'].map((id, i) => ({
+    id, kind: 'host_talk', seconds: 4, aspect: '9:16', prompt: '', timelineStartSec: 2 + i, timelineEndSec: 3 + i,
+  }));
+  for (const [frame, owner] of [[179, 'a'], [180, 'b']] as const) {
+    shot.motionEvents = { reference: 1, other: 0, matched: 0, missed: [
+      { fromSec: frame / 60, toSec: (frame + 1) / 60, kind: 'appear', how: 'instant' },
+    ] };
+    const { quality } = await run(success, { templateFps: 30 });
+    expect(Object.keys(quality.issues[0]!.repairs!)).toEqual([owner]);
+    expect(quality.issues[0]!.repairs![owner]).toContain(owner === 'a' ? '0.97–1.00 秒' : '0.00–0.03 秒');
+  }
+  shot.motionEvents.missed = [{ fromSec: 179.5 / 60, toSec: 185 / 60, kind: 'appear' }];
+  const { quality } = await run(success, { templateFps: 30 });
+  expect(Object.keys(quality.issues[0]!.repairs!)).toEqual(['b']);
+});
+
+it('warns about a possible re-encoding miss without clearing the motion gate or recommending a paid retry', async () => {
+  const { run, compare, success, job } = fixture();
+  compare.dimensions.motion = { score: 0, n: 1, detail: { reference: 1, other: 0 } };
+  compare.shots[0]!.motionEvents = compare.shots[2]!.motionEvents;
+  Object.assign(compare.shots[1]!, {
+    scores: { picture: 1, colour: 0.97, motion: 0.489 },
+    motionAmount: { reference: 3.26, other: 3.37, ratio: 1.03 },
+    motionEvents: { reference: 1, other: 0, matched: 0, missed: [{ fromSec: 2.125, toSec: 3.208, kind: 'change' }] },
+  });
+  job.plan!.referenceShots = [{ shot: 2, fromSec: 2, toSec: 4, cue: '', clipIds: ['host'] }];
+  job.plan!.shots = [{ id: 'host', kind: 'host_talk', seconds: 4, aspect: '9:16', prompt: '' }];
+  const { quality } = await run(success);
+  expect(quality.status).toBe('needs_iteration');
+  expect(quality.canApprove).toBeFalsy();
+  expect(quality.reasons.join(' ')).toContain('漏检');
+  expect(quality.issues[0]?.reason).toContain('先对照');
+  expect(quality.issues[0]?.repairs).toBeUndefined();
+});
+
+it('checks individual events, motion amount, camera and image quality even on a high average', async () => {
+  for (const problem of ['event', 'less', 'more', 'camera', 'picture', 'transition', 'colour']) {
+    const { run, compare, success } = fixture();
+    const shot = compare.shots[1]!;
+    if (problem === 'event') {
+      compare.dimensions.motion = { score: 0.81, n: 3, detail: { reference: 3, other: 2 } };
+      shot.motionEvents.reference = 2;
+      shot.motionEvents.missed.push({ fromSec: 3, toSec: 3.3, kind: 'appear' });
+    } else if (problem === 'less' || problem === 'more') {
+      Object.assign(shot, { motionAmount: { reference: 4, other: problem === 'less' ? 1 : 10, ratio: problem === 'less' ? 0.25 : 2.5 } });
+    } else if (problem === 'camera') {
+      Object.assign(shot, { cameraScore: 0.12 });
+      compare.dimensions.camera = { score: 0.6, n: 1 };
+    } else Object.assign(shot.scores, { [problem]: 0.05 });
+    const { quality } = await run(success);
+    expect(quality.status, problem).toBe('needs_iteration');
+    expect(quality.canApprove, problem).toBeFalsy();
+    expect(quality.issues[0]?.shot, problem).toBe(2);
+  }
 });
 
 it('keeps the sheet after an incomplete measurement and never copies raw command output to the report', async () => {

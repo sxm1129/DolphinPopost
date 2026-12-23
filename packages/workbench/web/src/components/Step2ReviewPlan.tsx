@@ -1090,7 +1090,9 @@ export function Step2ReviewPlan({
             const inputId = `step2-shot-${shot.id}`;
             return (
               <div className="wb-field" key={shot.id} style={{ gap: 6 }}>
-                <ClipReference plan={plan} clip={shot} quality={job.result?.quality} />
+                <ClipReference plan={plan} clip={shot} quality={job.result?.quality}
+                  disabled={editDisabled} maxLength={MAX_ANCHOR_PROMPT_LEN}
+                  onEdit={(prompt) => updateShotPrompt(shot.id, prompt)} />
                 <label className="wb-label" htmlFor={inputId}>
                   {shot.id} · {shotLabel} · 请求 {shot.seconds.toFixed(1)}s · {shot.aspect}
                   {timelineRange}
@@ -1185,6 +1187,7 @@ export function Step2ReviewPlan({
                   id={inputId}
                   className="wb-textarea"
                   value={shot.prompt}
+                  maxLength={MAX_ANCHOR_PROMPT_LEN}
                   disabled={editDisabled}
                   onChange={(e) => updateShotPrompt(shot.id, e.target.value)}
                   placeholder={`编辑该${shotLabel}的画面生成提示词`}

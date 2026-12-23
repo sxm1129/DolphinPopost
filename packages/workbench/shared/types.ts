@@ -88,6 +88,7 @@ export const MAX_PLANNED_CLIPS = 50;
 
 export interface JobPlan {
   referenceShots?: ReferenceShot[];
+  measuredSingleShot?: boolean;
   mappingWarning?: string;
   planVersion?: string;
   referenceDurationSec: number;
@@ -138,7 +139,37 @@ export function productionQuoteKey(job: Pick<JobRecord, 'models' | 'voiceMode' |
   ]);
 }
 
+// [minimum for manual review, minimum for automatic acceptance]. These apply to
+// replication in the workbench, independently of the CLI's measurement weights.
+export const FIDELITY_LIMITS = {
+  composite: [0.70, 0.85], shot: [0.50, 0.72], picture: [0.40, 0.70], colour: [0.20, 0.55],
+  motion: [0.35, 0.65], camera: [0.35, 0.65], transitions: [0.50, 0.75],
+  rhythm: [0.45, 0.70], structure: [0.80, 0.90],
+} as const;
+export const QUALITY_POLICY_VERSION = 2;
+
+export interface EventCounts {
+  reference: number;
+  other: number;
+  matched: number;
+}
+
+export interface ShotQuality {
+  shot: number;
+  fromSec: number;
+  toSec: number;
+  atSec: number;
+  score: number;
+  scores: Partial<Record<'motion' | 'picture' | 'colour' | 'camera' | 'transition', number>>;
+  motionRatio?: number;
+  motionEvents?: EventCounts;
+  status: 'accepted' | 'needs_review' | 'needs_iteration';
+}
+
 export interface QualityReport {
+  policyVersion?: number;
+  motionEvents?: EventCounts;
+  shots?: ShotQuality[];
   basis?: { shotCount: number; referenceDurationSec: number; spoken: boolean; strict: boolean };
   source?: 'render' | 'studio';
   fileStamp?: string;
@@ -150,7 +181,10 @@ export interface QualityReport {
   composite?: number;
   dimensions?: Partial<Record<'structure' | 'transitions' | 'camera' | 'motion' | 'rhythm' | 'colour' | 'picture', number>>;
   cuts?: { matched: number; reference: number; actual: number };
-  issues: Array<{ shot: number; fromSec: number; toSec: number; reason: string; score?: number }>;
+  issues: Array<{
+    shot: number; fromSec: number; toSec: number; atSec?: number;
+    reason: string; score?: number; repairs?: Record<string, string>;
+  }>;
   artifactHash?: string;
 }
 

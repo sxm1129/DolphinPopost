@@ -508,6 +508,37 @@ textarea:focus-visible,
   border-radius: 7px;
 }
 
+.wb-quality-metrics .wb-field { gap: 1px; }
+.wb-quality-metrics strong { font-size: 15px; }
+.wb-quality-low { color: var(--err); }
+.wb-quality-borderline { color: var(--warn); }
+
+.wb-quality-shots summary { cursor: pointer; }
+
+.wb-quality-shots > summary {
+  padding: 8px 0;
+  font-weight: 600;
+  border-top: 1px solid var(--border);
+}
+
+.wb-quality-shots summary:hover { color: var(--accent-hover); }
+.wb-quality-shots summary span { margin-left: 12px; font-weight: 400; }
+
+.wb-quality-shots ol {
+  list-style: none;
+  max-height: 252px;
+  overflow-y: auto;
+  padding: 0;
+  margin: 0;
+}
+
+.wb-quality-shot {
+  display: grid;
+  gap: 5px;
+  padding: 9px 0;
+  border-top: 1px solid var(--border);
+}
+
 .wb-quality-reasons {
   margin: 0;
   padding-left: 18px;

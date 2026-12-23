@@ -32,6 +32,7 @@ import { changeWindows } from '../score/project-windows';
 import { readSettled } from '../compile/settle';
 import { readFacts } from '../template/facts';
 import { comparisonScope } from './compare-scope';
+import { withMotionEvidence } from './compare-motion';
 import { quoteVideoSpeech, transcriptionPrice } from '../speech/hosted';
 import { commandTranscriber, NO_TRANSCRIBER, phrasesOf, transcribe, TRANSCRIBER_HINT, transcriberKind } from '../speech/index';
 import { Wallet, type PriceItem } from '../wallet';
@@ -423,7 +424,7 @@ const projectWindows = async (rt: Runtime, other: string, shots: number, m: Meas
 };
 
 const compare = command(
-  'two videos, or two measure.json files, scored dimension by dimension (1 is the same); then shots (each shot of the reference against the matching part of the other, with its motion amount in both), motionAmount (how much the picture moves in both videos, and the shots that move much less or more than the reference\'s), paths (each measured path of the reference against the other\'s: path angle, size, duration, edge shape, and what differs), notRecovered (what the reading of the reference did not recover, for the delivery notes), repeatedFrames (the shots of the other video that move and show a frame twice at a steady interval: footage of a lower rate shown frame by frame, with the fix), stillShots (the shots that stand still for more than 40% of their length while the reference shot moves throughout: each a named problem with its fix, to be fixed, not noted) and worst (the shots that differ most, each with the dimension that makes it so, its seconds in both and a look command that shows it, and the still shots with their problem); for a render, round (the review rounds so far), stillWorst, review (the shots and transitions never looked at, and the worst shots not looked at since this compare), deliverable and next',
+  'two videos, or two measure.json files, scored dimension by dimension (1 is the same); then shots (each shot of the reference against the matching part of the other, with its motion amount in both, motionEvents from the whole-video pairing including misses in absolute reference seconds, and cameraScore when measurable), motionAmount (how much the picture moves in both videos, and the shots that move much less or more than the reference\'s), paths (each measured path of the reference against the other\'s: path angle, size, duration, edge shape, and what differs), notRecovered (what the reading of the reference did not recover, for the delivery notes), repeatedFrames (the shots of the other video that move and show a frame twice at a steady interval: footage of a lower rate shown frame by frame, with the fix), stillShots (the shots that stand still for more than 40% of their length while the reference shot moves throughout: each a named problem with its fix, to be fixed, not noted) and worst (the shots that differ most, each with the dimension that makes it so, its seconds in both and a look command that shows it, and the still shots with their problem); for a render, round (the review rounds so far), stillWorst, review (the shots and transitions never looked at, and the worst shots not looked at since this compare), deliverable and next',
   {
     positionals: [{ name: 'reference', help: 'a video, or the measure.json of one' }, { name: 'other', help: 'a video, or the measure.json of one' }],
     options: [
@@ -447,7 +448,8 @@ const compare = command(
     const score = scoreMeasures(a, b);
     const windows = await projectWindows(rt, other, a.shots.length, b);
     const shots = compareShots(a, b, { ...(text ? { text } : {}), ...(windows ? { windows } : {}) });
-    const paths = compareTracks(a, b, shotTimeMap(a, b));
+    const map = shotTimeMap(a, b);
+    const paths = compareTracks(a, b, map);
     const lost = await notRecovered(rt, reference, facts);
     const typed = { reference: args.req('reference'), other: args.req('other') };
     // A shot that stands still where its reference moves throughout is named with its fix, and is among worst whatever its score.
@@ -466,7 +468,7 @@ const compare = command(
       ...(text && textA && textB ? { referenceText: userPath(rt, textA), otherText: userPath(rt, textB) } : {}),
     }).catch(() => undefined);
     printJson(rt, {
-      ok: true, reference, other, composite: score.composite, dimensions: score.dimensions, shots: shots.shots, worst,
+      ok: true, reference, other, composite: score.composite, dimensions: score.dimensions, shots: withMotionEvidence(shots.shots, a, b, map), worst,
       ...(shots.motion ? { motionAmount: { ...shots.motion, note: motionNote(shots.motion) } } : {}),
       ...(still.length ? { stillShots: { shots: still, note: still.length + ' shot' + (still.length === 1 ? ' stands' : 's stand') + ' still where the reference moves throughout. Each is a problem to fix before delivery (worst[].problem has the fix), not a difference to note.' } } : {}),
       ...(paths.length ? { paths: { tracks: paths, note: pathsNote(paths) } } : {}),
