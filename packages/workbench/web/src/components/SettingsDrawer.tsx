@@ -1,5 +1,5 @@
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { GroupedModels, JobModels, WorkbenchPublicConfig } from '../../../shared/types.ts';
+import type { GroupedModels, JobModels, ModelCapabilityMeta, WorkbenchPublicConfig } from '../../../shared/types.ts';
 import {
   api,
   buildModelOptions,
@@ -15,6 +15,8 @@ export interface ModelPickerProps {
   value: string;
   primaryOptions: string[];
   allOptions: string[];
+  meta?: Record<string, ModelCapabilityMeta>;
+  capabilityKind?: 'llm' | 'image' | 'video' | 'tts';
   disabled?: boolean;
   placeholder?: string;
   customPlaceholder?: string;
@@ -23,11 +25,58 @@ export interface ModelPickerProps {
   onChange: (nextValue: string) => void;
 }
 
+function ModelCapabilityHints({
+  modelId,
+  meta,
+  kind,
+}: {
+  modelId: string;
+  meta?: Record<string, ModelCapabilityMeta>;
+  kind?: 'llm' | 'image' | 'video' | 'tts';
+}) {
+  const trimmed = modelId.trim();
+  const cap = trimmed && meta ? meta[trimmed] : undefined;
+  if (!cap) return null;
+  const pills: Array<{ label: string; tone: string }> = [];
+  if (kind === 'llm' && cap.supportsJsonMode !== undefined) {
+    pills.push(
+      cap.supportsJsonMode
+        ? { label: 'JSON', tone: 'wb-badge-ok' }
+        : { label: '非原生JSON', tone: 'wb-badge-warn' },
+    );
+  }
+  if (kind === 'video' && cap.supportsRealPersonAssets !== undefined) {
+    pills.push(
+      cap.supportsRealPersonAssets
+        ? { label: '支持真人', tone: 'wb-badge-ok' }
+        : { label: '未标支持真人', tone: 'wb-badge-muted' },
+    );
+  }
+  if (kind === 'video' && cap.resolutions && cap.resolutions.length > 0) {
+    pills.push({ label: `档位: ${cap.resolutions.join('/')}`, tone: 'wb-badge-muted' });
+  }
+  if (cap.pricingUnit) {
+    pills.push({ label: `计价: ${cap.pricingUnit}`, tone: 'wb-badge-muted' });
+  }
+  if (pills.length === 0) return null;
+  return (
+    <div className="wb-row" style={{ gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+      {pills.map((p) => (
+        <span key={p.label} className={`wb-badge ${p.tone}`} style={{ fontSize: 10 }}>
+          {p.label}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 export function ModelPicker({
   id,
   value,
   primaryOptions,
   allOptions,
+  meta,
+  capabilityKind,
   disabled,
   placeholder = '-- 请选择模型 --',
   customPlaceholder = '输入自定义模型 ID',
@@ -125,6 +174,7 @@ export function ModelPicker({
           placeholder={customPlaceholder}
         />
       )}
+      <ModelCapabilityHints modelId={value} meta={meta} kind={capabilityKind} />
     </div>
   );
 }
@@ -404,6 +454,8 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
           value={defaults[key]}
           primaryOptions={primary}
           allOptions={catalog.all}
+          meta={catalog.meta}
+          capabilityKind={key}
           disabled={busy}
           onChange={(nextValue) => updateDefaultField(key, nextValue)}
         />
@@ -544,6 +596,17 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
             <option value="720P">720P（标准高清）</option>
             <option value="1080P">1080P（超清）</option>
           </select>
+          {(() => {
+            const tiers = catalog.meta?.[defaults.video.trim()]?.resolutions;
+            if (!tiers || tiers.length === 0) return null;
+            const matched = tiers.some((t) => t.toUpperCase() === defaults.videoResolution.toUpperCase());
+            if (matched) return null;
+            return (
+              <span className="wb-muted" style={{ fontSize: 11, color: 'var(--warn)' }}>
+                当前视频模型仅声明支持：{tiers.join(' / ')}，所选 {defaults.videoResolution} 可能不被接受。
+              </span>
+            );
+          })()}
         </div>
 
         {renderSelect('声音克隆 / TTS 模型', 'tts', catalog.tts)}

@@ -2,7 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AnchorStrategy,
   GroupedModels,
+  JobPlan,
   JobRecord,
+  PlannedShot,
+  ShotCompositionMode,
   VoiceMode,
   WorkbenchPublicConfig,
 } from '../../../shared/types.ts';
@@ -96,6 +99,75 @@ export interface ConfirmBlockersInput {
   anchorPromptStale?: boolean;
 }
 
+export const MAX_TOTAL_DURATION_SEC = 60;
+export const MAX_HOST_SEGMENTS = 6;
+export const MAX_BROLL_CLIPS = 5;
+
+export function requiresMultiShotCostConfirm(plan: JobPlan): boolean {
+  const hostCount = plan.shots.filter((s) => s.kind === 'host_talk').length;
+  const activeSecondaryCount = plan.shots.filter(
+    (s) =>
+      (s.kind === 'broll' || s.kind === 'split_screen') &&
+      (plan.hasSplitScreen || s.kind === 'split_screen' || s.mode !== undefined),
+  ).length;
+  return hostCount > 1 || activeSecondaryCount > 0;
+}
+
+export function computeSecondaryShotDuration(startSec: number, endSec: number, maxClipSec = 15): number {
+  return Math.max(4, Math.min(maxClipSec, Math.ceil(Math.max(0.5, endSec - startSec)) + 1));
+}
+
+export function validateSecondaryWindows(plan: JobPlan): string[] {
+  const errs: string[] = [];
+  const maxClipSec = plan.maxClipSec ?? 15;
+  const hostTotal = plan.shots
+    .filter((s) => s.kind === 'host_talk')
+    .reduce((acc, s) => acc + (Number.isFinite(s.seconds) && s.seconds > 0 ? s.seconds : 0), 0);
+  const timelineLimit = Math.max(
+    hostTotal,
+    Number.isFinite(plan.referenceDurationSec) && plan.referenceDurationSec > 0 ? plan.referenceDurationSec : 0,
+  );
+  const activeSecondary = plan.shots.filter(
+    (s) =>
+      (s.kind === 'broll' || s.kind === 'split_screen') &&
+      (plan.hasSplitScreen || s.kind === 'split_screen' || s.mode !== undefined),
+  );
+  if (activeSecondary.length > MAX_BROLL_CLIPS) {
+    errs.push(`副轨 B-roll / 分屏 / 切镜数量 (${activeSecondary.length}) 超过上限 (${MAX_BROLL_CLIPS})`);
+  }
+  const windows: Array<{ id: string; start: number; end: number }> = [];
+  for (const s of activeSecondary) {
+    const start = s.splitStartSec ?? plan.splitStartSec;
+    const end = s.splitEndSec ?? plan.splitEndSec;
+    if (start !== undefined || end !== undefined) {
+      const rs = start ?? 1.5;
+      const re = end ?? 5.2;
+      if (!Number.isFinite(rs) || !Number.isFinite(re) || re <= rs) {
+        errs.push(`分镜 ${s.id} 时间窗非法（结束时间必须大于开始时间）`);
+        continue;
+      }
+      if (re - rs > maxClipSec) {
+        errs.push(`分镜 ${s.id} 时间窗跨度 ${(re - rs).toFixed(1)}s 超过单段上限 (${maxClipSec}s)`);
+        continue;
+      }
+      if (rs < 0 || re > timelineLimit + 0.5) {
+        errs.push(`分镜 ${s.id} 时间窗 (${rs.toFixed(1)}-${re.toFixed(1)}s) 超出总时长 ${timelineLimit.toFixed(1)}s`);
+        continue;
+      }
+      windows.push({ id: s.id, start: rs, end: re });
+    }
+  }
+  windows.sort((a, b) => a.start - b.start || a.end - b.end);
+  for (let i = 1; i < windows.length; i++) {
+    const prev = windows[i - 1]!;
+    const curr = windows[i]!;
+    if (curr.start < prev.end - 1e-6) {
+      errs.push(`副轨时间窗重叠：${prev.id} (${prev.start.toFixed(1)}-${prev.end.toFixed(1)}s) 与 ${curr.id} (${curr.start.toFixed(1)}-${curr.end.toFixed(1)}s)`);
+    }
+  }
+  return errs;
+}
+
 export function computeConfirmBlockers(input: ConfirmBlockersInput): {
   blockers: string[];
   overLimitBeats: BeatWithMeta[];
@@ -108,10 +180,21 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
 } {
   const blockers: string[] = [];
   const maxClipSec = input.plan.maxClipSec ?? 15;
-  const hostShot = input.plan.shots.find((s) => s.kind === 'host_talk');
+  const hostShots = input.plan.shots.filter((s) => s.kind === 'host_talk');
+  const hostTotalSec = hostShots.reduce(
+    (sum, s) => sum + (Number.isFinite(s.seconds) && s.seconds > 0 ? s.seconds : 0),
+    0,
+  );
+  const singleShotOver = input.plan.shots.some(
+    (s) => !Number.isFinite(s.seconds) || s.seconds <= 0 || s.seconds > maxClipSec,
+  );
   const planExceedsMaxClip =
-    (Number.isFinite(input.plan.referenceDurationSec) && input.plan.referenceDurationSec > maxClipSec) ||
-    Boolean(hostShot && hostShot.seconds > maxClipSec);
+    hostShots.length === 0 ||
+    singleShotOver ||
+    hostShots.length > MAX_HOST_SEGMENTS ||
+    hostTotalSec > MAX_TOTAL_DURATION_SEC ||
+    (Number.isFinite(input.plan.referenceDurationSec) && input.plan.referenceDurationSec > MAX_TOTAL_DURATION_SEC);
+  const secondaryWindowErrs = validateSecondaryWindows(input.plan);
   const missingCloneAudio = input.voiceMode === 'clone_narration' && !input.hasRefAudio;
   const emptyCloneBeats =
     input.voiceMode === 'clone_narration' && !input.plan.beats.some((b) => b.newText.trim().length > 0);
@@ -159,8 +242,13 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
   if (missingCloneAudio) {
     blockers.push('克隆旁白模式需先上传参考人声');
   }
-  if (planExceedsMaxClip) {
-    blockers.push(`片段时长超过单段上限 ${maxClipSec}s，请返回第 1 步缩短裁切区间后重新拆解`);
+  if (hostShots.length === 0) {
+    blockers.push('计划中缺少主口播分镜 (host_talk)，请返回第 1 步重新拆解');
+  } else if (planExceedsMaxClip) {
+    blockers.push(`分镜时长或段数超过上限（单段 ≤ ${maxClipSec}s，最多 ${MAX_HOST_SEGMENTS} 段，总时长 ≤ ${MAX_TOTAL_DURATION_SEC}s），请返回第 1 步调整后重新拆解`);
+  }
+  for (const wErr of secondaryWindowErrs) {
+    blockers.push(wErr);
   }
   if (emptyCloneBeats) {
     blockers.push('克隆旁白模式至少需要 1 条非空字幕台词');
@@ -229,6 +317,10 @@ function getPlanFingerprint(plan: PlanWithMeta | null): string {
       s.prompt,
       s.splitStartSec ?? null,
       s.splitEndSec ?? null,
+      s.mode ?? null,
+      s.segmentIndex ?? null,
+      s.timelineStartSec ?? null,
+      s.timelineEndSec ?? null,
     ]),
   })}`;
 }
@@ -255,6 +347,9 @@ export function Step2ReviewPlan({
   const [saving, setSaving] = useState(false);
   const [regenLoading, setRegenLoading] = useState(false);
   const [producing, setProducing] = useState(false);
+  const [showCostConfirm, setShowCostConfirm] = useState(false);
+  const costDialogRef = useRef<HTMLDivElement>(null);
+  const costPrevFocusRef = useRef<HTMLElement | null>(null);
 
   const isLocked = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
   const editDisabled = isLocked || producing;
@@ -328,6 +423,7 @@ export function Step2ReviewPlan({
       voiceModeDirtyRef.current = false;
       setMetaDirty(false);
       setVoiceModeDirty(false);
+      setShowCostConfirm(false);
     }
   }, [isLocked]);
 
@@ -342,8 +438,47 @@ export function Step2ReviewPlan({
       isDirtyRef.current = false;
       setIsDirty(false);
       setRewriteWarningAcked(false);
+      setShowCostConfirm(false);
     }
   }, [serverPlan]);
+
+  // Modal a11y: focus-in, Escape dismiss, Tab trap, and focus restore
+  useEffect(() => {
+    if (!showCostConfirm) return;
+    costPrevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusTimer = window.setTimeout(() => costDialogRef.current?.focus(), 0);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setShowCostConfirm(false);
+        return;
+      }
+      if (e.key === 'Tab' && costDialogRef.current) {
+        const focusables = [...costDialogRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        )];
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener('keydown', onKeyDown);
+      costPrevFocusRef.current?.focus?.();
+    };
+  }, [showCostConfirm]);
 
   useEffect(() => {
     lastSavedVoiceModeRef.current = job.voiceMode;
@@ -565,6 +700,7 @@ export function Step2ReviewPlan({
       setVoiceModeDirty(false);
       if (planChanged) {
         setRewriteWarningAcked(false);
+        setShowCostConfirm(false);
       }
     });
     return () => registerDiscardChanges(null);
@@ -600,6 +736,13 @@ export function Step2ReviewPlan({
     applyPlanUpdate((prev) => ({
       ...prev,
       shots: prev.shots.map((s) => (s.id === shotId ? { ...s, prompt } : s)),
+    }));
+  };
+
+  const updateShotPatch = (shotId: string, patch: Partial<PlannedShot>) => {
+    applyPlanUpdate((prev) => ({
+      ...prev,
+      shots: prev.shots.map((s) => (s.id === shotId ? { ...s, ...patch } : s)),
     }));
   };
 
@@ -663,7 +806,9 @@ export function Step2ReviewPlan({
   };
 
   const maxClipSec = plan.maxClipSec ?? 15;
-  const hostShot = plan.shots.find((s) => s.kind === 'host_talk');
+  const hostShots = plan.shots.filter((s) => s.kind === 'host_talk');
+  const hostShot = hostShots[0];
+  const needsCostConfirmModal = requiresMultiShotCostConfirm(plan);
   const hasAnchorAsset = Boolean(anchorAsset);
   const anchorPromptStale =
     hasPersonImage &&
@@ -691,15 +836,10 @@ export function Step2ReviewPlan({
   const confirmBlockedTitle = gate.blockers[0];
   const editableShots = plan.shots;
 
-  const handleConfirmProduce = async () => {
-    if (confirmBlocked || isLocked || saving || regenLoadingRef.current || producingRef.current) return;
-    if (gate.requiresStudioOverwriteConfirm) {
-      const ok = window.confirm(
-        '检测到该任务已在 Popost Video Studio 中手动修改过，重新生成成片将覆盖 Studio 的手动修改。确定继续吗？',
-      );
-      if (!ok) return;
-    }
+  const executeProduce = async () => {
+    if (confirmBlocked || isLockedRef.current || saving || regenLoadingRef.current || producingRef.current) return;
     const jobIdAtStart = job.id;
+    setShowCostConfirm(false);
     producingRef.current = true;
     setProducing(true);
     onError('');
@@ -720,6 +860,21 @@ export function Step2ReviewPlan({
         setProducing(false);
       }
     }
+  };
+
+  const handleConfirmProduce = async () => {
+    if (confirmBlocked || isLocked || saving || regenLoadingRef.current || producingRef.current) return;
+    if (gate.requiresStudioOverwriteConfirm) {
+      const ok = window.confirm(
+        '检测到该任务已在 Popost Video Studio 中手动修改过，重新生成成片将覆盖 Studio 的手动修改。确定继续吗？',
+      );
+      if (!ok) return;
+    }
+    if (needsCostConfirmModal) {
+      setShowCostConfirm(true);
+      return;
+    }
+    await executeProduce();
   };
 
   return (
@@ -798,7 +953,7 @@ export function Step2ReviewPlan({
         )}
         {gate.planExceedsMaxClip && (
           <div className="wb-alert-err" role="alert">
-            当前方案时长（{Math.max(plan.referenceDurationSec, hostShot?.seconds ?? 0).toFixed(1)}s）超过单段上限 {maxClipSec}s，请返回「① 素材与克隆试听」缩短裁切区间后重新拆解。
+            当前方案分镜时长或段数超出上限（单段 ≤ {maxClipSec}s，最多 {MAX_HOST_SEGMENTS} 段，总时长 ≤ {MAX_TOTAL_DURATION_SEC}s，当前参考 {plan.referenceDurationSec.toFixed(1)}s / 首段 {hostShot?.seconds.toFixed(1) ?? '0.0'}s），请返回「① 素材与克隆试听」缩短裁切区间后重新拆解。
           </div>
         )}
         {gate.emptyCloneBeats && (
@@ -858,26 +1013,115 @@ export function Step2ReviewPlan({
             <span>分镜画面提示词（共 {editableShots.length} 镜）</span>
           </div>
           {editableShots.map((shot) => {
+            const isSecondary = shot.kind === 'broll' || shot.kind === 'split_screen';
+            const isActiveSecondary =
+              isSecondary && (plan.hasSplitScreen || shot.kind === 'split_screen' || shot.mode !== undefined);
+            const shotMode: ShotCompositionMode =
+              shot.mode === 'overlay' || shot.mode === 'cutaway' || shot.mode === 'split_screen'
+                ? shot.mode
+                : 'split_screen';
             const shotLabel =
               shot.kind === 'host_talk'
-                ? '主口播镜头'
-                : shot.kind === 'split_screen'
-                  ? '分屏镜头'
-                  : 'B-roll 镜头';
+                ? hostShots.length > 1 && typeof shot.segmentIndex === 'number'
+                  ? `主口播第 ${shot.segmentIndex + 1} 段`
+                  : '主口播镜头'
+                : !isActiveSecondary
+                  ? 'B-roll 占位（未启用）'
+                  : shotMode === 'cutaway'
+                    ? '全屏切镜'
+                    : shotMode === 'overlay'
+                      ? '画中画 B-roll'
+                      : '分屏镜头';
+            const timelineRange =
+              shot.kind === 'host_talk' &&
+              typeof shot.timelineStartSec === 'number' &&
+              typeof shot.timelineEndSec === 'number'
+                ? ` · 时间轴 ${shot.timelineStartSec.toFixed(1)}-${shot.timelineEndSec.toFixed(1)}s`
+                : '';
             const splitRange =
+              isSecondary &&
               typeof shot.splitStartSec === 'number' &&
               Number.isFinite(shot.splitStartSec) &&
               typeof shot.splitEndSec === 'number' &&
               Number.isFinite(shot.splitEndSec)
-                ? ` · 分屏区间 ${shot.splitStartSec.toFixed(1)}-${shot.splitEndSec.toFixed(1)}s`
+                ? ` · 窗口 ${shot.splitStartSec.toFixed(1)}-${shot.splitEndSec.toFixed(1)}s`
                 : '';
             const inputId = `step2-shot-${shot.id}`;
             return (
-              <div className="wb-field" key={shot.id}>
+              <div className="wb-field" key={shot.id} style={{ gap: 6 }}>
                 <label className="wb-label" htmlFor={inputId}>
                   {shot.id} · {shotLabel} · {shot.seconds.toFixed(1)}s · {shot.aspect}
+                  {timelineRange}
                   {splitRange}
                 </label>
+                {isSecondary && (
+                  <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                    <select
+                      className="wb-select"
+                      aria-label={`${shot.id} 合成模式`}
+                      style={{ width: 'auto' }}
+                      value={shotMode}
+                      disabled={editDisabled}
+                      onChange={(e) => {
+                        const nextMode = e.target.value as ShotCompositionMode;
+                        updateShotPatch(shot.id, {
+                          mode: nextMode,
+                          kind: nextMode === 'split_screen' ? 'split_screen' : 'broll',
+                        });
+                      }}
+                    >
+                      <option value="split_screen">分屏 (split_screen)</option>
+                      <option value="overlay">画中画 (overlay)</option>
+                      <option value="cutaway">全屏切镜 (cutaway)</option>
+                    </select>
+                    <label className="wb-muted" style={{ fontSize: 12 }}>
+                      开始(s)
+                      <input
+                        type="number"
+                        step="0.1"
+                        min={0}
+                        max={MAX_TOTAL_DURATION_SEC}
+                        className="wb-input"
+                        style={{ width: 76, marginLeft: 4 }}
+                        value={shot.splitStartSec ?? plan.splitStartSec ?? 1.5}
+                        disabled={editDisabled}
+                        onChange={(e) => {
+                          if (e.target.value === '') return;
+                          const v = Number(e.target.value);
+                          if (!Number.isFinite(v)) return;
+                          const endVal = shot.splitEndSec ?? plan.splitEndSec ?? 5.2;
+                          updateShotPatch(shot.id, {
+                            splitStartSec: v,
+                            seconds: computeSecondaryShotDuration(v, endVal, maxClipSec),
+                          });
+                        }}
+                      />
+                    </label>
+                    <label className="wb-muted" style={{ fontSize: 12 }}>
+                      结束(s)
+                      <input
+                        type="number"
+                        step="0.1"
+                        min={0.1}
+                        max={MAX_TOTAL_DURATION_SEC}
+                        className="wb-input"
+                        style={{ width: 76, marginLeft: 4 }}
+                        value={shot.splitEndSec ?? plan.splitEndSec ?? 5.2}
+                        disabled={editDisabled}
+                        onChange={(e) => {
+                          if (e.target.value === '') return;
+                          const v = Number(e.target.value);
+                          if (!Number.isFinite(v)) return;
+                          const startVal = shot.splitStartSec ?? plan.splitStartSec ?? 1.5;
+                          updateShotPatch(shot.id, {
+                            splitEndSec: v,
+                            seconds: computeSecondaryShotDuration(startVal, v, maxClipSec),
+                          });
+                        }}
+                      />
+                    </label>
+                  </div>
+                )}
                 <textarea
                   id={inputId}
                   className="wb-textarea"
@@ -1096,6 +1340,86 @@ export function Step2ReviewPlan({
           </button>
         </div>
       </div>
+
+      {showCostConfirm && (
+        <div
+          className="wb-drawer-backdrop"
+          onClick={() => setShowCostConfirm(false)}
+        >
+          <div
+            ref={costDialogRef}
+            tabIndex={-1}
+            className="wb-drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label="多段/多镜生成费用确认"
+            style={{ maxWidth: 520, margin: 'auto', height: 'auto', maxHeight: '80vh', borderRadius: 12 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="wb-card-title">
+              <span>多段 / 多镜生成费用确认（共 {plan.shots.length} 镜）</span>
+              <button type="button" className="wb-btn wb-btn-sm" onClick={() => setShowCostConfirm(false)}>
+                取消
+              </button>
+            </div>
+            {(isDirty || metaDirty || voiceModeDirty) && (
+              <div className="wb-alert-warn" role="status">
+                当前存在未保存的文案、分镜、定妆或配音修改，上方预估为保存前快照，确认后将先保存并按最新配置提交计费。
+              </div>
+            )}
+            <div className="wb-muted" style={{ fontSize: 12 }}>
+              本次将提交多个视频生成任务（并发上限 2，失败单段支持缓存增量重试）。请核对逐项预估后确认：
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, margin: '8px 0' }}>
+              {job.estimate && job.estimate.items.length > 0
+                ? job.estimate.items.map((item, i) => (
+                    <div key={i} className="wb-row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
+                      <span>
+                        {item.label} · {item.detail}
+                      </span>
+                      <span>{formatEstimatePrice(item.estimatedCny, job.estimate?.currency, '未计价')}</span>
+                    </div>
+                  ))
+                : plan.shots.map((s) => (
+                    <div key={s.id} className="wb-row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
+                      <span>
+                        {s.id} ({s.kind}) · {s.seconds}s · {s.aspect}
+                      </span>
+                      <span>按平台账单计费</span>
+                    </div>
+                  ))}
+            </div>
+            {job.estimate?.totalCny !== null && job.estimate?.totalCny !== undefined ? (
+              <div className="wb-row" style={{ justifyContent: 'space-between', fontWeight: 600 }}>
+                <span>预估合计</span>
+                <span>{formatEstimatePrice(job.estimate.totalCny, job.estimate.currency)}</span>
+              </div>
+            ) : (
+              <div className="wb-alert-warn" role="status">
+                部分或全部模型未返回固定 CNY 单价（如按 video_token 计费模型），总额未计入估算，实际费用以平台账单为准。
+              </div>
+            )}
+            {job.estimate?.omittedCosts && job.estimate.omittedCosts.length > 0 && (
+              <div className="wb-muted" style={{ fontSize: 12 }}>
+                未计入项：{job.estimate.omittedCosts.join('、')}
+              </div>
+            )}
+            <div className="wb-row" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
+              <button type="button" className="wb-btn" onClick={() => setShowCostConfirm(false)}>
+                返回修改
+              </button>
+              <button
+                type="button"
+                className="wb-btn wb-btn-primary"
+                disabled={producing || saving || regenLoading || isLocked || confirmBlocked}
+                onClick={() => void executeProduce()}
+              >
+                确认并开始付费生成
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

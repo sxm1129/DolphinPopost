@@ -2395,7 +2395,7 @@ describe('Workbench HTTP Router security & API invariants', () => {
     });
     h.db.updateJob(created.job.id, {
       trimStartSec: 0,
-      trimEndSec: 20,
+      trimEndSec: 65,
       anchorStrategy: 'faithful_bg',
       estimate: null,
       plan: { ...basePlan, maxClipSec: 9999 } as never,
@@ -2410,10 +2410,10 @@ describe('Workbench HTTP Router security & API invariants', () => {
     expect(updated?.estimate).not.toBeNull();
     expect(updated!.estimate!.items.some((item) => /定妆|anchor|image/i.test(item.label))).toBe(false);
 
-    // Positive control: within 15s cap, recomputeJobEstimate DOES include the anchor image
+    // Positive control: within 60s total cap, recomputeJobEstimate DOES include the anchor image
     h.db.updateJob(created.job.id, {
       trimStartSec: 0,
-      trimEndSec: 15,
+      trimEndSec: 20,
       estimate: null,
     });
     const posRes = await fetch(`${h.baseUrl}/api/jobs/${created.job.id}`, {

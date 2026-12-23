@@ -9,6 +9,7 @@ import type {
   CostEstimateItem,
   GroupedModels,
   JobModels,
+  ModelCapabilityMeta,
   PlannedShot,
   ScriptBeat,
   VoiceMode,
@@ -36,6 +37,9 @@ interface ModelDetailResponse {
   currency?: string;
   data?: {
     currency?: string;
+    price_model?: {
+      currency?: string;
+    };
     unit_price?: string | number | null;
     image_price?: string | number | null;
     output_price_per_m?: string | number | null;
@@ -611,6 +615,34 @@ function extractOutputModalitiesFromArrow(raw: string): string[] {
 const EXCLUDED_META_TOKEN_RE =
   /(?:^|[^a-z])(?:embedding|embeddings|embed|rerank|reranker|moderation|ocr|asr|stt|transcrib(?:e|ed|ing|er)?|transcription|translations|3d|upscal(?:e|ed|er|ing)?)(?:$|[^a-z])|speech[-_ ]?to[-_ ]?text|audio[-_ ]?to[-_ ]?text|audio\/transcriptions|audio\/translations/;
 
+const UTILITY_MODEL_ID_RE =
+  /(?:^|[^a-z])(?:mineru|flashvsr|latentsync|vsr|upscal(?:e|ed|er|ing)?|lip[-_ ]?sync|ocr|asr|stt|rerank(?:er)?|embedding(?:s)?)(?:$|[^a-z])/;
+
+function extractModelCapabilityMeta(meta: Record<string, unknown>): ModelCapabilityMeta | undefined {
+  const out: ModelCapabilityMeta = {};
+  if (typeof meta.output_modality === 'string' && meta.output_modality.trim()) {
+    out.outputModality = meta.output_modality.trim().toLowerCase();
+  }
+  if (typeof meta.supports_json_mode === 'boolean') {
+    out.supportsJsonMode = meta.supports_json_mode;
+  }
+  if (typeof meta.supports_real_person_assets === 'boolean') {
+    out.supportsRealPersonAssets = meta.supports_real_person_assets;
+  }
+  if (typeof meta.pricing_unit === 'string' && meta.pricing_unit.trim()) {
+    out.pricingUnit = meta.pricing_unit.trim().toLowerCase();
+  }
+  if (meta.pricing_tiers && typeof meta.pricing_tiers === 'object' && !Array.isArray(meta.pricing_tiers)) {
+    const tiers = Object.keys(meta.pricing_tiers as Record<string, unknown>)
+      .map((k) => k.trim())
+      .filter(Boolean);
+    if (tiers.length > 0) {
+      out.resolutions = tiers;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function matchGroupsFromMetadata(
   id: string,
   meta: Record<string, unknown>,
@@ -621,13 +653,19 @@ function matchGroupsFromMetadata(
   const groups = new Set<ModelGroup>();
   let hasMetadataSignal = false;
 
-  // 1. Explicit output modalities (never treat input_modalities as generation outputs)
+  // 1. Explicit output modalities (singular or plural; never treat input_modalities as generation outputs)
   const outputModalities: string[] = [];
+  if (meta.output_modality !== undefined) {
+    collectTokens(meta.output_modality, outputModalities);
+  }
   if (meta.output_modalities !== undefined) {
     collectTokens(meta.output_modalities, outputModalities);
   }
   if (meta.architecture && typeof meta.architecture === 'object' && !Array.isArray(meta.architecture)) {
     const arch = meta.architecture as Record<string, unknown>;
+    if (arch.output_modality !== undefined) {
+      collectTokens(arch.output_modality, outputModalities);
+    }
     if (arch.output_modalities !== undefined) {
       collectTokens(arch.output_modalities, outputModalities);
     }
@@ -643,16 +681,32 @@ function matchGroupsFromMetadata(
   if (meta.modalities && typeof meta.modalities === 'object' && !Array.isArray(meta.modalities)) {
     const modObj = meta.modalities as Record<string, unknown>;
     if (modObj.output !== undefined) collectTokens(modObj.output, outputModalities);
+    if (modObj.output_modality !== undefined) collectTokens(modObj.output_modality, outputModalities);
     if (modObj.output_modalities !== undefined) collectTokens(modObj.output_modalities, outputModalities);
   }
 
-  for (const mod of outputModalities) {
-    hasMetadataSignal = true;
-    if (EXCLUDED_META_TOKEN_RE.test(mod)) continue;
-    if (mod === 'video' || /video/.test(mod)) groups.add('video');
-    if (mod === 'image' || mod === 'images' || /image/.test(mod)) groups.add('image');
-    if (mod === 'audio' || mod === 'speech' || mod === 'tts' || mod === 'voice') groups.add('tts');
-    if (mod === 'text' || mod === 'chat' || mod === 'llm') groups.add('llm');
+  if (outputModalities.length > 0) {
+    const lowerId = id.toLowerCase();
+    if (UTILITY_MODEL_ID_RE.test(lowerId) || EXCLUDED_ID_RE.test(lowerId)) {
+      return { groups: new Set(), hasMetadataSignal: true };
+    }
+    for (const field of ['type', 'category', 'model_type', 'task', 'tasks', 'pricing_unit']) {
+      if (meta[field] === undefined) continue;
+      const pToks: string[] = [];
+      collectTokens(meta[field], pToks);
+      if (pToks.some((t) => EXCLUDED_META_TOKEN_RE.test(t))) {
+        return { groups: new Set(), hasMetadataSignal: true };
+      }
+    }
+    for (const mod of outputModalities) {
+      hasMetadataSignal = true;
+      if (EXCLUDED_META_TOKEN_RE.test(mod)) continue;
+      if (mod === 'video' || /video/.test(mod)) groups.add('video');
+      if (mod === 'image' || mod === 'images' || /image/.test(mod)) groups.add('image');
+      if (mod === 'audio' || mod === 'speech' || mod === 'tts' || mod === 'voice') groups.add('tts');
+      if (mod === 'text' || mod === 'chat' || mod === 'llm') groups.add('llm');
+    }
+    return { groups, hasMetadataSignal };
   }
 
   // 2. General metadata fields (type, category, model_type, capabilities, tags, task, tasks, pricing_unit, endpoints)
@@ -875,10 +929,13 @@ export function classifyModels(entries: readonly (string | Record<string, unknow
   const video: string[] = [];
   const tts: string[] = [];
   const llm: string[] = [];
+  const capabilityMeta: Record<string, ModelCapabilityMeta> = {};
 
   for (const id of unique) {
     const meta = byId.get(id);
     if (meta) {
+      const cap = extractModelCapabilityMeta(meta);
+      if (cap) capabilityMeta[id] = cap;
       const { groups, hasMetadataSignal } = matchGroupsFromMetadata(id, meta);
       if (hasMetadataSignal) {
         if (groups.has('llm')) llm.push(id);
@@ -897,7 +954,14 @@ export function classifyModels(entries: readonly (string | Record<string, unknow
     }
   }
 
-  return { llm, image, video, tts, all: unique };
+  return {
+    llm,
+    image,
+    video,
+    tts,
+    all: unique,
+    ...(Object.keys(capabilityMeta).length > 0 ? { meta: capabilityMeta } : {}),
+  };
 }
 
 export async function listGroupedModels(
@@ -1014,7 +1078,9 @@ function estimateVideoClipPrice(
 ): PricedResult {
   if (!detail) return { amountCny: null, currency: null, reason: 'unpriced' };
   const tier = findPricingTier(detail.data.pricing_tiers, resolution);
-  const declaredCurrency = normalizeCurrency(tier?.currency ?? detail.data.currency ?? detail.currency);
+  const declaredCurrency = normalizeCurrency(
+    tier?.currency ?? detail.data.currency ?? detail.data.price_model?.currency ?? detail.currency,
+  );
 
   const cnyPerSec = parsePositiveNumber(tier?.cny_per_sec);
   if (cnyPerSec !== null) {
@@ -1047,7 +1113,9 @@ const KNOWN_IMAGE_UNITS = new Set(['per_image', 'image', '1_image', 'per_request
 
 function estimateImagePrice(detail: NormalizedModelDetail | null): PricedResult {
   if (!detail) return { amountCny: null, currency: null, reason: 'unpriced' };
-  const declaredCurrency = normalizeCurrency(detail.data.currency ?? detail.currency);
+  const declaredCurrency = normalizeCurrency(
+    detail.data.currency ?? detail.data.price_model?.currency ?? detail.currency,
+  );
   const unit = (detail.data.pricing_unit ?? '').trim().toLowerCase();
   const imagePrice = parsePositiveNumber(detail.data.image_price);
   const unitPrice = parsePositiveNumber(detail.data.unit_price);
@@ -1079,7 +1147,9 @@ function estimateTtsPrice(
 ): { priced: PricedResult; detailText: string } {
   const baseDetail = `约 ${effectiveChars} 字`;
   if (!detail) return { priced: { amountCny: null, currency: null, reason: 'unpriced' }, detailText: baseDetail };
-  const declaredCurrency = normalizeCurrency(detail.data.currency ?? detail.currency);
+  const declaredCurrency = normalizeCurrency(
+    detail.data.currency ?? detail.data.price_model?.currency ?? detail.currency,
+  );
   const unit = (detail.data.pricing_unit ?? '').trim().toLowerCase();
   const unitPrice = parsePositiveNumber(detail.data.unit_price);
   if (unitPrice === null) {
@@ -1089,6 +1159,13 @@ function estimateTtsPrice(
   let rawAmount: number | null = null;
   let detailText = baseDetail;
   if (
+    unit === 'character' ||
+    unit === 'per_character' ||
+    unit === 'char' ||
+    unit === 'chars'
+  ) {
+    rawAmount = Math.max(effectiveChars, 0) * unitPrice;
+  } else if (
     unit === 'per_1k_chars' ||
     unit === '1k_chars' ||
     unit === 'per_1000_chars' ||
@@ -1196,8 +1273,24 @@ export async function estimateProductionCost(
     });
   }
 
+  const hostShotsCount = shots.filter((s) => s.kind === 'host_talk').length;
+  let hostSeen = 0;
+  let secondarySeen = 0;
   for (const shot of shots) {
-    const label = shot.kind === 'broll' ? 'B-roll 视频素材' : '主口播/主体视频';
+    let label: string;
+    if (shot.kind === 'host_talk') {
+      hostSeen += 1;
+      label = hostShotsCount > 1 ? `主口播 第 ${hostSeen} 段` : '主口播/主体视频';
+    } else {
+      secondarySeen += 1;
+      if (shot.mode === 'cutaway') {
+        label = `切镜 B-roll #${secondarySeen}`;
+      } else if (shot.kind === 'split_screen' || shot.mode === 'split_screen') {
+        label = `分屏画面 #${secondarySeen}`;
+      } else {
+        label = shots.filter((s) => s.kind !== 'host_talk').length > 1 ? `B-roll 视频素材 #${secondarySeen}` : 'B-roll 视频素材';
+      }
+    }
     const priced = estimateVideoClipPrice(videoDetail, shot.seconds, models.videoResolution);
     trackPricing(label, priced);
     items.push({
@@ -1211,7 +1304,9 @@ export async function estimateProductionCost(
   if (voiceMode === 'clone_narration') {
     const label = '声音克隆旁白';
     const effectiveChars = options?.ttsText !== undefined ? countTtsChars(options.ttsText) : Math.max(0, Math.floor(totalChars));
-    const hostShotSeconds = shots.find((s) => s.kind === 'host_talk')?.seconds ?? null;
+    const hostShotSeconds = shots
+      .filter((s) => s.kind === 'host_talk')
+      .reduce((sum, s) => sum + (Number.isFinite(s.seconds) && s.seconds > 0 ? s.seconds : 0), 0) || null;
     const { priced, detailText } = estimateTtsPrice(ttsDetail, effectiveChars, hostShotSeconds);
     trackPricing(label, priced);
     items.push({

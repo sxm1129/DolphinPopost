@@ -38,6 +38,7 @@ import {
   acquireJobLock,
   createHttpError,
   decodeBase64MediaLimited,
+  extractBase64,
   extractCredits,
   extractJobId,
   extractMediaUrl,
@@ -75,6 +76,7 @@ export {
   MIME_BY_EXT,
   acquireJobLock,
   decodeBase64MediaLimited,
+  extractBase64,
   extractCredits,
   extractJobId,
   extractMediaUrl,
@@ -99,6 +101,32 @@ export {
   withTransientRetry,
   writeFileAtomic,
 };
+
+const ASYNC_PENDING_STATES = new Set(['queued', 'pending', 'processing', 'running', 'submitted', 'in_progress']);
+
+function extractImageMedia(obj) {
+  const dataFirst = Array.isArray(obj?.data) ? obj.data[0] : null;
+  const firstImage = Array.isArray(obj?.images) ? obj.images[0] : null;
+  const imageUrl =
+    (dataFirst && typeof dataFirst.url === 'string' && dataFirst.url.trim() ? dataFirst.url.trim() : '') ||
+    (dataFirst && typeof dataFirst.image_url === 'string' && dataFirst.image_url.trim() ? dataFirst.image_url.trim() : '') ||
+    (firstImage && typeof firstImage.url === 'string' && firstImage.url.trim() ? firstImage.url.trim() : '') ||
+    extractMediaUrl(obj, 'image_url');
+  const b64Json =
+    (dataFirst && typeof dataFirst.b64_json === 'string' && dataFirst.b64_json ? dataFirst.b64_json : '') ||
+    (firstImage && typeof firstImage.b64_json === 'string' && firstImage.b64_json ? firstImage.b64_json : '') ||
+    extractBase64(obj);
+  return { imageUrl, b64Json };
+}
+
+function isAsyncImagePayload(data, jobId) {
+  if (!jobId) return false;
+  const rawStatus = typeof data?.status === 'string' ? data.status.trim().toLowerCase() : '';
+  if (ASYNC_PENDING_STATES.has(rawStatus)) return true;
+  const objType = typeof data?.object === 'string' ? data.object.trim().toLowerCase() : '';
+  if (objType === 'task' || objType === 'image_job' || objType === 'job') return true;
+  return typeof data?.job_id === 'string' && data.job_id.trim() !== '';
+}
 
 const SIZE_MAP = {
   '1:1': '2048x2048',
@@ -274,15 +302,13 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       if (!imageModel) {
         return errorResult('BAD_CONFIG', 'MAAS_IMAGE_MODEL is not set', false, apiKey);
       }
+      const imageJobFile = `${outFile}.job.json`;
       const body = {
         model: imageModel,
         prompt: req.prompt,
         n: 1,
         size: SIZE_MAP[req.aspect || '1:1'] || '2048x2048',
       };
-      if (refImages.length > 0) {
-        body.image = refImages.map(encodeRefWithTotalCap);
-      }
 
       const imageHash = createHash('sha256')
         .update(
@@ -296,100 +322,17 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         )
         .digest('hex')
         .slice(0, 16);
-      const submitHeaders = sendIdempotencyKey
-        ? { ...jsonHeaders, 'Idempotency-Key': imageHash }
-        : jsonHeaders;
 
-      let res;
-      try {
-        res = await fetchSafe(`${baseUrl}/v1/images/generations`, {
-          method: 'POST',
-          headers: submitHeaders,
-          body: JSON.stringify(body),
-        });
-      } catch (err) {
-        if (err && typeof err === 'object' && err.retryable === false) {
-          throw err;
-        }
-        if (isPreConnectError(err)) {
-          return errorResult(
-            err?.code || 'CONNECT_FAILED',
-            `Image submit could not connect: ${err instanceof Error ? err.message : String(err)}`,
-            true,
-            apiKey,
-          );
-        }
-        return errorResult(
-          'OUTCOME_UNKNOWN',
-          `Image submit outcome unknown (not safe to retry automatically; check upstream history): ${err instanceof Error ? err.message : String(err)}`,
-          false,
-          apiKey,
-        );
-      }
-      if (!res.ok) {
-        const errText = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
-        if (isAmbiguousSubmitStatus(res.status)) {
-          return errorResult(
-            'OUTCOME_UNKNOWN',
-            `Image generation failed with HTTP ${res.status} (outcome unknown — check upstream history before retrying): ${safeSnippet(errText, 300, apiKey)}`,
-            false,
-            apiKey,
-          );
-        }
-        return errorResult(
-          `HTTP_${res.status}`,
-          `Image generation failed (${res.status}): ${safeSnippet(errText, 300, apiKey)}`,
-          res.status === 429,
-          apiKey,
-        );
-      }
-      let text;
-      try {
-        text = await readResponseTextLimited(res, b64EnvelopeMaxBytes);
-      } catch (err) {
-        return errorResult(
-          'OUTCOME_UNKNOWN',
-          `Image submit returned HTTP ${res.status} but reading the body failed (check upstream history before retrying): ${formatErrorDetail(err)}`,
-          false,
-          apiKey,
-        );
-      }
+      const lockStaleAgeMs = Math.max(DEFAULT_LOCK_STALE_MS, pollTimeoutMs + reqTimeoutMs + 60_000);
+      releaseLock = acquireJobLock(`${imageJobFile}.lock`, { nowImpl, staleAgeMs: lockStaleAgeMs });
 
-      let data;
-      try {
-        data = JSON.parse(text);
-      } catch {
-        return errorResult(
-          'OUTCOME_UNKNOWN',
-          `Image submit returned HTTP ${res.status} with non-JSON body (BAD_RESPONSE; check upstream history before retrying): ${safeSnippet(text, 200, apiKey)}`,
-          false,
-          apiKey,
-        );
-      }
-
-      const item = Array.isArray(data?.data) ? data.data[0] : null;
-      const imageUrl =
-        item && typeof item.url === 'string' && item.url.trim()
-          ? item.url.trim()
-          : extractMediaUrl(data, 'image_url');
-      if (imageUrl) {
-        try {
-          await downloadTo(imageUrl, outFile, 'image', nowImpl() + reqTimeoutMs);
-        } catch (err) {
-          return errorResult(
-            'OUTCOME_UNKNOWN',
-            `Image was generated but downloading the result failed (do not re-submit automatically): ${formatErrorDetail(err)}`,
-            false,
-            apiKey,
-          );
-        }
-      } else if (item && typeof item.b64_json === 'string' && item.b64_json) {
-        if (!/[^\s=]/.test(item.b64_json)) {
+      const saveImageBase64 = (rawB64) => {
+        if (!/[^\s=]/.test(rawB64)) {
           return errorResult('NO_RESULT', 'Image response decoded to an empty buffer', false, apiKey);
         }
         let buf;
         try {
-          buf = decodeBase64MediaLimited(item.b64_json, downloadMaxBytes);
+          buf = decodeBase64MediaLimited(rawB64, downloadMaxBytes);
         } catch (err) {
           return errorResult(
             'OUTCOME_UNKNOWN',
@@ -412,20 +355,445 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
             apiKey,
           );
         }
-      } else {
-        return errorResult('NO_RESULT', `Image response contained neither url nor b64_json: ${safeSnippet(text, 200, apiKey)}`, false, apiKey);
+        return null;
+      };
+
+      let imageJobId = null;
+      let imageJobState = null;
+      if (existsSync(imageJobFile)) {
+        let saved;
+        let skipNonFileSidecar = false;
+        try {
+          saved = JSON.parse(readFileSync(imageJobFile, 'utf8'));
+        } catch (err) {
+          if (err && typeof err === 'object' && err.code === 'EISDIR') {
+            skipNonFileSidecar = true;
+          } else {
+            return errorResult(
+              'OUTCOME_UNKNOWN',
+              `Existing image job sidecar ${imageJobFile} is unreadable or corrupted (check upstream history or remove it explicitly before retrying): ${formatErrorDetail(err)}`,
+              false,
+              apiKey,
+            );
+          }
+        }
+        if (!skipNonFileSidecar) {
+          const savedJobId = extractJobId({ job_id: saved?.jobId });
+          if (
+            !saved ||
+            typeof saved !== 'object' ||
+            Array.isArray(saved) ||
+            typeof saved.reqHash !== 'string' ||
+            !saved.reqHash ||
+            !savedJobId
+          ) {
+            return errorResult(
+              'OUTCOME_UNKNOWN',
+              `Existing image job sidecar ${imageJobFile} is missing valid jobId/reqHash fields (check upstream history or remove it explicitly before retrying)`,
+              false,
+              apiKey,
+            );
+          }
+          if (saved.reqHash === imageHash) {
+            imageJobId = savedJobId;
+            const savedCreatedAtMs = Date.parse(saved.createdAt);
+            const savedFirstMissAtMs = Date.parse(saved.firstMissAt);
+            imageJobState = {
+              jobId: imageJobId,
+              reqHash: imageHash,
+              model: typeof saved.model === 'string' && saved.model ? saved.model : imageModel,
+              createdAt: Number.isFinite(savedCreatedAtMs) ? saved.createdAt : new Date(nowImpl()).toISOString(),
+              hasSeenJob: Boolean(saved.hasSeenJob),
+              pollMisses: nonNegativeInt(saved.pollMisses, 0),
+              ...(Number.isFinite(savedFirstMissAtMs) ? { firstMissAt: saved.firstMissAt } : {}),
+            };
+          }
+        }
       }
 
-      const credits = extractCredits(data);
-      const taskId = extractJobId(data);
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
-          ...(credits !== undefined ? { credits } : {}),
-          ...(taskId ? { task: taskId } : {}),
-        }),
-        stderr: '',
+      const persistImageJobState = (strict) => {
+        try {
+          writeFileAtomic(imageJobFile, Buffer.from(JSON.stringify(imageJobState, null, 2)));
+        } catch (writeErr) {
+          if (!strict) return;
+          const msg = writeErr instanceof Error ? writeErr.message : String(writeErr);
+          const err = new Error(`Upstream image job ${imageJobId} was submitted, but failed to persist ${imageJobFile}: ${msg}`);
+          err.code = 'JOB_PERSIST_FAILED';
+          err.retryable = false;
+          throw err;
+        }
       };
+
+      let freshImageSubmit = false;
+      let initialImageState = null;
+      if (!imageJobId) {
+        if (refImages.length > 0) {
+          body.image = refImages.map(encodeRefWithTotalCap);
+        }
+        const submitHeaders = sendIdempotencyKey
+          ? { ...jsonHeaders, 'Idempotency-Key': imageHash }
+          : jsonHeaders;
+
+        let res;
+        try {
+          res = await fetchSafe(`${baseUrl}/v1/images/generations`, {
+            method: 'POST',
+            headers: submitHeaders,
+            body: JSON.stringify(body),
+          });
+        } catch (err) {
+          if (err && typeof err === 'object' && err.retryable === false) {
+            throw err;
+          }
+          if (isPreConnectError(err)) {
+            return errorResult(
+              err?.code || 'CONNECT_FAILED',
+              `Image submit could not connect: ${err instanceof Error ? err.message : String(err)}`,
+              true,
+              apiKey,
+            );
+          }
+          return errorResult(
+            'OUTCOME_UNKNOWN',
+            `Image submit outcome unknown (not safe to retry automatically; check upstream history): ${err instanceof Error ? err.message : String(err)}`,
+            false,
+            apiKey,
+          );
+        }
+        if (!res.ok) {
+          const errText = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
+          if (isAmbiguousSubmitStatus(res.status)) {
+            return errorResult(
+              'OUTCOME_UNKNOWN',
+              `Image generation failed with HTTP ${res.status} (outcome unknown — check upstream history before retrying): ${safeSnippet(errText, 300, apiKey)}`,
+              false,
+              apiKey,
+            );
+          }
+          return errorResult(
+            `HTTP_${res.status}`,
+            `Image generation failed (${res.status}): ${safeSnippet(errText, 300, apiKey)}`,
+            res.status === 429,
+            apiKey,
+          );
+        }
+        let text;
+        try {
+          text = await readResponseTextLimited(res, b64EnvelopeMaxBytes);
+        } catch (err) {
+          return errorResult(
+            'OUTCOME_UNKNOWN',
+            `Image submit returned HTTP ${res.status} but reading the body failed (check upstream history before retrying): ${formatErrorDetail(err)}`,
+            false,
+            apiKey,
+          );
+        }
+
+        let data;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          return errorResult(
+            'OUTCOME_UNKNOWN',
+            `Image submit returned HTTP ${res.status} with non-JSON body (BAD_RESPONSE; check upstream history before retrying): ${safeSnippet(text, 200, apiKey)}`,
+            false,
+            apiKey,
+          );
+        }
+
+        const rawSubmitStatus = typeof data?.status === 'string' ? data.status.trim().toLowerCase() : '';
+        if (TERMINAL_FAIL_STATES.has(rawSubmitStatus)) {
+          const errPayload = JSON.stringify(data?.error || data);
+          const code = isContentRejected(rawSubmitStatus, errPayload) ? 'CONTENT_REJECTED' : 'IMAGE_FAILED';
+          return errorResult(code, `Image generation failed: ${safeSnippet(errPayload, 300, apiKey)}`, false, apiKey);
+        }
+        if (!ASYNC_PENDING_STATES.has(rawSubmitStatus)) {
+          const { imageUrl, b64Json } = extractImageMedia(data);
+          if (imageUrl) {
+            try {
+              await downloadTo(imageUrl, outFile, 'image', nowImpl() + reqTimeoutMs);
+            } catch (err) {
+              return errorResult(
+                'OUTCOME_UNKNOWN',
+                `Image was generated but downloading the result failed (do not re-submit automatically): ${formatErrorDetail(err)}`,
+                false,
+                apiKey,
+              );
+            }
+            const credits = extractCredits(data);
+            const taskId = extractJobId(data);
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                ...(credits !== undefined ? { credits } : {}),
+                ...(taskId ? { task: taskId } : {}),
+              }),
+              stderr: '',
+            };
+          }
+          if (b64Json) {
+            const b64Err = saveImageBase64(b64Json);
+            if (b64Err) return b64Err;
+            const credits = extractCredits(data);
+            const taskId = extractJobId(data);
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                ...(credits !== undefined ? { credits } : {}),
+                ...(taskId ? { task: taskId } : {}),
+              }),
+              stderr: '',
+            };
+          }
+        }
+
+        const submittedId = extractJobId(data);
+        if (!isAsyncImagePayload(data, submittedId)) {
+          return errorResult('NO_RESULT', `Image response contained neither url nor b64_json: ${safeSnippet(text, 200, apiKey)}`, false, apiKey);
+        }
+        imageJobId = submittedId;
+        imageJobState = {
+          jobId: imageJobId,
+          reqHash: imageHash,
+          model: imageModel,
+          createdAt: new Date(nowImpl()).toISOString(),
+          hasSeenJob: false,
+          pollMisses: 0,
+        };
+        persistImageJobState(true);
+        freshImageSubmit = true;
+        initialImageState = data;
+      }
+
+      const pollImageOnce = async (deadline) =>
+        withTransientRetry(
+          async () => {
+            const res = await fetchSafe(
+              `${baseUrl}/v1/images/jobs/${encodeURIComponent(imageJobId)}`,
+              {
+                method: 'GET',
+                headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+              },
+              { deadline },
+            );
+            if (res.status === 410) {
+              const text = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
+              removeIfExists(imageJobFile);
+              return {
+                fatal: errorResult(
+                  'JOB_NOT_FOUND',
+                  `Image job ${imageJobId} is no longer available (HTTP 410): ${safeSnippet(text, 200, apiKey)}`,
+                  false,
+                  apiKey,
+                ),
+              };
+            }
+            if (res.status === 404) {
+              const text = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
+              imageJobState.pollMisses = nonNegativeInt(imageJobState.pollMisses, 0) + 1;
+              if (!imageJobState.firstMissAt) {
+                imageJobState.firstMissAt = new Date(nowImpl()).toISOString();
+              }
+              const firstMissAtMs = Date.parse(imageJobState.firstMissAt);
+              const missAgeMs = Number.isFinite(firstMissAtMs) ? nowImpl() - firstMissAtMs : poll404GraceMs;
+              const shouldDelete = imageJobState.pollMisses >= 3 && missAgeMs >= poll404GraceMs;
+              if (shouldDelete) {
+                removeIfExists(imageJobFile);
+                return {
+                  fatal: errorResult(
+                    'JOB_NOT_FOUND',
+                    `Image job ${imageJobId} is no longer available (HTTP 404): ${safeSnippet(text, 200, apiKey)}`,
+                    false,
+                    apiKey,
+                  ),
+                };
+              }
+              persistImageJobState(false);
+              const snippet = safeSnippet(text, 200, apiKey);
+              const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), nowImpl());
+              const err = createHttpError(
+                404,
+                `Image job ${imageJobId} not yet visible (HTTP 404, miss ${imageJobState.pollMisses})${snippet ? `: ${snippet}` : ''}`,
+                retryAfterMs,
+              );
+              err.code = 'JOB_NOT_FOUND';
+              err.retryable = true;
+              throw err;
+            }
+            if (!res.ok) {
+              const text = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
+              const snippet = safeSnippet(text, 200, apiKey);
+              if (!isTransientHttpStatus(res.status)) {
+                return {
+                  fatal: errorResult(`HTTP_${res.status}`, `Image poll failed (${res.status}): ${snippet}`, false, apiKey),
+                };
+              }
+              const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), nowImpl());
+              throw createHttpError(res.status, `Image poll HTTP ${res.status}: ${snippet}`, retryAfterMs);
+            }
+            const text = await readResponseTextLimited(res, b64EnvelopeMaxBytes);
+            let parsed;
+            try {
+              parsed = JSON.parse(text);
+            } catch {
+              return {
+                fatal: errorResult('BAD_RESPONSE', `Image poll response is not valid JSON: ${safeSnippet(text, 200, apiKey)}`, false, apiKey),
+              };
+            }
+            if (!imageJobState.hasSeenJob || imageJobState.pollMisses !== 0 || imageJobState.firstMissAt) {
+              imageJobState.hasSeenJob = true;
+              imageJobState.pollMisses = 0;
+              delete imageJobState.firstMissAt;
+              persistImageJobState(false);
+            }
+            return { state: parsed };
+          },
+          {
+            maxAttempts: retryMaxAttempts,
+            baseDelayMs: retryBaseDelayMs,
+            sleepImpl,
+            nowImpl,
+            deadline,
+            shouldRetry: (err) => {
+              if (!err || typeof err !== 'object') return false;
+              if (err.retryable === false) return false;
+              if (err.retryable === true) return true;
+              if (typeof err.status === 'number') return isTransientHttpStatus(err.status);
+              return isTransientNetworkError(err);
+            },
+          },
+        );
+
+      const handleImageState = async (state, deadline) => {
+        const rawStatus = typeof state?.status === 'string' ? state.status.trim().toLowerCase() : '';
+        if (TERMINAL_FAIL_STATES.has(rawStatus)) {
+          removeIfExists(imageJobFile);
+          const errPayload = JSON.stringify(state?.error || state);
+          const code = isContentRejected(rawStatus, errPayload) ? 'CONTENT_REJECTED' : 'IMAGE_FAILED';
+          return {
+            done: true,
+            result: errorResult(code, `Image job ${imageJobId} failed: ${safeSnippet(errPayload, 300, apiKey)}`, false, apiKey),
+          };
+        }
+        const { imageUrl, b64Json } = extractImageMedia(state);
+        if (imageUrl && (TERMINAL_SUCCESS_STATES.has(rawStatus) || rawStatus === '')) {
+          try {
+            await downloadTo(imageUrl, outFile, 'image', deadline);
+          } catch (err) {
+            return {
+              done: true,
+              result: errorResult(
+                'OUTCOME_UNKNOWN',
+                `Image job ${imageJobId} succeeded but downloading the result failed (job state preserved; do not re-submit automatically): ${formatErrorDetail(err)}`,
+                false,
+                apiKey,
+              ),
+            };
+          }
+          removeIfExists(imageJobFile);
+          const credits = extractCredits(state);
+          return {
+            done: true,
+            result: {
+              exitCode: 0,
+              stdout: JSON.stringify({ ...(credits !== undefined ? { credits } : {}), task: imageJobId }),
+              stderr: '',
+            },
+          };
+        }
+        if (b64Json && (TERMINAL_SUCCESS_STATES.has(rawStatus) || rawStatus === '')) {
+          const b64Err = saveImageBase64(b64Json);
+          if (b64Err) return { done: true, result: b64Err };
+          removeIfExists(imageJobFile);
+          const credits = extractCredits(state);
+          return {
+            done: true,
+            result: {
+              exitCode: 0,
+              stdout: JSON.stringify({ ...(credits !== undefined ? { credits } : {}), task: imageJobId }),
+              stderr: '',
+            },
+          };
+        }
+        if (TERMINAL_SUCCESS_STATES.has(rawStatus)) {
+          return {
+            done: true,
+            result: errorResult(
+              'NO_RESULT',
+              `Image job ${imageJobId} finished (${rawStatus}) without image url or b64_json (job state preserved; do not re-submit automatically)`,
+              false,
+              apiKey,
+            ),
+          };
+        }
+        return { done: false, status: rawStatus || 'processing' };
+      };
+
+      if (noWait) {
+        const noWaitDeadline = nowImpl() + reqTimeoutMs;
+        if (freshImageSubmit) {
+          const outcome = await handleImageState(initialImageState, noWaitDeadline);
+          if (outcome.done) return outcome.result;
+          return {
+            exitCode: 4,
+            stdout: JSON.stringify({ pending: { task: imageJobId, state: outcome.status } }),
+            stderr: '',
+          };
+        }
+        const polled = await pollImageOnce(noWaitDeadline);
+        if (polled.fatal) return polled.fatal;
+        const outcome = await handleImageState(polled.state, noWaitDeadline);
+        if (outcome.done) return outcome.result;
+        return {
+          exitCode: 4,
+          stdout: JSON.stringify({ pending: { task: imageJobId, state: outcome.status } }),
+          stderr: '',
+        };
+      }
+
+      const imageDeadline = nowImpl() + pollTimeoutMs;
+      if (freshImageSubmit && initialImageState) {
+        const initialOutcome = await handleImageState(initialImageState, imageDeadline);
+        if (initialOutcome.done) return initialOutcome.result;
+      }
+      const allowImageOutageRetry = retryMaxAttempts > 1;
+      let imageOutageStreak = 0;
+      while (nowImpl() <= imageDeadline) {
+        let polled;
+        try {
+          polled = await pollImageOnce(imageDeadline);
+          imageOutageStreak = 0;
+        } catch (err) {
+          const retryable =
+            err && typeof err === 'object' && typeof err.retryable === 'boolean'
+              ? err.retryable
+              : isTransientNetworkError(err);
+          const remaining = imageDeadline - nowImpl();
+          if (!allowImageOutageRetry || !retryable || remaining <= 0 || imageOutageStreak >= MAX_OUTAGE_ERROR_STREAK) {
+            throw err;
+          }
+          imageOutageStreak += 1;
+          const expDelay =
+            retryBaseDelayMs === 0 ? 0 : Math.min(MAX_OUTAGE_DELAY_MS, retryBaseDelayMs * 2 ** (imageOutageStreak - 1));
+          const retryAfter =
+            typeof err?.retryAfterMs === 'number' && Number.isFinite(err.retryAfterMs) && err.retryAfterMs >= 0
+              ? Math.floor(err.retryAfterMs)
+              : 0;
+          let delayMs = Math.min(MAX_OUTAGE_DELAY_MS, Math.max(expDelay, retryAfter));
+          if (delayMs > 0) {
+            delayMs = Math.min(MAX_OUTAGE_DELAY_MS, Math.round(delayMs * (1 + Math.random() * 0.25)));
+          }
+          delayMs = Math.min(delayMs, remaining);
+          if (delayMs > 0) await sleepImpl(delayMs);
+          continue;
+        }
+        if (polled.fatal) return polled.fatal;
+        const outcome = await handleImageState(polled.state, imageDeadline);
+        if (outcome.done) return outcome.result;
+        if (nowImpl() >= imageDeadline) break;
+        await sleepImpl(Math.min(pollIntervalMs, Math.max(0, imageDeadline - nowImpl())));
+      }
+      return errorResult('TIMEOUT', `Image job ${imageJobId} timed out after ${Math.round(pollTimeoutMs / 1000)}s`, true, apiKey);
     }
 
     // kind === 'video'

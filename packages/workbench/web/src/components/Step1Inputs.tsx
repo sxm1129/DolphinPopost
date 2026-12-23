@@ -419,7 +419,9 @@ export function Step1Inputs({
 
   const planMeta = job.plan as PlanWithMeta | null;
   const maxClipSec = planMeta?.maxClipSec ?? 15;
-  const exceedsMaxClip = clipSec > maxClipSec;
+  const maxTotalSec = 60;
+  const willAutoSegment = clipSec > maxClipSec && clipSec <= maxTotalSec;
+  const exceedsMaxClip = clipSec > maxTotalSec;
   const missingCloneAudio = job.voiceMode === 'clone_narration' && !refAudio;
 
   const uploadBusy = Boolean(uploading);
@@ -487,7 +489,7 @@ export function Step1Inputs({
           </strong>
           <span className="wb-muted">
             {job.refVideoDurationSec
-              ? `视频总长 ${job.refVideoDurationSec.toFixed(1)} 秒，单段复刻建议 ≤ ${maxClipSec} 秒（先截取 Hook 段快速验证）`
+              ? `视频总长 ${job.refVideoDurationSec.toFixed(1)} 秒，单段 ≤ ${maxClipSec} 秒，总时长上限 ${maxTotalSec} 秒（超过 ${maxClipSec} 秒自动按句边界切段拼接）`
               : '支持本地 MP4/MOV/WebM/MKV/M4V（单文件上限 500 MB），拆解与 OCR/ASR 全在本地免费完成'}
           </span>
         </button>
@@ -604,11 +606,16 @@ export function Step1Inputs({
 
         {exceedsMaxClip ? (
           <div className="wb-alert-err" role="alert">
-            当前选取片段长达 {clipSec.toFixed(1)}s，超过单段上限 {maxClipSec}s（超出无法进入付费生视频），请将区间缩短至 {maxClipSec}s 以内。
+            当前选取片段长达 {clipSec.toFixed(1)}s，超过总时长上限 {maxTotalSec}s（单段 ≤ {maxClipSec}s，最多 6 段），请将区间缩短至 {maxTotalSec}s 以内。
+          </div>
+        ) : willAutoSegment ? (
+          <div className="wb-alert-warn" role="status">
+            当前选取片段 {clipSec.toFixed(1)}s（超过单段 {maxClipSec}s），拆解时将自动按句边界切分为多段（≤ 6 段，每段 ≤ {maxClipSec}s）并在生成前弹出逐段费用确认。
+            {job.voiceMode === 'native_host' && ' 提示：长视频建议优先使用克隆旁白模式以保持音色一致。'}
           </div>
         ) : (
           <div className="wb-muted">
-            单段复刻时长提示：当前 {clipSec.toFixed(1)}s / 上限 ≤ {maxClipSec}s。
+            复刻时长提示：当前 {clipSec.toFixed(1)}s（单段 ≤ {maxClipSec}s，总时长上限 {maxTotalSec}s）。
           </div>
         )}
       </div>
@@ -892,6 +899,8 @@ export function Step1Inputs({
               value={draft.models.video}
               primaryOptions={models.video}
               allOptions={models.all}
+              meta={models.meta}
+              capabilityKind="video"
               disabled={controlsDisabled}
               onFocus={() => onFieldFocus('models.video')}
               onBlur={() => onFieldBlur('models.video')}
@@ -915,6 +924,17 @@ export function Step1Inputs({
               <option value="720P">720P（标准高清）</option>
               <option value="1080P">1080P（超清）</option>
             </select>
+            {(() => {
+              const tiers = models.meta?.[draft.models.video.trim()]?.resolutions;
+              if (!tiers || tiers.length === 0) return null;
+              const matched = tiers.some((t) => t.toUpperCase() === draft.models.videoResolution.toUpperCase());
+              if (matched) return null;
+              return (
+                <span className="wb-muted" style={{ fontSize: 11, color: 'var(--warn)' }}>
+                  当前视频模型仅声明支持：{tiers.join(' / ')}，所选 {draft.models.videoResolution} 可能不被接受。
+                </span>
+              );
+            })()}
           </div>
           <div className="wb-field">
             <label className="wb-label" htmlFor="step1-model-llm">
@@ -925,6 +945,8 @@ export function Step1Inputs({
               value={draft.models.llm}
               primaryOptions={models.llm}
               allOptions={models.all}
+              meta={models.meta}
+              capabilityKind="llm"
               disabled={controlsDisabled}
               onFocus={() => onFieldFocus('models.llm')}
               onBlur={() => onFieldBlur('models.llm')}
@@ -940,6 +962,8 @@ export function Step1Inputs({
               value={draft.models.image}
               primaryOptions={models.image}
               allOptions={models.all}
+              meta={models.meta}
+              capabilityKind="image"
               disabled={controlsDisabled}
               onFocus={() => onFieldFocus('models.image')}
               onBlur={() => onFieldBlur('models.image')}
@@ -955,6 +979,8 @@ export function Step1Inputs({
               value={draft.models.tts}
               primaryOptions={models.tts}
               allOptions={models.all}
+              meta={models.meta}
+              capabilityKind="tts"
               disabled={controlsDisabled}
               onFocus={() => onFieldFocus('models.tts')}
               onBlur={() => onFieldBlur('models.tts')}
@@ -988,7 +1014,7 @@ export function Step1Inputs({
                     : missingCloneAudio
                       ? '克隆旁白模式需要先上传参考人声文件'
                       : exceedsMaxClip
-                        ? `单段上限为 ${maxClipSec}s，超出无法进入生视频，请缩短区间`
+                        ? `总时长上限为 ${maxTotalSec}s（单段 ≤ ${maxClipSec}s，最多 6 段），请缩短区间`
                         : undefined
             }
             onClick={() => void handleStartAnalyze()}

@@ -36,6 +36,11 @@ import type { JobEventHub } from './event-hub.ts';
 import { countTtsChars, estimateProductionCost, listGroupedModels, redactSecret } from './maas-client.ts';
 import {
   MAX_SINGLE_CLIP_SEC,
+  MAX_TOTAL_DURATION_SEC,
+  isHostShot,
+  validateStoryboardConstraints,
+} from './storyboard.ts';
+import {
   parseAnchorKeyFile,
   probeMediaDuration,
   readSafeMarkerFile,
@@ -1187,6 +1192,57 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
     ) {
       throw new HttpError(400, `plan.shots[${idx}].splitEndSec must be > splitStartSec`);
     }
+    if (item.mode !== undefined) {
+      if (item.mode !== 'overlay' && item.mode !== 'split_screen' && item.mode !== 'cutaway') {
+        throw new HttpError(400, `plan.shots[${idx}].mode must be overlay, split_screen, or cutaway`);
+      }
+      shot.mode = item.mode;
+    }
+    if (item.sourceClipId !== undefined) {
+      if (typeof item.sourceClipId !== 'string' || item.sourceClipId.length > MAX_PLAN_META_STR_LEN) {
+        throw new HttpError(400, `plan.shots[${idx}].sourceClipId must be a string <= ${MAX_PLAN_META_STR_LEN} characters`);
+      }
+      shot.sourceClipId = item.sourceClipId;
+    }
+    for (const idxKey of ['segmentIndex', 'beatStartIndex', 'beatEndIndex'] as const) {
+      if (item[idxKey] !== undefined) {
+        const val = item[idxKey];
+        if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0 || val > MAX_SHOT_COUNT * 10) {
+          throw new HttpError(400, `plan.shots[${idx}].${idxKey} must be a non-negative integer`);
+        }
+        shot[idxKey] = val;
+      }
+    }
+    for (const tKey of ['timelineStartSec', 'timelineEndSec'] as const) {
+      if (item[tKey] !== undefined) {
+        const val = item[tKey];
+        if (typeof val !== 'number' || !Number.isFinite(val) || val < 0 || val > MAX_TOTAL_DURATION_SEC) {
+          throw new HttpError(400, `plan.shots[${idx}].${tKey} must be a finite number between 0 and ${MAX_TOTAL_DURATION_SEC}`);
+        }
+        shot[tKey] = val;
+      }
+    }
+    if (
+      shot.timelineStartSec !== undefined &&
+      shot.timelineEndSec !== undefined &&
+      shot.timelineEndSec <= shot.timelineStartSec
+    ) {
+      throw new HttpError(400, `plan.shots[${idx}].timelineEndSec must be > timelineStartSec`);
+    }
+    if (
+      shot.timelineStartSec !== undefined &&
+      shot.timelineEndSec !== undefined &&
+      shot.timelineEndSec - shot.timelineStartSec > MAX_SINGLE_CLIP_SEC + 0.5
+    ) {
+      throw new HttpError(400, `plan.shots[${idx}] timeline span must be <= ${MAX_SINGLE_CLIP_SEC + 0.5}s`);
+    }
+    if (
+      shot.beatStartIndex !== undefined &&
+      shot.beatEndIndex !== undefined &&
+      shot.beatEndIndex < shot.beatStartIndex
+    ) {
+      throw new HttpError(400, `plan.shots[${idx}].beatEndIndex must be >= beatStartIndex`);
+    }
     return shot;
   });
 
@@ -1334,6 +1390,11 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
     }
   }
 
+  const constraintCheck = validateStoryboardConstraints(plan);
+  if (!constraintCheck.ok) {
+    throw new HttpError(400, constraintCheck.error);
+  }
+
   return plan;
 }
 
@@ -1409,19 +1470,16 @@ async function recomputeJobEstimate(
   }
 
   const spanSec = Math.max(4, Math.ceil(Math.max(1, job.trimEndSec - job.trimStartSec)));
-  const shotsForEstimate = options.useTrimSpan
-    ? job.plan.shots.map((s) => (s.kind === 'host_talk' ? { ...s, seconds: spanSec } : s))
-    : job.plan.shots;
+  const hostShotsCount = job.plan.shots.filter(isHostShot).length;
+  const shotsForEstimate =
+    options.useTrimSpan && hostShotsCount === 1 && spanSec <= MAX_SINGLE_CLIP_SEC
+      ? job.plan.shots.map((s) => (s.kind === 'host_talk' ? { ...s, seconds: spanSec } : s))
+      : job.plan.shots;
   const totalChars = job.plan.beats.reduce((sum, b) => sum + countTtsChars(b.newText), 0);
   const personAsset = deps.db.getAssetByRole(job.id, 'person_image');
-  const rawMaxClipSec = job.plan.maxClipSec;
-  const maxClipSec =
-    typeof rawMaxClipSec === 'number' && Number.isFinite(rawMaxClipSec) && rawMaxClipSec > 0
-      ? Math.min(MAX_SINGLE_CLIP_SEC, rawMaxClipSec)
-      : MAX_SINGLE_CLIP_SEC;
   const anchorSpanSec = Math.max(3, job.trimEndSec - job.trimStartSec);
   const includeAnchorImage =
-    Boolean(personAsset) && job.anchorStrategy !== 'raw_original' && anchorSpanSec <= maxClipSec;
+    Boolean(personAsset) && job.anchorStrategy !== 'raw_original' && anchorSpanSec <= MAX_TOTAL_DURATION_SEC;
 
   try {
     const estimate = await estimateProductionCost(

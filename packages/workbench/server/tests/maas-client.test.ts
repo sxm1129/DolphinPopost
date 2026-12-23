@@ -1330,4 +1330,136 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
       expect(out.fallbackReason).toBeUndefined();
     }
   });
+
+  it('[S00] honors singular output_modality, excludes utility models, and populates capability metadata', () => {
+    const grouped = classifyModels([
+      {
+        id: 'vendor/llm-vision',
+        output_modality: 'text',
+        input_modality: 'text,image,video,audio',
+        modalities: ['text', 'image', 'video', 'audio'],
+        supports_json_mode: false,
+        supports_real_person_assets: false,
+        pricing_unit: 'token',
+      },
+      {
+        id: 'vendor/video-gen',
+        output_modality: 'video',
+        input_modality: 'text,image,video,audio',
+        modalities: ['text', 'image', 'video', 'audio'],
+        supports_real_person_assets: true,
+        pricing_unit: 'video_second',
+        pricing_tiers: { '480P': {}, '768P': {} },
+      },
+      {
+        id: 'vendor/image-gen',
+        output_modality: 'image',
+        input_modality: 'text,image',
+        modalities: ['text', 'image'],
+        pricing_unit: 'image',
+      },
+      {
+        id: 'vendor/tts-clone',
+        output_modality: 'audio',
+        input_modality: 'text,audio',
+        modalities: ['text', 'audio'],
+        pricing_unit: 'character',
+      },
+      { id: 'vendor/mesh-3d', output_modality: '3d', modalities: ['text', 'image'] },
+      { id: 'vendor/embed-v4', output_modality: 'embedding', modalities: ['text'] },
+      { id: 'vendor/text-rerank', output_modality: 'rerank', modalities: ['text'] },
+      { id: 'vendor/qwen3-asr-flash', output_modality: 'text', modalities: ['audio'] },
+      { id: 'vendor/qwen-vl-ocr', output_modality: 'text', modalities: ['image', 'text'] },
+      { id: 'vendor/mineru-html', output_modality: 'text', modalities: ['text'] },
+      { id: 'vendor/flashvsr', output_modality: 'video', modalities: ['video'] },
+      { id: 'vendor/latentsync-1.6', output_modality: 'video', modalities: ['video', 'audio'] },
+    ]);
+
+    expect(grouped.llm).toEqual(['vendor/llm-vision']);
+    expect(grouped.video).toEqual(['vendor/video-gen']);
+    expect(grouped.image).toEqual(['vendor/image-gen']);
+    expect(grouped.tts).toEqual(['vendor/tts-clone']);
+    expect(grouped.meta?.['vendor/llm-vision']?.supportsJsonMode).toBe(false);
+    expect(grouped.meta?.['vendor/video-gen']).toMatchObject({
+      supportsRealPersonAssets: true,
+      pricingUnit: 'video_second',
+      resolutions: ['480P', '768P'],
+    });
+    expect(grouped.meta?.['vendor/tts-clone']?.pricingUnit).toBe('character');
+  });
+
+  it('[S00] prices TTS character unit and reads nested price_model.currency for multi-segment plans', async () => {
+    const fetchMock: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/vid-sec')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              pricing_unit: 'video_second',
+              unit_price: '0.2',
+              price_model: { currency: 'CNY' },
+              pricing_tiers: { '480P': { unit_price: '0.2', cny_per_sec: 0.2 } },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/tts-char')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              pricing_unit: 'character',
+              unit_price: '0.0001',
+              price_model: { currency: 'CNY' },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/img-one')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              pricing_unit: 'image',
+              image_price: '0.075',
+              price_model: { currency: 'CNY' },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const est = await estimateProductionCost(
+      'https://maas.example',
+      'sk-key',
+      { llm: 'l', image: 'img-one', video: 'vid-sec', videoResolution: '480P', tts: 'tts-char' },
+      [
+        { id: 'host-seg-01', kind: 'host_talk', seconds: 10, aspect: '9:16', prompt: 'h1' },
+        { id: 'host-seg-02', kind: 'host_talk', seconds: 10, aspect: '9:16', prompt: 'h2' },
+        { id: 'cutaway-01', kind: 'broll', mode: 'cutaway', seconds: 4, aspect: '9:16', prompt: 'c1', splitStartSec: 2, splitEndSec: 5 },
+      ],
+      'clone_narration',
+      100,
+      fetchMock,
+      undefined,
+      { includeAnchorImage: true },
+    );
+
+    expect(est.currency).toBe('CNY');
+    expect(est.items.map((i) => i.label)).toEqual(['人物定妆照', '主口播 第 1 段', '主口播 第 2 段', '切镜 B-roll #1', '声音克隆旁白']);
+    expect(est.items[0]?.estimatedCny).toBe(0.07);
+    expect(est.items[4]?.estimatedCny).toBe(0.01);
+    expect(est.totalCny).toBe(4.88);
+  });
+
+  it('[R1] still applies primaryTokens exclusions when output_modalities is present', () => {
+    const grouped = classifyModels([
+      { id: 'vendor/speech-reader-v2', output_modalities: ['text'], task: 'speech-to-text' },
+      { id: 'vendor/safe-checker', output_modality: 'text', category: 'moderation' },
+    ]);
+    expect(grouped.llm).toEqual([]);
+    expect(grouped.tts).toEqual([]);
+  });
 });

@@ -57,6 +57,8 @@ export interface ScriptBeat {
   maxLatin?: number;
 }
 
+export type ShotCompositionMode = 'overlay' | 'split_screen' | 'cutaway';
+
 export interface PlannedShot {
   id: string;
   kind: 'host_talk' | 'broll' | 'split_screen';
@@ -65,6 +67,13 @@ export interface PlannedShot {
   prompt: string;
   splitStartSec?: number;
   splitEndSec?: number;
+  segmentIndex?: number;
+  timelineStartSec?: number;
+  timelineEndSec?: number;
+  mode?: ShotCompositionMode;
+  sourceClipId?: string;
+  beatStartIndex?: number;
+  beatEndIndex?: number;
 }
 
 export interface JobPlan {
@@ -179,12 +188,21 @@ export interface WorkbenchPublicConfig {
   };
 }
 
+export interface ModelCapabilityMeta {
+  outputModality?: string;
+  supportsJsonMode?: boolean;
+  supportsRealPersonAssets?: boolean;
+  pricingUnit?: string;
+  resolutions?: string[];
+}
+
 export interface GroupedModels {
   llm: string[];
   image: string[];
   video: string[];
   tts: string[];
   all: string[];
+  meta?: Record<string, ModelCapabilityMeta>;
 }
 
 export interface StudioSessionInfo {

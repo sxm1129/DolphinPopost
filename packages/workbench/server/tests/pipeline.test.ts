@@ -528,6 +528,10 @@ describe('ReplicationPipeline & helpers', () => {
         writeFileSync(args[3]!, 'CLIP_MP4');
         return { code: 0, stdout: '{"credits":0}', stderr: '' };
       }
+      if (cmd === 'ffmpeg' && (args[args.length - 1] ?? '').includes('.compose-tmp')) {
+        writeFileSync(args[args.length - 1]!, 'NORM_MP4');
+        return { code: 0, stdout: '', stderr: '' };
+      }
       if (cmd === 'ffmpeg' && joined.includes('host-talk-composite.mp4')) {
         compositeFfmpegArgs = [...args];
         writeFileSync(args[args.length - 1]!, 'COMP_MP4');
@@ -2014,8 +2018,8 @@ describe('ReplicationPipeline & helpers', () => {
   });
 
   it('guards anchorStrategy bypass, reconcile beat drift, autoRun >15s, <3s warning, baseUrl fingerprint, composite fps/setsar/atomic, broll aspect, and encoded reviewSheetUrl', async () => {
-    // 1. autoRun > 15s fails fast before trim/OCR/LLM/anchor, and <3s logs warning
-    const hLong = createTestHarness({ autoRun: true, trimStartSec: 0, trimEndSec: 20, withPerson: true });
+    // 1. autoRun > 60s fails fast before trim/OCR/LLM/anchor, and <3s logs warning
+    const hLong = createTestHarness({ autoRun: true, trimStartSec: 0, trimEndSec: 65, withPerson: true });
     let longCalls = 0;
     const pipeLong = new ReplicationPipeline({
       db: hLong.db,
@@ -2028,7 +2032,7 @@ describe('ReplicationPipeline & helpers', () => {
     });
     await pipeLong.runAnalyzeStage('job-test', new AbortController().signal);
     expect(hLong.db.getJob('job-test')?.status).toBe('failed');
-    expect(hLong.db.getJob('job-test')?.errorMessage).toContain('15s');
+    expect(hLong.db.getJob('job-test')?.errorMessage).toContain('60s');
     expect(longCalls).toBe(0);
     hLong.hub.close();
     hLong.db.close();
@@ -2167,7 +2171,15 @@ describe('ReplicationPipeline & helpers', () => {
         return { code: 0, stdout: '{}', stderr: '' };
       }
       if (cmd === 'ffmpeg' && args[0] === '-i') {
-        return { code: 1, stdout: '', stderr: 'Duration: 00:00:06.00, Stream #0:0: Video: h264, 1080x1920, 30 fps, 30 tbr' };
+        return {
+          code: 1,
+          stdout: '',
+          stderr: 'Duration: 00:00:06.00, Stream #0:0: Video: h264, 1080x1920, 30 fps, 30 tbr\nStream #0:1: Audio: aac, 48000 Hz, stereo',
+        };
+      }
+      if (cmd === 'ffmpeg' && (args[args.length - 1] ?? '').includes('.compose-tmp')) {
+        writeFileSync(args[args.length - 1]!, 'NORM');
+        return { code: 0, stdout: '', stderr: '' };
       }
       if (cmd === 'ffmpeg' && joined.includes('host-talk-composite.mp4.tmp')) {
         compArgs = [...args];
@@ -3363,6 +3375,10 @@ describe('ReplicationPipeline & helpers', () => {
               writeFileSync(args[3]!, 'MP4');
               return { code: 0, stdout: '{}', stderr: '' };
             }
+            if (cmd === 'ffmpeg' && (args[args.length - 1] ?? '').includes('.compose-tmp')) {
+              writeFileSync(args[args.length - 1]!, 'NORM');
+              return { code: 0, stdout: '', stderr: '' };
+            }
             if (cmd === 'ffmpeg' && joined.includes('host-talk-composite.mp4.tmp')) {
               writeFileSync(args[args.length - 1]!, 'COMP');
               return { code: 0, stdout: '', stderr: '' };
@@ -3371,7 +3387,11 @@ describe('ReplicationPipeline & helpers', () => {
               return { code: 1, stdout: '', stderr: `wav err ${secret}` };
             }
             if (cmd === 'ffmpeg' && args[0] === '-i') {
-              return { code: 1, stdout: '', stderr: 'Duration: 00:00:06.00, Video: h264, 1080x1920, 30 fps' };
+              return {
+                code: 1,
+                stdout: '',
+                stderr: 'Duration: 00:00:06.00, Video: h264, 1080x1920, 30 fps\nStream #0:1: Audio: aac, 48000 Hz, stereo',
+              };
             }
             return { code: 0, stdout: '{}', stderr: '' };
           },

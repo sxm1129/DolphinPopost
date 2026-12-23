@@ -49,7 +49,29 @@ import {
   WIDE_CHAR_RE,
 } from './maas-client.ts';
 
-export const MAX_SINGLE_CLIP_SEC = 15;
+import { composeMasterClip, type HostClipInput, type SecondaryClipInput } from './composer.ts';
+import {
+  buildPlanShots,
+  isActiveSecondaryShot,
+  isHostShot,
+  MAX_BROLL_CLIPS,
+  MAX_GEN_CONCURRENCY,
+  MAX_HOST_SEGMENTS,
+  MAX_SINGLE_CLIP_SEC,
+  MAX_TOTAL_DURATION_SEC,
+  resolveSegmentBeats,
+  resolveShotMode,
+  runWithConcurrency,
+  validateStoryboardConstraints,
+  type SecondaryWindowSpec,
+} from './storyboard.ts';
+
+export {
+  MAX_BROLL_CLIPS,
+  MAX_HOST_SEGMENTS,
+  MAX_SINGLE_CLIP_SEC,
+  MAX_TOTAL_DURATION_SEC,
+};
 const MAX_SHOT_COUNT = 100;
 const MAX_STDOUT_CHARS = 2 * 1024 * 1024;
 const STDERR_SOFT_LINE_LIMIT = 65_536;
@@ -649,6 +671,7 @@ export interface StructuredAnalysis {
   beats: ScriptBeat[];
   shotCount: number;
   fps: number;
+  extraWindows?: SecondaryWindowSpec[];
   canvasWidth?: number;
   canvasHeight?: number;
   durationSec?: number;
@@ -696,6 +719,7 @@ function detectInsetRegion(raw: unknown): {
   startSec?: number;
   endSec?: number;
   box?: [number, number, number, number];
+  extraWindows?: SecondaryWindowSpec[];
 } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { hasInset: false };
@@ -713,6 +737,37 @@ function detectInsetRegion(raw: unknown): {
 
   let hasRegion = false;
   let box: [number, number, number, number] | undefined;
+  const extraWindows: SecondaryWindowSpec[] = [];
+  const parseWindowList = (list: unknown[]) => {
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const rec = entry as Record<string, unknown>;
+      const s =
+        typeof rec.startSec === 'number' && Number.isFinite(rec.startSec)
+          ? rec.startSec
+          : Array.isArray(rec.span) && typeof rec.span[0] === 'number' && Number.isFinite(rec.span[0])
+            ? rec.span[0]
+            : undefined;
+      const e =
+        typeof rec.endSec === 'number' && Number.isFinite(rec.endSec)
+          ? rec.endSec
+          : Array.isArray(rec.span) && typeof rec.span[1] === 'number' && Number.isFinite(rec.span[1])
+            ? rec.span[1]
+            : undefined;
+      if (s === undefined || e === undefined || e <= s) continue;
+      const rawMode = rec.mode;
+      const mode: SecondaryWindowSpec['mode'] =
+        rawMode === 'overlay' || rawMode === 'cutaway' || rawMode === 'split_screen'
+          ? rawMode
+          : 'split_screen';
+      extraWindows.push({
+        startSec: Math.max(0, s),
+        endSec: e,
+        mode,
+        ...(typeof rec.prompt === 'string' && rec.prompt.trim() ? { prompt: rec.prompt.trim() } : {}),
+      });
+    }
+  };
   if (
     Array.isArray(obj.box) &&
     obj.box.length === 4 &&
@@ -724,8 +779,10 @@ function detectInsetRegion(raw: unknown): {
     box = [obj.box[0] as number, obj.box[1] as number, obj.box[2] as number, obj.box[3] as number];
   } else if (Array.isArray(obj.regions) && obj.regions.length > 0) {
     hasRegion = true;
+    parseWindowList(obj.regions);
   } else if (Array.isArray(obj.insets) && obj.insets.length > 0) {
     hasRegion = true;
+    parseWindowList(obj.insets);
   } else if (obj.hasInset === true) {
     hasRegion = true;
   }
@@ -737,17 +794,18 @@ function detectInsetRegion(raw: unknown): {
       ? obj.startSec
       : Array.isArray(obj.span) && typeof obj.span[0] === 'number' && Number.isFinite(obj.span[0])
         ? obj.span[0]
-        : undefined;
+        : extraWindows[0]?.startSec;
   const endSec =
     typeof obj.endSec === 'number' && Number.isFinite(obj.endSec)
       ? obj.endSec
       : Array.isArray(obj.span) && typeof obj.span[1] === 'number' && Number.isFinite(obj.span[1])
         ? obj.span[1]
-        : undefined;
+        : extraWindows[0]?.endSec;
 
   return {
     hasInset: true,
     ...(box ? { box } : {}),
+    ...(extraWindows.length > 0 ? { extraWindows } : {}),
     ...(startSec !== undefined && endSec !== undefined && endSec > startSec ? { startSec, endSec } : {}),
   };
 }
@@ -964,6 +1022,7 @@ export function readStructuredAnalysis(workDir: string): StructuredAnalysis {
           splitStartSec: inset.startSec ?? secondShot?.startSec ?? fallbackStart,
           splitEndSec: inset.endSec ?? secondShot?.endSec ?? fallbackEnd,
           ...(inset.box ? { insetBox: inset.box } : {}),
+          ...(inset.extraWindows && inset.extraWindows.length > 0 ? { extraWindows: inset.extraWindows } : {}),
         }
       : {}),
     ...(defaultCap ? { captionCapacity: defaultCap } : {}),
@@ -1765,17 +1824,24 @@ export class ReplicationPipeline {
           `当前裁切时长 ${rawSpanSec.toFixed(2)}s 不足最短要求 (3.0s)，已自动扩展至 3.0s。`,
         );
       }
-      if (spanSec > MAX_SINGLE_CLIP_SEC) {
+      if (spanSec > MAX_TOTAL_DURATION_SEC) {
         if (job.autoRun) {
           throw new Error(
-            `当前裁切时长 ${spanSec.toFixed(1)}s 超过单段生成上限 (${MAX_SINGLE_CLIP_SEC}s)，全自动模式已提前中止，未产生任何付费调用。请缩短裁切区间至 <= ${MAX_SINGLE_CLIP_SEC}s 后重试。`,
+            `当前裁切时长 ${spanSec.toFixed(1)}s 超过总时长上限 (${MAX_TOTAL_DURATION_SEC}s)，全自动模式已提前中止，未产生任何付费调用。请缩短裁切区间至 <= ${MAX_TOTAL_DURATION_SEC}s 后重试。`,
           );
         }
         this.log(
           jobId,
           'warn',
           'trim',
-          `当前裁切时长 ${spanSec.toFixed(1)}s 超过单段生成上限 (${MAX_SINGLE_CLIP_SEC}s)，进入生成前请缩短裁切区间至 ${MAX_SINGLE_CLIP_SEC}s 以内（已跳过自动生成定妆照以避免浪费额度）。`,
+          `当前裁切时长 ${spanSec.toFixed(1)}s 超过总时长上限 (${MAX_TOTAL_DURATION_SEC}s)，进入生成前请缩短裁切区间至 ${MAX_TOTAL_DURATION_SEC}s 以内（已跳过自动生成定妆照以避免浪费额度）。`,
+        );
+      } else if (spanSec > MAX_SINGLE_CLIP_SEC) {
+        this.log(
+          jobId,
+          'info',
+          'trim',
+          `当前裁切时长 ${spanSec.toFixed(1)}s 超过单段上限 (${MAX_SINGLE_CLIP_SEC}s)，将自动按句边界切分为多段（单段 <= ${MAX_SINGLE_CLIP_SEC}s）并在生成后拼接。`,
         );
       }
 
@@ -2028,7 +2094,6 @@ export class ReplicationPipeline {
       }
 
       const refDurationSec = Number((structured.durationSec ?? spanSec).toFixed(2));
-      const durationSec = Math.max(4, Math.ceil(spanSec));
       const orientationDesc =
         targetAspect === '16:9' || targetAspect === '4:3'
           ? `横屏 ${targetAspect}`
@@ -2036,34 +2101,27 @@ export class ReplicationPipeline {
             ? '方屏 1:1'
             : `竖屏 ${targetAspect}`;
 
-      const shots: PlannedShot[] = [
-        {
-          id: 'host-talk',
-          kind: 'host_talk',
-          seconds: durationSec,
-          aspect: targetAspect,
-          prompt: `室内温暖书房灯光下，人物保持与首帧一致的外貌与服装，${orientationDesc}中近景构图，面对镜头自然亲切地做手势口播，声音清晰自然，无字幕无水印。`,
-        },
-      ];
-      if (structured.hasSplitScreen) {
-        const brollAspect = structured.insetBox
+      const brollAspect = structured.hasSplitScreen
+        ? structured.insetBox
           ? nearestAspectRatio(canvasWidth * structured.insetBox[2], canvasHeight * structured.insetBox[3])
           : canvasWidth > canvasHeight
             ? nearestAspectRatio(canvasWidth * 0.46, canvasHeight)
-            : nearestAspectRatio(canvasWidth, canvasHeight * 0.46);
-        shots.push({
-          id: 'broll',
-          kind: 'broll',
-          seconds: Math.max(
-            4,
-            Math.min(8, Math.ceil((structured.splitEndSec ?? 5) - (structured.splitStartSec ?? 1.5)) + 1),
-          ),
-          aspect: brollAspect,
-          prompt: rewritten.brollPrompt,
-          splitStartSec: structured.splitStartSec,
-          splitEndSec: structured.splitEndSec,
-        });
-      }
+            : nearestAspectRatio(canvasWidth, canvasHeight * 0.46)
+        : targetAspect;
+      const shots = buildPlanShots({
+        spanSec,
+        targetAspect,
+        orientationDesc,
+        beats: rewritten.beats,
+        hasSplitScreen: structured.hasSplitScreen,
+        splitStartSec: structured.splitStartSec,
+        splitEndSec: structured.splitEndSec,
+        brollPrompt: rewritten.brollPrompt,
+        brollAspect,
+        ...(structured.extraWindows && structured.extraWindows.length > 0
+          ? { extraWindows: structured.extraWindows }
+          : {}),
+      });
 
       const captionShowAll =
         rewritten.beats.length > 0 && rewritten.beats.some((b) => b.shown === false);
@@ -2090,7 +2148,7 @@ export class ReplicationPipeline {
 
       const totalChars = rewritten.beats.reduce((sum, b) => sum + countTtsChars(b.newText), 0);
       const includeAnchorImage =
-        Boolean(personAsset) && job.anchorStrategy !== 'raw_original' && spanSec <= MAX_SINGLE_CLIP_SEC;
+        Boolean(personAsset) && job.anchorStrategy !== 'raw_original' && spanSec <= MAX_TOTAL_DURATION_SEC;
       const estimate = await estimateProductionCost(
         resolved.baseUrl,
         resolved.apiKey,
@@ -2136,7 +2194,7 @@ export class ReplicationPipeline {
       }
 
       // 4. Generate anchor portrait if person image was uploaded (content-hash cache check)
-      if (personAsset && spanSec <= MAX_SINGLE_CLIP_SEC) {
+      if (personAsset && spanSec <= MAX_TOTAL_DURATION_SEC) {
         this.setStage(jobId, 'analyzing', 'anchor', signal);
         const personAbs = join(job.workDir, personAsset.relPath);
         const existingAnchor = join(job.workDir, 'project/assets/host-anchor.png');
@@ -2219,6 +2277,16 @@ export class ReplicationPipeline {
           );
           return;
         }
+        if (shots.length > 1) {
+          this.setStage(jobId, 'awaiting_confirm', 'anchor', signal);
+          this.log(
+            jobId,
+            'info',
+            'anchor',
+            `当前方案包含 ${shots.length} 个生成分镜（多段/多窗编排），已暂停于确认页等待逐段费用确认后再提交生成。`,
+          );
+          return;
+        }
         this.log(jobId, 'info', 'anchor', '已开启全自动模式，直接进入生视频与渲染阶段...');
         await this.runProduceStage(jobId, signal);
         return;
@@ -2264,17 +2332,13 @@ export class ReplicationPipeline {
         refAudioAbs = candidate && existsSync(candidate) ? candidate : null;
       }
 
-      // Pre-video-gen duration guard (fail fast before any paid video generation)
-      const hostShot = job.plan.shots.find((s) => s.kind === 'host_talk');
-      const brollShot = job.plan.shots.find((s) => s.kind === 'broll');
-      const plannedDurationSec =
-        Number.isFinite(job.plan.referenceDurationSec) && job.plan.referenceDurationSec > 0
-          ? job.plan.referenceDurationSec
-          : Math.max(0, job.trimEndSec - Math.max(0, job.trimStartSec));
-      if (plannedDurationSec > MAX_SINGLE_CLIP_SEC) {
-        throw new Error(
-          `当前片段时长 ${plannedDurationSec.toFixed(1)}s 超过单段生成上限 (${MAX_SINGLE_CLIP_SEC}s)，请返回第 1 步将裁切区间缩短至 <= ${MAX_SINGLE_CLIP_SEC}s 后重新拆解。`,
-        );
+      // Pre-video-gen storyboard & duration guard (fail fast before any paid video generation)
+      const plan = job.plan;
+      const hostShots = plan.shots.filter(isHostShot);
+      const activeSecondaryShots = plan.shots.filter((s) => isActiveSecondaryShot(s, plan.hasSplitScreen));
+      const storyboardCheck = validateStoryboardConstraints(job.plan);
+      if (!storyboardCheck.ok) {
+        throw new Error(storyboardCheck.error);
       }
       if (
         !Number.isSafeInteger(job.plan.shotCount) ||
@@ -2282,23 +2346,6 @@ export class ReplicationPipeline {
         job.plan.shotCount > MAX_SHOT_COUNT
       ) {
         throw new Error(`计划分镜数量非法 (${job.plan.shotCount})，必须为 1-${MAX_SHOT_COUNT} 之间的整数`);
-      }
-      if (!hostShot) {
-        throw new Error('计划中缺少主视频分镜 (host_talk)，请返回第 1 步重新拆解并确认脚本');
-      }
-      if (!Number.isFinite(hostShot.seconds) || hostShot.seconds <= 0 || hostShot.seconds > MAX_SINGLE_CLIP_SEC) {
-        throw new Error(
-          `主视频分镜时长 ${hostShot.seconds}s 超过单段生成上限 (${MAX_SINGLE_CLIP_SEC}s)，请将裁切区间缩短至 <= ${MAX_SINGLE_CLIP_SEC}s 后重试。`,
-        );
-      }
-      if (
-        job.plan.hasSplitScreen &&
-        brollShot &&
-        (!Number.isFinite(brollShot.seconds) || brollShot.seconds <= 0 || brollShot.seconds > MAX_SINGLE_CLIP_SEC)
-      ) {
-        throw new Error(
-          `B-roll 分镜时长 ${brollShot.seconds}s 超过单段生成上限 (${MAX_SINGLE_CLIP_SEC}s)，请缩短分镜时长后重试。`,
-        );
       }
 
       // Pre-video-gen caption capacity preflight
@@ -2461,10 +2508,22 @@ export class ReplicationPipeline {
         detectScriptLanguage(job.language, job.plan.beats, readTranscriptLanguage(job.workDir));
       const cleanedLines = job.plan.beats.map((b) => unmarkCaptionText(b.newText)).filter(Boolean);
       const hasSpokenBeats = cleanedLines.length > 0;
-      const fullScript =
-        effectiveLanguage === 'zh' ? cleanedLines.join('，') : cleanedLines.join(', ');
       const hostOut = join(assetsDir, 'host-talk.mp4');
-      const brollOut = join(assetsDir, 'broll.mp4');
+      const useVoiceRef = job.voiceMode === 'native_host' && Boolean(refAudioAbs);
+      const refAudioSha256 = useVoiceRef && refAudioAbs && existsSync(refAudioAbs) ? sha256File(refAudioAbs) : null;
+      const hostOutPaths: Array<{ shot: PlannedShot; path: string }> = hostShots.map((shot, idx) => {
+        if (hostShots.length === 1) {
+          return { shot, path: hostOut };
+        }
+        return { shot, path: join(assetsDir, `host-seg-${String(idx + 1).padStart(2, '0')}.mp4`) };
+      });
+      const secondaryOutPaths: Array<{ shot: PlannedShot; path: string }> = activeSecondaryShots.map((shot, idx) => {
+        if (activeSecondaryShots.length === 1 && shot.id === 'broll') {
+          return { shot, path: join(assetsDir, 'broll.mp4') };
+        }
+        const safeId = shot.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40) || 'clip';
+        return { shot, path: join(assetsDir, `sec-${String(idx + 1).padStart(2, '0')}-${safeId}.mp4`) };
+      });
 
       const genAc = new AbortController();
       const onOuterAbort = () => genAc.abort();
@@ -2473,174 +2532,168 @@ export class ReplicationPipeline {
       } else {
         signal.addEventListener('abort', onOuterAbort, { once: true });
       }
-      let firstErr: unknown = null;
-      let hasFirstErr = false;
-      const captureAndAbort = (err: unknown): never => {
-        if (!hasFirstErr) {
-          hasFirstErr = true;
-          firstErr = err;
-          genAc.abort();
-        }
-        throw err;
-      };
-      const genTasks: Array<Promise<void>> = [];
-      let genSettled = false;
+      interface GenTaskSpec {
+        label: string;
+        reqPath: string;
+        outPath: string;
+        fpFile: string;
+        fp: string;
+        payload: Record<string, unknown>;
+        logMsg: string;
+        doneMsg: string;
+      }
+      const pendingTasks: GenTaskSpec[] = [];
 
+      for (let idx = 0; idx < hostOutPaths.length; idx++) {
+        const { shot, path: outPath } = hostOutPaths[idx]!;
+        const segBeats = resolveSegmentBeats(job.plan.beats, shot, hostOutPaths.length);
+        const segLines = segBeats.map((b) => unmarkCaptionText(b.newText)).filter(Boolean);
+        const segScript = effectiveLanguage === 'zh' ? segLines.join('，') : segLines.join(', ');
+        let promptText: string;
+        if (job.voiceMode !== 'native_host') {
+          promptText = `${shot.prompt} 人物自然微笑互动展示，无口播台词，无字幕，无水印。`;
+        } else if (segLines.length === 0) {
+          promptText = `${shot.prompt} 人物自然面对镜头展示与互动，无口播台词，无字幕，无水印。`;
+        } else if (effectiveLanguage === 'zh') {
+          promptText = `${shot.prompt} 全程用普通话自然流畅说出以下台词：「${segScript}」口型与语音自然同步，无字幕，无水印。`;
+        } else if (effectiveLanguage !== 'unknown') {
+          promptText = `${shot.prompt} Speak the following ${effectiveLanguage} lines naturally with synchronized lip movement: "${segScript}". No subtitles, no watermark.`;
+        } else {
+          promptText = `${shot.prompt} Speak the following lines naturally with synchronized lip movement: "${segScript}". No subtitles, no watermark.`;
+        }
+
+        const hostReqPayload: Record<string, unknown> = {
+          prompt: promptText,
+          seconds: shot.seconds,
+          aspect: shot.aspect,
+          ...(useVoiceRef
+            ? { ...(firstFramePath ? { images: [firstFramePath] } : {}), audios: [refAudioAbs] }
+            : { ...(firstFramePath ? { firstFrame: firstFramePath } : {}) }),
+          ...(job.voiceMode === 'clone_narration' ? { audio: false } : {}),
+        };
+        const hostFp = sha256Json({
+          baseUrl: resolved.baseUrl,
+          model: effectiveModels.video,
+          res: effectiveModels.videoResolution,
+          voiceMode: job.voiceMode,
+          prompt: promptText,
+          seconds: shot.seconds,
+          aspect: shot.aspect,
+          audio: job.voiceMode === 'clone_narration' ? false : true,
+          firstFrameSha256,
+          refAudioSha256,
+          refClipSha256,
+        });
+        const hostFpFile = `${outPath}.workbench-req.sha256`;
+        const tag = hostOutPaths.length > 1 ? `主视频第 ${idx + 1}/${hostOutPaths.length} 段` : '主视频';
+
+        if (existsSync(outPath) && existsSync(hostFpFile) && readFileSync(hostFpFile, 'utf8').trim() === hostFp) {
+          this.log(jobId, 'info', 'video_gen', `复用参数与素材哈希一致的已生成${tag}。`);
+        } else {
+          const reqName = hostOutPaths.length === 1 ? 'req-host.json' : `req-host-${String(idx + 1).padStart(2, '0')}.json`;
+          pendingTasks.push({
+            label: tag,
+            reqPath: join(job.workDir, 'inputs', reqName),
+            outPath,
+            fpFile: hostFpFile,
+            fp: hostFp,
+            payload: hostReqPayload,
+            logMsg: `提交${tag}生成 (${effectiveModels.video} · ${effectiveModels.videoResolution} · ${shot.seconds}s · ${shot.aspect})...`,
+            doneMsg: `${tag}生成完成。`,
+          });
+        }
+      }
+
+      for (let idx = 0; idx < secondaryOutPaths.length; idx++) {
+        const { shot, path: outPath } = secondaryOutPaths[idx]!;
+        const secPayload: Record<string, unknown> = {
+          prompt: shot.prompt,
+          seconds: shot.seconds,
+          aspect: shot.aspect,
+          audio: false,
+        };
+        const secFp = sha256Json({
+          baseUrl: resolved.baseUrl,
+          model: effectiveModels.video,
+          res: effectiveModels.videoResolution,
+          prompt: shot.prompt,
+          seconds: shot.seconds,
+          aspect: shot.aspect,
+          refClipSha256,
+        });
+        const secFpFile = `${outPath}.workbench-req.sha256`;
+        const mode = resolveShotMode(shot);
+        const tag =
+          secondaryOutPaths.length === 1 && shot.id === 'broll'
+            ? 'B-roll 视频'
+            : `${mode === 'cutaway' ? '切镜' : mode === 'overlay' ? '画中画' : '分屏'}视频 (${shot.id})`;
+
+        if (existsSync(outPath) && existsSync(secFpFile) && readFileSync(secFpFile, 'utf8').trim() === secFp) {
+          this.log(jobId, 'info', 'video_gen', `复用参数与素材哈希一致的已生成${tag}。`);
+        } else {
+          const reqName =
+            secondaryOutPaths.length === 1 && shot.id === 'broll'
+              ? 'req-broll.json'
+              : `req-sec-${String(idx + 1).padStart(2, '0')}.json`;
+          pendingTasks.push({
+            label: tag,
+            reqPath: join(job.workDir, 'inputs', reqName),
+            outPath,
+            fpFile: secFpFile,
+            fp: secFp,
+            payload: secPayload,
+            logMsg: `提交${tag}生成 (${effectiveModels.video} · ${effectiveModels.videoResolution} · ${shot.seconds}s · ${shot.aspect})...`,
+            doneMsg: `${tag}生成完成。`,
+          });
+        }
+      }
+
+      let deletedMidGen = false;
       try {
-        if (hostShot) {
-          let promptText: string;
-          if (job.voiceMode !== 'native_host') {
-            promptText = `${hostShot.prompt} 人物自然微笑互动展示，无口播台词，无字幕，无水印。`;
-          } else if (job.plan.beats.length === 0 || !hasSpokenBeats) {
-            promptText = `${hostShot.prompt} 人物自然面对镜头展示与互动，无口播台词，无字幕，无水印。`;
-          } else if (effectiveLanguage === 'zh') {
-            promptText = `${hostShot.prompt} 全程用普通话自然流畅说出以下台词：「${fullScript}」口型与语音自然同步，无字幕，无水印。`;
-          } else if (effectiveLanguage !== 'unknown') {
-            promptText = `${hostShot.prompt} Speak the following ${effectiveLanguage} lines naturally with synchronized lip movement: "${fullScript}". No subtitles, no watermark.`;
-          } else {
-            promptText = `${hostShot.prompt} Speak the following lines naturally with synchronized lip movement: "${fullScript}". No subtitles, no watermark.`;
+        await runWithConcurrency(pendingTasks, MAX_GEN_CONCURRENCY, async (task) => {
+          assertNotAborted(signal);
+          if (!this.db.getJob(jobId)) {
+            deletedMidGen = true;
+            genAc.abort();
+            throw createCancelledError();
           }
-
-          // Note: gen.mjs enforces mutual exclusion between firstFrame and reference audios/images.
-          const useVoiceRef = job.voiceMode === 'native_host' && Boolean(refAudioAbs);
-          const refAudioSha256 = useVoiceRef && refAudioAbs && existsSync(refAudioAbs) ? sha256File(refAudioAbs) : null;
-          const hostReqPayload = {
-            prompt: promptText,
-            seconds: hostShot.seconds,
-            aspect: hostShot.aspect,
-            ...(useVoiceRef
-              ? { ...(firstFramePath ? { images: [firstFramePath] } : {}), audios: [refAudioAbs] }
-              : { ...(firstFramePath ? { firstFrame: firstFramePath } : {}) }),
-            ...(job.voiceMode === 'clone_narration' ? { audio: false } : {}),
-          };
-          const hostFp = sha256Json({
-            baseUrl: resolved.baseUrl,
-            model: effectiveModels.video,
-            res: effectiveModels.videoResolution,
-            voiceMode: job.voiceMode,
-            prompt: hostReqPayload.prompt,
-            seconds: hostReqPayload.seconds,
-            aspect: hostReqPayload.aspect,
-            audio: job.voiceMode === 'clone_narration' ? false : true,
-            firstFrameSha256,
-            refAudioSha256,
-            refClipSha256,
-          });
-          const hostFpFile = `${hostOut}.workbench-req.sha256`;
-
-          if (existsSync(hostOut) && existsSync(hostFpFile) && readFileSync(hostFpFile, 'utf8').trim() === hostFp) {
-            this.log(jobId, 'info', 'video_gen', '复用参数与素材哈希一致的已生成主视频。');
-          } else {
-            const reqPath = join(job.workDir, 'inputs/req-host.json');
-            atomicWriteFsync(reqPath, JSON.stringify(hostReqPayload), 0o600);
-            assertNotAborted(signal);
-            if (!this.db.getJob(jobId)) return;
-            this.log(
-              jobId,
-              'info',
-              'video_gen',
-              `提交主视频生成 (${effectiveModels.video} · ${effectiveModels.videoResolution} · ${hostShot.seconds}s · ${hostShot.aspect})...`,
-            );
-            genTasks.push(
-              this.runner(process.execPath, [resolved.tools.genAdapterPath, 'video', reqPath, hostOut], {
-                cwd: job.workDir,
-                env,
-                signal: genAc.signal,
-                redact: resolved.apiKey,
-              })
-                .then((r) => {
-                  // Persist fingerprint immediately on exit 0 even if abort fired right after completion.
-                  if (r.code === 0 && existsSync(hostOut)) {
-                    atomicWriteFsync(hostFpFile, hostFp, 0o600);
-                  }
-                  assertNotAborted(genAc.signal);
-                  if (r.code !== 0 || !existsSync(hostOut)) {
-                    throw new Error(`主视频生成失败: ${r.stderr || r.stdout.slice(-300)}`);
-                  }
-                  this.log(jobId, 'info', 'video_gen', '主视频生成完成。');
-                })
-                .catch(captureAndAbort),
-            );
+          atomicWriteFsync(task.reqPath, JSON.stringify(task.payload), 0o600);
+          this.log(jobId, 'info', 'video_gen', task.logMsg);
+          try {
+            const r = await this.runner(process.execPath, [resolved.tools.genAdapterPath, 'video', task.reqPath, task.outPath], {
+              cwd: job.workDir,
+              env,
+              signal: genAc.signal,
+              redact: resolved.apiKey,
+            });
+            // Persist fingerprint immediately on exit 0 even if abort fired right after completion.
+            if (r.code === 0 && existsSync(task.outPath)) {
+              atomicWriteFsync(task.fpFile, task.fp, 0o600);
+            }
+            assertNotAborted(genAc.signal);
+            if (r.code !== 0 || !existsSync(task.outPath)) {
+              throw new Error(`${task.label}生成失败: ${r.stderr || r.stdout.slice(-300)}`);
+            }
+            this.log(jobId, 'info', 'video_gen', task.doneMsg);
+          } catch (err) {
+            genAc.abort();
+            throw err;
           }
-        }
-
-        if (job.plan.hasSplitScreen && brollShot) {
-          const brollReqPayload = {
-            prompt: brollShot.prompt,
-            seconds: brollShot.seconds,
-            aspect: brollShot.aspect,
-            audio: false,
-          };
-          const brollFp = sha256Json({
-            baseUrl: resolved.baseUrl,
-            model: effectiveModels.video,
-            res: effectiveModels.videoResolution,
-            prompt: brollReqPayload.prompt,
-            seconds: brollReqPayload.seconds,
-            aspect: brollReqPayload.aspect,
-            refClipSha256,
-          });
-          const brollFpFile = `${brollOut}.workbench-req.sha256`;
-
-          if (existsSync(brollOut) && existsSync(brollFpFile) && readFileSync(brollFpFile, 'utf8').trim() === brollFp) {
-            this.log(jobId, 'info', 'video_gen', '复用参数与素材哈希一致的已生成 B-roll 视频。');
-          } else {
-            const reqPath = join(job.workDir, 'inputs/req-broll.json');
-            atomicWriteFsync(reqPath, JSON.stringify(brollReqPayload), 0o600);
-            assertNotAborted(signal);
-            if (!this.db.getJob(jobId)) return;
-            this.log(
-              jobId,
-              'info',
-              'video_gen',
-              `提交 B-roll 视频生成 (${effectiveModels.video} · ${effectiveModels.videoResolution} · ${brollShot.seconds}s · ${brollShot.aspect})...`,
-            );
-            genTasks.push(
-              this.runner(process.execPath, [resolved.tools.genAdapterPath, 'video', reqPath, brollOut], {
-                cwd: job.workDir,
-                env,
-                signal: genAc.signal,
-                redact: resolved.apiKey,
-              })
-                .then((r) => {
-                  // Persist fingerprint immediately on exit 0 even if abort fired right after completion.
-                  if (r.code === 0 && existsSync(brollOut)) {
-                    atomicWriteFsync(brollFpFile, brollFp, 0o600);
-                  }
-                  assertNotAborted(genAc.signal);
-                  if (r.code !== 0 || !existsSync(brollOut)) {
-                    throw new Error(`B-roll 视频生成失败: ${r.stderr || r.stdout.slice(-300)}`);
-                  }
-                  this.log(jobId, 'info', 'video_gen', 'B-roll 视频生成完成。');
-                })
-                .catch(captureAndAbort),
-            );
-          }
-        }
-
-        if (genTasks.length > 0) {
-          await Promise.allSettled(genTasks);
-        }
-        genSettled = true;
-        if (hasFirstErr) {
-          throw firstErr;
-        }
+        });
+      } catch (err) {
+        if (deletedMidGen) return;
+        throw err;
       } finally {
         signal.removeEventListener('abort', onOuterAbort);
-        if (!genSettled && genTasks.length > 0) {
-          genAc.abort();
-          await Promise.allSettled(genTasks);
-        }
       }
       assertNotAborted(signal);
 
-      // Composite split-screen if broll exists (using real canvas dimensions and -an for clone_narration)
+      // Stitch multiple host segments & composite secondary windows (split_screen / overlay / cutaway)
       this.setStage(jobId, 'rendering', 'speech_check', signal);
       let activeClipRel = 'assets/host-talk.mp4';
       let activeClipAbs = hostOut;
-      if (job.plan.hasSplitScreen && brollShot && existsSync(brollOut)) {
-        const splitStart = brollShot.splitStartSec ?? job.plan.splitStartSec ?? 1.5;
-        const splitEnd = brollShot.splitEndSec ?? job.plan.splitEndSec ?? 5.2;
+      const needsCompose = hostOutPaths.length > 1 || secondaryOutPaths.some((s) => existsSync(s.path));
+      if (needsCompose) {
         activeClipRel = 'assets/host-talk-composite.mp4';
         activeClipAbs = join(assetsDir, 'host-talk-composite.mp4');
 
@@ -2651,85 +2704,65 @@ export class ReplicationPipeline {
           job.plan.canvasHeight ?? (job.plan.aspect === '16:9' ? 720 : job.plan.aspect === '1:1' ? 720 : 1024),
         );
 
-        const hostInfo = await probeMediaInfo(hostOut, this.runner, ffmpegBin, resolved.apiKey);
-        assertNotAborted(signal);
-        const compFps = safeFpsFromProbe(hostInfo.fps);
-
-        let filterComplex: string;
-        if (compW > compH) {
-          const leftW = evenDim(compW * 0.54);
-          const rightW = evenDim(compW - leftW);
-          filterComplex =
-            `[0:v]scale=${compW}:${compH}:force_original_aspect_ratio=increase,crop=${compW}:${compH}[full];` +
-            `[0:v]scale=${leftW}:${compH}:force_original_aspect_ratio=increase,crop=${leftW}:${compH}[left];` +
-            `[1:v]scale=${rightW}:${compH}:force_original_aspect_ratio=increase,crop=${rightW}:${compH}[right];` +
-            `[left][right]hstack=inputs=2[split];` +
-            `[full][split]overlay=0:0:enable='between(t,${splitStart},${splitEnd})':shortest=1,setsar=1[v]`;
-        } else {
-          const topH = evenDim(compH * 0.54);
-          const botH = evenDim(compH - topH);
-          const topCropY = Math.max(0, Math.round((compH - topH) * 0.2));
-          filterComplex =
-            `[0:v]scale=${compW}:${compH}:force_original_aspect_ratio=increase,crop=${compW}:${compH}[full];` +
-            `[0:v]scale=${compW}:${compH}:force_original_aspect_ratio=increase,crop=${compW}:${topH}:0:${topCropY}[top];` +
-            `[1:v]scale=${compW}:${botH}:force_original_aspect_ratio=increase,crop=${compW}:${botH}[bot];` +
-            `[top][bot]vstack=inputs=2[split];` +
-            `[full][split]overlay=0:0:enable='between(t,${splitStart},${splitEnd})':shortest=1,setsar=1[v]`;
+        const hostClips: HostClipInput[] = [];
+        let compFps = 30;
+        for (let i = 0; i < hostOutPaths.length; i++) {
+          const item = hostOutPaths[i]!;
+          const info = await probeMediaInfo(item.path, this.runner, ffmpegBin, resolved.apiKey);
+          assertNotAborted(signal);
+          if (i === 0) compFps = safeFpsFromProbe(info.fps);
+          const rawTimelineSpan =
+            hostOutPaths.length > 1 &&
+            typeof item.shot.timelineStartSec === 'number' &&
+            typeof item.shot.timelineEndSec === 'number' &&
+            item.shot.timelineEndSec > item.shot.timelineStartSec
+              ? item.shot.timelineEndSec - item.shot.timelineStartSec
+              : item.shot.seconds;
+          const plannedSpan = Math.max(0.5, Math.min(MAX_SINGLE_CLIP_SEC + 0.5, rawTimelineSpan));
+          hostClips.push({
+            path: item.path,
+            targetDurationSec: plannedSpan,
+            hasAudio: info.hasAudio !== false,
+          });
         }
 
-        const audioArgs =
-          job.voiceMode === 'clone_narration' ? ['-an'] : ['-map', '0:a?', '-c:a', 'copy'];
-        const compTmpAbs = `${activeClipAbs}.tmp`;
-        rmSync(compTmpAbs, { force: true });
+        const secondaryClips: SecondaryClipInput[] = secondaryOutPaths
+          .filter((s) => existsSync(s.path))
+          .map((s) => ({
+            id: s.shot.id,
+            path: s.path,
+            mode: resolveShotMode(s.shot),
+            startSec: s.shot.splitStartSec ?? job.plan!.splitStartSec ?? 1.5,
+            endSec: s.shot.splitEndSec ?? job.plan!.splitEndSec ?? 5.2,
+          }));
 
         this.log(
           jobId,
           'info',
           'speech_check',
-          `正在合成分屏画面 (${compW}×${compH} · ${compFps}fps · ${splitStart.toFixed(2)}s - ${splitEnd.toFixed(2)}s)...`,
+          `正在合成主成片 (${compW}×${compH} · ${compFps}fps · 主段 ${hostClips.length} / 副轨 ${secondaryClips.length})...`,
         );
-        const compRes = await this.runner(
+        const stripSilentNoDialogue =
+          !hasSpokenBeats && hostClips.some((c) => !c.hasAudio);
+        await composeMasterClip({
+          workDir: job.workDir,
           ffmpegBin,
-          [
-            '-y',
-            '-loglevel',
-            'error',
-            '-i',
-            hostOut,
-            '-stream_loop',
-            '-1',
-            '-i',
-            brollOut,
-            '-filter_complex',
-            filterComplex,
-            '-map',
-            '[v]',
-            '-r',
-            String(compFps),
-            '-pix_fmt',
-            'yuv420p',
-            '-c:v',
-            'libx264',
-            '-crf',
-            '18',
-            ...audioArgs,
-            '-movflags',
-            '+faststart',
-            '-f',
-            'mp4',
-            compTmpAbs,
-          ],
-          { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
-        );
-        if (signal.aborted) {
-          rmSync(compTmpAbs, { force: true });
-          throw createCancelledError();
-        }
-        if (compRes.code !== 0 || !existsSync(compTmpAbs)) {
-          rmSync(compTmpAbs, { force: true });
-          throw new Error(`分屏合成失败: ${compRes.stderr}`);
-        }
-        renameSync(compTmpAbs, activeClipAbs);
+          ffmpegEnv,
+          runner: this.runner,
+          width: compW,
+          height: compH,
+          fps: compFps,
+          stripHostAudio: job.voiceMode === 'clone_narration' || stripSilentNoDialogue,
+          hostClips,
+          secondaryClips,
+          outPath: activeClipAbs,
+          targetTotalDurationSec:
+            hostOutPaths.length > 1 && Number.isFinite(job.plan.referenceDurationSec) && job.plan.referenceDurationSec > 0
+              ? job.plan.referenceDurationSec
+              : undefined,
+          signal,
+          redact: resolved.apiKey,
+        });
       }
 
       let speechShare: number | undefined;
@@ -2756,7 +2789,7 @@ export class ReplicationPipeline {
 
           const probedClip = await probeMediaInfo(activeClipAbs, this.runner, ffmpegBin, resolved.apiKey);
           assertNotAborted(signal);
-          const dur = probedClip.durationSec ?? (hostShot?.seconds ?? 10);
+          const dur = probedClip.durationSec ?? (hostShots.reduce((sum, s) => sum + s.seconds, 0) || 10);
           const clipFps = safeFpsFromProbe(probedClip.fps);
           const speechLanguage =
             effectiveLanguage === 'zh'

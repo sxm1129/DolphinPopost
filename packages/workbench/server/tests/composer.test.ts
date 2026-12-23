@@ -1,0 +1,256 @@
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { afterEach, describe, expect, it } from 'vitest';
+import { buildSecondaryCompositeFilter, composeMasterClip, type ComposerRunner } from '../composer.ts';
+
+const execFileAsync = promisify(execFile);
+
+function hasFfmpeg(): boolean {
+  try {
+    execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const realRunner: ComposerRunner = async (cmd, args, opts) => {
+  try {
+    const { stdout, stderr } = await execFileAsync(cmd, args, {
+      cwd: opts.cwd,
+      env: opts.env,
+      signal: opts.signal,
+    });
+    return { code: 0, stdout: String(stdout), stderr: String(stderr) };
+  } catch (err) {
+    const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
+    return {
+      code: typeof e.code === 'number' ? e.code : 1,
+      stdout: String(e.stdout ?? ''),
+      stderr: String(e.stderr ?? e.message ?? ''),
+    };
+  }
+};
+
+function probeStreams(filePath: string): {
+  duration: number;
+  width: number;
+  height: number;
+  audioStreams: Array<{ sample_rate?: string; codec_name?: string }>;
+} {
+  const out = execFileSync(
+    'ffprobe',
+    ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type,codec_name,width,height,sample_rate', '-of', 'json', filePath],
+    { encoding: 'utf8' },
+  );
+  const parsed = JSON.parse(out) as {
+    format: { duration: string };
+    streams: Array<{ codec_type: string; codec_name?: string; width?: number; height?: number; sample_rate?: string }>;
+  };
+  const v = parsed.streams.find((s) => s.codec_type === 'video')!;
+  const a = parsed.streams.filter((s) => s.codec_type === 'audio');
+  return {
+    duration: Number(parsed.format.duration),
+    width: v.width ?? 0,
+    height: v.height ?? 0,
+    audioStreams: a,
+  };
+}
+
+function samplePixelRgb(filePath: string, sec: number, x: number, y: number, w = 160): [number, number, number] {
+  const buf = execFileSync('ffmpeg', [
+    '-v', 'error', '-ss', String(sec), '-i', filePath, '-frames:v', '1',
+    '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1',
+  ]);
+  const idx = (y * w + x) * 3;
+  return [buf[idx] ?? 0, buf[idx + 1] ?? 0, buf[idx + 2] ?? 0];
+}
+
+function makeColorMp4(path: string, color: string, durationSec: number, withAudioRate?: number): void {
+  const args = ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', `color=c=${color}:s=160x284:r=24:d=${durationSec}`];
+  if (withAudioRate) {
+    args.push('-f', 'lavfi', '-i', `sine=frequency=440:sample_rate=${withAudioRate}:duration=${durationSec}`);
+    args.push('-c:a', 'aac', '-ar', String(withAudioRate));
+  }
+  args.push('-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', path);
+  execFileSync('ffmpeg', args);
+}
+
+describe('composer', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
+  });
+
+  it('builds deterministic filtergraphs for split_screen, overlay, and cutaway modes', () => {
+    const fg = buildSecondaryCompositeFilter(576, 1024, [
+      { id: 's1', path: '/a.mp4', mode: 'split_screen', startSec: 1, endSec: 3 },
+      { id: 's2', path: '/b.mp4', mode: 'overlay', startSec: 4, endSec: 6 },
+      { id: 's3', path: '/c.mp4', mode: 'cutaway', startSec: 7, endSec: 9 },
+    ]);
+    expect(fg).toContain('vstack=inputs=2');
+    expect(fg).toContain("between(t,1,3)");
+    expect(fg).toContain("between(t,4,6)");
+    expect(fg).toContain("between(t,7,9)");
+    expect(fg).toContain('[vout]');
+  });
+
+  it.skipIf(!hasFfmpeg())('concatenates >duration clips with stray audio stripped in clone_narration and composites overlay + cutaway', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-comp-clone-'));
+    dirs.push(dir);
+    const h1 = join(dir, 'h1.mp4');
+    const h2 = join(dir, 'h2.mp4');
+    const h3 = join(dir, 'h3.mp4');
+    const secOverlay = join(dir, 'ov.mp4');
+    const secCut = join(dir, 'cut.mp4');
+    const out = join(dir, 'out.mp4');
+
+    // Simulate upstream returning 4.458s with stray 32kHz audio despite generate_audio:false
+    makeColorMp4(h1, 'red', 4.458, 32000);
+    makeColorMp4(h2, 'red', 4.458, 32000);
+    makeColorMp4(h3, 'red', 4.458, 32000);
+    makeColorMp4(secOverlay, 'yellow', 3.0, 32000);
+    makeColorMp4(secCut, 'green', 3.0, 32000);
+
+    await composeMasterClip({
+      workDir: dir,
+      ffmpegBin: 'ffmpeg',
+      ffmpegEnv: process.env,
+      runner: realRunner,
+      width: 160,
+      height: 284,
+      fps: 24,
+      stripHostAudio: true,
+      hostClips: [
+        { path: h1, targetDurationSec: 4, hasAudio: true },
+        { path: h2, targetDurationSec: 4, hasAudio: true },
+        { path: h3, targetDurationSec: 4, hasAudio: true },
+      ],
+      secondaryClips: [
+        { id: 'ov-1', path: secOverlay, mode: 'overlay', startSec: 2, endSec: 4 },
+        { id: 'cut-1', path: secCut, mode: 'cutaway', startSec: 6, endSec: 8 },
+      ],
+      outPath: out,
+    });
+
+    expect(existsSync(out)).toBe(true);
+    const info = probeStreams(out);
+    expect(info.width).toBe(160);
+    expect(info.height).toBe(284);
+    expect(Math.abs(info.duration - 12)).toBeLessThan(0.25);
+    expect(info.audioStreams).toHaveLength(0);
+
+    // Frame at 1s: pure red host
+    const [r1, g1, b1] = samplePixelRgb(out, 1.0, 80, 140);
+    expect(r1).toBeGreaterThan(180);
+    expect(g1).toBeLessThan(60);
+    expect(b1).toBeLessThan(60);
+
+    // Frame at 3s: overlay bottom-right corner yellow, top-left red
+    const [rTop, gTop] = samplePixelRgb(out, 3.0, 16, 16);
+    expect(rTop).toBeGreaterThan(180);
+    expect(gTop).toBeLessThan(60);
+    const [rBr, gBr, bBr] = samplePixelRgb(out, 3.0, 130, 240);
+    expect(rBr).toBeGreaterThan(180);
+    expect(gBr).toBeGreaterThan(180);
+    expect(bBr).toBeLessThan(80);
+
+    // Frame at 7s: full-screen green cutaway
+    const [rCut, gCut] = samplePixelRgb(out, 7.0, 80, 140);
+    expect(gCut).toBeGreaterThan(100);
+    expect(rCut).toBeLessThan(60);
+  }, 30_000);
+
+  it.skipIf(!hasFfmpeg())('concatenates native_host clips with mismatched audio sample rates and executes split_screen', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-comp-native-'));
+    dirs.push(dir);
+    const h1 = join(dir, 'h1.mp4');
+    const h2 = join(dir, 'h2.mp4');
+    const sp = join(dir, 'split.mp4');
+    const out = join(dir, 'out.mp4');
+
+    makeColorMp4(h1, 'red', 4.3, 32000);
+    makeColorMp4(h2, 'red', 4.2, 44100);
+    makeColorMp4(sp, 'blue', 3.0, 32000);
+
+    await composeMasterClip({
+      workDir: dir,
+      ffmpegBin: 'ffmpeg',
+      ffmpegEnv: process.env,
+      runner: realRunner,
+      width: 160,
+      height: 284,
+      fps: 24,
+      stripHostAudio: false,
+      hostClips: [
+        { path: h1, targetDurationSec: 4, hasAudio: true },
+        { path: h2, targetDurationSec: 4, hasAudio: true },
+      ],
+      secondaryClips: [{ id: 'split-1', path: sp, mode: 'split_screen', startSec: 2, endSec: 5 }],
+      outPath: out,
+    });
+
+    const info = probeStreams(out);
+    expect(Math.abs(info.duration - 8)).toBeLessThan(0.25);
+    expect(info.audioStreams).toHaveLength(1);
+    expect(info.audioStreams[0]?.sample_rate).toBe('48000');
+
+    // Frame at 3.5s: top red, bottom blue
+    const [rTop, , bTop] = samplePixelRgb(out, 3.5, 80, 40);
+    expect(rTop).toBeGreaterThan(180);
+    expect(bTop).toBeLessThan(60);
+    const [rBot, , bBot] = samplePixelRgb(out, 3.5, 80, 230);
+    expect(bBot).toBeGreaterThan(180);
+    expect(rBot).toBeLessThan(60);
+  }, 30_000);
+
+  it('fails cleanly when native_host segment lacks audio', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-comp-noaudio-'));
+    dirs.push(dir);
+    await expect(
+      composeMasterClip({
+        workDir: dir,
+        ffmpegBin: 'ffmpeg',
+        ffmpegEnv: process.env,
+        runner: realRunner,
+        width: 160,
+        height: 284,
+        fps: 24,
+        stripHostAudio: false,
+        hostClips: [{ path: join(dir, 'h1.mp4'), targetDurationSec: 4, hasAudio: false }],
+        secondaryClips: [],
+        outPath: join(dir, 'out.mp4'),
+      }),
+    ).rejects.toThrow(/无有效音轨/);
+  });
+
+  it.skipIf(!hasFfmpeg())('[R1] respects targetTotalDurationSec even when secondary clips are present', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-comp-target-'));
+    dirs.push(dir);
+    const h1 = join(dir, 'h1.mp4');
+    const sec = join(dir, 'sec.mp4');
+    const out = join(dir, 'out.mp4');
+    makeColorMp4(h1, 'red', 6.0, 32000);
+    makeColorMp4(sec, 'green', 3.0, 32000);
+
+    await composeMasterClip({
+      workDir: dir,
+      ffmpegBin: 'ffmpeg',
+      ffmpegEnv: process.env,
+      runner: realRunner,
+      width: 160,
+      height: 284,
+      fps: 24,
+      stripHostAudio: true,
+      hostClips: [{ path: h1, targetDurationSec: 6, hasAudio: false }],
+      secondaryClips: [{ id: 'c1', path: sec, mode: 'cutaway', startSec: 1, endSec: 3 }],
+      outPath: out,
+      targetTotalDurationSec: 4.5,
+    });
+    const info = probeStreams(out);
+    expect(Math.abs(info.duration - 4.5)).toBeLessThan(0.2);
+  }, 30_000);
+});

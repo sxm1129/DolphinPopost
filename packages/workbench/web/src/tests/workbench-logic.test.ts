@@ -12,7 +12,13 @@ import {
   buildAssetReplaceConfirmMessage,
   getAssetReplaceConfirmMessage,
 } from '../components/Step1Inputs.tsx';
-import { computeConfirmBlockers, MAX_ANCHOR_PROMPT_LEN } from '../components/Step2ReviewPlan.tsx';
+import {
+  computeConfirmBlockers,
+  computeSecondaryShotDuration,
+  MAX_ANCHOR_PROMPT_LEN,
+  requiresMultiShotCostConfirm,
+  validateSecondaryWindows,
+} from '../components/Step2ReviewPlan.tsx';
 import { getStep3ActionConfirmMessage } from '../components/Step3Progress.tsx';
 import {
   getCloseStudioConfirmMessage,
@@ -1052,5 +1058,126 @@ describe('getStep3ActionConfirmMessage', () => {
     expect(getStep3ActionConfirmMessage('retry_analyze', studioJob)).toContain('Studio');
     expect(getStep3ActionConfirmMessage('retry_analyze', studioJob)).toContain('脚本方案');
     expect(getStep3ActionConfirmMessage('reanalyze', studioJob)).toContain('Studio');
+  });
+});
+
+describe('[S05] multi-segment gates and cost confirmation modal trigger', () => {
+  it('requires multi-shot confirm modal only for >1 host segments or active secondary shots', () => {
+    const singleHost = makePlan({
+      referenceDurationSec: 12,
+      hasSplitScreen: false,
+      shots: [{ id: 'host-talk', kind: 'host_talk', seconds: 12, aspect: '9:16', prompt: 'h' }],
+    });
+    expect(requiresMultiShotCostConfirm(singleHost)).toBe(false);
+
+    const twoHosts = makePlan({
+      referenceDurationSec: 24,
+      hasSplitScreen: false,
+      shots: [
+        { id: 'host-seg-01', kind: 'host_talk', seconds: 12, aspect: '9:16', prompt: 'h1', segmentIndex: 0 },
+        { id: 'host-seg-02', kind: 'host_talk', seconds: 12, aspect: '9:16', prompt: 'h2', segmentIndex: 1 },
+      ],
+    });
+    expect(requiresMultiShotCostConfirm(twoHosts)).toBe(true);
+
+    const withCutaway = makePlan({
+      referenceDurationSec: 12,
+      hasSplitScreen: false,
+      shots: [
+        { id: 'host-talk', kind: 'host_talk', seconds: 12, aspect: '9:16', prompt: 'h' },
+        { id: 'cutaway-01', kind: 'broll', mode: 'cutaway', seconds: 4, aspect: '9:16', prompt: 'c', splitStartSec: 2, splitEndSec: 5 },
+      ],
+    });
+    expect(requiresMultiShotCostConfirm(withCutaway)).toBe(true);
+  });
+
+  it('allows 60s 4x15s plans and blocks >60s, >6 segments, or overlapping secondary windows', () => {
+    const plan60 = makePlan({
+      referenceDurationSec: 60,
+      hasSplitScreen: true,
+      shots: [0, 1, 2, 3].map((i) => ({
+        id: `host-seg-0${i + 1}`,
+        kind: 'host_talk' as const,
+        seconds: 15,
+        aspect: '9:16',
+        prompt: 'h',
+        segmentIndex: i,
+      })),
+    });
+    const okGate = computeConfirmBlockers({
+      hasPersonImage: false,
+      hasAnchorAsset: false,
+      anchorStrategy: 'raw_original',
+      voiceMode: 'native_host',
+      hasRefAudio: false,
+      plan: plan60,
+      rewriteWarningAcked: true,
+      config: null,
+      videoModel: 'v',
+      ttsModel: '',
+    });
+    expect(okGate.planExceedsMaxClip).toBe(false);
+    expect(okGate.blockers).toEqual([]);
+
+    const plan61 = makePlan({
+      ...plan60,
+      referenceDurationSec: 61,
+    });
+    const blocked61 = computeConfirmBlockers({
+      hasPersonImage: false,
+      hasAnchorAsset: false,
+      anchorStrategy: 'raw_original',
+      voiceMode: 'native_host',
+      hasRefAudio: false,
+      plan: plan61,
+      rewriteWarningAcked: true,
+      config: null,
+      videoModel: 'v',
+      ttsModel: '',
+    });
+    expect(blocked61.planExceedsMaxClip).toBe(true);
+
+    const overlapPlan = makePlan({
+      referenceDurationSec: 20,
+      hasSplitScreen: true,
+      shots: [
+        { id: 'host-seg-01', kind: 'host_talk', seconds: 10, aspect: '9:16', prompt: 'h1' },
+        { id: 'host-seg-02', kind: 'host_talk', seconds: 10, aspect: '9:16', prompt: 'h2' },
+        { id: 'b1', kind: 'broll', mode: 'overlay', seconds: 4, aspect: '9:16', prompt: 'b1', splitStartSec: 2, splitEndSec: 6 },
+        { id: 's1', kind: 'split_screen', mode: 'split_screen', seconds: 4, aspect: '9:16', prompt: 's1', splitStartSec: 5, splitEndSec: 9 },
+      ],
+    });
+    expect(validateSecondaryWindows(overlapPlan).length).toBeGreaterThan(0);
+    expect(computeSecondaryShotDuration(2, 14, 15)).toBe(13);
+
+    const tooLongWin = makePlan({
+      referenceDurationSec: 25,
+      hasSplitScreen: true,
+      shots: [
+        { id: 'host-seg-01', kind: 'host_talk', seconds: 13, aspect: '9:16', prompt: 'h1' },
+        { id: 'host-seg-02', kind: 'host_talk', seconds: 12, aspect: '9:16', prompt: 'h2' },
+        { id: 'b1', kind: 'broll', mode: 'overlay', seconds: 15, aspect: '9:16', prompt: 'b1', splitStartSec: 1, splitEndSec: 18 },
+      ],
+    });
+    expect(validateSecondaryWindows(tooLongWin).some((e) => e.includes('单段上限'))).toBe(true);
+
+    const noHost = makePlan({
+      referenceDurationSec: 10,
+      hasSplitScreen: false,
+      shots: [],
+    });
+    const noHostGate = computeConfirmBlockers({
+      hasPersonImage: false,
+      hasAnchorAsset: false,
+      anchorStrategy: 'raw_original',
+      voiceMode: 'native_host',
+      hasRefAudio: false,
+      plan: noHost,
+      rewriteWarningAcked: true,
+      config: null,
+      videoModel: 'v',
+      ttsModel: '',
+    });
+    expect(noHostGate.blockers.some((b) => b.includes('host_talk'))).toBe(true);
   });
 });
