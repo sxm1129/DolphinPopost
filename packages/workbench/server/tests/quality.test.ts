@@ -6,6 +6,8 @@ import { afterEach, expect, it } from 'vitest';
 import type { JobRecord } from '../../shared/types.ts';
 import type { ChildRunner } from '../pipeline.ts';
 import { assessQuality } from '../quality.ts';
+import { mapReferenceShots } from '../reference-shots.ts';
+import { QUALITY_POLICY_VERSION } from '../../shared/types.ts';
 
 const root = () => mkdtempSync(join(tmpdir(), 'wb-quality-'));
 const dirs: string[] = [];
@@ -243,6 +245,90 @@ it('distinguishes a static reference from zero motion correspondence and rejects
   const missing = (await run(success)).quality;
   expect(missing.status).toBe('needs_review');
   expect(missing.canApprove).toBeFalsy();
+  expect(missing.shots?.map(s => s.status)).toEqual(Array(3).fill('needs_review'));
+});
+
+it.each(['picture', 'colour', 'events', 'counts'])('flags the shot missing %s without clearing other failures', async key => {
+  const { run, compare, success } = fixture();
+  const second = compare.shots[1]!;
+  if (key === 'events') Object.assign(second, { motionEvents: undefined });
+  else if (key === 'counts') second.motionEvents.matched = 2;
+  else Object.assign(second.scores, { [key]: undefined });
+  const { quality } = await run(success);
+  expect(quality.shots?.map(s => s.status)).toEqual(['accepted', 'needs_review', 'accepted']);
+  expect(quality.issues[0]).toMatchObject({ shot: 2, reason: expect.stringContaining('证据') });
+  expect(quality.status).toBe('needs_review');
+  expect(quality.canApprove).toBeFalsy();
+  second.score = 0.35;
+  const failed = (await run(success)).quality;
+  expect(failed.shots?.[1]?.status).toBe('needs_iteration');
+  expect(failed.issues[0]?.reason).toContain('证据');
+  expect(failed.canApprove).toBeFalsy();
+});
+
+it('requires camera evidence only for measured pairs', async () => {
+  const { run, compare, success } = fixture();
+  compare.dimensions.camera = { score: 0.93, n: 3 };
+  for (const shot of [compare.shots[0], compare.shots[2]]) Object.assign(shot!, { cameraScore: 0.93 });
+  const missing = (await run(success)).quality;
+  expect(missing.shots?.map(s => s.status)).toEqual(['accepted', 'needs_review', 'accepted']);
+  expect(missing.canApprove).toBeFalsy();
+  compare.dimensions.camera.n = 2;
+  expect((await run(success)).quality.status).toBe('accepted');
+});
+
+it('preserves both CLI seek times, maps a missed event inside its output span and falls back for older comparisons', async () => {
+  const { run, compare, success } = fixture();
+  const second = compare.shots[1]!;
+  Object.assign(second, { score: 0.64, other: { from: 3, to: 6 }, at: { reference: 3, other: 4.5 } });
+  const checkPair = async (atSec: number, outputAtSec: number) => {
+    const { quality } = await run(success);
+    expect(quality.shots?.[1]).toMatchObject({ atSec, outputAtSec });
+    expect(quality.issues[0]).toMatchObject({ atSec, outputAtSec });
+  };
+  await checkPair(3, 4.5);
+  Object.assign(second, { at: { reference: 2, other: 0 } });
+  await checkPair(2, 0);
+  second.motionEvents.matched = 0;
+  second.motionEvents.other = 0;
+  compare.dimensions.motion.detail.other = 1;
+  second.motionEvents.missed = [{ fromSec: 2.5, toSec: 2.9, kind: 'change' }];
+  await checkPair(2.5, 3.75);
+  Object.assign(second, { other: undefined });
+  await checkPair(2.5, 2.5);
+});
+
+it('assigns half-frame and fractional split repairs to exactly the clips that received the original cue', async () => {
+  const { run, compare, success, job } = fixture();
+  const template = { format: 'popost-video-template', canvas: { fps: 30 }, shots: [{ frames: 506 }, { frames: 30 }] };
+  compare.shots.length = 2;
+  compare.dimensions.structure.detail = { reference: 1, other: 1, paired: 1, offset: 0 };
+  const first = compare.shots[0]!;
+  first.reference.to = 506 / 30;
+  compare.shots[1]!.reference = { from: first.reference.to, to: 536 / 30 };
+  first.motionEvents.matched = first.motionEvents.other = 0;
+  compare.dimensions.motion.detail.other = 1;
+  for (const [start, end] of [[505, 510], [501, 504], [503, 508], [505, 506]] as const) {
+    const event = { start, end, kind: 'appear', how: 'instant', box: [0, 0, 0.2, 0.3] };
+    const mapping = mapReferenceShots(template, [], '茶', '9:16', {
+      source: { fps: 60 }, shots: [{ start: 0, end: 1012, events: [event] }, {}],
+    });
+    Object.assign(job.plan!, mapping, { shotCount: 2, referenceDurationSec: 536 / 30 });
+    const owners = mapping.shots.filter(c => c.prompt.includes('瞬间出现')).map(c => c.id);
+    first.motionEvents.missed = [{ ...event, fromSec: start / 60, toSec: end / 60 }];
+    const { quality } = await run(success, { templateFps: 30, durationSec: 536 / 30 });
+    expect(Object.keys(quality.issues[0]!.repairs!), String(start)).toEqual(owners);
+  }
+  // A single shot may be partitioned by speech boundaries, in seconds between template frames.
+  compare.shots.length = 1;
+  compare.dimensions.structure.detail = { reference: 0, other: 0, paired: 0, offset: 0 };
+  compare.dimensions.motion = { score: 0, n: 1, detail: { reference: 1, other: 0 } };
+  Object.assign(job.plan!, { shotCount: 1, referenceDurationSec: 506 / 30, referenceShots: undefined, shots: job.plan!.shots.slice(0, 2) });
+  job.plan!.shots[0]!.timelineEndSec = job.plan!.shots[1]!.timelineStartSec = 8.44;
+  first.motionEvents.missed = [{ fromSec: 506 / 60, toSec: 510 / 60, kind: 'appear' }];
+  const { quality } = await run(success, { templateFps: 30, durationSec: 506 / 30 });
+  expect(Object.keys(quality.issues[0]!.repairs!)).toEqual(['host-seg-02']);
+  expect(quality.issues[0]!.repairs!['host-seg-02']).toContain('0.00–0.07 秒');
 });
 
 it('assigns missed actions to the same template frames as the original prompt at a split', async () => {
@@ -334,6 +420,8 @@ it('does not attach old verdicts after a file replacement and propagates cancell
   });
   expect(quality.status).toBe('needs_review');
   expect(quality.artifactHash).toBeUndefined();
+  expect(quality.policyVersion).toBe(QUALITY_POLICY_VERSION);
+  expect(quality.reasons.join('')).toContain('已变更');
   expect(quality.composite).toBeUndefined();
   expect(quality.canApprove).toBeFalsy();
   await expect(run(async () => { controller.abort(); return ok(compare); })).rejects.toMatchObject({ name: 'AbortError' });

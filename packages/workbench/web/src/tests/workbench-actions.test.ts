@@ -289,6 +289,59 @@ it('separates missed events from motion amount and seeks both players to the wor
   expect(request).not.toHaveBeenCalled();
 });
 
+it('keeps separate diagnostic positions after delayed seek events and clears the offset on restart', async () => {
+  withOutput();
+  job.result!.quality = {
+    status: 'needs_review', checkedAt: job.updatedAt, reasons: ['缺少证据'],
+    shots: [{ shot: 2, fromSec: 9.5, toSec: 10, atSec: 9.75, outputAtSec: 8.97,
+      score: 0.92, scores: { picture: 1 }, status: 'needs_review' }],
+    issues: [{ shot: 2, fromSec: 9.5, toSec: 10, reason: '缺少证据' }],
+  };
+  act(() => root.render(createElement(Step4Deliver, { ...props, job })));
+  const videos = Array.from(container.querySelectorAll('video'));
+  const times = () => videos.map(v => v.currentTime);
+  for (const [i, video] of videos.entries()) {
+    Object.defineProperties(video, { duration: { value: i ? 9.2 : 11 }, readyState: { value: 4 } });
+    vi.spyOn(video, 'play').mockResolvedValue();
+  }
+  await click('定位镜头 2');
+  expect(times()).toEqual([9.75, 8.97]);
+  const panel = container.querySelector('[aria-label="成片质检"]')!;
+  expect(panel.textContent).toContain('1 镜需检查');
+  expect(panel.textContent).toContain('成片 8.97s');
+  expect(panel.textContent).not.toContain('单镜达标');
+  await new Promise(resolve => window.setTimeout(resolve, 230));
+  act(() => { videos[1]!.dispatchEvent(new Event('seeked')); });
+  expect(times()).toEqual([9.75, 8.97]);
+  videos[0]!.currentTime = 11;
+  act(() => { videos[0]!.dispatchEvent(new Event('seeked')); });
+  expect(times()).toEqual([11, 9.2]);
+  await new Promise(resolve => window.setTimeout(resolve, 230));
+  act(() => { videos[1]!.dispatchEvent(new Event('seeked')); });
+  expect(times()).toEqual([11, 9.2]);
+  videos[0]!.currentTime = 0;
+  act(() => { videos[0]!.dispatchEvent(new Event('seeked')); });
+  expect(times()).toEqual([0, 0]);
+  await new Promise(resolve => window.setTimeout(resolve, 230));
+  act(() => { videos[1]!.dispatchEvent(new Event('seeked')); });
+  expect(times()).toEqual([0, 0]);
+  videos[0]!.currentTime = 10;
+  act(() => { videos[0]!.dispatchEvent(new Event('seeked')); });
+  expect(times()).toEqual([10, 9.2]);
+  await new Promise(resolve => window.setTimeout(resolve, 230));
+  act(() => { videos[1]!.dispatchEvent(new Event('seeked')); });
+  expect(times()).toEqual([10, 9.2]);
+  await click('定位镜头 2');
+  expect(times()).toEqual([9.75, 8.97]);
+  await click('同步从头播放');
+  expect(times()).toEqual([0, 0]);
+  await new Promise(resolve => window.setTimeout(resolve, 250));
+  videos[0]!.currentTime = 3;
+  act(() => { videos[0]!.dispatchEvent(new Event('seeked')); });
+  expect(times()).toEqual([3, 3]);
+  expect(request).not.toHaveBeenCalled();
+});
+
 it('does not show a zero match score when neither video has motion events', () => {
   withOutput();
   job.result!.quality = {

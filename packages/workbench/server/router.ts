@@ -46,6 +46,7 @@ import {
   validateStoryboardConstraints,
 } from './storyboard.ts';
 import { artifactHash } from './quality.ts';
+import { reviewStoredShots } from './fidelity.ts';
 import {
   parseAnchorKeyFile,
   probeMediaDuration,
@@ -947,8 +948,13 @@ function studioExportIsStale(projectDir: string, candidate: StudioExportCandidat
 }
 
 function invalidateChangedOutput(job: JobRecord): JobRecord {
-  const report = job.result?.quality;
-  if (report && report.policyVersion !== QUALITY_POLICY_VERSION) {
+  const stored = job.result?.quality;
+  const report = stored && reviewStoredShots(stored);
+  if (report !== stored) job = { ...job, result: { ...job.result, quality: report } };
+  // Before versioning, an interrupted review could leave only a reason and no verdict.
+  const pending = report?.status === 'needs_review' && !report.canApprove && !report.manual &&
+    !report.artifactHash && report.composite === undefined && !report.shots?.length;
+  if (report && !pending && report.policyVersion !== QUALITY_POLICY_VERSION) {
     job = { ...job, result: { ...job.result, quality: {
       ...report, status: report.status === 'needs_iteration' ? 'needs_iteration' : 'needs_review',
       manual: false, canApprove: false, reasons: ['逐镜验收标准已升级，请重新质检后再确认。'],
@@ -2826,7 +2832,8 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               outputMp4Url: `${asset.url}?v=${Date.now()}`,
               studioExportAvailable: false,
               quality: {
-                status: 'needs_review', source: 'studio', checkedAt: updatedAt, basis: latestBefore.result?.quality?.basis,
+                policyVersion: QUALITY_POLICY_VERSION, status: 'needs_review', source: 'studio', checkedAt: updatedAt,
+                basis: latestBefore.result?.quality?.basis,
                 reasons: ['Studio 已同步，成片需要重新质检。'], issues: [],
               },
             };

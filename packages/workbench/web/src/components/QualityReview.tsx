@@ -15,6 +15,11 @@ const dimensions = {
 
 const pct = (score: number) => `${Number((score * 100).toFixed(1))}%`;
 const seconds = (at: number) => `${Number(at.toFixed(2))}s`;
+type SeekPair = (atSec: number, outputAtSec?: number) => void;
+function seekLabel(reference: number, output?: number) {
+  return output === undefined || seconds(reference) === seconds(output)
+    ? seconds(reference) : `原片 ${seconds(reference)} · 成片 ${seconds(output)}`;
+}
 const shotMetrics = ['picture', 'colour', 'motion', 'camera', 'transition'] as const;
 const priority = { needs_iteration: 0, needs_review: 1, accepted: 2 };
 
@@ -32,13 +37,14 @@ function motionSummary({ reference, other, matched }: EventCounts) {
 function ShotDiagnosis({ shot, issues, onSeek }: {
   shot: ShotQuality;
   issues: QualityReport['issues'];
-  onSeek: (at: number) => void;
+  onSeek: SeekPair;
 }) {
   const badge = shot.status === 'accepted' ? { cls: 'wb-badge-muted', label: '单镜达标' } : qualityBadge(shot);
   const at = issues[0]?.atSec ?? shot.atSec;
+  const outputAt = issues[0]?.outputAtSec ?? shot.outputAtSec;
   const weak = shotMetrics.flatMap((key) => {
     const metric = key === 'transition' ? 'transitions' : key;
-    const score = shot.scores[key];
+    const score = shot.scores?.[key];
     if (score === undefined || score >= FIDELITY_LIMITS[metric][1]) return [];
     const label = metric === 'motion' ? '镜内运动' : dimensions[metric];
     return <span key={key} className={scoreClass(metric, score)}>{label} {pct(score)}</span>;
@@ -46,8 +52,8 @@ function ShotDiagnosis({ shot, issues, onSeek }: {
   return (
     <li className="wb-quality-shot">
       <div className="wb-row">
-        <button type="button" className="wb-btn wb-btn-sm" title="对照两片的最大差异时刻" onClick={() => onSeek(at)}>
-          定位镜头 {shot.shot} · {seconds(at)}
+        <button type="button" className="wb-btn wb-btn-sm" title="对照原片与成片的对应时刻" onClick={() => onSeek(at, outputAt)}>
+          定位镜头 {shot.shot} · {seekLabel(at, outputAt)}
         </button>
         <strong className={scoreClass('shot', shot.score)}>{pct(shot.score)}</strong>
         <span className={`wb-badge ${badge.cls}`}>{badge.label}</span>
@@ -73,7 +79,7 @@ interface Props {
   disabled: boolean;
   pending: 'recheck' | 'approve' | null;
   onCheck: (action: 'recheck' | 'approve') => void;
-  onSeek: (at: number) => void;
+  onSeek: SeekPair;
   onEdit?: () => void;
 }
 
@@ -151,8 +157,8 @@ export function QualityReview({ report, disabled, pending, onCheck, onSeek, onEd
             <div className="wb-quality-issues">
               {standalone.map((issue, i) => (
                 <div key={i} className="wb-row">
-                  <button type="button" className="wb-btn wb-btn-sm" onClick={() => onSeek(issue.atSec ?? issue.fromSec)}>
-                    定位镜头 {issue.shot} · {issue.atSec !== undefined ? seconds(issue.atSec) : `${seconds(issue.fromSec)}–${seconds(issue.toSec)}`}
+                  <button type="button" className="wb-btn wb-btn-sm" onClick={() => onSeek(issue.atSec ?? issue.fromSec, issue.outputAtSec)}>
+                    定位镜头 {issue.shot} · {issue.atSec !== undefined ? seekLabel(issue.atSec, issue.outputAtSec) : `${seconds(issue.fromSec)}–${seconds(issue.toSec)}`}
                   </button>
                   <span>{issue.reason}{typeof issue.score === 'number' && ` · ${pct(issue.score)}`}</span>
                 </div>

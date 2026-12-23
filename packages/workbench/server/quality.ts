@@ -166,7 +166,8 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
   signal.throwIfAborted();
   if (!before || before !== after) {
     return {
-      quality: { status: 'needs_review', checkedAt: quality.checkedAt, issues: [], reasons: ['成片已变更或无法读取，请重新验收。'] },
+      quality: { policyVersion: QUALITY_POLICY_VERSION, status: 'needs_review', checkedAt: quality.checkedAt,
+        basis, issues: [], reasons: ['成片已变更或无法读取，请重新验收。'] },
       lookStdout: '',
     };
   }

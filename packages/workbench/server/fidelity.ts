@@ -25,7 +25,8 @@ interface Shot {
   score: number;
   paired: 'cuts' | 'share';
   reference: Span;
-  at?: { other: number };
+  other?: Span;
+  at?: { reference?: number; other: number };
   change?: { other: Span };
   scores?: ShotQuality['scores'];
   cameraScore?: number;
@@ -61,7 +62,10 @@ export function complete(c: FidelityComparison, expected: number): boolean {
     c.shots.every((s, i) => s?.shot === i + 1 && score(s.score) &&
       (s.paired === 'cuts' || s.paired === 'share') && Number.isFinite(s.reference?.from) &&
       Number.isFinite(s.reference.to) && s.reference.from >= 0 && s.reference.to > s.reference.from &&
-      (s.at === undefined || Number.isFinite(s.at?.other)) &&
+      (s.at === undefined || (Number.isFinite(s.at?.other) && s.at.other >= 0 &&
+        (s.at.reference === undefined || (Number.isFinite(s.at.reference) && s.at.reference >= 0)))) &&
+      (s.other === undefined || (Number.isFinite(s.other?.from) && Number.isFinite(s.other.to) &&
+        s.other.from >= 0 && s.other.to >= s.other.from)) &&
       (s.change === undefined || Number.isFinite(s.change?.other?.from)) &&
       (s.cameraScore === undefined || score(s.cameraScore)) &&
       (!s.scores || Object.values(s.scores).every(score)) &&
@@ -103,15 +107,21 @@ function describeEvent(e: MissedEvent, start: number, end: number) {
 function clipRepairs(plan: JobPlan | null, s: Shot, actions: string[], missed: MissedEvent[], fps?: number) {
   const ref = plan?.referenceShots?.find(r => r.shot === s.shot);
   if (!plan || (!ref && plan.shotCount !== 1)) return;
-  const timed = fps && Number.isFinite(fps) && fps >= 1 && fps <= 120 ? missed.map(e => {
-    const span = templateInterval(e.fromSec * fps, e.toSec * fps,
-      Math.round((ref?.fromSec ?? s.reference.from) * fps), Math.round((ref?.toSec ?? s.reference.to) * fps));
-    return span ? { ...e, fromSec: span.start / fps, toSec: span.end / fps } : e;
+  // The single-shot speech planner can split between frames. Quantize both
+  // the split and the events on the template clock, just like the original cues.
+  const rate = fps && Number.isFinite(fps) && fps >= 1 && fps <= 120 ? fps : undefined;
+  const boundary = (seconds: number) => rate ? Math.round(seconds * rate) / rate : seconds;
+  const timed = rate ? missed.flatMap(e => {
+    const span = templateInterval(e.fromSec * rate, e.toSec * rate,
+      Math.round((ref?.fromSec ?? s.reference.from) * rate), Math.round((ref?.toSec ?? s.reference.to) * rate));
+    return span ? [{ ...e, fromSec: span.start / rate, toSec: span.end / rate }] : [];
   }) : missed;
   const repairs: Record<string, string> = {};
   for (const clip of plan.shots) {
     if (clip.kind !== 'host_talk' || (ref && !ref.clipIds.includes(clip.id))) continue;
-    const start = clip.timelineStartSec ?? s.reference.from, end = clip.timelineEndSec ?? s.reference.to;
+    const start = boundary(clip.timelineStartSec ?? ref?.fromSec ?? s.reference.from);
+    const end = boundary(clip.timelineEndSec ?? ref?.toSec ?? s.reference.to);
+    if (end <= start) continue;
     const events = timed.filter(e => e.toSec > start && e.fromSec < end).slice(0, 3);
     const hints = [...events.map(e => describeEvent(e, start, end)), ...actions];
     if (hints.length) repairs[clip.id] = '本次修正：' + hints.join('。') + '。';
@@ -142,7 +152,8 @@ function checkMotionTotals(c: FidelityComparison, report: QualityReport, finding
   if (!consistent || totals.reference !== detail?.reference || totals.other !== detail.other ||
       totals.reference + totals.other - totals.matched !== n) {
     findings.missing.push('逐镜运动事件证据缺失或与总数不符，请更新本地 CLI 后重新质检。');
-    return;
+    // If every row was present but the totals disagree, no individual row can vouch for the count.
+    return consistent ? 'mismatch' : 'incomplete';
   }
   report.motionEvents = totals;
   if (totals.matched < totals.reference) {
@@ -151,17 +162,65 @@ function checkMotionTotals(c: FidelityComparison, report: QualityReport, finding
       : '请对照参考片补齐缺失的局部动作。';
     findings.failures.push(`运动事件只命中 ${totals.matched}/${totals.reference}，${hint}`);
   }
+  return 'verified';
 }
 
-function inspectShot(s: Shot, still: boolean, cutIssue: boolean, plan: JobPlan | null, report: QualityReport, fps?: number): ShotQuality {
+function seekTimes(s: Shot, missed?: MissedEvent) {
+  // A missed event has no matching frame. Map its phase within this shot,
+  // rather than borrowing the worst picture's time or scaling the whole film.
+  const atSec = missed?.fromSec ?? s.at?.reference ?? s.at?.other ?? s.reference.from;
+  if (!missed && s.at) return { atSec, outputAtSec: s.at.other };
+  const phase = Math.min(1, Math.max(0, (atSec - s.reference.from) / (s.reference.to - s.reference.from)));
+  const outputAtSec = s.other ? s.other.from + phase * (s.other.to - s.other.from) : atSec;
+  return { atSec, outputAtSec };
+}
+
+interface ShotChecks {
+  still: boolean;
+  cutIssue: boolean;
+  eventMismatch: boolean;
+  cameraMismatch: boolean;
+}
+
+function evidenceProblem(scores: ShotQuality['scores'], events: EventCounts | undefined, checks: Pick<ShotChecks, 'eventMismatch' | 'cameraMismatch'>) {
+  const missing: string[] = [];
+  if (!events || checks.eventMismatch) missing.push('运动事件');
+  if (scores.picture === undefined) missing.push('画面');
+  if (scores.colour === undefined) missing.push('色彩');
+  if (checks.cameraMismatch) missing.push('运镜');
+  return missing.length ? `${missing.join('、')}证据缺失或不一致，请重新质检` : undefined;
+}
+
+// Earlier reports only blocked the whole film. Correct their misleading shot
+// badges on read, keeping the saved verdict and artifact evidence untouched.
+export function reviewStoredShots(report: QualityReport): QualityReport {
+  if (!report.shots?.length || report.shots.every(s => s.outputAtSec !== undefined)) return report;
+  const eventMismatch = !report.motionEvents && report.shots.every(s => s.motionEvents);
+  const cameraMismatch = report.dimensions?.camera !== undefined && !report.shots.some(s => s.scores?.camera !== undefined);
+  const issues = [...report.issues];
+  const shots = report.shots.map(s => {
+    if (s.status !== 'accepted') return s;
+    const reason = evidenceProblem(s.scores ?? {}, s.motionEvents, { eventMismatch, cameraMismatch });
+    if (!reason) return s;
+    issues.push({ shot: s.shot, fromSec: s.fromSec, toSec: s.toSec, atSec: s.atSec, score: s.score, reason });
+    return { ...s, status: 'needs_review' as const };
+  });
+  if (issues.length === report.issues.length) return report;
+  return { ...report, shots, issues, manual: false, canApprove: false,
+    status: report.status === 'needs_iteration' ? 'needs_iteration' : 'needs_review' };
+}
+
+function inspectShot(s: Shot, checks: ShotChecks, plan: JobPlan | null, report: QualityReport, fps?: number): ShotQuality {
   const { from, to } = s.reference;
   const scores = { ...s.scores, ...(s.cameraScore === undefined ? {} : { camera: s.cameraScore }) };
   const events = validEvents(s.motionEvents) ? s.motionEvents : undefined;
   const missed = events?.missed ?? [];
   const local: Findings = { failures: [], review: [], missing: [] };
   const actions: string[] = [];
-  if (cutIssue) local.failures.push('对照参考片核准切镜时刻');
-  if (still) {
+  const missing = evidenceProblem(scores, events, checks);
+  if (missing) local.review.push(missing);
+  if (checks.cutIssue) local.failures.push('对照参考片核准切镜时刻');
+  if (checks.still) {
     local.failures.push('画面静止，检查动作是否持续');
     actions.push('保持主体动作贯穿全镜，动作结束前不要停帧');
   }
@@ -193,14 +252,14 @@ function inspectShot(s: Shot, still: boolean, cutIssue: boolean, plan: JobPlan |
     if (part !== 'motion' || !uncertain) actions.push(hint);
   }
   const status = local.failures.length ? 'needs_iteration' : local.review.length ? 'needs_review' : 'accepted';
-  const atSec = missed[0]?.fromSec ?? s.at?.other ?? from;
+  const times = seekTimes(s, missed[0]);
   if (status !== 'accepted') {
     const repairs = clipRepairs(plan, s, actions, uncertain ? [] : missed, fps);
-    report.issues.push({ shot: s.shot, fromSec: from, toSec: to, atSec, score: s.score,
+    report.issues.push({ shot: s.shot, fromSec: from, toSec: to, ...times, score: s.score,
       reason: [...local.failures, ...local.review].join('，'), ...(repairs ? { repairs } : {}) });
   }
   return {
-    shot: s.shot, fromSec: from, toSec: to, atSec, score: s.score, scores, status,
+    shot: s.shot, fromSec: from, toSec: to, ...times, score: s.score, scores, status,
     ...(amount ? { motionRatio: amount.ratio } : {}),
     ...(events ? { motionEvents: { reference: events.reference, other: events.other, matched: events.matched } } : {}),
   };
@@ -218,11 +277,12 @@ export function inspectComparison(c: FidelityComparison, report: QualityReport, 
     report.dimensions[key] = part.score;
     grade(key, part.score, findings);
   }
-  checkMotionTotals(c, report, findings);
+  const eventMismatch = checkMotionTotals(c, report, findings) === 'mismatch';
+  const cameraDelta = c.dimensions.camera.n - c.shots.filter(s => s.cameraScore !== undefined).length;
   if (!c.dimensions.picture.n || !c.dimensions.colour.n || !c.dimensions.structure.n ||
       (reference && !c.dimensions.transitions.n) ||
       c.shots.some(s => !s.scores || s.scores.picture === undefined || s.scores.colour === undefined) ||
-      c.shots.filter(s => s.cameraScore !== undefined).length !== c.dimensions.camera.n) {
+      cameraDelta !== 0) {
     findings.missing.push('缺少画面、运镜或切点对比证据，请重新测量后质检。');
   }
   const misaligned = paired !== reference || paired !== other || !!offset;
@@ -232,8 +292,12 @@ export function inspectComparison(c: FidelityComparison, report: QualityReport, 
   const still = new Set(c.stillShots?.shots.map(s => s.shot));
   if (still.size) findings.failures.push('参考镜头持续运动，成片出现长时间静止，请补足动作。');
   const unpaired = c.shots.some(s => s.paired === 'share');
-  report.shots = c.shots.map(s => inspectShot(s, still.has(s.shot),
-    misaligned && (s.paired === 'share' || !unpaired || !!offset), plan, report, fps));
+  report.shots = c.shots.map(s => inspectShot(s, {
+    still: still.has(s.shot),
+    cutIssue: misaligned && (s.paired === 'share' || !unpaired || !!offset),
+    eventMismatch,
+    cameraMismatch: s.cameraScore === undefined ? cameraDelta > 0 : cameraDelta < 0,
+  }, plan, report, fps));
   const blocked = report.shots.filter(s => s.status === 'needs_iteration').length;
   if (blocked) findings.failures.push(`${blocked} 个镜头未达到最低要求，请按逐镜提示修改。`);
   else if (report.issues.length) findings.review.push('部分镜头未达到自动通过线，请结合改编目标复核。');

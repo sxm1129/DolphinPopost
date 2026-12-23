@@ -24,6 +24,10 @@ function formatVoiceModeLabel(mode: VoiceMode): string {
   return mode === 'clone_narration' ? '克隆旁白模式' : '真人口播模式';
 }
 
+function boundedTime(video: HTMLVideoElement | null, time: number): number {
+  return Math.max(0, video && Number.isFinite(video.duration) ? Math.min(time, video.duration) : time);
+}
+
 const CLONED_PREVIEW_URL_RE = /cloned-preview/i;
 
 export function getCloseStudioConfirmMessage(externalTabOpened: boolean): string {
@@ -95,6 +99,8 @@ export function Step4Deliver({
 }: Props) {
   const refVideoEl = useRef<HTMLVideoElement>(null);
   const outVideoEl = useRef<HTMLVideoElement>(null);
+  // Preserve the two diagnostic positions across asynchronous seeked events and local playback.
+  const seekOffset = useRef(0);
   const lastSyncActionRef = useRef<'play' | 'pause' | 'seek' | null>(null);
   const lastSyncSourceRef = useRef<HTMLVideoElement | null>(null);
   const syncingRef = useRef(false);
@@ -238,30 +244,37 @@ export function Step4Deliver({
       if (action !== 'pause' || isEchoFromTarget) return;
     }
     if (action === 'pause' && (source.ended || target.paused)) return;
+    const direction = source === refVideoEl.current ? 1 : -1;
+    const desired = source.currentTime + direction * seekOffset.current;
+    const at = boundedTime(target, desired);
     if (
       action === 'play' &&
       Number.isFinite(target.duration) &&
       target.duration > 0 &&
-      source.currentTime >= target.duration - 0.05
+      at >= target.duration - 0.05
     ) {
       return;
     }
-    const drift = Math.abs(target.currentTime - source.currentTime);
-    if (action === 'seek' && drift <= 0.25) return;
-    if (action === 'play' && !target.paused && drift <= 0.25) return;
+    // A late seeked event must invert the position we actually reached at either boundary.
+    const clampedSeek = action === 'seek' && at !== desired;
+    if (clampedSeek && target.readyState >= 1) {
+      seekOffset.current = direction * (at - source.currentTime);
+    }
+    const drift = Math.abs(target.currentTime - at);
+    const needsSeek = drift > (clampedSeek ? 0 : 0.25);
+    if (action === 'seek' && !needsSeek) return;
+    if (action === 'play' && !target.paused && !needsSeek) return;
 
     lockSync(source, action, 180);
-    if (drift > 0.25 && target.readyState >= 1) {
-      target.currentTime = Math.min(
-        source.currentTime,
-        Number.isFinite(target.duration) ? target.duration : source.currentTime,
-      );
+    if (needsSeek && target.readyState >= 1) {
+      target.currentTime = at;
     }
     if (action === 'play' && target.paused) void target.play().catch(() => undefined);
     if (action === 'pause' && !target.paused) target.pause();
   };
 
   const syncPlay = () => {
+    seekOffset.current = 0;
     const a = refVideoEl.current;
     const b = outVideoEl.current;
     if (!a && !b) return;
@@ -285,11 +298,13 @@ export function Step4Deliver({
     b?.pause();
   };
 
-  const seekBoth = (at: number) => {
+  const seekBoth = (at: number, outputAt = at) => {
     syncPause();
-    for (const video of [refVideoEl.current, outVideoEl.current]) {
-      if (video) video.currentTime = Math.min(at, Number.isFinite(video.duration) ? video.duration : at);
-    }
+    const a = refVideoEl.current, b = outVideoEl.current;
+    const refTime = boundedTime(a, at), outTime = boundedTime(b, outputAt);
+    seekOffset.current = outTime - refTime;
+    if (a) a.currentTime = refTime;
+    if (b) b.currentTime = outTime;
     outVideoEl.current?.scrollIntoView?.({ block: 'nearest' });
   };
 
@@ -312,6 +327,7 @@ export function Step4Deliver({
   const refVideoAsset = job.assets?.find((a) => a.role === 'ref_video');
   const { outputUrl: outputSrc, reviewSheetUrl: reviewSheetSrc } = deliveryPreviewUrls(job);
   const refClipSrc = withCacheBuster(job.result?.refClipMp4Url, refVideoAsset?.createdAt);
+  useEffect(() => { seekOffset.current = 0; }, [job.id, refClipSrc, outputSrc]);
 
   const {
     deliveredIsClone,

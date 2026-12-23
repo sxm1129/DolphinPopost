@@ -159,6 +159,8 @@ export interface ShotQuality {
   fromSec: number;
   toSec: number;
   atSec: number;
+  /** Matching position in the output. Older reports use atSec for both players. */
+  outputAtSec?: number;
   score: number;
   scores: Partial<Record<'motion' | 'picture' | 'colour' | 'camera' | 'transition', number>>;
   motionRatio?: number;
@@ -182,7 +184,7 @@ export interface QualityReport {
   dimensions?: Partial<Record<'structure' | 'transitions' | 'camera' | 'motion' | 'rhythm' | 'colour' | 'picture', number>>;
   cuts?: { matched: number; reference: number; actual: number };
   issues: Array<{
-    shot: number; fromSec: number; toSec: number; atSec?: number;
+    shot: number; fromSec: number; toSec: number; atSec?: number; outputAtSec?: number;
     reason: string; score?: number; repairs?: Record<string, string>;
   }>;
   artifactHash?: string;

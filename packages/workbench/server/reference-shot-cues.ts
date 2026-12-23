@@ -29,14 +29,22 @@ function matchShot(measured: unknown, index: number, count: number, span: Span, 
   return { shot, ratio };
 }
 
+// frame * (target / source) and (frame / source) * target can straddle the
+// same half-frame. Snap only floating point round-off, not real sub-frame timing.
+function snapHalfFrame(value: number) {
+  const half = Math.round(value * 2) / 2;
+  return Math.abs(value - half) <= 4 * Number.EPSILON * Math.max(1, value) ? half : value;
+}
+
 // Round once on the whole shot before splitting clips. If a one-frame change
 // collapses at a lower rate, the frame containing its onset owns it.
 export function templateInterval(a: number, b: number, shotStart: number, shotEnd: number) {
   if (!(b > a) || shotEnd <= shotStart) return;
-  const start = Math.round(a), end = Math.round(b);
+  const onset = snapHalfFrame(a);
+  const start = Math.round(onset), end = Math.round(snapHalfFrame(b));
   if (end > start) return { start, end };
   if (start < shotStart || start > shotEnd) return;
-  const frame = Math.max(shotStart, Math.min(shotEnd - 1, Math.floor(a)));
+  const frame = Math.max(shotStart, Math.min(shotEnd - 1, Math.floor(onset)));
   return { start: frame, end: frame + 1 };
 }
 

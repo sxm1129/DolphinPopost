@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
-import { productionQuoteKey, type JobPlan, type JobRecord } from '../../shared/types.ts';
+import { productionQuoteKey, QUALITY_POLICY_VERSION, type JobPlan, type JobRecord } from '../../shared/types.ts';
 import { ConfigStore } from '../config.ts';
 import { WorkbenchDb } from '../db.ts';
 import { JobEventHub } from '../event-hub.ts';
@@ -186,6 +186,64 @@ it('rechecks locally and accepts a manual verdict only once for the reviewed byt
   expect((await call('quality/approve', after)).status).toBe(409);
   expect(produce).not.toHaveBeenCalled();
   expect(runner.mock.calls.map(([, args]) => args[2]).filter(Boolean)).toEqual(['compare', 'look', 'compare', 'look']);
+});
+
+it('keeps a pending Studio sync reason on sync, list and detail when automatic review is unavailable', async ctx => {
+  try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }); } catch { return ctx.skip(); }
+  const { job, jobs, db, call, runner } = await setup();
+  db.updateJob(job.id, { plan: null });
+  const exports = join(job.workDir, 'project/.studio/exports');
+  mkdirSync(exports, { recursive: true });
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=blue:s=120x200:d=1', join(exports, 'pending.mp4')]);
+  const response = await call('studio/sync');
+  expect(response.status).toBe(200);
+  const synced = await response.json() as { job: JobRecord };
+  const list = await (await fetch(jobs)).json() as { jobs: JobRecord[] };
+  const detail = await (await fetch(jobs + '/' + job.id)).json() as { job: JobRecord };
+  for (const row of [synced.job, list.jobs[0], detail.job, db.getJob(job.id)]) {
+    const report = row!.result!.quality!;
+    expect(report.reasons).toEqual(['Studio 已同步，成片需要重新质检。']);
+    expect(report).toMatchObject({ source: 'studio', status: 'needs_review', policyVersion: QUALITY_POLICY_VERSION });
+    expect(report.canApprove).toBeFalsy();
+  }
+  expect((await call('quality/approve', synced.job.result!.quality!)).status).toBe(409);
+  expect(runner).not.toHaveBeenCalled();
+});
+
+it('preserves pending reasons for older placeholders without granting approval', async () => {
+  const { job, jobs, db, call } = await setup();
+  const current = db.getJob(job.id)!.result!;
+  for (const reason of ['Studio 已同步，成片需要重新质检。', '成片已变更或无法读取，请重新验收。']) {
+    db.updateJob(job.id, { result: { ...current, quality: {
+      status: 'needs_review', checkedAt: job.updatedAt, reasons: [reason], issues: [],
+    } } });
+    const detail = await (await fetch(jobs + '/' + job.id)).json() as { job: JobRecord };
+    expect(detail.job.result!.quality!.reasons).toEqual([reason]);
+    expect((await call('quality/approve', detail.job.result!.quality!)).status).toBe(409);
+  }
+});
+
+it('repairs stale per-shot pass labels on read without changing valid shots or rewriting the saved report', async () => {
+  const { job, jobs, db, call } = await setup();
+  expect((await call('quality/recheck')).status).toBe(200);
+  const current = db.getJob(job.id)!.result!;
+  const quality = current.quality!;
+  for (const shot of quality.shots!) delete shot.outputAtSec;
+  delete quality.shots![1]!.motionEvents;
+  delete quality.motionEvents;
+  quality.canApprove = false;
+  quality.reasons = ['逐镜运动事件证据缺失或与总数不符，请更新本地 CLI 后重新质检。'];
+  db.updateJob(job.id, { result: current });
+  const list = await (await fetch(jobs)).json() as { jobs: JobRecord[] };
+  const detail = await (await fetch(jobs + '/' + job.id)).json() as { job: JobRecord };
+  for (const row of [list.jobs[0]!, detail.job]) {
+    const report = row.result!.quality!;
+    expect(report.shots!.map(s => s.status)).toEqual(['accepted', 'needs_review']);
+    expect(report.issues).toContainEqual(expect.objectContaining({ shot: 2, reason: expect.stringContaining('证据') }));
+    expect(report.canApprove).toBeFalsy();
+  }
+  expect(db.getJob(job.id)!.result!.quality!.shots![1]!.status).toBe('accepted');
+  expect((await call('quality/approve', quality)).status).toBe(409);
 });
 
 it('invalidates the old acceptance and reviews the actual Studio export on sync', async ctx => {
