@@ -332,8 +332,9 @@ export function buildPlanShots(input: BuildPlanShotsInput): PlannedShot[] {
   } else if (input.hasSplitScreen) {
     const rawStart = input.splitStartSec ?? 1.5;
     const splitStart = round2(Math.max(0, Math.min(boundedTotal - 0.5, rawStart)));
-    const rawEnd = input.splitEndSec ?? Math.min(boundedTotal, Math.max(splitStart + 1, 5.2));
-    const splitEnd = round2(Math.min(boundedTotal, Math.max(splitStart + 0.5, rawEnd)));
+    const maxSplitEnd = Math.min(boundedTotal, splitStart + MAX_SINGLE_CLIP_SEC);
+    const rawEnd = input.splitEndSec ?? Math.min(maxSplitEnd, Math.max(splitStart + 1, 5.2));
+    const splitEnd = round2(Math.min(maxSplitEnd, Math.max(splitStart + 0.5, rawEnd)));
     shots.push({
       id: 'broll',
       kind: 'broll',

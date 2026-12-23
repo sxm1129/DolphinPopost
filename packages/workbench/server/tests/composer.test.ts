@@ -253,4 +253,79 @@ describe('composer', () => {
     const info = probeStreams(out);
     expect(Math.abs(info.duration - 4.5)).toBeLessThan(0.2);
   }, 30_000);
+
+  it.skipIf(!hasFfmpeg())('[P2/Opt] resets non-zero PTS, recovers after secondary window, renders landscape hstack, and skips redundant 4th encode', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-comp-opt-'));
+    dirs.push(dir);
+    const hOffset = join(dir, 'h-offset.mp4');
+    const secBlue = join(dir, 'sec-blue.mp4');
+    const outLand = join(dir, 'out-land.mp4');
+
+    // Landscape clips with non-zero output_ts_offset (start_time = 2.0s)
+    execFileSync('ffmpeg', [
+      '-y', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'color=c=red:s=320x180:r=24:d=5',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=32000:duration=5',
+      '-output_ts_offset', '2.0',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '32000',
+      hOffset,
+    ]);
+    execFileSync('ffmpeg', [
+      '-y', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:r=24:d=3',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+      secBlue,
+    ]);
+
+    const ffmpegCalls: string[][] = [];
+    const trackingRunner: ComposerRunner = async (cmd, args, opts) => {
+      ffmpegCalls.push([...args]);
+      return realRunner(cmd, args, opts);
+    };
+
+    await composeMasterClip({
+      workDir: dir,
+      ffmpegBin: 'ffmpeg',
+      ffmpegEnv: process.env,
+      runner: trackingRunner,
+      width: 320,
+      height: 180,
+      fps: 24,
+      stripHostAudio: false,
+      hostClips: [{ path: hOffset, targetDurationSec: 5, hasAudio: true }],
+      secondaryClips: [{ id: 'sp-land', path: secBlue, mode: 'split_screen', startSec: 1.5, endSec: 3.0 }],
+      outPath: outLand,
+      targetTotalDurationSec: 5,
+    });
+
+    // Must skip redundant composite-final encode when host duration already matches targetTotalDurationSec.
+    expect(ffmpegCalls.some((a) => a.join(' ').includes('composited-pre-trim.mp4'))).toBe(false);
+    // Normalize step resets PTS for both video and audio.
+    expect(ffmpegCalls[0]!.join(' ')).toContain('setpts=PTS-STARTPTS');
+    expect(ffmpegCalls[0]!.join(' ')).toContain('asetpts=PTS-STARTPTS');
+
+    const info = probeStreams(outLand);
+    expect(info.width).toBe(320);
+    expect(info.height).toBe(180);
+    expect(Math.abs(info.duration - 5)).toBeLessThan(0.2);
+    expect(info.audioStreams[0]?.sample_rate).toBe('48000');
+
+    // Pre-window (0.5s): pure red right side
+    const [rPre, , bPre] = samplePixelRgb(outLand, 0.5, 260, 90, 320);
+    expect(rPre).toBeGreaterThan(180);
+    expect(bPre).toBeLessThan(60);
+
+    // Inside landscape hstack window (2.2s): left red, right blue
+    const [rLeft, , bLeft] = samplePixelRgb(outLand, 2.2, 60, 90, 320);
+    expect(rLeft).toBeGreaterThan(180);
+    expect(bLeft).toBeLessThan(60);
+    const [rRight, , bRight] = samplePixelRgb(outLand, 2.2, 260, 90, 320);
+    expect(bRight).toBeGreaterThan(180);
+    expect(rRight).toBeLessThan(60);
+
+    // Post-window recovery (4.0s): back to pure red right side
+    const [rPost, , bPost] = samplePixelRgb(outLand, 4.0, 260, 90, 320);
+    expect(rPost).toBeGreaterThan(180);
+    expect(bPost).toBeLessThan(60);
+  }, 30_000);
 });

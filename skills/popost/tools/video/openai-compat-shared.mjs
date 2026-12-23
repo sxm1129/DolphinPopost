@@ -572,6 +572,21 @@ function pinnedHttpFetch(rawUrl, method, headers, body, validatedRecords, timeou
   });
 }
 
+function isLikelyFakeIp(ip) {
+  const bare = normalizeHostForIpCheck(ip);
+  if (isIP(bare) !== 6) return false;
+  const g = expandIpv6Groups(bare);
+  return Boolean(g && (g[0] & 0xfe00) === 0xfc00);
+}
+
+function formatPrivateIpError(host, ip) {
+  const base = `Blocked cross-origin request to host ${host} resolving to private or local IP: ${ip}`;
+  if (isLikelyFakeIp(ip)) {
+    return `${base} (hint: looks like a local proxy/TUN Fake-IP DNS address; add "${host}" to your proxy fake-ip-filter or bypass Fake-IP — SSRF protection was NOT bypassed)`;
+  }
+  return base;
+}
+
 /**
  * Perform HTTP fetch with `redirect: 'manual'`, clamped AbortSignal.timeout, strict same-origin
  * Authorization handling, and cross-origin private/loopback/metadata IP blocking (while keeping the
@@ -618,10 +633,7 @@ export async function fetchWithSafeRedirects(fetchImpl, rawUrl, init = {}, opts 
           const ip = typeof entry === 'string' ? entry : entry?.address;
           if (!ip) continue;
           if (isPrivateOrMetadataHost(ip)) {
-            throw makeUnsafeUrlError(
-              'UNSAFE_MEDIA_URL',
-              `Blocked cross-origin request to host ${host} resolving to private or local IP: ${ip}`,
-            );
+            throw makeUnsafeUrlError('UNSAFE_MEDIA_URL', formatPrivateIpError(host, ip));
           }
           const family = isIP(ip);
           if (family === 4 || family === 6) {

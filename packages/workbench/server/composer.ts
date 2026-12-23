@@ -171,6 +171,7 @@ async function normalizeClip(
       ? input.targetDurationSec
       : undefined;
   const vfParts = [
+    'setpts=PTS-STARTPTS',
     `scale=${w}:${h}:force_original_aspect_ratio=increase`,
     `crop=${w}:${h}`,
     `fps=${input.fps}`,
@@ -204,7 +205,9 @@ async function normalizeClip(
   } else {
     args.push('-map', '0:v:0', '-map', '0:a:0', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2');
     if (dur !== undefined) {
-      args.push('-af', `apad=pad_dur=${fmtSec(dur)},atrim=duration=${fmtSec(dur)}`);
+      args.push('-af', `asetpts=PTS-STARTPTS,apad=pad_dur=${fmtSec(dur)},atrim=duration=${fmtSec(dur)}`);
+    } else {
+      args.push('-af', 'asetpts=PTS-STARTPTS');
     }
   }
 
@@ -317,10 +320,20 @@ export async function composeMasterClip(input: ComposeMasterClipInput): Promise<
       }
     }
 
+    const hostExpectedTotalSec = input.hostClips.reduce(
+      (sum, c) => sum + (Number.isFinite(c.targetDurationSec) && c.targetDurationSec > 0 ? c.targetDurationSec : 0),
+      0,
+    );
+    const needsFinalTrim =
+      typeof input.targetTotalDurationSec === 'number' &&
+      Number.isFinite(input.targetTotalDurationSec) &&
+      input.targetTotalDurationSec > 0 &&
+      Math.abs(hostExpectedTotalSec - input.targetTotalDurationSec) >= 0.05;
+
     // 3. Ensure master track alone is emitted if there are no secondary windows.
     const validSecondary = input.secondaryClips.filter((c) => existsSync(c.path) && c.endSec > c.startSec);
     if (validSecondary.length === 0) {
-      if (input.targetTotalDurationSec && input.targetTotalDurationSec > 0) {
+      if (needsFinalTrim) {
         await normalizeClip({
           workDir: input.workDir,
           ffmpegBin: input.ffmpegBin,
@@ -383,10 +396,9 @@ export async function composeMasterClip(input: ComposeMasterClipInput): Promise<
     } else {
       compArgs.push('-map', '0:a:0?', '-c:a', 'copy');
     }
-    const compOutPath =
-      input.targetTotalDurationSec && input.targetTotalDurationSec > 0
-        ? join(tmpDir, 'composited-pre-trim.mp4')
-        : finalTmp;
+    const compOutPath = needsFinalTrim
+      ? join(tmpDir, 'composited-pre-trim.mp4')
+      : finalTmp;
     compArgs.push(
       '-r',
       String(fps),
@@ -412,7 +424,7 @@ export async function composeMasterClip(input: ComposeMasterClipInput): Promise<
     if (compRes.code !== 0 || !existsSync(compOutPath)) {
       throw new Error(`多窗分屏/B-roll 合成失败: ${compRes.stderr.trim() || `ffmpeg exit ${compRes.code}`}`);
     }
-    if (input.targetTotalDurationSec && input.targetTotalDurationSec > 0) {
+    if (needsFinalTrim) {
       await normalizeClip({
         workDir: input.workDir,
         ffmpegBin: input.ffmpegBin,

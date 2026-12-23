@@ -172,6 +172,7 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
   blockers: string[];
   overLimitBeats: BeatWithMeta[];
   planExceedsMaxClip: boolean;
+  missingHostShot: boolean;
   emptyCloneBeats: boolean;
   missingCloneAudio: boolean;
   missingAnchor: boolean;
@@ -188,8 +189,8 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
   const singleShotOver = input.plan.shots.some(
     (s) => !Number.isFinite(s.seconds) || s.seconds <= 0 || s.seconds > maxClipSec,
   );
+  const missingHostShot = hostShots.length === 0;
   const planExceedsMaxClip =
-    hostShots.length === 0 ||
     singleShotOver ||
     hostShots.length > MAX_HOST_SEGMENTS ||
     hostTotalSec > MAX_TOTAL_DURATION_SEC ||
@@ -261,6 +262,7 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
     blockers,
     overLimitBeats,
     planExceedsMaxClip,
+    missingHostShot,
     emptyCloneBeats,
     missingCloneAudio,
     missingAnchor,
@@ -463,10 +465,12 @@ export function Step2ReviewPlan({
         }
         const first = focusables[0]!;
         const last = focusables[focusables.length - 1]!;
-        if (e.shiftKey && document.activeElement === first) {
+        const active = document.activeElement as HTMLElement | null;
+        const inside = active !== null && costDialogRef.current.contains(active);
+        if (e.shiftKey && (!inside || active === first || active === costDialogRef.current)) {
           e.preventDefault();
           last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
+        } else if (!e.shiftKey && (!inside || active === last)) {
           e.preventDefault();
           first.focus();
         }
@@ -951,6 +955,11 @@ export function Step2ReviewPlan({
             有 {gate.overLimitBeats.length} 句新文案超出单句字数上限，服务端将拦截付费生视频，请先精简标红句子。
           </div>
         )}
+        {gate.missingHostShot && (
+          <div className="wb-alert-err" role="alert">
+            计划中缺少主口播分镜 (host_talk)，请返回「① 素材与克隆试听」重新拆解。
+          </div>
+        )}
         {gate.planExceedsMaxClip && (
           <div className="wb-alert-err" role="alert">
             当前方案分镜时长或段数超出上限（单段 ≤ {maxClipSec}s，最多 {MAX_HOST_SEGMENTS} 段，总时长 ≤ {MAX_TOTAL_DURATION_SEC}s，当前参考 {plan.referenceDurationSec.toFixed(1)}s / 首段 {hostShot?.seconds.toFixed(1) ?? '0.0'}s），请返回「① 素材与克隆试听」缩短裁切区间后重新拆解。
@@ -1060,16 +1069,19 @@ export function Step2ReviewPlan({
                       className="wb-select"
                       aria-label={`${shot.id} 合成模式`}
                       style={{ width: 'auto' }}
-                      value={shotMode}
+                      value={isActiveSecondary ? shotMode : ''}
                       disabled={editDisabled}
                       onChange={(e) => {
-                        const nextMode = e.target.value as ShotCompositionMode;
+                        const raw = e.target.value;
+                        if (!raw) return;
+                        const nextMode = raw as ShotCompositionMode;
                         updateShotPatch(shot.id, {
                           mode: nextMode,
                           kind: nextMode === 'split_screen' ? 'split_screen' : 'broll',
                         });
                       }}
                     >
+                      {!isActiveSecondary && <option value="">未启用（选择模式以启用）</option>}
                       <option value="split_screen">分屏 (split_screen)</option>
                       <option value="overlay">画中画 (overlay)</option>
                       <option value="cutaway">全屏切镜 (cutaway)</option>
@@ -1364,7 +1376,7 @@ export function Step2ReviewPlan({
             </div>
             {(isDirty || metaDirty || voiceModeDirty) && (
               <div className="wb-alert-warn" role="status">
-                当前存在未保存的文案、分镜、定妆或配音修改，上方预估为保存前快照，确认后将先保存并按最新配置提交计费。
+                当前存在未保存的文案、分镜、定妆或配音修改，下方预估为保存前快照，确认后将先保存并按最新配置提交计费。
               </div>
             )}
             <div className="wb-muted" style={{ fontSize: 12 }}>

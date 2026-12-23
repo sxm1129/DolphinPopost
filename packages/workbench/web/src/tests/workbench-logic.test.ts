@@ -1178,6 +1178,8 @@ describe('[S05] multi-segment gates and cost confirmation modal trigger', () => 
       videoModel: 'v',
       ttsModel: '',
     });
+    expect(noHostGate.missingHostShot).toBe(true);
+    expect(noHostGate.planExceedsMaxClip).toBe(false);
     expect(noHostGate.blockers.some((b) => b.includes('host_talk'))).toBe(true);
   });
 });

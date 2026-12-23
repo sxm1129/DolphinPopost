@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { runGenerator } from '../../tools/video/gen-openai-compatible/gen.mjs';
+import { fetchWithSafeRedirects, runGenerator } from '../../tools/video/gen-openai-compatible/gen.mjs';
 
 const PNG_BYTES = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -255,5 +255,41 @@ describe('gen-openai-compatible async image polling', () => {
     expect(rImmFail.exitCode).toBe(1);
     expect(JSON.parse(rImmFail.stdout)).toMatchObject({ error: { code: 'IMAGE_FAILED' } });
     expect(existsSync(`${outPath}.job.json`)).toBe(false);
+  });
+
+  it('[TrackB] still blocks proxy Fake-IP ULA DNS (SSRF intact) and appends fake-ip-filter diagnostic hint', async () => {
+    for (const fakeIp of ['fdfe:dcba:9876::28', 'fc00::1']) {
+      await expect(
+        fetchWithSafeRedirects(
+          globalThis.fetch,
+          'https://cdn.example.test/video.mp4',
+          { method: 'GET' },
+          {
+            baseUrl: 'https://api.example.test',
+            lookupImpl: async () => [{ address: fakeIp, family: 6 }],
+          },
+        ),
+      ).rejects.toThrow(/fake-ip-filter/);
+    }
+
+    let loopbackCode = '';
+    let loopbackErr = '';
+    try {
+      await fetchWithSafeRedirects(
+        globalThis.fetch,
+        'https://cdn.example.test/video.mp4',
+        { method: 'GET' },
+        {
+          baseUrl: 'https://api.example.test',
+          lookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
+        },
+      );
+    } catch (err) {
+      const e = err as { code?: string; message?: string };
+      loopbackCode = String(e?.code ?? '');
+      loopbackErr = String(e?.message ?? '');
+    }
+    expect(loopbackCode).toBe('UNSAFE_MEDIA_URL');
+    expect(loopbackErr).not.toContain('fake-ip-filter');
   });
 });

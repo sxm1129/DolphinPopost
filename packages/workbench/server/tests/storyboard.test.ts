@@ -236,6 +236,20 @@ describe('storyboard', () => {
     });
     expect(validateStoryboardConstraints({ hasSplitScreen: true, shots: legacy, referenceDurationSec: 4 }).ok).toBe(true);
 
+    const legacyLongWindow = buildPlanShots({
+      spanSec: 30,
+      targetAspect: '9:16',
+      orientationDesc: '竖屏 9:16',
+      beats: [],
+      hasSplitScreen: true,
+      splitStartSec: 2,
+      splitEndSec: 25,
+      brollPrompt: 'p',
+    });
+    const brollShot = legacyLongWindow.find((s) => s.id === 'broll')!;
+    expect(brollShot.splitEndSec! - brollShot.splitStartSec!).toBeLessThanOrEqual(MAX_SINGLE_CLIP_SEC);
+    expect(validateStoryboardConstraints({ hasSplitScreen: true, shots: legacyLongWindow, referenceDurationSec: 30 }).ok).toBe(true);
+
     const outOfOrder: ScriptBeat[] = [
       { index: 0, startSec: 0, endSec: 5, originalText: 'a', newText: 'a' },
       { index: 1, startSec: 16, endSec: 22, originalText: 'b', newText: 'b' },
