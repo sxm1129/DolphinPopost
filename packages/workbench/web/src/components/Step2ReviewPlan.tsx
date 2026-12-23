@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { MAX_PLANNED_CLIPS, productionQuoteKey } from '../../../shared/types.ts';
 import type {
   AnchorStrategy,
   GroupedModels,
@@ -18,6 +19,7 @@ import {
 } from '../api.ts';
 import { getAnchorStrategyBoundaryConfirmMessage } from '../hooks/useJobDraft.ts';
 import { ModelPicker } from './SettingsDrawer.tsx';
+import { ClipCostReview, ClipReference, isActiveClip } from './ClipReview.tsx';
 
 export const MAX_ANCHOR_PROMPT_LEN = 2000;
 
@@ -104,13 +106,9 @@ export const MAX_HOST_SEGMENTS = 6;
 export const MAX_BROLL_CLIPS = 5;
 
 export function requiresMultiShotCostConfirm(plan: JobPlan): boolean {
-  const hostCount = plan.shots.filter((s) => s.kind === 'host_talk').length;
-  const activeSecondaryCount = plan.shots.filter(
-    (s) =>
-      (s.kind === 'broll' || s.kind === 'split_screen') &&
-      (plan.hasSplitScreen || s.kind === 'split_screen' || s.mode !== undefined),
-  ).length;
-  return hostCount > 1 || activeSecondaryCount > 0;
+  return Boolean(plan.referenceShots?.length) ||
+    plan.shots.filter((s) => s.kind === 'host_talk').length > 1 ||
+    plan.shots.some((s) => s.kind !== 'host_talk' && isActiveClip(plan, s));
 }
 
 export function computeSecondaryShotDuration(startSec: number, endSec: number, maxClipSec = 15): number {
@@ -123,7 +121,7 @@ export function validateSecondaryWindows(plan: JobPlan): string[] {
   const hostTotal = plan.shots
     .filter((s) => s.kind === 'host_talk')
     .reduce((acc, s) => acc + (Number.isFinite(s.seconds) && s.seconds > 0 ? s.seconds : 0), 0);
-  const timelineLimit = Math.max(
+  const timelineLimit = plan.referenceShots?.length ? plan.referenceDurationSec : Math.max(
     hostTotal,
     Number.isFinite(plan.referenceDurationSec) && plan.referenceDurationSec > 0 ? plan.referenceDurationSec : 0,
   );
@@ -190,10 +188,12 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
     (s) => !Number.isFinite(s.seconds) || s.seconds <= 0 || s.seconds > maxClipSec,
   );
   const missingHostShot = hostShots.length === 0;
+  const mapped = Boolean(input.plan.referenceShots?.length);
   const planExceedsMaxClip =
     singleShotOver ||
-    hostShots.length > MAX_HOST_SEGMENTS ||
-    hostTotalSec > MAX_TOTAL_DURATION_SEC ||
+    (mapped
+      ? input.plan.shots.length > MAX_PLANNED_CLIPS
+      : hostShots.length > MAX_HOST_SEGMENTS || hostTotalSec > MAX_TOTAL_DURATION_SEC) ||
     (Number.isFinite(input.plan.referenceDurationSec) && input.plan.referenceDurationSec > MAX_TOTAL_DURATION_SEC);
   const secondaryWindowErrs = validateSecondaryWindows(input.plan);
   const missingCloneAudio = input.voiceMode === 'clone_narration' && !input.hasRefAudio;
@@ -246,7 +246,7 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
   if (hostShots.length === 0) {
     blockers.push('计划中缺少主口播分镜 (host_talk)，请返回第 1 步重新拆解');
   } else if (planExceedsMaxClip) {
-    blockers.push(`分镜时长或段数超过上限（单段 ≤ ${maxClipSec}s，最多 ${MAX_HOST_SEGMENTS} 段，总时长 ≤ ${MAX_TOTAL_DURATION_SEC}s），请返回第 1 步调整后重新拆解`);
+    blockers.push(`分镜时长或段数超过上限（单段 ≤ ${maxClipSec}s，最多 ${mapped ? MAX_PLANNED_CLIPS : MAX_HOST_SEGMENTS} 段，成片 ≤ ${MAX_TOTAL_DURATION_SEC}s），请返回第 1 步调整后重新拆解`);
   }
   for (const wErr of secondaryWindowErrs) {
     blockers.push(wErr);
@@ -350,11 +350,12 @@ export function Step2ReviewPlan({
   const [regenLoading, setRegenLoading] = useState(false);
   const [producing, setProducing] = useState(false);
   const [showCostConfirm, setShowCostConfirm] = useState(false);
+  const [redoSelection, setRedoSelection] = useState<string[]>([]);
   const costDialogRef = useRef<HTMLDivElement>(null);
   const costPrevFocusRef = useRef<HTMLElement | null>(null);
 
   const isLocked = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
-  const editDisabled = isLocked || producing;
+  const editDisabled = isLocked || producing || showCostConfirm;
   const hasPersonImage = Boolean(job.assets?.some((a) => a.role === 'person_image'));
   const hasRefAudio = Boolean(job.assets?.some((a) => a.role === 'ref_audio'));
   const anchorAsset = job.assets?.find((a) => a.role === 'anchor_image');
@@ -426,6 +427,7 @@ export function Step2ReviewPlan({
       setMetaDirty(false);
       setVoiceModeDirty(false);
       setShowCostConfirm(false);
+      setRedoSelection([]);
     }
   }, [isLocked]);
 
@@ -441,6 +443,7 @@ export function Step2ReviewPlan({
       setIsDirty(false);
       setRewriteWarningAcked(false);
       setShowCostConfirm(false);
+      setRedoSelection([]);
     }
   }, [serverPlan]);
 
@@ -524,7 +527,7 @@ export function Step2ReviewPlan({
     async (
       overrideVoiceMode?: VoiceMode,
       pass = 0,
-      opts?: { allowDuringProduce?: boolean },
+      opts?: { allowDuringProduce?: boolean; confirmedQuote?: string | null },
     ): Promise<boolean> => {
       const next = inFlightRef.current
         .catch(() => true)
@@ -617,6 +620,10 @@ export function Step2ReviewPlan({
               setVoiceModeDirty(false);
             }
             if (res.job) onJobUpdatedRef.current(res.job);
+            if (opts?.confirmedQuote !== undefined && res.job && opts.confirmedQuote !== productionQuoteKey(res.job, config)) {
+              onErrorRef.current('费用预估已更新，请核对新报价后重新确认。尚未提交视频生成。');
+              return false;
+            }
             return true;
           } catch (e) {
             if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
@@ -648,7 +655,7 @@ export function Step2ReviewPlan({
       }
       return ok;
     },
-    [syncMetaDirty],
+    [config, syncMetaDirty],
   );
 
   // Auto-save dirty plan/meta edits before switching steps or jobs so edits are never silently discarded
@@ -702,6 +709,7 @@ export function Step2ReviewPlan({
       voiceModeDirtyRef.current = false;
       setMetaDirty(false);
       setVoiceModeDirty(false);
+      setRedoSelection([]);
       if (planChanged) {
         setRewriteWarningAcked(false);
         setShowCostConfirm(false);
@@ -812,7 +820,10 @@ export function Step2ReviewPlan({
   const maxClipSec = plan.maxClipSec ?? 15;
   const hostShots = plan.shots.filter((s) => s.kind === 'host_talk');
   const hostShot = hostShots[0];
-  const needsCostConfirmModal = requiresMultiShotCostConfirm(plan);
+  const canRedo = Boolean(job.result?.outputMp4Url);
+  const activeClips = plan.shots.filter((s) => isActiveClip(plan, s));
+  const redoClipIds = canRedo ? activeClips.filter((s) => redoSelection.includes(s.id)).map((s) => s.id) : [];
+  const needsCostConfirmModal = requiresMultiShotCostConfirm(plan) || redoClipIds.length > 0;
   const hasAnchorAsset = Boolean(anchorAsset);
   const anchorPromptStale =
     hasPersonImage &&
@@ -848,10 +859,23 @@ export function Step2ReviewPlan({
     setProducing(true);
     onError('');
     try {
-      const saved = await savePlanInternal(undefined, 0, { allowDuringProduce: true });
+      const confirmedQuote = productionQuoteKey({ ...job, voiceMode }, config);
+      const saved = await savePlanInternal(undefined, 0, {
+        allowDuringProduce: true,
+        confirmedQuote: needsCostConfirmModal ? confirmedQuote : undefined,
+      });
       if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
-      if (!saved) return;
-      const res = await api.startProduce(jobIdAtStart);
+      if (!saved || isLockedRef.current) return;
+      const confirmation = plan.referenceShots?.length || redoClipIds.length
+        ? {
+            planVersion: planRef.current?.planVersion,
+            confirmClips: true as const,
+            confirmedPlan: plan,
+            confirmedQuote,
+            ...(redoClipIds.length ? { redoClipIds } : {}),
+          }
+        : undefined;
+      const res = await api.startProduce(jobIdAtStart, confirmation);
       if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
       if (res.job) onJobUpdatedRef.current(res.job);
     } catch (e) {
@@ -962,7 +986,7 @@ export function Step2ReviewPlan({
         )}
         {gate.planExceedsMaxClip && (
           <div className="wb-alert-err" role="alert">
-            当前方案分镜时长或段数超出上限（单段 ≤ {maxClipSec}s，最多 {MAX_HOST_SEGMENTS} 段，总时长 ≤ {MAX_TOTAL_DURATION_SEC}s，当前参考 {plan.referenceDurationSec.toFixed(1)}s / 首段 {hostShot?.seconds.toFixed(1) ?? '0.0'}s），请返回「① 素材与克隆试听」缩短裁切区间后重新拆解。
+            当前方案分镜时长或段数超出上限（单段 ≤ {maxClipSec}s，最多 {plan.referenceShots?.length ? MAX_PLANNED_CLIPS : MAX_HOST_SEGMENTS} 段，成片 ≤ {MAX_TOTAL_DURATION_SEC}s，当前参考 {plan.referenceDurationSec.toFixed(1)}s / 首段 {hostShot?.seconds.toFixed(1) ?? '0.0'}s），请返回「① 素材与克隆试听」缩短裁切区间后重新拆解。
           </div>
         )}
         {gate.emptyCloneBeats && (
@@ -1019,12 +1043,20 @@ export function Step2ReviewPlan({
       {editableShots.length > 0 && (
         <div className="wb-card">
           <div className="wb-card-title">
-            <span>分镜画面提示词（共 {editableShots.length} 镜）</span>
+            <span>分镜画面提示词 · {activeClips.length} 段素材</span>
+            {plan.referenceShots?.length ? (
+              <span className="wb-badge wb-badge-accent">逐镜复刻 · {plan.referenceShots.length} 个参考镜头</span>
+            ) : null}
           </div>
+          {plan.mappingWarning && <div className="wb-alert-warn" role="status">{plan.mappingWarning}</div>}
+          {canRedo && (
+            <div className="wb-muted">
+              勾选要重做的素材，其他素材沿用缓存。未勾选时仅生成缺失或参数变化的素材。
+            </div>
+          )}
           {editableShots.map((shot) => {
             const isSecondary = shot.kind === 'broll' || shot.kind === 'split_screen';
-            const isActiveSecondary =
-              isSecondary && (plan.hasSplitScreen || shot.kind === 'split_screen' || shot.mode !== undefined);
+            const isActiveSecondary = isSecondary && isActiveClip(plan, shot);
             const shotMode: ShotCompositionMode =
               shot.mode === 'overlay' || shot.mode === 'cutaway' || shot.mode === 'split_screen'
                 ? shot.mode
@@ -1032,8 +1064,8 @@ export function Step2ReviewPlan({
             const shotLabel =
               shot.kind === 'host_talk'
                 ? hostShots.length > 1 && typeof shot.segmentIndex === 'number'
-                  ? `主口播第 ${shot.segmentIndex + 1} 段`
-                  : '主口播镜头'
+                  ? `主视频第 ${shot.segmentIndex + 1} 段`
+                  : '主视频镜头'
                 : !isActiveSecondary
                   ? 'B-roll 占位（未启用）'
                   : shotMode === 'cutaway'
@@ -1058,11 +1090,26 @@ export function Step2ReviewPlan({
             const inputId = `step2-shot-${shot.id}`;
             return (
               <div className="wb-field" key={shot.id} style={{ gap: 6 }}>
+                <ClipReference plan={plan} clip={shot} quality={job.result?.quality} />
                 <label className="wb-label" htmlFor={inputId}>
-                  {shot.id} · {shotLabel} · {shot.seconds.toFixed(1)}s · {shot.aspect}
+                  {shot.id} · {shotLabel} · 请求 {shot.seconds.toFixed(1)}s · {shot.aspect}
                   {timelineRange}
                   {splitRange}
                 </label>
+                {canRedo && (!isSecondary || isActiveSecondary) && (
+                  <label className="wb-row wb-label">
+                    <input
+                      type="checkbox" aria-label={`重做 ${shot.id}`}
+                      disabled={editDisabled}
+                      checked={redoClipIds.includes(shot.id)}
+                      onChange={(e) => {
+                        const selected = e.target.checked;
+                        setRedoSelection((ids) => selected ? [...ids, shot.id] : ids.filter((id) => id !== shot.id));
+                      }}
+                    />
+                    付费重做本段
+                  </label>
+                )}
                 {isSecondary && (
                   <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
                     <select
@@ -1272,7 +1319,7 @@ export function Step2ReviewPlan({
           {job.estimate && (
             <span className="wb-badge wb-badge-warn">
               {job.estimate.totalCny !== null
-                ? `预估合计 ${formatEstimatePrice(job.estimate.totalCny, job.estimate.currency)}`
+                ? `全案预估 ${formatEstimatePrice(job.estimate.totalCny, job.estimate.currency)}`
                 : '按平台实时单价计费'}
             </span>
           )}
@@ -1348,7 +1395,7 @@ export function Step2ReviewPlan({
             disabled={producing || saving || regenLoading || isLocked || confirmBlocked}
             title={confirmBlockedTitle}
           >
-            {producing ? '提交中...' : '确认脚本与定妆照，一键生成成片'}
+            {producing ? '提交中...' : redoClipIds.length ? `重做所选 ${redoClipIds.length} 段并生成成片` : '确认脚本与定妆照，一键生成成片'}
           </button>
         </div>
       </div>
@@ -1364,58 +1411,22 @@ export function Step2ReviewPlan({
             className="wb-drawer"
             role="dialog"
             aria-modal="true"
-            aria-label="多段/多镜生成费用确认"
+            aria-label={redoClipIds.length ? '指定重做费用确认' : '多段/多镜生成费用确认'}
             style={{ maxWidth: 520, margin: 'auto', height: 'auto', maxHeight: '80vh', borderRadius: 12 }}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="wb-card-title">
-              <span>多段 / 多镜生成费用确认（共 {plan.shots.length} 镜）</span>
+              <span>{redoClipIds.length ? '指定重做费用确认' : '多段 / 多镜生成费用确认'}</span>
               <button type="button" className="wb-btn wb-btn-sm" onClick={() => setShowCostConfirm(false)}>
                 取消
               </button>
             </div>
             {(isDirty || metaDirty || voiceModeDirty) && (
               <div className="wb-alert-warn" role="status">
-                当前存在未保存的文案、分镜、定妆或配音修改，下方预估为保存前快照，确认后将先保存并按最新配置提交计费。
+                当前有未保存的修改，下方预估为保存前报价。若保存后报价变化，需要再次确认。
               </div>
             )}
-            <div className="wb-muted" style={{ fontSize: 12 }}>
-              本次将提交多个视频生成任务（并发上限 2，失败单段支持缓存增量重试）。请核对逐项预估后确认：
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, margin: '8px 0' }}>
-              {job.estimate && job.estimate.items.length > 0
-                ? job.estimate.items.map((item, i) => (
-                    <div key={i} className="wb-row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
-                      <span>
-                        {item.label} · {item.detail}
-                      </span>
-                      <span>{formatEstimatePrice(item.estimatedCny, job.estimate?.currency, '未计价')}</span>
-                    </div>
-                  ))
-                : plan.shots.map((s) => (
-                    <div key={s.id} className="wb-row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
-                      <span>
-                        {s.id} ({s.kind}) · {s.seconds}s · {s.aspect}
-                      </span>
-                      <span>按平台账单计费</span>
-                    </div>
-                  ))}
-            </div>
-            {job.estimate?.totalCny !== null && job.estimate?.totalCny !== undefined ? (
-              <div className="wb-row" style={{ justifyContent: 'space-between', fontWeight: 600 }}>
-                <span>预估合计</span>
-                <span>{formatEstimatePrice(job.estimate.totalCny, job.estimate.currency)}</span>
-              </div>
-            ) : (
-              <div className="wb-alert-warn" role="status">
-                部分或全部模型未返回固定 CNY 单价（如按 video_token 计费模型），总额未计入估算，实际费用以平台账单为准。
-              </div>
-            )}
-            {job.estimate?.omittedCosts && job.estimate.omittedCosts.length > 0 && (
-              <div className="wb-muted" style={{ fontSize: 12 }}>
-                未计入项：{job.estimate.omittedCosts.join('、')}
-              </div>
-            )}
+            <ClipCostReview plan={plan} activeClips={activeClips} estimate={job.estimate} redoClipIds={redoClipIds} />
             <div className="wb-row" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
               <button type="button" className="wb-btn" onClick={() => setShowCostConfirm(false)}>
                 返回修改

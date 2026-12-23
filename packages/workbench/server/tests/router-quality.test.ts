@@ -1,0 +1,178 @@
+import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { afterEach, expect, it, vi } from 'vitest';
+import { productionQuoteKey, type JobPlan, type JobRecord } from '../../shared/types.ts';
+import { ConfigStore } from '../config.ts';
+import { WorkbenchDb } from '../db.ts';
+import { JobEventHub } from '../event-hub.ts';
+import { ReplicationPipeline } from '../pipeline.ts';
+import { JobQueue } from '../queue.ts';
+import { mapReferenceShots } from '../reference-shots.ts';
+import { createRequestHandler } from '../router.ts';
+import { StudioProcessPool } from '../studio-pool.ts';
+
+const cleanups: (() => Promise<void>)[] = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
+
+async function setup() {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-qa-'));
+  const cliPath = join(dir, 'cli.js');
+  writeFileSync(cliPath, '');
+  const configStore = new ConfigStore({ workbenchHome: dir, env: {
+    HOME: dir, MAAS_BASE_URL: 'https://example.invalid', MAAS_API_KEY: 'fixture', POPOST_CLI_PATH: cliPath,
+  } });
+  const db = new WorkbenchDb(':memory:');
+  const hub = new JobEventHub();
+  const runner = vi.fn(async (_: string, args: readonly string[]) => {
+    if (args[0] === '-i') return { code: 1, stdout: '', stderr: 'Duration: 00:00:06.00' };
+    const dimensions = Object.fromEntries(['structure', 'transitions', 'rhythm', 'camera', 'motion', 'picture', 'colour']
+      .map(k => [k, { score: 1, n: 1, detail: { reference: 1, other: 1, paired: 1 } }]));
+    const shots = [1, 2].map(shot => ({ shot, paired: 'cuts', score: 0.8, reference: { from: 3 * (shot - 1), to: shot * 3 } }));
+    const stdout = JSON.stringify({
+      ok: true, deliverable: true, review: { unseen: [], worstUnseen: [], compared: true },
+      ...(args[2] === 'compare' ? { composite: 0.5, dimensions, shots } : {}),
+    });
+    return { code: 0, stdout, stderr: '' };
+  });
+  const pipeline = new ReplicationPipeline({ db, hub, configStore, runner });
+  const produce = vi.spyOn(pipeline, 'runProduceStage').mockResolvedValue();
+  const queue = new JobQueue(1);
+  const server = createServer(createRequestHandler({
+    db, hub, configStore, pipeline, queue, studioPool: new StudioProcessPool(60000, 5000),
+    fetchImpl: async () => Response.json({ data: {} }),
+  }));
+  cleanups.push(async () => {
+    hub.close();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const jobs = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/jobs`;
+  const { job } = await (await fetch(jobs, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json() as { job: JobRecord };
+  const template = { format: 'popost-video-template', canvas: { fps: 30 }, frames: 180, shots: [{ frames: 90 }, { frames: 90 }] };
+  const plan: JobPlan = {
+    ...mapReferenceShots(template, [], '茶', '9:16'), planVersion: 'version', shotCount: 2, hasSplitScreen: false,
+    referenceDurationSec: 6, anchorPrompt: '', beats: [],
+  };
+  const out = join(job.workDir, 'project/out/final.mp4');
+  mkdirSync(join(job.workDir, 'project/out'), { recursive: true });
+  mkdirSync(join(job.workDir, 'template'), { recursive: true });
+  writeFileSync(join(job.workDir, 'template/template.json'), JSON.stringify(template));
+  writeFileSync(out, 'initial');
+  db.updateJob(job.id, { status: 'completed', stage: 'done', models: { ...job.models, video: 'video' }, plan,
+    result: { outputMp4Url: '/project/out/final.mp4' } });
+  const call = (path: string, body: object = {}, method = 'POST') => fetch(`${jobs}/${job.id}/${path}`, {
+    method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  return { db, job, plan, call, out, produce, runner, queue, configStore, jobs };
+}
+
+it('keeps the measured map on save and rejects stale or missing cost confirmation before queuing', async () => {
+  const { job, plan, call, produce, db, configStore } = await setup();
+  expect((await call('plan', { plan }, 'PATCH')).status).toBe(200);
+  expect(db.getJob(job.id)?.plan?.referenceShots).toEqual(plan.referenceShots);
+  expect((await call('produce')).status).toBe(409);
+  const saved = db.getJob(job.id)!;
+  const confirmation = { planVersion: plan.planVersion, confirmedPlan: plan, confirmClips: true,
+    confirmedQuote: productionQuoteKey(saved, configStore.getResolved()), redoClipIds: [plan.shots[0]!.id] };
+  db.updateJob(job.id, { models: { ...saved.models, video: 'changed' } });
+  expect((await call('produce', confirmation)).status).toBe(409);
+  db.updateJob(job.id, { models: saved.models });
+  expect((await call('produce', { ...confirmation, planVersion: 'old' })).status).toBe(409);
+  expect((await call('produce', { ...confirmation, redoClipIds: ['missing'] })).status).toBe(400);
+  const changed = structuredClone(plan);
+  changed.shots[0]!.prompt = 'edited';
+  expect((await call('produce', { ...confirmation, confirmedPlan: changed })).status).toBe(409);
+  expect(produce).not.toHaveBeenCalled();
+  expect((await call('produce', confirmation)).status).toBe(202);
+  expect(produce).toHaveBeenCalledWith(job.id, expect.any(AbortSignal), confirmation.redoClipIds, expect.any(Function));
+});
+
+it('stops a queued batch before generation if its confirmed provider changed', async () => {
+  const { queue, job, plan, call, produce, configStore, db, runner } = await setup();
+  produce.mockRestore();
+  let release!: () => void;
+  queue.enqueue({ jobId: 'busy', run: () => new Promise<void>(resolve => { release = resolve; }) });
+  const confirmation = { planVersion: plan.planVersion, confirmedPlan: plan, confirmClips: true,
+    confirmedQuote: productionQuoteKey(db.getJob(job.id)!, configStore.getResolved()) };
+  expect((await call('produce', confirmation)).status).toBe(202);
+  expect(queue.stats().queued).toBe(1);
+  configStore.update({ baseUrl: 'https://other.example.invalid', apiKey: 'fixture-next' });
+  release();
+  await vi.waitFor(() => expect(queue.isBusy(job.id)).toBe(false));
+  expect(db.getJob(job.id)?.status).toBe('awaiting_confirm');
+  expect(runner).not.toHaveBeenCalled();
+  expect((await call('produce', confirmation)).status).toBe(409);
+});
+
+it('checks the rendered script despite later edits and evicts evidence from replaced files in both list and detail', async () => {
+  const { job, plan, db, call, jobs, out } = await setup();
+  const spoken = { ...plan, beats: [{ index: 0, startSec: 0, endSec: 1, newText: '茶', originalText: '茶' }] };
+  db.updateJob(job.id, { plan: spoken, result: { ...db.getJob(job.id)!.result, speechShare: 0.4, limitations: ['旧片'] } });
+  expect((await call('quality/recheck')).status).toBe(200);
+  expect((await call('plan', { plan }, 'PATCH')).status).toBe(200);
+  expect((await call('quality/recheck')).status).toBe(200);
+  expect(db.getJob(job.id)?.result?.quality?.status).toBe('needs_iteration');
+  writeFileSync(out, 'initial');
+  expect((await call('quality/recheck')).status).toBe(200);
+  expect(db.getJob(job.id)?.result?.speechShare).toBe(0.4);
+  writeFileSync(out, 'replacement');
+  const list = await (await fetch(jobs)).json() as { jobs: JobRecord[] };
+  const detail = await (await fetch(jobs + '/' + job.id)).json() as { job: JobRecord };
+  for (const row of [list.jobs[0]!, detail.job]) {
+    expect(row.result?.quality).toBeUndefined();
+    expect(row.result?.speechShare).toBeUndefined();
+    expect(row.result?.durationSec).toBeUndefined();
+    expect(row.result?.limitations).toBeUndefined();
+  }
+  expect((await call('quality/recheck')).status).toBe(200);
+  const fresh = db.getJob(job.id)!.result!;
+  expect(fresh.speechShare).toBeUndefined();
+  expect(fresh.quality?.reasons.join('')).not.toContain('覆盖率低于');
+});
+
+it('rechecks locally and accepts a manual verdict only once for the reviewed bytes', async () => {
+  const { job, db, call, out, runner, produce } = await setup();
+  const recheck = async () => {
+    const res = await call('quality/recheck');
+    expect(res.status).toBe(200);
+    const { quality } = db.getJob(job.id)!.result!;
+    expect(quality).toMatchObject({ status: 'needs_review', canApprove: true, composite: 0.5 });
+    return { checkedAt: quality!.checkedAt, artifactHash: quality!.artifactHash };
+  };
+  const before = await recheck();
+  writeFileSync(out, 'changed');
+  expect((await call('quality/approve', before)).status).toBe(409);
+  const after = await recheck();
+  expect((await call('quality/approve', before)).status).toBe(409);
+  expect((await call('quality/approve', after)).status).toBe(200);
+  expect(db.getJob(job.id)!.result?.quality).toMatchObject({ status: 'accepted', manual: true });
+  expect((await call('quality/approve', after)).status).toBe(409);
+  expect(produce).not.toHaveBeenCalled();
+  expect(runner.mock.calls.map(([, args]) => args[2]).filter(Boolean)).toEqual(['compare', 'look', 'compare', 'look']);
+});
+
+it('invalidates the old acceptance and reviews the actual Studio export on sync', async ctx => {
+  try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }); } catch { return ctx.skip(); }
+  const { job, db, call, produce } = await setup();
+  expect((await call('quality/recheck')).status).toBe(200);
+  const old = db.getJob(job.id)!.result!.quality!;
+  const receipt = { checkedAt: old.checkedAt, artifactHash: old.artifactHash };
+  expect((await call('quality/approve', receipt)).status).toBe(200);
+  const exports = join(job.workDir, 'project/.studio/exports');
+  mkdirSync(exports, { recursive: true });
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=120x200:d=6', join(exports, 'fresh.mp4')]);
+  expect((await call('studio/sync')).status).toBe(200);
+  const quality = db.getJob(job.id)!.result!.quality!;
+  expect(quality).toMatchObject({ status: 'needs_review', source: 'studio', composite: 0.5 });
+  expect(quality.artifactHash).not.toBe(old.artifactHash);
+  expect(quality.manual).toBeUndefined();
+  expect((await call('quality/approve', receipt)).status).toBe(409);
+  expect(produce).not.toHaveBeenCalled();
+});

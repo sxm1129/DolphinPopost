@@ -278,7 +278,7 @@ export interface CompareReview extends RoundReview {
   delivery?: Delivery;
 }
 
-/** Identical bytes can have different length requirements. Prefer the original output, then a moved file, then the path alone. */
+/** Match bytes even if the file moved. The original path distinguishes identical renders with different length requirements. */
 const findRender = async (rt: Runtime, video: string, path: string): Promise<{ file: string; record: ProjectRecord; render: RenderEntry } | undefined> => {
   const dir = reviewsDir(rt);
   const names = (await rt.fs.readdir(dir).catch(() => [] as string[])).filter((n) => n.endsWith('.json'));
@@ -288,7 +288,7 @@ const findRender = async (rt: Runtime, video: string, path: string): Promise<{ f
   }))).flat();
   const latest = (test: (r: RenderEntry) => boolean) =>
     records.flatMap(({ file, record }) => record.renders.filter(test).map((render) => ({ file, record, render }))).sort((a, b) => a.render.at.localeCompare(b.render.at)).at(-1);
-  return latest((r) => r.video === video && r.out === path) ?? latest((r) => r.video === video) ?? latest((r) => r.out === path);
+  return latest((r) => r.video === video && r.out === path) ?? latest((r) => r.video === video);
 };
 
 /** The project directory a render was made from, when the file is a render the record knows. */
@@ -302,7 +302,7 @@ export const draftOf = async (rt: Runtime, file: string): Promise<string[] | und
   const real_ = await real(rt, file);
   const video = await fileHash(rt, real_).catch(() => undefined);
   const found = video ? await findRender(rt, video, real_) : undefined;
-  const draft = found && found.render.video === video ? found.render.draft : undefined;
+  const draft = found?.render.draft;
   return Array.isArray(draft) && draft.length ? draft : undefined;
 };
 
@@ -333,9 +333,8 @@ export const reviewCompare = async (rt: Runtime, c: CompareInput): Promise<Compa
   const compares = [...found.record.compares, entry];
   const record: ProjectRecord = { ...found.record, compares, seq };
   await writeRecord(rt, found.file, record);
-  const mine = found.render.video === video;
-  const draft = mine ? found.render.draft : undefined;
-  const delivery = mine ? await deliveryOf(rt, record, found.render, { compare: false }) : undefined;
+  const draft = found.render.draft;
+  const delivery = await deliveryOf(rt, record, found.render, { compare: false });
   return { ...roundsOf(compares), ...(Array.isArray(draft) && draft.length ? { draft } : {}), ...(delivery ? { delivery } : {}) };
 };
 
@@ -343,8 +342,7 @@ export const reviewCompare = async (rt: Runtime, c: CompareInput): Promise<Compa
 const renderOfBytes = async (rt: Runtime, file: string): Promise<{ file: string; record: ProjectRecord; render: RenderEntry } | undefined> => {
   const abs = await real(rt, file);
   const video = await fileHash(rt, abs).catch(() => undefined);
-  const found = video ? await findRender(rt, video, abs) : undefined;
-  return found && found.render.video === video ? found : undefined;
+  return video ? findRender(rt, video, abs) : undefined;
 };
 
 /** Tries to add a look's states when looks run side by side: one write in each round of tries wins, so this many looks at once all count. */

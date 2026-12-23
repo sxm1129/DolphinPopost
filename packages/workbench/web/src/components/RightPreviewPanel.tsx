@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { JobEvent, JobRecord } from '../../../shared/types.ts';
-import { withCacheBuster } from '../api.ts';
+import { deliveryPreviewUrls, withCacheBuster } from '../api.ts';
 
 interface Props {
   job: JobRecord | null;
@@ -81,15 +81,11 @@ export function RightPreviewPanel({ job, events }: Props) {
 
   const refVideo = job.assets?.find((a) => a.role === 'ref_video');
   const anchorAsset = job.assets?.find((a) => a.role === 'anchor_image');
-  const finalAsset = job.assets?.find((a) => a.role === 'final_mp4');
-
-  const outputUrl = withCacheBuster(job.result?.outputMp4Url, finalAsset?.createdAt);
+  const { outputUrl, reviewSheetUrl } = deliveryPreviewUrls(job);
   const anchorUrl = withCacheBuster(
     job.result?.anchorImageUrl ?? anchorAsset?.url,
     anchorAsset?.createdAt,
   );
-  // Cache-bust review sheet by final_mp4 asset createdAt (not job.updatedAt) to avoid reload flicker
-  const reviewSheetUrl = withCacheBuster(job.result?.reviewSheetUrl, finalAsset?.createdAt);
   const refVideoUrl = refVideo ? withCacheBuster(refVideo.url, refVideo.createdAt) : undefined;
   const limitations = job.result?.limitations ?? [];
   const showRefAndAnchorTabs = Boolean(refVideoUrl && (anchorUrl || outputUrl));

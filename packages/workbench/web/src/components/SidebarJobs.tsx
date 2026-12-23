@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { JobRecord, JobStatus } from '../../../shared/types.ts';
+import { qualityBadge } from './QualityReview.tsx';
 import { DEFAULT_JOB_TITLE } from '../api.ts';
 
 const STATUS_META: Record<JobStatus, { label: string; cls: string }> = {
@@ -9,7 +10,7 @@ const STATUS_META: Record<JobStatus, { label: string; cls: string }> = {
   awaiting_confirm: { label: '待确认', cls: 'wb-badge-warn' },
   generating: { label: '生视频中', cls: 'wb-badge-accent' },
   rendering: { label: '渲染中', cls: 'wb-badge-accent' },
-  completed: { label: '已完成', cls: 'wb-badge-ok' },
+  completed: { label: '生成完成', cls: 'wb-badge-muted' },
   failed: { label: '失败', cls: 'wb-badge-err' },
   cancelled: { label: '已取消', cls: 'wb-badge-warn' },
 };
@@ -101,7 +102,9 @@ export function SidebarJobs({
           </div>
         )}
         {jobs.map((job) => {
-          const st = STATUS_META[job.status] ?? STATUS_META.draft;
+          const st = job.status === 'completed' && job.result?.outputMp4Url
+            ? qualityBadge(job.result.quality)
+            : STATUS_META[job.status] ?? STATUS_META.draft;
           const isRunning = RUNNING_STATUSES.has(job.status);
           const isConfirming = confirmDeleteId === job.id;
           const isDeleting = deletingId === job.id;

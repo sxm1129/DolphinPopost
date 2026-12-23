@@ -59,6 +59,7 @@ export function buildSecondaryCompositeFilter(
   width: number,
   height: number,
   secondaryClips: readonly SecondaryClipInput[],
+  fps?: number,
 ): string {
   const w = roundDim(width);
   const h = roundDim(height);
@@ -76,12 +77,11 @@ export function buildSecondaryCompositeFilter(
     const endExpr = fmtSec(winEnd);
     const durExpr = fmtSec(winDur);
     const nextLabel = i === sorted.length - 1 ? 'vout' : `base${i + 1}`;
+    const secondary = `[${inputIdx}:v]setpts=PTS-STARTPTS,${fps ? `fps=${fps},` : ''}` +
+      `trim=duration=${durExpr},setpts=PTS-STARTPTS+${startExpr}/TB,`;
 
     if (clip.mode === 'cutaway') {
-      parts.push(
-        `[${inputIdx}:v]trim=duration=${durExpr},setpts=PTS-STARTPTS+${startExpr}/TB,` +
-          `scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},setsar=1[sec${i}]`,
-      );
+      parts.push(secondary + `scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},setsar=1[sec${i}]`);
       parts.push(
         `[${prevLabel}][sec${i}]overlay=0:0:enable='between(t,${startExpr},${endExpr})':eof_action=pass[${nextLabel}]`,
       );
@@ -91,10 +91,7 @@ export function buildSecondaryCompositeFilter(
       const margin = Math.max(12, roundDim(Math.min(w, h) * 0.04));
       const posX = Math.max(0, w - pipW - margin);
       const posY = Math.max(0, h - pipH - margin);
-      parts.push(
-        `[${inputIdx}:v]trim=duration=${durExpr},setpts=PTS-STARTPTS+${startExpr}/TB,` +
-          `scale=${pipW}:${pipH}:force_original_aspect_ratio=increase,crop=${pipW}:${pipH},setsar=1[sec${i}]`,
-      );
+      parts.push(secondary + `scale=${pipW}:${pipH}:force_original_aspect_ratio=increase,crop=${pipW}:${pipH},setsar=1[sec${i}]`);
       parts.push(
         `[${prevLabel}][sec${i}]overlay=${posX}:${posY}:enable='between(t,${startExpr},${endExpr})':eof_action=pass[${nextLabel}]`,
       );
@@ -105,10 +102,7 @@ export function buildSecondaryCompositeFilter(
         const rightW = roundDim(w - leftW);
         parts.push(`[${prevLabel}]split=2[main${i}][src${i}]`);
         parts.push(`[src${i}]scale=${leftW}:${h}:force_original_aspect_ratio=increase,crop=${leftW}:${h}[left${i}]`);
-        parts.push(
-          `[${inputIdx}:v]trim=duration=${durExpr},setpts=PTS-STARTPTS+${startExpr}/TB,` +
-            `scale=${rightW}:${h}:force_original_aspect_ratio=increase,crop=${rightW}:${h}[right${i}]`,
-        );
+        parts.push(secondary + `scale=${rightW}:${h}:force_original_aspect_ratio=increase,crop=${rightW}:${h}[right${i}]`);
         parts.push(`[left${i}][right${i}]hstack=inputs=2,setsar=1[split${i}]`);
         parts.push(
           `[main${i}][split${i}]overlay=0:0:enable='between(t,${startExpr},${endExpr})':eof_action=pass[${nextLabel}]`,
@@ -121,10 +115,7 @@ export function buildSecondaryCompositeFilter(
         parts.push(
           `[src${i}]scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${topH}:0:${topCropY}[top${i}]`,
         );
-        parts.push(
-          `[${inputIdx}:v]trim=duration=${durExpr},setpts=PTS-STARTPTS+${startExpr}/TB,` +
-            `scale=${w}:${botH}:force_original_aspect_ratio=increase,crop=${w}:${botH}[bot${i}]`,
-        );
+        parts.push(secondary + `scale=${w}:${botH}:force_original_aspect_ratio=increase,crop=${w}:${botH}[bot${i}]`);
         parts.push(`[top${i}][bot${i}]vstack=inputs=2,setsar=1[split${i}]`);
         parts.push(
           `[main${i}][split${i}]overlay=0:0:enable='between(t,${startExpr},${endExpr})':eof_action=pass[${nextLabel}]`,
@@ -145,7 +136,7 @@ function assertNotAborted(signal?: AbortSignal): void {
   }
 }
 
-async function normalizeClip(
+export async function normalizeClip(
   input: {
     workDir: string;
     ffmpegBin: string;
@@ -158,7 +149,6 @@ async function normalizeClip(
     fps: number;
     targetDurationSec?: number;
     stripAudio: boolean;
-    loopInput?: boolean;
     signal?: AbortSignal;
     redact?: string;
     label: string;
@@ -187,7 +177,6 @@ async function normalizeClip(
     '-y',
     '-loglevel',
     'error',
-    ...(input.loopInput ? ['-stream_loop', '-1'] : []),
     '-i',
     input.srcPath,
     '-vf',
@@ -246,7 +235,7 @@ export async function composeMasterClip(input: ComposeMasterClipInput): Promise<
 
   const w = roundDim(input.width);
   const h = roundDim(input.height);
-  const fps = Math.max(1, Math.round(input.fps));
+  const fps = input.templateClock?.fps === input.fps ? input.fps : Math.max(1, Math.round(input.fps));
   const hostExpectedTotalSec = input.hostClips.reduce(
     (sum, c) => sum + (Number.isFinite(c.targetDurationSec) && c.targetDurationSec > 0 ? c.targetDurationSec : 0),
     0,
@@ -292,9 +281,6 @@ export async function composeMasterClip(input: ComposeMasterClipInput): Promise<
         concatArgs.push('-i', p);
       }
       const n = normHosts.length;
-      const concatStreams = Array.from({ length: n }, (_, idx) =>
-        input.stripHostAudio ? `[${idx}:v:0]` : `[${idx}:v:0][${idx}:a:0]`,
-      ).join('');
       // Each segment's -t is rounded separately. Enforce the full timeline in frames during
       // the existing concat encode so the last template frame still has a source sample.
       let frames = Math.ceil(targetSec * fps);
@@ -305,10 +291,24 @@ export async function composeMasterClip(input: ComposeMasterClipInput): Promise<
         const lastOffset = Math.round(((clock.lastShotFrames - 1) * fps) / clock.fps);
         frames = Math.max(Math.ceil((clock.frames * fps) / clock.fps), start + lastOffset + 1);
       }
-      const concat = input.stripHostAudio
-        ? `${concatStreams}concat=n=${n}:v=1:a=0[video]`
-        : `${concatStreams}concat=n=${n}:v=1:a=1[video][audio];[audio]apad,atrim=duration=${fmtSec(targetSec)}[aout]`;
-      const filterGraph = `${concat};[video]fps=${fps},tpad=stop_mode=clone:stop=${frames},trim=end_frame=${frames}[vout]`;
+      // Decoded AAC ends on packet boundaries. Joining it with the picture in one concat
+      // would move every later cut. Trim each stream on its own clock before joining.
+      const graph = [
+        input.hostClips.map((_, i) => `[${i}:v:0]`).join('') +
+          `concat=n=${n}:v=1:a=0,setpts=N/(${fps}*TB),fps=${fps},tpad=stop_mode=clone:stop=${frames},trim=end_frame=${frames}[vout]`,
+      ];
+      if (!input.stripHostAudio) {
+        let elapsed = 0;
+        input.hostClips.forEach((clip, i) => {
+          const start = Math.round(elapsed * 48000);
+          elapsed += clip.targetDurationSec;
+          const samples = Math.round(elapsed * 48000) - start;
+          graph.push(`[${i}:a:0]apad,atrim=end_sample=${samples},asetpts=N/SR/TB[a${i}]`);
+        });
+        graph.push(input.hostClips.map((_, i) => `[a${i}]`).join('') +
+          `concat=n=${n}:a=1:v=0,apad,atrim=end_sample=${Math.round(targetSec * 48000)}[aout]`);
+      }
+      const filterGraph = graph.join(';');
       concatArgs.push('-filter_complex', filterGraph, '-map', '[vout]');
       if (!input.stripHostAudio) {
         concatArgs.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2');
@@ -371,38 +371,13 @@ export async function composeMasterClip(input: ComposeMasterClipInput): Promise<
       return;
     }
 
-    // 4. Normalize all secondary clips (always strip stray audio; loop if shorter than target window).
+    // 4. Fit each secondary source directly to its panel. A full-canvas crop would discard edges before the panel crop.
     const sortedSec = [...validSecondary].sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
-    const normSecPaths: string[] = [];
-    for (let i = 0; i < sortedSec.length; i++) {
-      const sc = sortedSec[i]!;
-      const winDur = Math.max(0.2, sc.endSec - sc.startSec);
-      const dest = join(tmpDir, `sec-${String(i + 1).padStart(2, '0')}.mp4`);
-      await normalizeClip({
-        workDir: input.workDir,
-        ffmpegBin: input.ffmpegBin,
-        ffmpegEnv: input.ffmpegEnv,
-        runner: input.runner,
-        srcPath: sc.path,
-        destPath: dest,
-        width: w,
-        height: h,
-        fps,
-        targetDurationSec: winDur,
-        stripAudio: true,
-        loopInput: true,
-        signal: input.signal,
-        redact: input.redact,
-        label: sc.id,
-      });
-      normSecPaths.push(dest);
-    }
-
-    // 5. Composite all secondary windows sequentially on top of the master track.
-    const filterComplex = buildSecondaryCompositeFilter(w, h, sortedSec);
+    const filterComplex = buildSecondaryCompositeFilter(w, h, sortedSec, fps);
     const compArgs = ['-y', '-loglevel', 'error', '-i', hostMasterPath];
-    for (const p of normSecPaths) {
-      compArgs.push('-i', p);
+    for (const sc of sortedSec) {
+      const winDur = Math.max(0.2, sc.endSec - sc.startSec);
+      compArgs.push('-stream_loop', '-1', '-t', fmtSec(winDur), '-an', '-i', sc.path);
     }
     compArgs.push('-filter_complex', filterComplex, '-map', '[vout]');
     if (input.stripHostAudio) {

@@ -2,10 +2,11 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { JobRecord } from '../../../shared/types.ts';
+import { productionQuoteKey, type JobRecord } from '../../../shared/types.ts';
 import { Step1Inputs } from '../components/Step1Inputs.tsx';
 import { Step2ReviewPlan } from '../components/Step2ReviewPlan.tsx';
 import { Step3Progress } from '../components/Step3Progress.tsx';
+import { Step4Deliver } from '../components/Step4Deliver.tsx';
 
 const models = { llm: [], image: [], video: [], tts: [], all: [] };
 const props = { models, onError: vi.fn(), onJobUpdated: vi.fn() };
@@ -16,6 +17,8 @@ let root: Root;
 let job: JobRecord;
 
 beforeEach(() => {
+  props.onError.mockClear();
+  props.onJobUpdated.mockClear();
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('fetch', request.mockReset().mockImplementation(() => Response.json({ job })));
   vi.stubGlobal('confirm', confirm.mockReset().mockReturnValue(false));
@@ -109,4 +112,180 @@ it('retains direct single-shot retry', async () => {
   act(() => root.render(createElement(Step3Progress, { ...props, job })));
   await click('重试');
   expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/produce']);
+});
+
+function withOutput() {
+  job.status = 'completed';
+  job.result = { outputMp4Url: '/final.mp4', refClipMp4Url: '/ref.mp4' };
+  job.plan!.planVersion = 'plan-a';
+  job.plan!.referenceShots = [{ shot: 1, fromSec: 0, toSec: 10, cue: '轻微推近', clipIds: ['host'] }];
+}
+
+it('keeps the reference clock separate from generated seconds and confirms every mapped request', async () => {
+  withOutput();
+  const plan = job.plan!;
+  plan.referenceDurationSec = 59;
+  plan.shotCount = 7;
+  plan.shots = Array.from({ length: 7 }, (_, i) => ({
+    id: 'clip-' + i, kind: 'host_talk', seconds: 9, prompt: '街景', aspect: '9:16',
+    timelineStartSec: i * 8.5, timelineEndSec: Math.min((i + 1) * 8.5, 59),
+  }));
+  plan.referenceShots = plan.shots.map((clip, i) => ({
+    shot: i + 1, clipIds: [clip.id], cue: '轻微推近', fromSec: clip.timelineStartSec!, toSec: clip.timelineEndSec!,
+  }));
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  expect(container.textContent).toContain('轻微推近');
+  expect(container.textContent).toContain('参考镜头 7');
+  await click('一键生成成片');
+  expect(request).not.toHaveBeenCalled();
+  const dialog = container.querySelector('[role=dialog]');
+  expect(dialog?.textContent).toContain('63');
+  expect(dialog?.textContent).toContain('59');
+  await click('确认并开始付费生成');
+  expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/plan', '/api/jobs/j/produce']);
+  expect(JSON.parse(request.mock.calls.at(-1)![1].body)).toEqual({
+    planVersion: 'plan-a', confirmClips: true, confirmedPlan: plan, confirmedQuote: productionQuoteKey(job),
+  });
+});
+
+it('only submits selected active clips for redo, after confirmation, and resets on replacement', async () => {
+  withOutput();
+  job.plan!.shots.push(
+    { id: 'cut', kind: 'broll', mode: 'cutaway', seconds: 4, aspect: '9:16', prompt: '展示产品', splitStartSec: 2, splitEndSec: 5 },
+    { id: 'idle', kind: 'broll', seconds: 4, aspect: '9:16', prompt: '未启用' },
+  );
+  const render = () => act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  render();
+  const redo = () => container.querySelector<HTMLInputElement>('[aria-label="重做 cut"]')!;
+  expect(container.querySelector('[aria-label="重做 idle"]')).toBeNull();
+  act(() => redo().click());
+  await click('重做所选');
+  const dialog = container.querySelector('[role=dialog]');
+  expect(dialog?.textContent).toContain('cut');
+  expect(dialog?.textContent).not.toContain('host');
+  expect(dialog?.textContent).toContain('配音');
+  await click('返回修改');
+  expect(request).not.toHaveBeenCalled();
+  await click('重做所选');
+  await click('确认并开始付费生成');
+  expect(JSON.parse(request.mock.calls.at(-1)![1].body)).toEqual({
+    planVersion: 'plan-a', confirmClips: true, confirmedPlan: job.plan, confirmedQuote: productionQuoteKey(job), redoClipIds: ['cut'],
+  });
+  job = { ...job, plan: { ...job.plan!, planVersion: 'plan-b' } };
+  render();
+  expect(redo().checked).toBe(false);
+});
+
+it('routes a mapped single-clip retry to the confirmation page too', async () => {
+  withOutput();
+  job.status = 'failed';
+  const onGoStep = vi.fn();
+  act(() => root.render(createElement(Step3Progress, { ...props, job, onGoStep })));
+  await click('重试');
+  expect(onGoStep).toHaveBeenCalledWith(2);
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('shows only the selected video price and requires a fresh confirmation if the quote changes', async () => {
+  withOutput();
+  job.estimate = {
+    currency: 'CNY', totalCny: 23,
+    items: [
+      { clipId: 'host', label: '主轨', model: 'v', detail: '10s', estimatedCny: 20 },
+      { label: '定妆', model: 'image', detail: '1 张', estimatedCny: 3 },
+    ],
+  };
+  request.mockResolvedValueOnce(Response.json({
+    job: { ...job, estimate: { ...job.estimate, totalCny: 24, items: [{ ...job.estimate.items[0], estimatedCny: 21 }] } },
+  }));
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  act(() => container.querySelector<HTMLInputElement>('[aria-label="重做 host"]')!.click());
+  await click('重做所选');
+  const dialog = container.querySelector('[role=dialog]');
+  expect(dialog?.textContent).toContain('¥20.00');
+  expect(dialog?.textContent).not.toContain('¥23.00');
+  await click('确认并开始付费生成');
+  expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/plan']);
+  expect(props.onError).toHaveBeenCalledWith(expect.stringContaining('费用预估已更新'));
+});
+
+it('keeps legacy output available for local recheck without claiming acceptance or triggering paid generation', async () => {
+  withOutput();
+  act(() => root.render(createElement(Step4Deliver, { ...props, job })));
+  expect(container.textContent).toContain('待复核');
+  expect(container.textContent).not.toContain('验收通过');
+  expect(container.textContent).toContain('下载成片');
+  request.mockResolvedValueOnce(Response.json({ error: '成片已变动' }, { status: 409 }));
+  await click('重新质检');
+  expect(props.onError).toHaveBeenCalledWith('成片已变动');
+  await click('重新质检');
+  expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/quality/recheck', '/api/jobs/j/quality/recheck']);
+  expect(props.onJobUpdated).toHaveBeenCalledTimes(1);
+});
+
+it('exposes scores, timing and correction entry for failed shots without approving a hard failure', async () => {
+  withOutput();
+  job.result!.quality = {
+    status: 'needs_iteration', checkedAt: job.updatedAt, reasons: ['切点偏移'], composite: 0.42,
+    dimensions: { structure: 0.2, rhythm: 0.4 }, cuts: { matched: 0, reference: 2, actual: 2 },
+    issues: [{ shot: 1, fromSec: 1.25, toSec: 2, reason: '镜头静止' }],
+  };
+  const onGoStep = vi.fn();
+  act(() => root.render(createElement(Step4Deliver, { ...props, job, onGoStep })));
+  expect(container.textContent).toContain('需修改');
+  expect(container.textContent).toContain('0/2');
+  expect(container.textContent).toContain('结构');
+  expect(container.textContent).toContain('镜头静止');
+  expect(container.textContent).not.toContain('人工验收通过');
+  const videos = Array.from(container.querySelectorAll('video'));
+  for (const video of videos) Object.defineProperty(video, 'duration', { value: 10 });
+  await click('定位镜头 1');
+  expect(videos.map((video) => video.currentTime)).toEqual([1.25, 1.25]);
+  await click('修改分镜');
+  expect(onGoStep).toHaveBeenCalledWith(2);
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('does not apply a late quality response to a different job', async () => {
+  withOutput();
+  let complete!: (result: Response) => void;
+  request.mockImplementationOnce(() => new Promise<Response>((resolve) => { complete = resolve; }));
+  act(() => root.render(createElement(Step4Deliver, { ...props, job })));
+  await click('重新质检');
+  expect(container.textContent).toContain('质检中');
+  act(() => root.render(createElement(Step4Deliver, { ...props, job: { ...job, id: 'other' } })));
+  await act(async () => complete(Response.json({ job })));
+  expect(props.onJobUpdated).not.toHaveBeenCalled();
+  expect(container.textContent).toContain('重新质检');
+});
+
+it('invalidates the playback and inspection URLs after an in-place recheck without a new asset row', () => {
+  withOutput();
+  job.assets!.push({ ...job.assets![0]!, id: 'film', role: 'final_mp4' });
+  job.result!.reviewSheetUrl = '/sheet.jpg';
+  const media = (version: string) => {
+    const quality = { status: 'accepted' as const, artifactHash: version, checkedAt: version, reasons: [], issues: [] };
+    const current = { ...job, result: { ...job.result, quality } };
+    act(() => root.render(createElement(Step4Deliver, { ...props, job: current })));
+    return [container.querySelector('video[src^="/final"]')?.getAttribute('src'),
+      container.querySelector('img[alt="成片抽帧质检"]')?.getAttribute('src')];
+  };
+  const first = media('2026-12-22T01:01:01Z');
+  const next = media('2026-12-23T01:01:01Z');
+  expect(next[0]).not.toEqual(first[0]);
+  expect(next[1]).not.toEqual(first[1]);
+});
+
+it('requires explicit review before approving and binds the decision to the displayed report', async () => {
+  withOutput();
+  job.result!.quality = { status: 'needs_review', checkedAt: job.updatedAt, artifactHash: 'film-a',
+    canApprove: true, reasons: ['请查看画面'], issues: [] };
+  act(() => root.render(createElement(Step4Deliver, { ...props, job })));
+  await click('人工验收通过');
+  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(request).not.toHaveBeenCalled();
+  confirm.mockReturnValue(true);
+  await click('人工验收通过');
+  expect(request.mock.calls[0]![0]).toBe('/api/jobs/j/quality/approve');
+  expect(JSON.parse(request.mock.calls[0]![1].body)).toEqual({ artifactHash: 'film-a', checkedAt: job.updatedAt });
 });

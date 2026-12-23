@@ -137,6 +137,15 @@ export function withCacheBuster(url: string | null | undefined, version?: string
   return `${base}?${params.toString()}${hash}`;
 }
 
+export function deliveryPreviewUrls(job: JobRecord) {
+  const createdAt = job.assets?.find((asset) => asset.role === 'final_mp4')?.createdAt;
+  const report = job.result?.quality;
+  return {
+    outputUrl: withCacheBuster(job.result?.outputMp4Url, report?.artifactHash ?? createdAt),
+    reviewSheetUrl: withCacheBuster(job.result?.reviewSheetUrl, report?.checkedAt ?? createdAt),
+  };
+}
+
 export function extractOrigin(rawUrl: string): string | null {
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
@@ -343,9 +352,26 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  startProduce: (jobId: string) =>
+  startProduce: (jobId: string, confirmation?: {
+    planVersion?: string;
+    confirmClips: true;
+    confirmedPlan: JobPlan;
+    confirmedQuote: string;
+    redoClipIds?: string[];
+  }) =>
     requestJson<{ ok: boolean; position: number; job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}/produce`, {
       method: 'POST',
+      ...(confirmation ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(confirmation) } : {}),
+    }),
+
+  recheckQuality: (jobId: string) =>
+    requestJson<{ job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}/quality/recheck`, { method: 'POST' }),
+
+  approveQuality: (jobId: string, receipt: { artifactHash: string; checkedAt: string }) =>
+    requestJson<{ job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}/quality/approve`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(receipt),
     }),
 
   cancelJob: (jobId: string) =>

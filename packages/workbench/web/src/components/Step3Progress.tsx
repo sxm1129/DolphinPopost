@@ -12,7 +12,7 @@ const STAGES: Array<{ id: JobStage; label: string }> = [
   { id: 'video_gen', label: 'MaaS 并行生视频' },
   { id: 'speech_check', label: '分屏合成 & 口播质检' },
   { id: 'fill', label: '时间轴与字幕卡点' },
-  { id: 'render', label: '渲染最终 MP4' },
+  { id: 'render', label: '渲染 MP4 与成片质检' },
 ];
 
 const STAGE2_STAGES: ReadonlySet<JobStage> = new Set(['video_gen', 'speech_check', 'fill', 'render']);
@@ -24,7 +24,7 @@ const STATUS_BADGE: Record<JobStatus, { label: string; cls: string }> = {
   awaiting_confirm: { label: '等待确认', cls: 'wb-badge-warn' },
   generating: { label: '生成视频中', cls: 'wb-badge-accent' },
   rendering: { label: '渲染中', cls: 'wb-badge-accent' },
-  completed: { label: '已完成', cls: 'wb-badge-ok' },
+  completed: { label: '生成完成', cls: 'wb-badge-muted' },
   failed: { label: '执行失败', cls: 'wb-badge-err' },
   cancelled: { label: '已取消', cls: 'wb-badge-warn' },
 };

@@ -494,6 +494,41 @@ textarea:focus-visible,
 .wb-badge-accent { background: var(--accent-soft); color: var(--accent); }
 .wb-badge-muted { background: var(--bg-3); color: var(--text-1); }
 
+.wb-quality {
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.wb-quality-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(66px, 1fr));
+  padding: 10px 12px;
+  gap: 10px;
+  background: var(--bg-0);
+  border-radius: 7px;
+}
+
+.wb-quality-reasons {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--text-1);
+}
+
+.wb-quality-issues {
+  max-height: 192px;
+  overflow-y: auto;
+}
+
+.wb-quality-issues > .wb-row {
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+}
+
+.wb-quality-issues > .wb-row > span {
+  flex: 1 1 180px;
+  font-size: 12px;
+}
+
 .wb-row {
   display: flex;
   align-items: center;

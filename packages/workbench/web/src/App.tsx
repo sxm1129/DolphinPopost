@@ -888,6 +888,7 @@ export function App() {
                 <Step4Deliver
                   key={activeJob.id}
                   job={activeJob}
+                  onGoStep={(target) => void handleStepChange(target)}
                   isLocked={activeIsLocked}
                   studioSessionActive={activeStudioJobIds.includes(activeJob.id)}
                   onStudioSessionChange={handleStudioSessionChange}

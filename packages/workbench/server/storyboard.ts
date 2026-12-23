@@ -1,4 +1,4 @@
-import type { JobPlan, PlannedShot, ScriptBeat, ShotCompositionMode } from '../shared/types.ts';
+import { MAX_PLANNED_CLIPS, type JobPlan, type PlannedShot, type ScriptBeat, type ShotCompositionMode } from '../shared/types.ts';
 
 export const MAX_SINGLE_CLIP_SEC = 15;
 export const MAX_TOTAL_DURATION_SEC = 60;
@@ -381,7 +381,7 @@ export function isActiveSecondaryShot(
 }
 
 export function validateStoryboardConstraints(
-  plan: Pick<JobPlan, 'shots' | 'referenceDurationSec' | 'splitStartSec' | 'splitEndSec'> & {
+  plan: Pick<JobPlan, 'shots' | 'referenceDurationSec' | 'splitStartSec' | 'splitEndSec' | 'referenceShots'> & {
     hasSplitScreen?: boolean;
   },
 ): { ok: true; totalHostDurationSec: number } | { ok: false; error: string } {
@@ -391,7 +391,10 @@ export function validateStoryboardConstraints(
   if (hostShots.length === 0) {
     return { ok: false, error: '计划中缺少主视频分镜 (host_talk)' };
   }
-  if (hostShots.length > MAX_HOST_SEGMENTS) {
+  if (plan.shots.length > MAX_PLANNED_CLIPS) {
+    return { ok: false, error: `生成素材超过上限 (${MAX_PLANNED_CLIPS})` };
+  }
+  if (!plan.referenceShots && hostShots.length > MAX_HOST_SEGMENTS) {
     return { ok: false, error: `主口播分段数量 (${hostShots.length}) 超过上限 (${MAX_HOST_SEGMENTS})` };
   }
   if (secondaryShots.length > MAX_BROLL_CLIPS) {
@@ -477,7 +480,9 @@ export function validateStoryboardConstraints(
       error: `当前片段总时长 ${plan.referenceDurationSec.toFixed(1)}s 超过上限 (${MAX_TOTAL_DURATION_SEC}s)`,
     };
   }
-  if (totalHostDurationSec > MAX_TOTAL_DURATION_SEC || (hasTimelineSpan && totalHostTimelineSpan > MAX_TOTAL_DURATION_SEC + 0.5)) {
+  // Short reference shots incur a provider minimum. The mapped clock, not the sum of purchases, bounds the film.
+  if ((!plan.referenceShots && totalHostDurationSec > MAX_TOTAL_DURATION_SEC) ||
+      (hasTimelineSpan && totalHostTimelineSpan > MAX_TOTAL_DURATION_SEC + 0.5)) {
     return {
       ok: false,
       error: `主视频分镜总时长 ${Math.max(totalHostDurationSec, totalHostTimelineSpan).toFixed(1)}s 超过上限 (${MAX_TOTAL_DURATION_SEC}s)`,

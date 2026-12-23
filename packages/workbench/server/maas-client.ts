@@ -1294,6 +1294,7 @@ export async function estimateProductionCost(
     const priced = estimateVideoClipPrice(videoDetail, shot.seconds, models.videoResolution);
     trackPricing(label, priced);
     items.push({
+      clipId: shot.id,
       label,
       model: models.video || '(未选择)',
       detail: `${shot.seconds}s · ${models.videoResolution} · ${shot.aspect}`,
@@ -1304,9 +1305,12 @@ export async function estimateProductionCost(
   if (voiceMode === 'clone_narration') {
     const label = '声音克隆旁白';
     const effectiveChars = options?.ttsText !== undefined ? countTtsChars(options.ttsText) : Math.max(0, Math.floor(totalChars));
-    const hostShotSeconds = shots
-      .filter((s) => s.kind === 'host_talk')
-      .reduce((sum, s) => sum + (Number.isFinite(s.seconds) && s.seconds > 0 ? s.seconds : 0), 0) || null;
+    // Voice covers the edited timeline, independent of each generated clip's minimum charge.
+    const hostShotSeconds = Number(shots.filter((s) => s.kind === 'host_talk').reduce((sum, s) => {
+      const span = (s.timelineEndSec ?? NaN) - (s.timelineStartSec ?? NaN);
+      if (Number.isFinite(span) && span > 0) return sum + span;
+      return sum + (Number.isFinite(s.seconds) && s.seconds > 0 ? s.seconds : 0);
+    }, 0).toFixed(3)) || null;
     const { priced, detailText } = estimateTtsPrice(ttsDetail, effectiveChars, hostShotSeconds);
     trackPricing(label, priced);
     items.push({

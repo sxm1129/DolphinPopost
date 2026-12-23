@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { runGenerator } from '../../../../skills/popost/tools/video/gen-openai-compatible/gen.mjs';
 import type { JobPlan } from '../../shared/types.ts';
 import { ConfigStore } from '../config.ts';
 import { WorkbenchDb } from '../db.ts';
@@ -49,7 +50,7 @@ describe('pipeline multi-clip orchestration', () => {
     while (cleanups.length > 0) cleanups.pop()!();
   });
 
-  function setupSilentJob(generatedVideo?: Buffer) {
+  function setupSilentJob(generatedVideo?: Buffer, onVideo?: ChildRunner) {
     const { root, db, workDir, configStore, hub } = setupEnv();
     cleanups.push(() => {
       hub.close();
@@ -75,6 +76,7 @@ describe('pipeline multi-clip orchestration', () => {
         writeFileSync(join(workDir, 'template/template.json'), JSON.stringify(template));
       }
       if (args[0]?.endsWith('gen.mjs')) {
+        if (args[1] === 'video' && onVideo) return onVideo(cmd, args, opts);
         paid.push({ kind: args[1]!, prompt: JSON.parse(readFileSync(args[2]!, 'utf8')).prompt });
         writeFileSync(args[3]!, generatedVideo ?? 'generated');
       }
@@ -89,6 +91,154 @@ describe('pipeline multi-clip orchestration', () => {
     });
     return { db, workDir, job, paid, pipeline, template, signal: new AbortController().signal };
   }
+
+  it('maps each measured cut to its own footage, confirms once and dispatches only a selected redo', async () => {
+    const { db, job, workDir, pipeline, signal, paid, template } = setupSilentJob();
+    Object.assign(template, {
+      format: 'popost-video-template',
+      shots: [
+        { frames: 30, source: 'picture' },
+        { frames: 60, camera: { zoom: 0.4 }, source: 'footage' },
+        { frames: 150, source: 'colour', note: 'ground #ffeecc' },
+      ],
+    });
+    await pipeline.runAnalyzeStage(job.id, signal);
+    const plan = db.getJob(job.id)!.plan!;
+    expect(plan.referenceShots?.map(s => [s.shot, s.fromSec, s.toSec])).toEqual([[1, 0, 1], [2, 1, 3], [3, 3, 8]]);
+    expect(plan.shots.map(s => s.seconds)).toEqual([4, 4, 5]);
+    expect(plan.shots[1]?.prompt).toContain('推进');
+    expect(plan.shots[2]?.prompt).toContain('#ffeecc');
+    expect(db.getJob(job.id)!.status).toBe('awaiting_confirm');
+    expect(paid).toHaveLength(0);
+    await pipeline.runProduceStage(job.id, signal);
+    expect(db.getJob(job.id)!.errorMessage).toBeNull();
+    expect(paid).toHaveLength(3);
+    expect(new Set(paid.map(p => p.prompt)).size).toBe(3);
+    const fill = JSON.parse(readFileSync(join(workDir, 'fill.json'), 'utf8'));
+    expect(fill.keepCuts).toBe(true);
+    expect(fill.shots.map((s: { footage: string; in: number }) => [s.footage, s.in])).toEqual([
+      ['assets/host-seg-01.mp4', 0], ['assets/host-seg-02.mp4', 0], ['assets/host-seg-03.mp4', 0],
+    ]);
+    const retry = [plan.shots[1]!.id];
+    await pipeline.runProduceStage(job.id, signal, retry);
+    expect(paid).toHaveLength(4);
+    expect(paid[3]?.prompt).toContain(plan.shots[1]!.prompt);
+    await pipeline.runProduceStage(job.id, signal);
+    expect(paid).toHaveLength(4);
+    plan.shots[0]!.prompt += ' changed';
+    db.updateJob(job.id, { plan });
+    await pipeline.runProduceStage(job.id, signal, retry);
+    expect(db.getJob(job.id)!.errorMessage).toMatch(/未选.*缓存/);
+    expect(paid).toHaveLength(4);
+  });
+
+  it('resumes an already paid redo after a download failure without damaging the last clip', async () => {
+    let submissions = 0;
+    const { db, job, workDir, pipeline, signal, template } = setupSilentJob(undefined, async (_, args) => {
+      const out = args[3]!, receipt = out + '.maas-job.json';
+      if (!existsSync(receipt)) {
+        submissions++;
+        if (submissions >= 3) {
+          writeFileSync(receipt, 'pending');
+          return { code: 1, stdout: '', stderr: 'download failed' };
+        }
+      }
+      writeFileSync(out, existsSync(receipt) ? 'resumed' : 'first');
+      rmSync(receipt, { force: true });
+      return { code: 0, stdout: '{}', stderr: '' };
+    });
+    Object.assign(template, { format: 'popost-video-template', shots: [{ frames: 120 }, { frames: 120 }] });
+    await pipeline.runAnalyzeStage(job.id, signal);
+    await pipeline.runProduceStage(job.id, signal);
+    const clip = join(workDir, 'project/assets/host-seg-01.mp4');
+    const redo = ['host-seg-01'];
+    await pipeline.runProduceStage(job.id, signal, redo);
+    expect(db.getJob(job.id)?.errorMessage).toContain('download failed');
+    expect(readFileSync(clip, 'utf8')).toBe('first');
+    await pipeline.runProduceStage(job.id, signal, redo);
+    expect(submissions).toBe(3);
+    expect(readFileSync(clip, 'utf8')).toBe('resumed');
+  });
+
+  it('resumes the real generator receipt even from a normal retry after a selected redo', async () => {
+    let posts = 0, downloads = 0;
+    const fetchImpl: typeof fetch = async (url, init) => {
+      if (init?.method === 'POST') return Response.json({ job_id: 'clip-' + (++posts), status: 'processing' });
+      if (!String(url).endsWith('.mp4')) {
+        return Response.json({ job_id: String(url).split('/').pop(), status: 'succeeded', video_url: 'https://cdn.example/clip.mp4' });
+      }
+      if (++downloads === 3) return new Response('download interrupted', { status: 400 });
+      const mp4 = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 2, downloads]);
+      return new Response(mp4, { headers: { 'Content-Type': 'video/mp4' } });
+    };
+    const { db, job, workDir, pipeline, signal, template } = setupSilentJob(undefined, async (_, args, opts) => {
+      const reply = await runGenerator(args.slice(1), { ...opts?.env, MAAS_RETRY_MAX_ATTEMPTS: '1' },
+        { fetchImpl, sleepImpl: async () => {} });
+      return { ...reply, code: reply.exitCode };
+    });
+    Object.assign(template, { format: 'popost-video-template', shots: [{ frames: 120 }, { frames: 120 }] });
+    await pipeline.runAnalyzeStage(job.id, signal);
+    await pipeline.runProduceStage(job.id, signal);
+    const out = join(workDir, 'project/assets/host-seg-01.mp4');
+    const before = readFileSync(out);
+    await pipeline.runProduceStage(job.id, signal, ['host-seg-01']);
+    expect(db.getJob(job.id)?.status).toBe('failed');
+    expect(readFileSync(out)).toEqual(before);
+    await pipeline.runProduceStage(job.id, signal);
+    expect(db.getJob(job.id)?.errorMessage).toBeNull();
+    expect(readFileSync(out).at(-1)).toBe(4);
+    expect(posts).toBe(3);
+  });
+
+  it.skipIf(spawnSync('ffmpeg', ['-version']).status !== 0)(
+    'keeps a brief opening line on one continuous audio bed across two four-second shots', async () => {
+      const video = execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=160x284:r=30:d=4',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=4',
+        '-c:v', 'libx264', '-c:a', 'aac', '-f', 'matroska', 'pipe:1']);
+      const { db, job, workDir, pipeline, signal, template } = setupSilentJob(video);
+      Object.assign(template, { format: 'popost-video-template', canvas: { width: 160, height: 284, fps: 30 },
+        shots: [{ frames: 120 }, { frames: 120 }], captions: { beats: [{ start: 0, end: 30 }] } });
+      await pipeline.runAnalyzeStage(job.id, signal);
+      const plan = db.getJob(job.id)!.plan!;
+      plan.beats = [{ index: 0, startSec: 0, endSec: 1, originalText: '茶', newText: '茶' }];
+      db.updateJob(job.id, { plan });
+      await pipeline.runProduceStage(job.id, signal);
+      expect(db.getJob(job.id)?.errorMessage).toBeNull();
+      const fill = JSON.parse(readFileSync(join(workDir, 'fill.json'), 'utf8'));
+      expect(fill.keepCuts).toBe(true);
+      expect(fill.beds).toEqual([{ footage: 'assets/host-talk-composite.mp4', shots: [1, 2] }]);
+      expect(fill.shots[1].in).toBe('continue');
+    }, 20000);
+
+  it.skipIf(spawnSync('ffmpeg', ['-version']).status !== 0)(
+    'supplies the outgoing half of a dissolve without purchasing more footage or borrowing the next shot', async () => {
+      const video = execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=160x284:r=30:d=4',
+        '-c:v', 'libx264', '-f', 'matroska', 'pipe:1']);
+      const { db, job, paid, workDir, pipeline, signal, template } = setupSilentJob(video);
+      Object.assign(template, { format: 'popost-video-template', canvas: { width: 160, height: 284, fps: 30 },
+        shots: [{ frames: 120 }, { frames: 120, in: { transition: 'dissolve', frames: 12 } }] });
+      await pipeline.runAnalyzeStage(job.id, signal);
+      writeFileSync(join(workDir, 'template/slots.json'), JSON.stringify({ shots: [{ footage: { frames: 126 } }, { footage: { frames: 120 } }] }));
+      await pipeline.runProduceStage(job.id, signal);
+      expect(db.getJob(job.id)?.errorMessage).toBeNull();
+      const fill = JSON.parse(readFileSync(join(workDir, 'fill.json'), 'utf8'));
+      const count = execFileSync('ffprobe', ['-v', 'error', '-count_frames', '-select_streams', 'v:0',
+        '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', join(workDir, 'project', fill.shots[0].footage)]);
+      expect(Number(count)).toBe(126);
+      expect(fill.shots[1].in).toBe(0);
+      expect(paid).toHaveLength(2);
+    }, 20000);
+
+  it('rejects cut drift even when the template still has the same number of shots', async () => {
+    const { db, job, workDir, pipeline, signal, paid, template } = setupSilentJob();
+    Object.assign(template, { format: 'popost-video-template', shots: [{ frames: 120 }, { frames: 120 }] });
+    await pipeline.runAnalyzeStage(job.id, signal);
+    template.shots = [{ frames: 90 }, { frames: 150 }];
+    writeFileSync(join(workDir, 'template/template.json'), JSON.stringify(template));
+    await pipeline.runProduceStage(job.id, signal);
+    expect(db.getJob(job.id)?.errorMessage).toMatch(/切点/);
+    expect(paid).toEqual([]);
+  });
 
   it('pauses a no-dialogue auto-run before anchor generation and explains how to confirm', async () => {
     const { db, workDir, job, paid, pipeline, signal } = setupSilentJob();

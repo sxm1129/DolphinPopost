@@ -15,11 +15,14 @@ import {
   utimesSync,
 } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isDeepStrictEqual } from 'node:util';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   MAX_REF_AUDIO_TEXT_LEN,
+  MAX_PLANNED_CLIPS,
   MAX_TITLE_LEN,
   MAX_TOPIC_LEN,
+  productionQuoteKey,
   type AnchorStrategy,
   type AssetRole,
   type JobModels,
@@ -30,7 +33,7 @@ import {
   type ScriptBeat,
   type VoiceMode,
 } from '../shared/types.ts';
-import { ConfigValidationError, type ConfigStore, type ConfigUpdatePatch } from './config.ts';
+import { ConfigValidationError, type ConfigStore, type ConfigUpdatePatch, type ResolvedWorkbenchConfig } from './config.ts';
 import type { UpdateJobPatch, WorkbenchDb } from './db.ts';
 import type { JobEventHub } from './event-hub.ts';
 import { countTtsChars, estimateProductionCost, listGroupedModels, redactSecret } from './maas-client.ts';
@@ -38,8 +41,10 @@ import {
   MAX_SINGLE_CLIP_SEC,
   MAX_TOTAL_DURATION_SEC,
   isHostShot,
+  isActiveSecondaryShot,
   validateStoryboardConstraints,
 } from './storyboard.ts';
+import { artifactHash } from './quality.ts';
 import {
   parseAnchorKeyFile,
   probeMediaDuration,
@@ -148,7 +153,7 @@ const MAX_MODEL_NAME_LEN = 200;
 const MAX_ANCHOR_PROMPT_LEN = 2000;
 const MAX_SHOT_COUNT = 100;
 const MAX_PLAN_BEATS = 200;
-const MAX_PLAN_SHOTS = 50;
+const MAX_PLAN_SHOTS = MAX_PLANNED_CLIPS;
 const MAX_BEAT_TEXT_LEN = 1000;
 const MAX_BEAT_CAPACITY = 10_000;
 const MAX_PLAN_META_STR_LEN = 128;
@@ -733,6 +738,7 @@ function clearFinalDeliverables(
     }
     db.deleteAssetsByRoles(job.id, rolesToDelete);
     delete nextResult.outputMp4Url;
+    delete nextResult.quality;
     delete nextResult.reviewSheetUrl;
     delete nextResult.speechShare;
     delete nextResult.durationSec;
@@ -939,11 +945,31 @@ function studioExportIsStale(projectDir: string, candidate: StudioExportCandidat
   }
 }
 
+function invalidateChangedOutput(job: JobRecord): JobRecord {
+  const report = job.result?.quality;
+  if (!report?.fileStamp) return job;
+  try {
+    const path = resolveInside(job.workDir, 'project/out/final.mp4');
+    const st = path && statSync(path);
+    if (st && st.isFile() && [st.size, st.mtimeMs, st.ctimeMs].join('/') === report.fileStamp) return job;
+  } catch {
+    // No readable file to vouch for the old verdict.
+  }
+  const result = { ...job.result };
+  delete result.quality;
+  delete result.reviewSheetUrl;
+  delete result.speechShare;
+  delete result.durationSec;
+  delete result.limitations;
+  return { ...job, result };
+}
+
 function enrichJobWithStudioState(
   job: JobRecord,
   db: WorkbenchDb,
   getDefaultImageModel?: () => string,
 ): JobRecord {
+  job = invalidateChangedOutput(job);
   try {
     const projectDir = resolveInside(job.workDir, 'project');
     if (!projectDir) return job;
@@ -1422,6 +1448,16 @@ function validateJobPlan(raw: unknown, fallbackPlan?: JobPlan | null): JobPlan {
     }
   }
 
+  // Persist the server's measured boundaries. A client can edit the prompts but cannot
+  // opt an old plan into the higher request count or substitute a different timeline.
+  if (fallbackPlan?.referenceShots) {
+    if (plan.planVersion !== fallbackPlan.planVersion || plan.shotCount !== fallbackPlan.shotCount ||
+        plan.referenceDurationSec !== fallbackPlan.referenceDurationSec) {
+      throw new HttpError(409, '逐镜计划版本或时间轴已变化，请刷新后再核对。');
+    }
+    plan.referenceShots = fallbackPlan.referenceShots;
+  }
+  if (fallbackPlan?.mappingWarning) plan.mappingWarning = fallbackPlan.mappingWarning;
   const constraintCheck = validateStoryboardConstraints(plan);
   if (!constraintCheck.ok) {
     throw new HttpError(400, constraintCheck.error);
@@ -1810,7 +1846,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
         const limit = parsePaginationParam(url.searchParams.get('limit'), 50, 1, 200);
         const offset = parsePaginationParam(url.searchParams.get('offset'), 0, 0, Number.MAX_SAFE_INTEGER);
         const total = deps.db.countJobs();
-        const jobs = deps.db.listJobs(limit, offset);
+        const jobs = deps.db.listJobs(limit, offset).map(invalidateChangedOutput);
         sendJson(res, 200, { jobs, total, limit, offset });
         return;
       }
@@ -2512,12 +2548,30 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
 
         if (method === 'POST' && sub === 'produce') {
           await withJobOp(jobId, async (op) => {
+            const body = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
             const currentJob = requireLiveEditableJob(jobId, op);
             if (!currentJob.plan) {
               sendJson(res, 400, { error: '请先完成拆解与脚本规划' });
               return;
             }
+            const plan = currentJob.plan;
+            const redo = body.redoClipIds === undefined ? [] : body.redoClipIds;
+            const activeIds = new Set(plan.shots.filter(s => isHostShot(s) || isActiveSecondaryShot(s, plan.hasSplitScreen)).map(s => s.id));
+            if (!Array.isArray(redo) || redo.length !== new Set(redo).size ||
+                redo.some(id => typeof id !== 'string' || !activeIds.has(id))) {
+              throw new HttpError(400, '重做列表包含无效或重复镜头。');
+            }
             const resolved = deps.configStore.getResolved();
+            const confirmedQuote = productionQuoteKey(currentJob, resolved);
+            const stillConfirmed = (latest: JobRecord, config: ResolvedWorkbenchConfig) =>
+              config.apiKey === resolved.apiKey && confirmedQuote === productionQuoteKey(latest, config);
+            if (plan.referenceShots || redo.length) {
+              if (body.confirmClips !== true || body.planVersion !== plan.planVersion ||
+                  body.confirmedQuote !== confirmedQuote ||
+                  !body.confirmedPlan || !isDeepStrictEqual(validateJobPlan(body.confirmedPlan, plan), validateJobPlan(plan, plan))) {
+                throw new HttpError(409, '请核对最新逐镜计划并确认生成费用。');
+              }
+            }
             const videoModel = currentJob.models.video || resolved.defaults.video;
             const ttsModel = currentJob.models.tts || resolved.defaults.tts;
             if (!resolved.baseUrl || !resolved.apiKey || !videoModel) {
@@ -2553,7 +2607,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             deps.db.updateJob(jobId, { status: 'queued', stage: 'video_gen', errorMessage: null });
             const queued = deps.queue.enqueue({
               jobId,
-              run: (signal) => deps.pipeline.runProduceStage(jobId, signal),
+              run: (signal) => deps.pipeline.runProduceStage(jobId, signal, redo, stillConfirmed),
             });
             const latest = deps.db.getJob(jobId);
             const enrichedLatest = latest ? enrichJobWithStudioState(latest, deps.db, () => deps.configStore.getResolved().defaults.image) : null;
@@ -2632,6 +2686,49 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
         if (method === 'DELETE' && sub === 'studio') {
           await deps.studioPool.closeJobAndWait(jobId);
           sendJson(res, 200, { ok: true });
+          return;
+        }
+
+        if (method === 'POST' && (sub === 'quality/recheck' || sub === 'quality/approve')) {
+          await withJobOp(jobId, async op => {
+            const body = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
+            const current = requireLiveEditableJob(jobId, op);
+            const file = resolveInside(current.workDir, 'project/out/final.mp4');
+            if (!current.result?.outputMp4Url || !file || !existsSync(file)) {
+              throw new HttpError(409, '没有可供质检的成片。');
+            }
+            const result = { ...invalidateChangedOutput(current).result };
+            const report = result.quality;
+            if (sub === 'quality/approve') {
+              if (report?.status !== 'needs_review' || !report.canApprove || !report.artifactHash ||
+                  body.checkedAt !== report.checkedAt || body.artifactHash !== report.artifactHash ||
+                  await artifactHash(file, op.signal) !== report.artifactHash) {
+                throw new HttpError(409, '质检结果已变更或尚有未通过的检查，请重新质检。');
+              }
+              result.quality = { ...report, manual: true, status: 'accepted', canApprove: false, checkedAt: new Date().toISOString() };
+            } else {
+              // A file copied back unchanged can have a different stamp. Keep the original
+              // speech evidence only when the reviewed bytes still match.
+              const previous = current.result.quality;
+              if (!report && previous?.artifactHash && previous.artifactHash === await artifactHash(file, op.signal)) {
+                result.speechShare = current.result.speechShare;
+              }
+              const reviewed = await deps.pipeline.reviewOutput(current, op.signal, {
+                studio: previous?.source === 'studio', speechShare: result.speechShare, basis: previous?.basis,
+              });
+              Object.assign(result, reviewed);
+              if (result.limitations) {
+                const retained = result.limitations.filter(l => !l.includes('look exit') && !l.includes('渲染未达到交付质检条件'));
+                result.limitations = retained.length ? retained : undefined;
+              }
+            }
+            op.signal.throwIfAborted();
+            requireLiveEditableJob(jobId, op);
+            const updated = deps.db.updateJob(jobId, { result })!;
+            const enriched = enrichJobWithStudioState(updated, deps.db, () => deps.configStore.getResolved().defaults.image);
+            deps.hub.emit(jobId, 'job', enriched);
+            sendJson(res, 200, { job: enriched });
+          });
           return;
         }
 
@@ -2718,8 +2815,12 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             }
             const nextResult: JobResult = {
               ...(latestBefore.result ?? {}),
-              outputMp4Url: asset.url,
+              outputMp4Url: `${asset.url}?v=${Date.now()}`,
               studioExportAvailable: false,
+              quality: {
+                status: 'needs_review', source: 'studio', checkedAt: updatedAt, basis: latestBefore.result?.quality?.basis,
+                reasons: ['Studio 已同步，成片需要重新质检。'], issues: [],
+              },
             };
             delete nextResult.reviewSheetUrl;
             delete nextResult.speechShare;
@@ -2729,7 +2830,15 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             } else if (resolved.tools.ffmpegAvailable) {
               delete nextResult.durationSec;
             }
-            const updated = deps.db.updateJob(jobId, { result: nextResult });
+            // The file has already changed. Invalidate the previous verdict even if the review is interrupted.
+            let updated = deps.db.updateJob(jobId, { result: nextResult });
+            if (updated?.plan && resolved.tools.ffmpegAvailable && existsSync(resolved.tools.cliPath)) {
+              deps.hub.emit(jobId, 'job', updated);
+              const reviewed = await deps.pipeline.reviewOutput(updated, op.signal, { studio: true, basis: nextResult.quality?.basis });
+              op.signal.throwIfAborted();
+              requireLiveEditableJob(jobId, op);
+              updated = deps.db.updateJob(jobId, { result: { ...nextResult, ...reviewed } });
+            }
             if (!updated || deletingJobs.has(jobId)) {
               sendJson(res, 404, { error: 'Job not found' });
               return;

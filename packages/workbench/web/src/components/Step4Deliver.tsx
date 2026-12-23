@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { JobRecord, StudioSessionInfo, VoiceMode } from '../../../shared/types.ts';
-import { api, isSafeHttpUrl, withCacheBuster } from '../api.ts';
+import { api, deliveryPreviewUrls, isSafeHttpUrl, withCacheBuster } from '../api.ts';
+import { QualityReview } from './QualityReview.tsx';
 
 interface Props {
   job: JobRecord;
@@ -8,6 +9,7 @@ interface Props {
   studioSessionActive?: boolean;
   onStudioSessionChange?: (jobId: string, active: boolean) => void;
   onJobUpdated?: (job: JobRecord) => void;
+  onGoStep?: (step: 2) => void;
   onError: (msg: string) => void;
 }
 
@@ -88,6 +90,7 @@ export function Step4Deliver({
   studioSessionActive,
   onStudioSessionChange,
   onJobUpdated,
+  onGoStep,
   onError,
 }: Props) {
   const refVideoEl = useRef<HTMLVideoElement>(null);
@@ -100,6 +103,7 @@ export function Step4Deliver({
   const [blockedStudioUrl, setBlockedStudioUrl] = useState<string | null>(null);
   const [openingStudio, setOpeningStudio] = useState(false);
   const [syncingStudio, setSyncingStudio] = useState(false);
+  const [checking, setChecking] = useState<'recheck' | 'approve' | null>(null);
   const [syncNotice, setSyncNotice] = useState('');
   const [embedStudio, setEmbedStudio] = useState(false);
   const [studioReloadKey, setStudioReloadKey] = useState(0);
@@ -141,6 +145,7 @@ export function Step4Deliver({
     setEmbedStudio(false);
     setBlockedStudioUrl(null);
     setSyncNotice('');
+    setChecking(null);
     setFailedMedia({});
   }, [job.id]);
 
@@ -280,6 +285,14 @@ export function Step4Deliver({
     b?.pause();
   };
 
+  const seekBoth = (at: number) => {
+    syncPause();
+    for (const video of [refVideoEl.current, outVideoEl.current]) {
+      if (video) video.currentTime = Math.min(at, Number.isFinite(video.duration) ? video.duration : at);
+    }
+    outVideoEl.current?.scrollIntoView?.({ block: 'nearest' });
+  };
+
   const markMediaFailed = (url: string) => {
     setFailedMedia((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
   };
@@ -297,10 +310,8 @@ export function Step4Deliver({
   const hasAnyVideo = Boolean(job.result?.refClipMp4Url || job.result?.outputMp4Url);
 
   const refVideoAsset = job.assets?.find((a) => a.role === 'ref_video');
-  const finalAsset = job.assets?.find((a) => a.role === 'final_mp4');
+  const { outputUrl: outputSrc, reviewSheetUrl: reviewSheetSrc } = deliveryPreviewUrls(job);
   const refClipSrc = withCacheBuster(job.result?.refClipMp4Url, refVideoAsset?.createdAt);
-  const outputSrc = withCacheBuster(job.result?.outputMp4Url, finalAsset?.createdAt);
-  const reviewSheetSrc = withCacheBuster(job.result?.reviewSheetUrl, finalAsset?.createdAt);
 
   const {
     deliveredIsClone,
@@ -336,7 +347,7 @@ export function Step4Deliver({
   const safeBlockedStudioUrl = blockedStudioUrl && isSafeHttpUrl(blockedStudioUrl) ? blockedStudioUrl : null;
 
   const handleOpenStudio = async (inline: boolean) => {
-    if (!hasOutput || isLocked || openingStudio) return;
+    if (!hasOutput || isLocked || openingStudio || checking) return;
     const seq = ++openSeqRef.current;
     setOpeningStudio(true);
     setBlockedStudioUrl(null);
@@ -407,7 +418,7 @@ export function Step4Deliver({
   };
 
   const handleSyncStudioExport = async () => {
-    if (!hasOutput || isLocked || syncingStudio) return;
+    if (!hasOutput || isLocked || syncingStudio || checking) return;
     const targetJobId = job.id;
     setSyncingStudio(true);
     setSyncNotice('');
@@ -418,7 +429,7 @@ export function Step4Deliver({
       if (res.job) {
         onJobUpdatedRef.current?.(res.job);
       }
-      setSyncNotice('已将 Studio 最新导出同步为当前交付成片。');
+      setSyncNotice('已同步 Studio 最新导出，请核对本次成片的质检结果。');
     } catch (e) {
       if (mountedRef.current && jobIdRef.current === targetJobId) {
         onErrorRef.current(e instanceof Error ? e.message : String(e));
@@ -430,8 +441,44 @@ export function Step4Deliver({
     }
   };
 
+  const handleQuality = async (action: 'recheck' | 'approve') => {
+    if (isLocked || syncingStudio || openingStudio || checking || !hasOutput) return;
+    const report = job.result?.quality;
+    const target = job.id;
+    const isCurrent = () => mountedRef.current && jobIdRef.current === target;
+    if (action === 'approve' && !window.confirm(
+      '我已对照参考片检查当前成片的镜头、字幕和声音，并确认接受报告中的差异。将记录为人工验收通过，是否继续？',
+    )) return;
+    onError('');
+    setChecking(action);
+    try {
+      let result;
+      if (action === 'approve') {
+        if (!report?.canApprove || !report.artifactHash || report.status !== 'needs_review') return;
+        result = await api.approveQuality(target, { artifactHash: report.artifactHash, checkedAt: report.checkedAt });
+      } else {
+        result = await api.recheckQuality(target);
+      }
+      if (isCurrent()) onJobUpdatedRef.current?.(result.job);
+    } catch (e) {
+      if (isCurrent()) onErrorRef.current(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (isCurrent()) setChecking(null);
+    }
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {hasOutput && (
+        <QualityReview
+          report={job.result?.quality}
+          disabled={isLocked || syncingStudio || openingStudio || Boolean(checking)}
+          pending={checking}
+          onCheck={(action) => void handleQuality(action)}
+          onSeek={seekBoth}
+          onEdit={job.plan && onGoStep ? () => onGoStep(2) : undefined}
+        />
+      )}
       <div className="wb-card">
         <div className="wb-card-title">
           <span>原片 vs 复刻成片并排同步对比</span>
@@ -593,7 +640,7 @@ export function Step4Deliver({
               type="button"
               className={`wb-btn ${studioExportAvailable ? 'wb-btn-primary' : ''}`}
               onClick={() => void handleSyncStudioExport()}
-              disabled={isLocked || syncingStudio || !hasOutput}
+              disabled={isLocked || Boolean(checking) || syncingStudio || !hasOutput}
               title={
                 isLocked
                   ? '任务运行中，暂不可同步 Studio 导出'
@@ -612,7 +659,7 @@ export function Step4Deliver({
               type="button"
               className="wb-btn"
               onClick={() => void handleOpenStudio(true)}
-              disabled={isLocked || openingStudio || !hasOutput}
+              disabled={isLocked || Boolean(checking) || openingStudio || !hasOutput}
               title={
                 isLocked
                   ? '任务正在运行中，暂不可打开 Studio'
@@ -642,7 +689,7 @@ export function Step4Deliver({
               type="button"
               className="wb-btn wb-btn-primary"
               onClick={() => void handleOpenStudio(false)}
-              disabled={isLocked || openingStudio || !hasOutput}
+              disabled={isLocked || Boolean(checking) || openingStudio || !hasOutput}
               title={
                 isLocked
                   ? '任务正在运行中，暂不可打开 Studio'

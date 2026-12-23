@@ -76,7 +76,19 @@ export interface PlannedShot {
   beatEndIndex?: number;
 }
 
+export interface ReferenceShot {
+  shot: number;
+  fromSec: number;
+  toSec: number;
+  clipIds: string[];
+  cue: string;
+}
+
+export const MAX_PLANNED_CLIPS = 50;
+
 export interface JobPlan {
+  referenceShots?: ReferenceShot[];
+  mappingWarning?: string;
   planVersion?: string;
   referenceDurationSec: number;
   canvasWidth?: number;
@@ -97,6 +109,7 @@ export interface JobPlan {
 }
 
 export interface CostEstimateItem {
+  clipId?: string;
   label: string;
   model: string;
   detail: string;
@@ -111,7 +124,38 @@ export interface CostEstimate {
   note?: string;
 }
 
+/** Include unpriced requests: switching models or voice mode also needs fresh confirmation. */
+export function productionQuoteKey(job: Pick<JobRecord, 'models' | 'voiceMode' | 'estimate'>,
+  config?: Pick<WorkbenchPublicConfig, 'defaults' | 'baseUrl'> | null): string {
+  const { models, estimate, voiceMode } = job;
+  const defaults = config?.defaults;
+  return JSON.stringify([
+    config?.baseUrl,
+    models.video || defaults?.video, models.videoResolution || defaults?.videoResolution,
+    voiceMode, voiceMode === 'clone_narration' ? models.tts || defaults?.tts : null,
+    estimate?.currency, estimate?.totalCny, estimate?.omittedCosts,
+    estimate?.items.map(item => [item.clipId, item.model, item.detail, item.estimatedCny]),
+  ]);
+}
+
+export interface QualityReport {
+  basis?: { shotCount: number; referenceDurationSec: number; spoken: boolean; strict: boolean };
+  source?: 'render' | 'studio';
+  fileStamp?: string;
+  canApprove?: boolean;
+  manual?: boolean;
+  status: 'accepted' | 'needs_review' | 'needs_iteration';
+  checkedAt: string;
+  reasons: string[];
+  composite?: number;
+  dimensions?: Partial<Record<'structure' | 'transitions' | 'camera' | 'motion' | 'rhythm' | 'colour' | 'picture', number>>;
+  cuts?: { matched: number; reference: number; actual: number };
+  issues: Array<{ shot: number; fromSec: number; toSec: number; reason: string; score?: number }>;
+  artifactHash?: string;
+}
+
 export interface JobResult {
+  quality?: QualityReport;
   outputMp4Url?: string;
   refClipMp4Url?: string;
   anchorImageUrl?: string;

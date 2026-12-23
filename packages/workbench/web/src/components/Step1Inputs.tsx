@@ -487,7 +487,7 @@ export function Step1Inputs({
           </strong>
           <span className="wb-muted">
             {job.refVideoDurationSec
-              ? `视频总长 ${job.refVideoDurationSec.toFixed(1)} 秒，单段 ≤ ${maxClipSec} 秒，总时长上限 ${maxTotalSec} 秒（超过 ${maxClipSec} 秒自动按句边界切段拼接）`
+              ? `视频总长 ${job.refVideoDurationSec.toFixed(1)} 秒，单段 ≤ ${maxClipSec} 秒，成片上限 ${maxTotalSec} 秒`
               : '支持本地 MP4/MOV/WebM/MKV/M4V（单文件上限 500 MB），拆解与 OCR/ASR 全在本地免费完成'}
           </span>
         </button>
@@ -604,16 +604,16 @@ export function Step1Inputs({
 
         {exceedsMaxClip ? (
           <div className="wb-alert-err" role="alert">
-            当前选取片段长达 {clipSec.toFixed(1)}s，超过总时长上限 {maxTotalSec}s（单段 ≤ {maxClipSec}s，最多 6 段），请将区间缩短至 {maxTotalSec}s 以内。
+            当前选取片段长达 {clipSec.toFixed(1)}s，超过成片时长上限 {maxTotalSec}s，请缩短区间。
           </div>
         ) : willAutoSegment ? (
           <div className="wb-alert-warn" role="status">
-            当前选取片段 {clipSec.toFixed(1)}s（超过单段 {maxClipSec}s），拆解时将自动按句边界切分为多段（≤ 6 段，每段 ≤ {maxClipSec}s）并在生成前弹出逐段费用确认。
+            当前选取片段 {clipSec.toFixed(1)}s，将拆为多段素材（每段 ≤ {maxClipSec}s）。生成前请在步骤②核对各段费用。
             {job.voiceMode === 'native_host' && ' 提示：长视频建议优先使用克隆旁白模式以保持音色一致。'}
           </div>
         ) : (
           <div className="wb-muted">
-            复刻时长提示：当前 {clipSec.toFixed(1)}s（单段 ≤ {maxClipSec}s，总时长上限 {maxTotalSec}s）。
+            当前 {clipSec.toFixed(1)}s。识别到多个镜头时将逐镜生成，素材请求时长之和可能超过成片时长。
           </div>
         )}
       </div>
@@ -995,7 +995,7 @@ export function Step1Inputs({
               disabled={controlsDisabled}
               onChange={(e) => void commitImmediate({ autoRun: e.target.checked })}
             />
-            <span className="wb-label">跳过人工确认，拆解后直接全自动生视频并渲染</span>
+            <span className="wb-label">拆解后自动付费生成。多段素材或文案需复核时，暂停在步骤②确认</span>
           </label>
 
           <button
@@ -1012,12 +1012,12 @@ export function Step1Inputs({
                     : missingCloneAudio
                       ? '克隆旁白模式需要先上传参考人声文件'
                       : exceedsMaxClip
-                        ? `总时长上限为 ${maxTotalSec}s（单段 ≤ ${maxClipSec}s，最多 6 段），请缩短区间`
+                        ? `成片时长上限为 ${maxTotalSec}s，请缩短区间`
                         : undefined
             }
             onClick={() => void handleStartAnalyze()}
           >
-            {starting ? '启动中...' : job.autoRun ? '一键全自动复刻' : '开始第一步：拆解与规划'}
+            {starting ? '启动中...' : job.autoRun ? '开始自动复刻' : '开始第一步：拆解与规划'}
           </button>
         </div>
       </div>

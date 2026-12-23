@@ -17,7 +17,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import type {
   AnchorStrategy,
   JobModels,
@@ -49,7 +49,11 @@ import {
   WIDE_CHAR_RE,
 } from './maas-client.ts';
 
-import { composeMasterClip, type HostClipInput, type SecondaryClipInput } from './composer.ts';
+import { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
+import { checkReferenceTiming, mapReferenceShots, type ShotTemplate } from './reference-shots.ts';
+import { assessQuality } from './quality.ts';
+export { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
+import { composeMasterClip, normalizeClip, type HostClipInput, type SecondaryClipInput } from './composer.ts';
 import {
   buildPlanShots,
   isActiveSecondaryShot,
@@ -95,22 +99,6 @@ export type ChildRunner = (cmd: string, args: readonly string[], opts?: ChildRun
 
 const redact = (text: string, secret?: string): string => redactSecret(text, secret);
 
-export function stripApiSecrets(
-  env: NodeJS.ProcessEnv,
-  opts?: { includePopostHome?: boolean },
-): NodeJS.ProcessEnv {
-  const secretNames = new Set(['MAAS_API_KEY', 'POPOST_LLM_KEY', 'POPOST_API_KEY', 'POPOST_BASE_URL']);
-  if (opts?.includePopostHome) {
-    secretNames.add('POPOST_HOME');
-  }
-  const next: NodeJS.ProcessEnv = {};
-  for (const [k, v] of Object.entries(env)) {
-    if (secretNames.has(k.toUpperCase())) continue;
-    next[k] = v;
-  }
-  return next;
-}
-
 function readTranscriptLanguage(workDir: string): string | undefined {
   const transcript = readOptionalJson<{ language?: unknown }>(join(workDir, 'ref/transcript.json'));
   return typeof transcript?.language === 'string' ? transcript.language : undefined;
@@ -120,139 +108,6 @@ function safeFpsFromProbe(fps: number | null | undefined): number {
   if (typeof fps !== 'number' || !Number.isFinite(fps) || fps < 1 || fps > 120) return 30;
   const rounded = Math.round(fps);
   return Math.abs(fps - rounded) < 0.01 ? rounded : Number(fps.toFixed(3));
-}
-
-export function parseLastJsonObject<T = Record<string, unknown>>(stdout: string): T | null {
-  const trimmed = stdout.trim();
-  if (!trimmed) return null;
-  try {
-    const direct = JSON.parse(trimmed) as unknown;
-    if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
-      return direct as T;
-    }
-  } catch {
-    // scan for last balanced top-level JSON object after log prefixes
-  }
-
-  // Single O(N) stack scan collects ONLY top-level balanced spans (depth 0 after pop) so inner
-  // sub-objects are never mistaken for a truncated or broken outer JSON payload.
-  const topLevelSpans: Array<[number, number]> = [];
-  const openStack: number[] = [];
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < trimmed.length; i++) {
-    const ch = trimmed[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"') {
-      if (openStack.length > 0) inString = true;
-    } else if (ch === '{') {
-      openStack.push(i);
-    } else if (ch === '}' && openStack.length > 0) {
-      const start = openStack.pop()!;
-      if (openStack.length === 0) {
-        topLevelSpans.push([start, i]);
-      }
-    }
-  }
-
-  const MAX_PARSE_ATTEMPTS = 200;
-  const MAX_SLICE_BYTES = 8 * 1024 * 1024;
-  const MAX_FALLBACK_TRIES = 20;
-  const MAX_FALLBACK_SLICE_BYTES = 8 * 1024 * 1024;
-
-  let best: { parsed: T; start: number; end: number } | null = null;
-  const hasUnclosedOuter = openStack.length > 0;
-  if (!hasUnclosedOuter) {
-    // Rightmost top-level spans first.
-    topLevelSpans.sort((a, b) => b[1] - a[1] || a[0] - b[0]);
-    let attempts = 0;
-    let sliceBytes = 0;
-    for (const [start, end] of topLevelSpans) {
-      const len = end - start + 1;
-      if (attempts >= MAX_PARSE_ATTEMPTS || sliceBytes + len > MAX_SLICE_BYTES) break;
-      attempts += 1;
-      sliceBytes += len;
-      try {
-        const parsed = JSON.parse(trimmed.slice(start, end + 1)) as unknown;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          best = { parsed: parsed as T, start, end };
-          break;
-        }
-      } catch {
-        // keep scanning earlier top-level spans
-      }
-    }
-    if (best && best.end === trimmed.length - 1) {
-      return best.parsed;
-    }
-  }
-
-  // Fallback scan from the end for line-anchored complete top-level objects using its own budget.
-  // This recovers when an unbalanced '{' + '"' prefix desynced inString, while still returning null
-  // if the trailing JSON object itself is truncated.
-  let fallbackSliceBytes = 0;
-  let searchFrom = trimmed.length;
-  for (let tries = 0; tries < MAX_FALLBACK_TRIES && searchFrom >= 0; tries++) {
-    const nlIdx = trimmed.lastIndexOf('\n{', searchFrom);
-    const start = nlIdx >= 0 ? nlIdx + 1 : trimmed[0] === '{' ? 0 : -1;
-    if (start < 0) break;
-    let depth = 0;
-    let localInString = false;
-    let localEscaped = false;
-    let reachedEnd = false;
-    let closedAt = -1;
-    for (let i = start; i < trimmed.length; i++) {
-      const ch = trimmed[i];
-      if (localInString) {
-        if (localEscaped) localEscaped = false;
-        else if (ch === '\\') localEscaped = true;
-        else if (ch === '"') localInString = false;
-        continue;
-      }
-      if (ch === '"') localInString = true;
-      else if (ch === '{') depth += 1;
-      else if (ch === '}') {
-        depth -= 1;
-        if (depth === 0) {
-          closedAt = i;
-          break;
-        }
-      }
-    }
-    if (closedAt < 0) {
-      // Unclosed trailing line-anchored JSON object: never fall back to an earlier object or inner span.
-      if (!best && /^\{\s*(?:"|\})/.test(trimmed.slice(start, Math.min(trimmed.length, start + 32)))) {
-        return null;
-      }
-      if (nlIdx < 0) break;
-      searchFrom = nlIdx - 1;
-      continue;
-    }
-    const len = closedAt - start + 1;
-    if (fallbackSliceBytes + len <= MAX_FALLBACK_SLICE_BYTES) {
-      fallbackSliceBytes += len;
-      try {
-        const parsed = JSON.parse(trimmed.slice(start, closedAt + 1)) as unknown;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          if (!best || closedAt > best.end || (closedAt === best.end && start < best.start)) {
-            best = { parsed: parsed as T, start, end: closedAt };
-          }
-          reachedEnd = closedAt === trimmed.length - 1;
-        }
-      } catch {
-        // keep trying earlier line-anchored objects
-      }
-    }
-    if (reachedEnd) break;
-    if (nlIdx < 0) break;
-    searchFrom = nlIdx - 1;
-  }
-  return best?.parsed ?? null;
 }
 
 function cleanupVoiceArtifactsForNativeHost(workDir: string): number {
@@ -623,7 +478,7 @@ interface RawSlotLine {
 }
 
 interface RawSlotsJson {
-  shots?: Array<{ frames?: number; seconds?: number }>;
+  shots?: Array<{ frames?: number; seconds?: number; footage?: { frames?: number } }>;
   captions?: {
     capacity?: RawCapacity;
     lines?: RawSlotLine[];
@@ -643,10 +498,8 @@ interface RawTemplateBeat {
   speech?: string;
 }
 
-interface RawTemplateJson {
+interface RawTemplateJson extends ShotTemplate {
   canvas?: { width?: number; height?: number; fps?: number };
-  frames?: number;
-  shots?: Array<{ frames?: number }>;
   captions?:
     | RawTemplateBeat[]
     | {
@@ -1351,6 +1204,7 @@ function findReviewSheetRelPath(workDir: string, reviewDirRel: string, lookStdou
 
 function validateTemplateForPlan(plan: JobPlan, workDir: string): RawTemplateJson | null {
   const template = readOptionalJson<RawTemplateJson>(join(workDir, 'template/template.json'));
+  checkReferenceTiming(plan, template);
   if (Array.isArray(template?.shots) && plan.shotCount !== template.shots.length) {
     throw new Error(
       `计划分镜数量 (${plan.shotCount}) 与模板分镜数量 (${template.shots.length}) 不一致，已中止付费生成。请重新拆解并确认计划。`,
@@ -2112,7 +1966,7 @@ export class ReplicationPipeline {
             ? nearestAspectRatio(canvasWidth * 0.46, canvasHeight)
             : nearestAspectRatio(canvasWidth, canvasHeight * 0.46)
         : targetAspect;
-      const shots = buildPlanShots({
+      const legacyShots = buildPlanShots({
         spanSec,
         targetAspect,
         orientationDesc,
@@ -2127,6 +1981,9 @@ export class ReplicationPipeline {
           : {}),
       });
 
+      const mapping = mapReferenceShots(readOptionalJson<RawTemplateJson>(join(job.workDir, 'template/template.json')),
+        legacyShots, job.topic, targetAspect);
+      const { shots } = mapping;
       const noScript = !rewritten.beats.some((beat) => unmarkCaptionText(beat.newText).trim());
       const rewriteWarning = noScript
         ? job.voiceMode === 'clone_narration'
@@ -2137,7 +1994,7 @@ export class ReplicationPipeline {
       if (noScript) {
         const subject = job.topic.trim() || '参考视频中的主体';
         anchorPrompt = `保持参考图中人物的外貌、服装与配饰，融入「${subject}」主题场景，${orientationDesc}写实摄影，无文字无水印。`;
-        for (const shot of shots.filter(isHostShot)) {
+        for (const shot of legacyShots.filter(isHostShot)) {
           const segment = shot.segmentIndex === undefined ? '' : `第 ${shot.segmentIndex + 1} 段，`;
           shot.prompt = `${orientationDesc}，${segment}围绕「${subject}」展示相关场景和自然动作，保持主体和画面风格连贯。`;
         }
@@ -2162,7 +2019,7 @@ export class ReplicationPipeline {
         detectedLanguage,
         ...(captionShowAll ? { captionShowAll: true } : {}),
         beats: rewritten.beats,
-        shots,
+        ...mapping,
       };
 
       const totalChars = rewritten.beats.reduce((sum, b) => sum + countTtsChars(b.newText), 0);
@@ -2318,7 +2175,43 @@ export class ReplicationPipeline {
     }
   }
 
-  async runProduceStage(jobId: string, signal: AbortSignal): Promise<void> {
+  async reviewOutput(
+    job: JobRecord, signal: AbortSignal,
+    options: Pick<Parameters<typeof assessQuality>[0], 'render' | 'speechShare' | 'studio' | 'basis'>,
+  ): Promise<Pick<JobResult, 'quality' | 'durationSec' | 'reviewSheetUrl'>> {
+    const { tools } = this.configStore.getResolved();
+    const file = join(job.workDir, 'project/out/final.mp4');
+    const stamp = () => {
+      const stat = statSync(file);
+      return [stat.size, stat.mtimeMs, stat.ctimeMs].join('/');
+    };
+    const before = stamp();
+    const reviewDir = 'review/shots';
+    const env = stripApiSecrets(process.env, { includePopostHome: true });
+    env.POPOST_FFMPEG = tools.ffmpegBin;
+    env.POPOST_ASR_CMD = tools.asrCmd || '';
+    env.POPOST_OCR_CMD = tools.ocrCmd || '';
+    const { durationSec, hasAudio } = await probeMediaInfo(file, this.runner, tools.ffmpegBin);
+    assertNotAborted(signal);
+    rmSync(join(job.workDir, reviewDir), { recursive: true, force: true });
+    const { quality, lookStdout } = await assessQuality({
+      job, signal, env, runner: this.runner, cliPath: tools.cliPath, durationSec, hasAudio, ...options,
+    });
+    assertNotAborted(signal);
+    if (!existsSync(file) || stamp() !== before) throw new Error('质检时成片已更改，请重新质检。');
+    quality.fileStamp = before;
+    quality.source = options.studio ? 'studio' : 'render';
+    const sheet = findReviewSheetRelPath(job.workDir, reviewDir, lookStdout);
+    return {
+      quality, durationSec: durationSec ?? undefined,
+      reviewSheetUrl: sheet
+        ? `/api/jobs/${encodeURIComponent(job.id)}/files/${sheet.split('/').map(encodeURIComponent).join('/')}?v=${Date.now()}`
+        : undefined,
+    };
+  }
+
+  async runProduceStage(jobId: string, signal: AbortSignal, redoClipIds: readonly string[] = [],
+    stillConfirmed?: (job: JobRecord, config: ResolvedWorkbenchConfig) => boolean): Promise<void> {
     const job = this.db.getJob(jobId);
     if (!job) return;
 
@@ -2329,6 +2222,11 @@ export class ReplicationPipeline {
       const ffmpegBin = resolved.tools.ffmpegBin;
       assertNotAborted(signal);
       if (!job.plan) throw new Error('请先完成拆解与脚本规划');
+      if (stillConfirmed && !stillConfirmed(job, resolved)) {
+        this.setStage(jobId, 'awaiting_confirm', 'anchor', signal);
+        this.log(jobId, 'warn', 'video_gen', '排队期间供应商、账户或报价发生变化，未提交生成。请核对设置并重新确认。');
+        return;
+      }
       this.setStage(jobId, 'generating', 'video_gen', signal);
       const effectiveModels = resolveEffectiveModels(job, resolved.defaults);
       if (!resolved.baseUrl || !resolved.apiKey || !effectiveModels.video) {
@@ -2355,6 +2253,11 @@ export class ReplicationPipeline {
       const plan = job.plan;
       const hostShots = plan.shots.filter(isHostShot);
       const activeSecondaryShots = plan.shots.filter((s) => isActiveSecondaryShot(s, plan.hasSplitScreen));
+      const redo = new Set(redoClipIds);
+      const available = new Set([...hostShots, ...activeSecondaryShots].map(s => s.id));
+      if (redo.size !== redoClipIds.length || redoClipIds.some(id => !available.has(id))) {
+        throw new Error('指定重做的镜头不存在或重复，请重新核对费用。');
+      }
       const storyboardCheck = validateStoryboardConstraints(job.plan);
       if (!storyboardCheck.ok) {
         throw new Error(storyboardCheck.error);
@@ -2543,13 +2446,18 @@ export class ReplicationPipeline {
         return { shot, path: join(assetsDir, `sec-${String(idx + 1).padStart(2, '0')}-${safeId}.mp4`) };
       });
 
-      const genAc = new AbortController();
-      const onOuterAbort = () => genAc.abort();
-      if (signal.aborted) {
-        genAc.abort();
-      } else {
-        signal.addEventListener('abort', onOuterAbort, { once: true });
-      }
+      const reuse = (id: string, path: string, marker: string, hash: string) => {
+        if (redo.has(id)) return false;
+        if (existsSync(`${path}.redo-${hash}.mp4.maas-job.json`)) {
+          if (redo.size) throw new Error(`未选中的镜头 ${id} 有未完成的重做，请核对后选择该镜头继续。`);
+          return false;
+        }
+        if (existsSync(path) && statSync(path).size > 0 && existsSync(marker) && readFileSync(marker, 'utf8').trim() === hash) {
+          return true;
+        }
+        if (redo.size) throw new Error(`未选中的镜头 ${id} 缓存已失效或参数有变，未提交生成。请重新选择需要生成的素材并确认费用。`);
+        return false;
+      };
       interface GenTaskSpec {
         label: string;
         reqPath: string;
@@ -2569,12 +2477,12 @@ export class ReplicationPipeline {
         const segScript = effectiveLanguage === 'zh' ? segLines.join('，') : segLines.join(', ');
         let promptText: string;
         if (job.voiceMode !== 'native_host') {
-          promptText = `${shot.prompt} 人物自然微笑互动展示，无口播台词，无字幕，无水印。`;
+          promptText = `${shot.prompt} ${plan.referenceShots ? '' : '人物自然微笑互动展示，'}无口播台词，无字幕，无水印。`;
         } else if (segLines.length === 0) {
-          const direction = hasSpokenBeats || firstFramePath ? '人物自然面对镜头展示与互动，' : '';
+          const direction = !plan.referenceShots && (hasSpokenBeats || firstFramePath) ? '人物自然面对镜头展示与互动，' : '';
           promptText = `${shot.prompt} ${direction}无口播台词，无字幕，无水印。`;
         } else if (effectiveLanguage === 'zh') {
-          promptText = `${shot.prompt} 全程用普通话自然流畅说出以下台词：「${segScript}」口型与语音自然同步，无字幕，无水印。`;
+          promptText = `${shot.prompt} ${plan.referenceShots ? '在本镜有效时长内' : '全程'}用普通话自然流畅说出以下台词：「${segScript}」口型与语音自然同步，无字幕，无水印。`;
         } else if (effectiveLanguage !== 'unknown') {
           promptText = `${shot.prompt} Speak the following ${effectiveLanguage} lines naturally with synchronized lip movement: "${segScript}". No subtitles, no watermark.`;
         } else {
@@ -2606,7 +2514,7 @@ export class ReplicationPipeline {
         const hostFpFile = `${outPath}.workbench-req.sha256`;
         const tag = hostOutPaths.length > 1 ? `主视频第 ${idx + 1}/${hostOutPaths.length} 段` : '主视频';
 
-        if (existsSync(outPath) && existsSync(hostFpFile) && readFileSync(hostFpFile, 'utf8').trim() === hostFp) {
+        if (reuse(shot.id, outPath, hostFpFile, hostFp)) {
           this.log(jobId, 'info', 'video_gen', `复用参数与素材哈希一致的已生成${tag}。`);
         } else {
           const reqName = hostOutPaths.length === 1 ? 'req-host.json' : `req-host-${String(idx + 1).padStart(2, '0')}.json`;
@@ -2647,7 +2555,7 @@ export class ReplicationPipeline {
             ? 'B-roll 视频'
             : `${mode === 'cutaway' ? '切镜' : mode === 'overlay' ? '画中画' : '分屏'}视频 (${shot.id})`;
 
-        if (existsSync(outPath) && existsSync(secFpFile) && readFileSync(secFpFile, 'utf8').trim() === secFp) {
+        if (reuse(shot.id, outPath, secFpFile, secFp)) {
           this.log(jobId, 'info', 'video_gen', `复用参数与素材哈希一致的已生成${tag}。`);
         } else {
           const reqName =
@@ -2667,6 +2575,10 @@ export class ReplicationPipeline {
         }
       }
 
+      const genAc = new AbortController();
+      const onOuterAbort = () => genAc.abort();
+      assertNotAborted(signal);
+      signal.addEventListener('abort', onOuterAbort, { once: true });
       let deletedMidGen = false;
       try {
         await runWithConcurrency(pendingTasks, MAX_GEN_CONCURRENCY, async (task) => {
@@ -2678,25 +2590,33 @@ export class ReplicationPipeline {
           }
           atomicWriteFsync(task.reqPath, JSON.stringify(task.payload), 0o600);
           this.log(jobId, 'info', 'video_gen', task.logMsg);
+          // The adapter resumes by output path plus request hash. Keep the original until download succeeds.
+          const staging = `${task.outPath}.redo-${task.fp}.mp4`;
+          const dest = existsSync(`${staging}.maas-job.json`) ||
+            (redo.size && !existsSync(`${task.outPath}.maas-job.json`)) ? staging : task.outPath;
           try {
-            const r = await this.runner(process.execPath, [resolved.tools.genAdapterPath, 'video', task.reqPath, task.outPath], {
+            const r = await this.runner(process.execPath, [resolved.tools.genAdapterPath, 'video', task.reqPath, dest], {
               cwd: job.workDir,
               env,
               signal: genAc.signal,
               redact: resolved.apiKey,
             });
             // Persist fingerprint immediately on exit 0 even if abort fired right after completion.
-            if (r.code === 0 && existsSync(task.outPath)) {
+            const produced = r.code === 0 && existsSync(dest) && statSync(dest).size > 0;
+            if (produced) {
+              if (dest !== task.outPath) renameSync(dest, task.outPath);
               atomicWriteFsync(task.fpFile, task.fp, 0o600);
             }
             assertNotAborted(genAc.signal);
-            if (r.code !== 0 || !existsSync(task.outPath)) {
+            if (!produced) {
               throw new Error(`${task.label}生成失败: ${r.stderr || r.stdout.slice(-300)}`);
             }
             this.log(jobId, 'info', 'video_gen', task.doneMsg);
           } catch (err) {
             genAc.abort();
             throw err;
+          } finally {
+            if (dest !== task.outPath) rmSync(dest, { force: true });
           }
         });
       } catch (err) {
@@ -2711,7 +2631,31 @@ export class ReplicationPipeline {
       this.setStage(jobId, 'rendering', 'speech_check', signal);
       let activeClipRel = 'assets/host-talk.mp4';
       let activeClipAbs = hostOut;
-      const needsCompose = hostOutPaths.length > 1 || secondaryOutPaths.some((s) => existsSync(s.path));
+      // Independent materials stay editable. Native speech needs a continuous audio receipt,
+      // and secondary windows or long shots need a master track on the template's exact clock.
+      const direct = plan.referenceShots?.every(ref => ref.clipIds.length === 1) &&
+        !(job.voiceMode === 'native_host' && hasSpokenBeats) && secondaryOutPaths.length === 0;
+      if (direct && template?.canvas?.fps) {
+        const slots = readOptionalJson<RawSlotsJson>(join(job.workDir, 'template/slots.json'));
+        for (const [i, item] of hostOutPaths.entries()) {
+          const frames = template.shots?.[i]?.frames ?? 0;
+          const transition = template.shots?.[i + 1]?.in?.frames ?? 0;
+          const needed = slots?.shots?.[i]?.footage?.frames ?? frames + Math.ceil(transition / 2);
+          if (needed <= frames) continue;
+          // A dissolve consumes the outgoing shot past its cut. Use real surplus frames first,
+          // padding only its own tail when the paid clip ends exactly at the cut.
+          const info = await probeMediaInfo(item.path, this.runner, ffmpegBin, resolved.apiKey);
+          const destPath = join(assetsDir, `host-transition-${i + 1}.mp4`);
+          await normalizeClip({
+            workDir: job.workDir, ffmpegBin, ffmpegEnv, runner: this.runner, srcPath: item.path, destPath,
+            width: plan.canvasWidth ?? 576, height: plan.canvasHeight ?? 1024, fps: template.canvas.fps,
+            targetDurationSec: needed / template.canvas.fps, stripAudio: job.voiceMode === 'clone_narration' || !info.hasAudio,
+            signal, redact: resolved.apiKey, label: item.shot.id,
+          });
+          item.path = destPath;
+        }
+      }
+      const needsCompose = !direct && (hostOutPaths.length > 1 || secondaryOutPaths.some((s) => existsSync(s.path)));
       if (needsCompose) {
         activeClipRel = 'assets/host-talk-composite.mp4';
         activeClipAbs = join(assetsDir, 'host-talk-composite.mp4');
@@ -2729,7 +2673,7 @@ export class ReplicationPipeline {
           const item = hostOutPaths[i]!;
           const info = await probeMediaInfo(item.path, this.runner, ffmpegBin, resolved.apiKey);
           assertNotAborted(signal);
-          if (i === 0) compFps = safeFpsFromProbe(info.fps);
+          if (i === 0) compFps = plan.referenceShots && template?.canvas?.fps ? template.canvas.fps : safeFpsFromProbe(info.fps);
           const rawTimelineSpan =
             hostOutPaths.length > 1 &&
             typeof item.shot.timelineStartSec === 'number' &&
@@ -2737,7 +2681,7 @@ export class ReplicationPipeline {
             item.shot.timelineEndSec > item.shot.timelineStartSec
               ? item.shot.timelineEndSec - item.shot.timelineStartSec
               : item.shot.seconds;
-          const plannedSpan = Math.max(0.5, Math.min(MAX_SINGLE_CLIP_SEC + 0.5, rawTimelineSpan));
+          const plannedSpan = plan.referenceShots ? rawTimelineSpan : Math.max(0.5, Math.min(MAX_SINGLE_CLIP_SEC + 0.5, rawTimelineSpan));
           hostClips.push({
             path: item.path,
             targetDurationSec: plannedSpan,
@@ -2967,13 +2911,18 @@ export class ReplicationPipeline {
         );
       }
       const fillShots = Array.from({ length: job.plan.shotCount }, (_, idx) => ({
-        footage: activeClipRel,
-        in: idx === 0 ? 0 : 'continue',
+        footage: direct ? `assets/${basename(hostOutPaths[idx]!.path)}` : activeClipRel,
+        in: direct || idx === 0 ? 0 : 'continue',
         speed: 1,
         ...(job.voiceMode === 'clone_narration' ? { audio: false } : {}),
       }));
       const fillJson = {
         shots: fillShots,
+        ...(plan.referenceShots ? { keepCuts: true } : {}),
+        // One continuous bed carries the speech receipt. Following each line separately
+        // would shorten a shot with a quiet tail and shift the cuts that follow it.
+        ...(plan.referenceShots && job.voiceMode === 'native_host' && hasSpokenBeats
+          ? { beds: [{ footage: activeClipRel, shots: [1, plan.shotCount] }] } : {}),
         captions: job.plan.beats.map((b) => b.newText),
         ...(captionShowAll ? { captionShow: 'all' as const } : {}),
         ...(job.voiceMode === 'clone_narration' ? { voice: 'default' } : {}),
@@ -3060,39 +3009,19 @@ export class ReplicationPipeline {
       if (renderRes.code !== 0 || !existsSync(finalAbs)) {
         throw new Error(`成片渲染失败: ${renderRes.stderr || renderRes.stdout.slice(-400)}`);
       }
-      const parsedRender = parseLastJsonObject<{
-        deliverable?: boolean;
-        problems?: Array<{ level?: string; message?: string }>;
-        gate?: { problem?: string };
-      }>(renderRes.stdout);
+      const parsedRender = parseLastJsonObject<Parameters<typeof assessQuality>[0]['render']>(renderRes.stdout);
       for (const p of parsedRender?.problems ?? []) {
         if (p?.message) {
           if (!runLimitations.includes(p.message)) runLimitations.push(p.message);
           this.log(jobId, 'warn', 'render', p.message);
         }
       }
-      if (parsedRender?.deliverable === false) {
-        const reason = parsedRender.gate?.problem || '渲染未达到交付质检条件，请检查日志告警';
-        if (!runLimitations.includes(reason)) runLimitations.push(reason);
-        this.log(jobId, 'warn', 'render', `渲染警告 (deliverable=false): ${reason}`);
+      this.log(jobId, 'info', 'render', '正在比对参考片、检查切点和复核成片…');
+      const reviewed = await this.reviewOutput(job, signal, { render: parsedRender ?? undefined, speechShare });
+      for (const reason of reviewed.quality?.reasons ?? []) {
+        if (reason.includes('look exit')) runLimitations.push(reason);
+        this.log(jobId, 'warn', 'render', reason);
       }
-
-      // Extract visual review contact sheet (no --unseen so shot 1 always renders on re-renders)
-      const reviewDirRel = 'review/shots';
-      const reviewDir = join(job.workDir, reviewDirRel);
-      rmSync(reviewDir, { recursive: true, force: true });
-      const lookRes = await this.runner(
-        process.execPath,
-        [resolved.tools.cliPath, 'video', 'look', finalRel, '--out', reviewDirRel],
-        { cwd: job.workDir, env: nonApiEnv, signal, redact: resolved.apiKey },
-      );
-      assertNotAborted(signal);
-      if (lookRes.code !== 0) {
-        const lookWarn = `视觉复检图生成失败 (look exit ${lookRes.code})，成片已正常输出。`;
-        runLimitations.push(lookWarn);
-        this.log(jobId, 'warn', 'render', `${lookWarn} ${lookRes.stderr.trim().slice(0, 200)}`.trim());
-      }
-
       assertNotAborted(signal);
       if (!this.db.getJob(jobId)) return;
       const finalAsset = this.db.upsertAsset({
@@ -3104,17 +3033,6 @@ export class ReplicationPipeline {
         mime: 'video/mp4',
         sizeBytes: statSync(finalAbs).size,
       });
-
-      const finalDur = await probeMediaDuration(finalAbs, this.runner, ffmpegBin, resolved.apiKey);
-      assertNotAborted(signal);
-
-      const sheetRel = findReviewSheetRelPath(job.workDir, reviewDirRel, lookRes.stdout);
-      const encodedSheetRel = sheetRel
-        ? sheetRel.split('/').map((seg) => encodeURIComponent(seg)).join('/')
-        : undefined;
-      const reviewSheetUrl = encodedSheetRel
-        ? `/api/jobs/${encodeURIComponent(jobId)}/files/${encodedSheetRel}?v=${Date.now()}`
-        : undefined;
 
       const latest = this.db.getJob(jobId);
       if (!latest || latest.status === 'cancelled') return;
@@ -3135,9 +3053,8 @@ export class ReplicationPipeline {
         outputMp4Url: `${finalAsset.url}?v=${Date.now()}`,
         renderedVoiceMode: job.voiceMode,
         ...(producedNarrationUrl ? { clonedWavUrl: producedNarrationUrl } : {}),
-        reviewSheetUrl,
+        ...reviewed,
         ...(speechShare !== undefined ? { speechShare } : {}),
-        ...(finalDur !== null ? { durationSec: finalDur } : {}),
         ...(runLimitations.length > 0 ? { limitations: runLimitations } : {}),
       };
 

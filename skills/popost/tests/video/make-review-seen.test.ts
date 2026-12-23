@@ -188,6 +188,26 @@ describe.skipIf(!ffmpeg)('the forms of popost video look on a recorded render', 
     expect(await projectOf(disk, a)).toBe(path.dirname(a));
   });
 
+  it('compares a replacement at the old path without changing the original review, even if the original moves', async () => {
+    const out = at('replace.mp4');
+    const moved = at('moved.mp4');
+    await runFfmpegOk(disk, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=yellow:s=160x284:r=30:d=2', out]);
+    await reviewRender(disk, at('replaced'), out, { fps: 30, units: [{ kind: 'shot', n: 1, id: 'only', from: 0, to: 60 }] });
+    const before = await recordLook(disk, out, [15]);
+    expect(before?.deliverable).toBe(true);
+    await disk.fs.rename(out, moved);
+    await disk.fs.writeFile(out, await disk.fs.readFile(at('plain.mp4')));
+    expect((await runCli(disk, ['video', 'compare', 'like.mp4', 'replace.mp4'])).code).toBe(0);
+    expect(disk.json().composite).toBeTypeOf('number');
+    expect(disk.json().round).toBeUndefined();
+    expect(await projectOf(disk, out)).toBeUndefined();
+    expect(await deliveryFor(disk, moved)).toEqual(before);
+    expect(await projectOf(disk, moved)).toBe(at('replaced'));
+    await disk.fs.writeFile(out, await disk.fs.readFile(moved));
+    expect(await deliveryFor(disk, out)).toEqual(before);
+    expect((await reviewCompare(disk, { file: moved, reference: at('like.mp4'), worst: [], mean: 1 }))?.round).toBe(1);
+  });
+
   it('--shots-like draws every shot and transition, so nothing is left unseen', async () => {
     expect((await runCli(disk, ['video', 'look', 'like.mp4', '--shots-like', 'ref', '--out', 'frames'])).code).toBe(0);
     expect(disk.json()).toMatchObject({ ok: true, review: { unseen: [], worstUnseen: [] }, deliverable: true });

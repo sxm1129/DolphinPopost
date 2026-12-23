@@ -164,6 +164,35 @@ describe('composer', () => {
     expect(rCut).toBeLessThan(60);
   }, 30_000);
 
+  it.skipIf(!hasFfmpeg())('fits wide secondary footage directly to portrait split and overlay panels without losing its side stripes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-comp-panel-'));
+    dirs.push(dir);
+    const host = join(dir, 'host.mp4');
+    const wide = join(dir, 'wide.mp4');
+    const out = join(dir, 'out.mp4');
+    makeColorMp4(host, 'black', 4);
+    execFileSync('ffmpeg', [
+      '-y', '-loglevel', 'error', '-f', 'lavfi', '-i',
+      'color=blue:s=240x180:r=24:d=0.5,drawbox=x=0:y=0:w=64:h=ih:color=red:t=fill',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', wide,
+    ]);
+    await composeMasterClip({
+      workDir: dir, ffmpegBin: 'ffmpeg', ffmpegEnv: process.env, runner: realRunner,
+      width: 180, height: 320, fps: 24, stripHostAudio: true,
+      hostClips: [{ path: host, targetDurationSec: 4, hasAudio: false }],
+      secondaryClips: [
+        { id: 'split', path: wide, mode: 'split_screen', startSec: 0, endSec: 1.5 },
+        { id: 'pip', path: wide, mode: 'overlay', startSec: 2, endSec: 3.5 },
+      ],
+      outPath: out,
+    });
+    // A 180x320 intermediate would crop out the entire stripe. Both panels retain it, even on a loop.
+    expect(samplePixelRgb(out, 1, 14, 250, 180)[0]).toBeGreaterThan(180);
+    expect(samplePixelRgb(out, 1, 90, 250, 180)[2]).toBeGreaterThan(180);
+    expect(samplePixelRgb(out, 3, 96, 260, 180)[0]).toBeGreaterThan(180);
+    expect(samplePixelRgb(out, 3, 130, 260, 180)[2]).toBeGreaterThan(180);
+  }, 30_000);
+
   it.skipIf(!hasFfmpeg())('concatenates native_host clips with mismatched audio sample rates and executes split_screen', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'wb-comp-native-'));
     dirs.push(dir);
@@ -206,6 +235,29 @@ describe('composer', () => {
     expect(bBot).toBeGreaterThan(180);
     expect(rBot).toBeLessThan(60);
   }, 30_000);
+
+  it.skipIf(!hasFfmpeg())('keeps every reference cut on its frame despite AAC padding between short shots', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-comp-cuts-'));
+    dirs.push(dir);
+    const red = join(dir, 'red.mp4'), blue = join(dir, 'blue.mp4'), out = join(dir, 'out.mp4');
+    makeColorMp4(red, 'red', 1, 44100);
+    makeColorMp4(blue, 'blue', 1, 48000);
+    const count = 9, frames = 8, fps = 30;
+    await composeMasterClip({
+      workDir: dir, ffmpegBin: 'ffmpeg', ffmpegEnv: process.env, runner: realRunner,
+      width: 160, height: 284, fps, stripHostAudio: false, secondaryClips: [], outPath: out,
+      hostClips: Array.from({ length: count }, (_, i) => ({
+        path: i % 2 ? blue : red, targetDurationSec: frames / fps, hasAudio: true,
+      })),
+      templateClock: { frames: frames * count, fps, lastShotFrames: frames },
+    });
+    expect(probeStreams(out).audioStreams).toHaveLength(1);
+    const rgb = execFileSync('ffmpeg', ['-v', 'error', '-i', out, '-vf', 'scale=1:1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']);
+    expect(rgb.length).toBe(3 * frames * count);
+    const cuts = Array.from({ length: count * frames - 1 }, (_, i) => i + 1)
+      .filter(i => (rgb[3 * i]! > 128) !== (rgb[3 * (i - 1)]! > 128));
+    expect(cuts).toEqual(Array.from({ length: count - 1 }, (_, i) => (i + 1) * frames));
+  }, 20000);
 
   it('fails cleanly when native_host segment lacks audio', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'wb-comp-noaudio-'));

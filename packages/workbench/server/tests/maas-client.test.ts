@@ -713,6 +713,17 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
     );
     expect(audioSecEst.items[1]?.estimatedCny).toBe(0.5);
 
+    const shortShots = await estimateProductionCost(
+      'https://example.invalid', 'fixture', models,
+      Array.from({ length: 10 }, (_, i) => ({ ...shots[0]!, id: String(i), seconds: 4, timelineStartSec: i, timelineEndSec: i + 1 })),
+      'clone_narration', 20,
+      async input => Response.json({ data: {
+        currency: 'CNY', pricing_unit: String(input).endsWith('/demo-tts') ? 'audio_second' : 'video_second', unit_price: 1,
+      } }),
+    );
+    expect(shortShots.items.at(-1)).toMatchObject({ estimatedCny: 10, detail: '约 10s（20 字）' });
+    expect(shortShots.items.slice(0, 10).every(item => item.estimatedCny === 4)).toBe(true);
+
     const reqEst = await estimateProductionCost(
       'https://maas.example',
       'sk-key',
