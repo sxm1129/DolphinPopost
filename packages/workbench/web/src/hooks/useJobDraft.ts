@@ -94,6 +94,18 @@ export function getAnchorStrategyBoundaryConfirmMessage(
   return `${direction}会立即关闭当前任务正在运行的 Popost Video Studio 会话，并永久删除已付费生成的定妆照（host-anchor.png、相关标记文件与定妆照记录）。确定继续切换吗？`;
 }
 
+export function getReanalyzeWarning(job: Pick<JobRecord, 'plan' | 'status' | 'result' | 'assets'>): string | null {
+  if (job.result?.studioModifiedAt) {
+    return '检测到该任务已在 Popost Video Studio 中手动修改过，重新拆解规划将清空当前脚本方案、定妆照与已有成片，并覆盖 Studio 的手动修改。确定继续吗？';
+  }
+  if (hasJobDeliverables(job)) {
+    return '重新拆解规划将覆盖当前脚本方案和预估费用，重新生成时会覆盖已有成片与 Studio 工程。确定继续吗？';
+  }
+  return job.plan
+    ? '重新拆解规划将清空当前的脚本方案、预估费用与已生成的定妆照，并从阶段一重新执行拆解。确定继续吗？'
+    : null;
+}
+
 export function getTrimInvalidationWarning(
   job: Pick<JobRecord, 'trimStartSec' | 'trimEndSec' | 'plan' | 'status' | 'result'> &
     Partial<Pick<JobRecord, 'assets'>>,

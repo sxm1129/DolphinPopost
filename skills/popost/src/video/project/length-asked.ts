@@ -51,7 +51,9 @@ export const referenceSeconds = async (rt: Runtime, dir: string): Promise<number
     const frames = facts.shots.reduce((n, s) => n + (typeof s?.frames === 'number' ? s.frames : 0), 0);
     if (frames > 0) return frames / fps;
   }
-  const source = (await read(MEASURE_FILE))?.source as { frames?: unknown; fps?: unknown; duration?: unknown } | undefined;
+  const measure = await read(MEASURE_FILE);
+  // retarget keeps the pre-flow probe alongside the clock used by preview and compare.
+  const source = (measure?.originalSource ?? measure?.source) as { frames?: unknown; fps?: unknown; duration?: unknown } | undefined;
   if (typeof source?.duration === 'number' && source.duration > 0) return source.duration;
   return typeof source?.frames === 'number' && typeof source.fps === 'number' && source.fps > 0 && source.frames > 0 ? source.frames / source.fps : undefined;
 };

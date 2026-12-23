@@ -84,6 +84,16 @@ describe('generate: making materials', () => {
     expect(existsSync(path.join(dir, 'assets', 'a.png'))).toBe(false);
     expect(JSON.parse(await readFile(path.join(dir, 'materials.json'), 'utf8'))).toEqual({ 'assets/b.png': 'a green field' });
     expect(r.problems[0]?.fix).toContain('Run the command again to make only what is missing');
+    expect(r.problems[0]?.fix).toContain('agreed budget');
+  });
+
+  it('does not advise retrying after a timeout or a spending limit with no confirmation that dispatch stopped', async () => {
+    for (const error of ['timed out after dispatch', 'over the spending limit']) {
+      const generator: Generator = { make: async () => { throw new Error(error); } };
+      const r = await makeMaterials(rt, { requests: [{ file: 'assets/missing.png', prompt: 'a field' }], dir: path.join(root, 'uncertain'), generator });
+      expect(r.problems[0]?.fix).toContain('check upstream history');
+      expect(r.problems[0]?.fix).not.toContain('Run the command again');
+    }
   });
 
   it('asks for a changed request, not the same one again, when its content was refused', async () => {

@@ -1,3 +1,4 @@
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +7,7 @@ import type { JobPlan } from '../../shared/types.ts';
 import { ConfigStore } from '../config.ts';
 import { WorkbenchDb } from '../db.ts';
 import { JobEventHub } from '../event-hub.ts';
-import { ReplicationPipeline, type ChildRunner } from '../pipeline.ts';
+import { defaultChildRunner, ReplicationPipeline, type ChildRunner } from '../pipeline.ts';
 
 function setupEnv() {
   const root = mkdtempSync(join(tmpdir(), 'wb-multiclip-'));
@@ -46,6 +47,131 @@ describe('pipeline multi-clip orchestration', () => {
   const cleanups: Array<() => void> = [];
   afterEach(() => {
     while (cleanups.length > 0) cleanups.pop()!();
+  });
+
+  function setupSilentJob(generatedVideo?: Buffer) {
+    const { root, db, workDir, configStore, hub } = setupEnv();
+    cleanups.push(() => {
+      hub.close();
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    });
+    const job = db.createJob({
+      id: 'job-1', title: 'silent', workDir, topic: '红色列车', autoRun: true, refAudioText: '',
+      voiceMode: 'native_host', trimStartSec: 0, trimEndSec: 8, anchorStrategy: 'faithful_bg',
+      models: { llm: 'llm-a', image: 'img-a', video: 'vid-a', videoResolution: '480P', tts: 'tts-a' },
+    });
+    writeFileSync(join(workDir, 'inputs/ref.mp4'), 'ref');
+    db.upsertAsset({
+      id: 'ref', jobId: job.id, role: 'ref_video', filename: 'ref.mp4', relPath: 'inputs/ref.mp4',
+      mime: 'video/mp4', sizeBytes: 3,
+    });
+    const template = { canvas: { width: 576, height: 1024, fps: 30 }, frames: 240, shots: [{ frames: 240 }] };
+    const paid: Array<{ kind: string; prompt: string }> = [];
+    const runner: ChildRunner = async (cmd, args, opts) => {
+      if (cmd === 'ffmpeg' && args.includes('-ss')) writeFileSync(args.at(-1)!, 'trim');
+      else if (cmd === 'ffmpeg' && generatedVideo) return defaultChildRunner(cmd, args, opts);
+      if (args[2] === 'template' && args[3] === 'save') {
+        writeFileSync(join(workDir, 'template/template.json'), JSON.stringify(template));
+      }
+      if (args[0]?.endsWith('gen.mjs')) {
+        paid.push({ kind: args[1]!, prompt: JSON.parse(readFileSync(args[2]!, 'utf8')).prompt });
+        writeFileSync(args[3]!, generatedVideo ?? 'generated');
+      }
+      if (args[2] === 'render') {
+        mkdirSync(join(workDir, 'project/out'), { recursive: true });
+        writeFileSync(join(workDir, args[args.indexOf('--out') + 1]!), 'rendered');
+      }
+      return { code: 0, stdout: '{}', stderr: '' };
+    };
+    const pipeline = new ReplicationPipeline({
+      db, hub, configStore, runner, fetchImpl: async () => Response.json({ data: {} }),
+    });
+    return { db, workDir, job, paid, pipeline, template, signal: new AbortController().signal };
+  }
+
+  it('pauses a no-dialogue auto-run before anchor generation and explains how to confirm', async () => {
+    const { db, workDir, job, paid, pipeline, signal } = setupSilentJob();
+    writeFileSync(join(workDir, 'inputs/person.png'), 'png');
+    db.upsertAsset({
+      id: 'person', jobId: job.id, role: 'person_image', filename: 'person.png', relPath: 'inputs/person.png',
+      mime: 'image/png', sizeBytes: 3,
+    });
+    await pipeline.runAnalyzeStage(job.id, signal);
+    const planned = db.getJob(job.id)!;
+    expect(paid).toEqual([]);
+    expect(planned.status).toBe('awaiting_confirm');
+    expect(planned.plan?.rewriteWarning).toMatch(/无口播/);
+    expect(planned.plan?.anchorPrompt).toContain(job.topic);
+  });
+
+  it('keeps silent generation manual and changes the actual request and cache key with the topic', async () => {
+    const { db, job, paid, pipeline, signal } = setupSilentJob();
+    for (const topic of [job.topic, '深海潜水']) {
+      db.updateJob(job.id, { topic });
+      const before = paid.length;
+      await pipeline.runAnalyzeStage(job.id, signal);
+      expect(paid).toHaveLength(before);
+      const planned = db.getJob(job.id)!;
+      expect(planned.status).toBe('awaiting_confirm');
+      expect(planned.plan?.shots[0]?.prompt).toContain(topic);
+      await pipeline.runProduceStage(job.id, signal);
+      expect(db.getJob(job.id)?.errorMessage).toBeNull();
+      expect(paid).toHaveLength(before + 1);
+      expect(paid.at(-1)).toMatchObject({ kind: 'video', prompt: expect.stringContaining(topic) });
+      expect(paid.at(-1)?.prompt).not.toMatch(/书房|人物自然面对镜头/);
+    }
+  });
+
+  it.skipIf(spawnSync('ffmpeg', ['-version']).status !== 0)(
+    'uses the exact template clock and covers separately rounded continue shots without stretching audio',
+    async () => {
+      const video = execFileSync('ffmpeg', [
+        '-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=160x284:r=24:d=11',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=11',
+        '-c:v', 'libx264', '-c:a', 'aac', '-f', 'matroska', 'pipe:1',
+      ]);
+      const { db, workDir, job, pipeline, template, signal } = setupSilentJob(video);
+      db.updateJob(job.id, { trimEndSec: 20.1 });
+      template.canvas = { width: 160, height: 284, fps: 30 };
+      template.frames = 605;
+      template.shots = [{ frames: 302 }, { frames: 303 }];
+      await pipeline.runAnalyzeStage(job.id, signal);
+      const plan = db.getJob(job.id)!.plan!;
+      db.updateJob(job.id, { plan: { ...plan, referenceDurationSec: 20.1 } });
+      await pipeline.runProduceStage(job.id, signal);
+      expect(db.getJob(job.id)?.errorMessage).toBeNull();
+      const out = join(workDir, 'project/assets/host-talk-composite.mp4');
+      const probe = JSON.parse(execFileSync('ffprobe', [
+        '-v', 'error', '-count_frames', '-show_entries', 'stream=codec_type,duration,nb_read_frames', '-of', 'json', out,
+      ], { encoding: 'utf8' })) as { streams: Array<{ codec_type: string; duration: string; nb_read_frames: string }> };
+      const streams = probe.streams;
+      // Math.round(302 * 24 / 30) + Math.round((303 - 1) * 24 / 30) + 1 = 485.
+      expect(Number(streams.find((s) => s.codec_type === 'video')?.nb_read_frames)).toBe(485);
+      expect(Number(streams.find((s) => s.codec_type === 'audio')?.duration)).toBeCloseTo(605 / 30, 2);
+    },
+    30_000,
+  );
+
+  it.each(['edited shots', 'extra captions', 'reconciled shots'])('blocks %s before paid dispatch', async (change) => {
+    const { db, workDir, job, paid, pipeline, template, signal } = setupSilentJob();
+    db.updateJob(job.id, { autoRun: false });
+    await pipeline.runAnalyzeStage(job.id, signal);
+    const plan = db.getJob(job.id)!.plan!;
+    if (change === 'edited shots') plan.shotCount++;
+    if (change === 'extra captions') {
+      plan.beats.push({ index: 0, startSec: 0, endSec: 3, originalText: '', newText: '新增台词' });
+    }
+    const marker = join(workDir, 'template/.speech-kind');
+    if (change === 'reconciled shots') {
+      writeFileSync(marker, 'old:narration');
+      template.shots = [{ frames: 120 }, { frames: 120 }];
+    }
+    db.updateJob(job.id, { plan });
+    await pipeline.runProduceStage(job.id, signal);
+    expect(paid).toEqual([]);
+    expect(db.getJob(job.id)?.errorMessage).toMatch(change === 'extra captions' ? /模板节拍上限/ : /分镜数量/);
+    if (change === 'reconciled shots') expect(readFileSync(marker, 'utf8')).toBe('old:narration');
   });
 
   it('generates per-segment host clips with isolated beats, reuses unchanged segment cache, and calls composer', async () => {

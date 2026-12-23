@@ -14,7 +14,7 @@ import { createDiskRuntime, hasChrome, type DiskRuntime } from '../../src/testin
 import { createTestRuntime, PACKAGE_ROOT, runCli } from '../../src/testing/memory';
 import { loopCommands } from '../../src/video/commands/loop';
 import { hasFfmpeg, runFfmpegOk } from '../../src/video/media/ffmpeg';
-import { deliveryFor, recordLook, reviewCompare, reviewRender } from '../../src/video/render/record';
+import { deliveryFor, projectOf, recordLook, reviewCompare, reviewRender } from '../../src/video/render/record';
 import type { PictureUnit } from '../../src/video/render/units';
 import type { Project } from '../../src/video/types';
 
@@ -167,6 +167,27 @@ describe.skipIf(!ffmpeg)('the forms of popost video look on a recorded render', 
     await runFfmpegOk(disk, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=s=160x284:r=30:d=2', '-pix_fmt', 'yuv420p', at('plain.mp4')]);
   }, 120_000);
 
+  it('keeps length verdicts separate when two projects write identical MP4s to different paths', async () => {
+    const a = at('a/out.mp4');
+    const b = at('b/out.mp4');
+    await runFfmpegOk(disk, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=blue:s=120x160:r=30:d=2', at('identical.mp4')]);
+    const bytes = await disk.fs.readFile(at('identical.mp4'));
+    const unit: PictureUnit = { kind: 'shot', n: 1, id: 'one', from: 0, to: 60, state: 'same' };
+    for (const file of [a, b]) {
+      const project = path.dirname(file);
+      await disk.fs.writeFile(path.join(project, 'video.json'), '{"version":1}');
+      await disk.fs.writeFile(file, bytes);
+      await reviewRender(disk, project, file, { fps: 30, units: [unit], lengthFailed: file === a });
+    }
+    const failed = { deliverable: false, review: { unseen: [], lengthFailed: true } };
+    expect(await recordLook(disk, b, [15])).toMatchObject({ deliverable: true });
+    expect(await recordLook(disk, a, [15])).toMatchObject(failed);
+    expect((await reviewCompare(disk, { file: a, reference: at('like.mp4'), worst: [], mean: 1 }))?.delivery).toMatchObject(failed);
+    expect(await deliveryFor(disk, a)).toMatchObject(failed);
+    expect((await deliveryFor(disk, b))?.review.compared).toBeUndefined();
+    expect(await projectOf(disk, a)).toBe(path.dirname(a));
+  });
+
   it('--shots-like draws every shot and transition, so nothing is left unseen', async () => {
     expect((await runCli(disk, ['video', 'look', 'like.mp4', '--shots-like', 'ref', '--out', 'frames'])).code).toBe(0);
     expect(disk.json()).toMatchObject({ ok: true, review: { unseen: [], worstUnseen: [] }, deliverable: true });
@@ -234,6 +255,33 @@ describe.skipIf(!ready)('render, look, fix, render, compare (Chrome + ffmpeg)', 
     return rt.json();
   };
   const unseen = (r: Record<string, unknown>): string[] => shown((r.review as { unseen: Record<string, unknown>[] }).unseen);
+
+  it('keeps the length error on the reviewed MP4 until a corrected render', async () => {
+    const local = { ...rt, env: { ...rt.env, POPOST_VIDEO_WORK: 'length-work' } };
+    const project = (frames: number) => rt.fs.writeFile(path.join(rt.dir, 'length', 'video.json'), JSON.stringify({
+      ...PROJECT, segments: [{ id: 'one', frames, base: { color: '#121212' } }],
+    }));
+    const draw = async (out: string) => {
+      const r = await runCli(local, ['video', 'render', 'length', '--out', out, '--pages', '1', '--cloud', 'off']);
+      expect(r.code, r.stdout).toBe(0);
+      return rt.json();
+    };
+    await project(30);
+    await rt.fs.writeFile(path.join(rt.dir, 'length', 'reference.measure.json'), JSON.stringify({ source: { duration: 2 } }));
+    const bad = await draw('short.mp4');
+    expect(bad.problems).toContainEqual(expect.objectContaining({ level: 'error', at: '(length)' }));
+    expect(bad.deliverable).toBe(false);
+    await project(60);
+    expect((await runCli(local, ['video', 'look', 'short.mp4', '--unseen', '--out', 'review/short'])).code).toBe(0);
+    expect(rt.json()).toMatchObject({ deliverable: false, review: { unseen: [], lengthFailed: true } });
+    expect(String(rt.json().next)).toContain('popost video check');
+    expect((await runCli(local, ['video', 'compare', 'reference.mp4', 'short.mp4'])).code).toBe(0);
+    expect(rt.json()).toMatchObject({ deliverable: false, review: { compared: true, lengthFailed: true } });
+    await draw('corrected.mp4');
+    await reviewCompare(local, { file: 'corrected.mp4', reference: path.join(rt.dir, 'reference.mp4'), worst: [], mean: 1 });
+    expect(await recordLook(local, 'corrected.mp4', [0])).toMatchObject({ deliverable: true });
+    expect(await deliveryFor(local, 'short.mp4')).toMatchObject({ deliverable: false, review: { lengthFailed: true } });
+  }, 120_000);
 
   it('only the redrawn shot needs a new look, and the worst shots of the compare need theirs', async () => {
     const first = await render();

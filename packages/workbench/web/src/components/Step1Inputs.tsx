@@ -13,6 +13,7 @@ import { api, isAbortError, type PlanWithMeta, withCacheBuster } from '../api.ts
 import {
   computeUploadPreflight,
   getAnchorStrategyBoundaryConfirmMessage,
+  getReanalyzeWarning,
   getTrimInvalidationWarning,
   hasJobAnchorAsset,
   hasJobDeliverables,
@@ -369,12 +370,9 @@ export function Step1Inputs({
   const handleStartAnalyze = async () => {
     if (isLocked || starting || uploading || cloning) return;
     const jobIdAtStart = job.id;
-    if (trimDirty && hasExistingPlanOrResult) {
-      const warning = getTrimInvalidationWarning(job, draft.trimStartSec, draft.trimEndSec);
-      if (warning && !window.confirm(warning)) {
-        return;
-      }
-    }
+    const trimWarning = trimDirty ? getTrimInvalidationWarning(job, draft.trimStartSec, draft.trimEndSec) : null;
+    const warning = trimWarning ?? getReanalyzeWarning(job);
+    if (warning && !window.confirm(warning)) return;
     setStarting(true);
     onError('');
     try {

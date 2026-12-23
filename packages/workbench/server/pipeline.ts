@@ -1349,17 +1349,20 @@ function findReviewSheetRelPath(workDir: string, reviewDirRel: string, lookStdou
   return undefined;
 }
 
-function validateBeatCapacities(beats: readonly ScriptBeat[], workDir: string): void {
+function validateTemplateForPlan(plan: JobPlan, workDir: string): RawTemplateJson | null {
   const template = readOptionalJson<RawTemplateJson>(join(workDir, 'template/template.json'));
-  const templateBeats =
-    template?.captions && !Array.isArray(template.captions) && Array.isArray(template.captions.beats)
-      ? template.captions.beats
-      : Array.isArray(template?.captions)
-        ? template.captions
-        : null;
-  if (templateBeats && beats.length > templateBeats.length) {
+  if (Array.isArray(template?.shots) && plan.shotCount !== template.shots.length) {
     throw new Error(
-      `字幕条数 (${beats.length}) 超过模板节拍上限 (${templateBeats.length})，已中止付费生成。请精简或重新拆解后再重试。`,
+      `计划分镜数量 (${plan.shotCount}) 与模板分镜数量 (${template.shots.length}) 不一致，已中止付费生成。请重新拆解并确认计划。`,
+    );
+  }
+  const beats = plan.beats;
+  // Template fill treats an absent caption band as zero slots. Legacy plans may have no template metadata.
+  const templateBeats = Array.isArray(template?.captions) ? template.captions : template?.captions?.beats;
+  const capacity = Array.isArray(templateBeats) ? templateBeats.length : Array.isArray(template?.shots) ? 0 : null;
+  if (capacity !== null && beats.length > capacity) {
+    throw new Error(
+      `字幕条数 (${beats.length}) 超过模板节拍上限 (${capacity})，已中止付费生成。请精简或重新拆解后再重试。`,
     );
   }
 
@@ -1414,6 +1417,7 @@ function validateBeatCapacities(beats: readonly ScriptBeat[], workDir: string): 
   if (violations.length > 0) {
     throw new Error(`字幕文案超出模板容量上限，已中止付费生成：${violations.join('；')}。请先精简文案后再重试。`);
   }
+  return template;
 }
 
 export class ReplicationPipeline {
@@ -2123,6 +2127,21 @@ export class ReplicationPipeline {
           : {}),
       });
 
+      const noScript = !rewritten.beats.some((beat) => unmarkCaptionText(beat.newText).trim());
+      const rewriteWarning = noScript
+        ? job.voiceMode === 'clone_narration'
+          ? '未识别到可用的口播或字幕，克隆旁白需要台词。请补充文案，或切换语音模式生成无口播画面。'
+          : '未识别到可用的口播或字幕，已按主题规划无口播画面。请核对画面提示词，确认后再付费生成。'
+        : rewritten.fallbackReason;
+      let anchorPrompt = rewritten.anchorPrompt;
+      if (noScript) {
+        const subject = job.topic.trim() || '参考视频中的主体';
+        anchorPrompt = `保持参考图中人物的外貌、服装与配饰，融入「${subject}」主题场景，${orientationDesc}写实摄影，无文字无水印。`;
+        for (const shot of shots.filter(isHostShot)) {
+          const segment = shot.segmentIndex === undefined ? '' : `第 ${shot.segmentIndex + 1} 段，`;
+          shot.prompt = `${orientationDesc}，${segment}围绕「${subject}」展示相关场景和自然动作，保持主体和画面风格连贯。`;
+        }
+      }
       const captionShowAll =
         rewritten.beats.length > 0 && rewritten.beats.some((b) => b.shown === false);
       const plan: JobPlan = {
@@ -2137,8 +2156,8 @@ export class ReplicationPipeline {
         ...(structured.hasSplitScreen
           ? { splitStartSec: structured.splitStartSec, splitEndSec: structured.splitEndSec }
           : {}),
-        anchorPrompt: rewritten.anchorPrompt,
-        ...(rewritten.fallbackReason ? { rewriteWarning: rewritten.fallbackReason } : {}),
+        anchorPrompt,
+        ...(rewriteWarning ? { rewriteWarning } : {}),
         ...(rewritten.partialRewrite ? { partialRewrite: true } : {}),
         detectedLanguage,
         ...(captionShowAll ? { captionShowAll: true } : {}),
@@ -2179,16 +2198,16 @@ export class ReplicationPipeline {
       });
       if (updatedAfterPlan) this.emitJob(jobId, updatedAfterPlan);
 
-      // Pause autoRun BEFORE paid anchor generation when LLM script rewrite fell back.
+      // Stop before paid anchor generation if the script requires manual review.
       const preAnchorAutoCheck = this.db.getJob(jobId);
       if (!preAnchorAutoCheck || preAnchorAutoCheck.status === 'cancelled') return;
-      if (preAnchorAutoCheck.autoRun && rewritten.fallbackReason) {
+      if (preAnchorAutoCheck.autoRun && rewriteWarning) {
         this.setStage(jobId, 'awaiting_confirm', 'plan', signal);
         this.log(
           jobId,
           'warn',
           'plan',
-          `全自动模式已暂停于确认页：LLM 文案改写失败 (${rewritten.fallbackReason})，已阻止自动生成付费定妆照与拍摄未改写的原台词，请核对脚本后手动点击生成。`,
+          `全自动模式已暂停于确认页：${rewriteWarning} 请核对方案后手动生成定妆照和视频。`,
         );
         return;
       }
@@ -2205,7 +2224,7 @@ export class ReplicationPipeline {
               baseUrl: resolved.baseUrl,
               personSha256,
               strategy: job.anchorStrategy,
-              anchorPrompt: rewritten.anchorPrompt,
+              anchorPrompt,
               imageModel: effectiveModels.image,
               aspect: targetAspect,
             })
@@ -2226,7 +2245,7 @@ export class ReplicationPipeline {
           assertNotAborted(signal);
           if (!this.db.getJob(jobId)) return;
           await this.generateAnchorImage(jobId, {
-            prompt: rewritten.anchorPrompt,
+            prompt: anchorPrompt,
             strategy: job.anchorStrategy,
             imageModel: effectiveModels.image,
             signal,
@@ -2237,7 +2256,7 @@ export class ReplicationPipeline {
           if (job.anchorStrategy === 'raw_original') {
             rmSync(anchorPromptFile, { force: true });
           } else if (!existsSync(anchorPromptFile)) {
-            atomicWriteFsync(anchorPromptFile, rewritten.anchorPrompt.trim(), 0o600);
+            atomicWriteFsync(anchorPromptFile, anchorPrompt.trim(), 0o600);
           }
           // Backfill DB anchor_image asset & anchorImageUrl if a prior late abort left disk populated without DB row.
           if (!this.db.getAssetByRole(jobId, 'anchor_image') && this.db.getJob(jobId)) {
@@ -2267,13 +2286,13 @@ export class ReplicationPipeline {
       if (!latest || latest.status === 'cancelled') return;
 
       if (latest.autoRun) {
-        if (rewritten.fallbackReason) {
+        if (rewriteWarning) {
           this.setStage(jobId, 'awaiting_confirm', 'anchor', signal);
           this.log(
             jobId,
             'warn',
             'anchor',
-            `全自动模式已暂停于确认页：LLM 文案改写失败 (${rewritten.fallbackReason})，已阻止自动付费拍摄未改写的原台词，请核对脚本后手动点击生成。`,
+            `全自动模式已暂停于确认页：${rewriteWarning} 请核对方案后手动生成视频。`,
           );
           return;
         }
@@ -2348,8 +2367,7 @@ export class ReplicationPipeline {
         throw new Error(`计划分镜数量非法 (${job.plan.shotCount})，必须为 1-${MAX_SHOT_COUNT} 之间的整数`);
       }
 
-      // Pre-video-gen caption capacity preflight
-      validateBeatCapacities(job.plan.beats, job.workDir);
+      let template = validateTemplateForPlan(plan, job.workDir);
 
       const env = buildToolEnv(resolved, effectiveModels, refAudioAbs, job.refAudioText, job.workDir);
       const localCliEnv = { ...stripApiSecrets(env), POPOST_API_KEY: '' };
@@ -2413,7 +2431,7 @@ export class ReplicationPipeline {
         }
 
         // Re-validate capacities against freshly updated slots.json before persisting the template marker.
-        validateBeatCapacities(job.plan.beats, job.workDir);
+        template = validateTemplateForPlan(plan, job.workDir);
 
         mkdirSync(join(job.workDir, 'template'), { recursive: true });
         atomicWriteFsync(speechKindMarker, expectedTemplateKey, 0o600);
@@ -2553,7 +2571,8 @@ export class ReplicationPipeline {
         if (job.voiceMode !== 'native_host') {
           promptText = `${shot.prompt} 人物自然微笑互动展示，无口播台词，无字幕，无水印。`;
         } else if (segLines.length === 0) {
-          promptText = `${shot.prompt} 人物自然面对镜头展示与互动，无口播台词，无字幕，无水印。`;
+          const direction = hasSpokenBeats || firstFramePath ? '人物自然面对镜头展示与互动，' : '';
+          promptText = `${shot.prompt} ${direction}无口播台词，无字幕，无水印。`;
         } else if (effectiveLanguage === 'zh') {
           promptText = `${shot.prompt} 全程用普通话自然流畅说出以下台词：「${segScript}」口型与语音自然同步，无字幕，无水印。`;
         } else if (effectiveLanguage !== 'unknown') {
@@ -2744,6 +2763,17 @@ export class ReplicationPipeline {
         );
         const stripSilentNoDialogue =
           !hasSpokenBeats && hostClips.some((c) => !c.hasAudio);
+        // The template clock can differ from the rounded duration of the measured reference.
+        const templateFps = template?.canvas?.fps ?? 0;
+        const templateShots = Array.isArray(template?.shots) ? template.shots : [];
+        const frames = template?.frames ?? templateShots.reduce((sum, s) => sum + (s?.frames ?? 0), 0);
+        const lastShotFrames = templateShots.at(-1)?.frames ?? frames;
+        const templateClock =
+          hostClips.length > 1 && Number.isFinite(templateFps) && templateFps > 0 &&
+          Number.isSafeInteger(frames) && frames > 0 && frames / templateFps <= MAX_TOTAL_DURATION_SEC + 1 &&
+          Number.isSafeInteger(lastShotFrames) && lastShotFrames > 0 && lastShotFrames <= frames
+            ? { fps: templateFps, frames, lastShotFrames }
+            : undefined;
         await composeMasterClip({
           workDir: job.workDir,
           ffmpegBin,
@@ -2756,10 +2786,8 @@ export class ReplicationPipeline {
           hostClips,
           secondaryClips,
           outPath: activeClipAbs,
-          targetTotalDurationSec:
-            hostOutPaths.length > 1 && Number.isFinite(job.plan.referenceDurationSec) && job.plan.referenceDurationSec > 0
-              ? job.plan.referenceDurationSec
-              : undefined,
+          targetTotalDurationSec: hostOutPaths.length > 1 ? plan.referenceDurationSec : undefined,
+          templateClock,
           signal,
           redact: resolved.apiKey,
         });

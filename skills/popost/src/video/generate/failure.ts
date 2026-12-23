@@ -122,6 +122,9 @@ export const failureLine = (f: Failure, o: { other: string; message?: string; ch
 /** The codes of a failed clip whose advice is known (failure.ts), as a generator's message may name them: "... [CONTENT_REJECTED]". */
 const KNOWN_FAILURE = /\[(CONTENT_REJECTED|VIDEO_REQUEST_REJECTED|VIDEO_OPTION_UNSUPPORTED|UPSTREAM_ERROR)\]/;
 
+/** A plain generator error must confirm that dispatch stopped. A spending limit alone says nothing about billing. */
+const UNSENT_OVER_BUDGET = /^(?:over|exceeds?) (?:the )?(?:spending limit|budget)[;:,.] (?:it|the request) was not sent\.?$/i;
+
 /**
  * Why a material could not be made, and what to do next. A generator that said why (failure) is told by its code and
  * reason, with the credits that came back; one that only named a known code in its message is advised by that code.
@@ -133,5 +136,8 @@ export const failedProblem = (m: { error?: string; failure?: Failure }, hadSound
   const f = m.failure ?? (named ? withSound({ code: named }, hadSound) : undefined);
   const money = m.failure?.refundedCredits ? ' Its ' + m.failure.refundedCredits + ' credits were refunded.' : '';
   const message = m.failure?.reason ? 'It could not be made [' + m.failure.code + ']: ' + m.failure.reason + '.' + money : 'It could not be made: ' + m.error;
-  return { message, fix: f ? nextAfter(f) : 'Read the message; only a request refused before dispatch cost nothing. If it timed out or lost connection after dispatch, check upstream history before running again.' };
+  if (f) return { message, fix: nextAfter(f) };
+  if (UNSENT_OVER_BUDGET.test(m.error?.trim() ?? ''))
+    return { message, fix: 'Run the command again to make only what is missing once the cost fits the remaining agreed budget or the user approves the extra cost.' };
+  return { message, fix: 'If dispatch or billing is uncertain, check upstream history before running again.' };
 };

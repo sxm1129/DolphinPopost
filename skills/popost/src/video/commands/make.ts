@@ -212,17 +212,16 @@ const render = command(
       return 2;
     }
     const r = await renderVideo(rt, { projectDir, out, ...(scale === undefined ? {} : { scale }), ...(pages === undefined ? {} : { pages }), ...(args.flag('no-reuse') ? { reuse: false } : {}) });
+    // Bind this length verdict to the rendered bytes. Later looks may run after the project has changed.
+    const length = await lengthProblems(rt, userPath(rt, projectDir), { canvas: { fps: r.fps }, frames: r.frames, segments: [] });
     // The record of renders counts the review rounds for compare and keeps the shots looks cover; the render is done whatever becomes of it.
-    const { delivery, ...review } = await reviewRender(rt, projectDir, out, { ...(draft ? { draft } : {}), ...(r.units ? { units: r.units, fps: r.fps } : {}), ...(r.unplaced ? { unplaced: r.unplaced } : {}) })
+    const { delivery, ...review } = await reviewRender(rt, projectDir, out, { lengthFailed: length.length > 0, ...(draft ? { draft } : {}), ...(r.units ? { units: r.units, fps: r.fps } : {}), ...(r.unplaced ? { unplaced: r.unplaced } : {}) })
       .catch((e: unknown) => ({ next: 'popost video compare <reference video> ' + out, note: 'The record of renders could not be written (' + (e instanceof Error ? e.message : String(e)) + '), so compare cannot count rounds.', delivery: undefined }));
     const strict = await rt.fs.stat(rt.path.join(userPath(rt, projectDir), REPLICATION_FILE));
     // The MP4 is written: with a connected account whose cloud sync is on, the project follows. It adds a field, never an error.
     // Where the film is, for the save: a draft is never delivered, so it is not the project's film.
     if (!draft) await noteFilm(rt, userPath(rt, projectDir), out).catch(() => undefined);
     const cloud = cloudArg === 'off' ? undefined : await syncVideoProject(rt, projectDir, currentLang());
-    // The finished length against the reference's (project/check-length.ts): said with the render, which is then not the video to deliver.
-    // The render knows its length, not its shots: popost video check names the shots that add most.
-    const length = await lengthProblems(rt, userPath(rt, projectDir), { canvas: { fps: r.fps }, frames: r.frames, segments: [] });
     const problems = [...r.problems, ...(gate.problem ? [gate.problem] : []), ...length];
     // What is left before delivery: the shots and transitions no look showed yet (render/seen.ts), after the compare.
     const left = delivery?.left.length ? ' ' + delivery.left.join(' ') : '';
@@ -231,7 +230,7 @@ const render = command(
       ...speechFields(gate),
       ...(problems.length ? { problems } : {}),
       ...(cloud ? { cloud } : {}),
-      ...(delivery ? { review: delivery.review, deliverable: delivery.deliverable && !length.length } : length.length ? { deliverable: false } : {}),
+      ...(delivery ? { review: delivery.review, deliverable: delivery.deliverable } : length.length ? { deliverable: false } : {}),
       ...(strict ? { artifactReady: true, requirementsMet: null, qualityStatus: 'needs_review', next: 'popost video replication check ' + projectDir + ' --artifact ' + out + left } : {}),
       ...(draft ? { draft: true, deliverable: false, next: 'This is a draft: ' + draft.length + ' speaking clip' + (draft.length === 1 ? ' has' : 's have') + ' no measured speech, so it is never delivered. Run popost video speech-check ' + projectDir + ', fill or check again, then render again without --draft.' } : {}),
     });

@@ -280,13 +280,16 @@ const retargetCommand = command(
       printJson(rt, { ok: false, error: 'The re-flowed project could not be built.', problems: r.problems, notes: r.notes });
       return 2;
     }
-    // The reference on the re-flowed clock, under the name the preview and "compare" look for.
-    if (spoken && r.timing) await rt.fs.writeFile(rt.path.join(outDir, 'reference.measure.json'), JSON.stringify(reflowMeasure(measure, r.timing.map, r.timing.total, r.project.canvas.fps), null, 2) + '\n');
+    // Preview and compare follow the new clock. Length checks use the original measurement even after a re-flow.
+    const structure = r.timing
+      ? { ...reflowMeasure(measure, r.timing.map, r.timing.total, r.project.canvas.fps), originalSource: measure.source }
+      : measure;
+    await rt.fs.writeFile(rt.path.join(outDir, 'reference.measure.json'), JSON.stringify(structure, null, 2) + '\n');
     await rt.fs.writeFile(rt.path.join(outDir, 'video.json'), JSON.stringify(writtenProject(r.project), null, 2) + '\n');
     const fps = r.project.canvas.fps;
     printJson(rt, {
       ok: true, dir: outDir, project: rt.path.join(outDir, 'video.json'),
-      written: ['video.json', ...(spoken ? ['reference.measure.json', VOICE_FILE, WORDS_FILE, 'assets/voice/'] : [])],
+      written: ['video.json', 'reference.measure.json', ...(spoken ? [VOICE_FILE, WORDS_FILE, 'assets/voice/'] : [])],
       segments: r.project.segments.length, tracks: r.project.tracks.length,
       ...(spoken ? { spoken: { lines: spoken.lines.filter((l) => l.file).length, seconds: Number((spoken.lines.reduce((n, l) => n + l.frames, 0) / fps).toFixed(1)) } } : {}),
       problems: r.problems, notes: [...(spoken ? [...spoken.notes, ...voiced.notes] : []), ...r.notes], chargedCredits: wallet?.spent ?? 0, next: 'popost video check ' + outDir,

@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDiskRuntime, hasChrome, type DiskRuntime } from '../../src/testing/disk';
 import { runCli } from '../../src/testing/memory';
 import { hasFfmpeg, runFfmpegOk } from '../../src/video/media/ffmpeg';
+import { recordLengthAsked, referenceSeconds } from '../../src/video/project/length-asked';
 import type { TextTrack } from '../../src/video/text/types';
 import type { Measure, Project } from '../../src/video/types';
 
@@ -219,10 +220,37 @@ describe('popost video materials, retarget and readback', () => {
   it('retarget builds a project on the structure of the described reference', async () => {
     await put('plan.json', JSON.stringify({ shots: [{ color: '#1d3557' }, { color: '#f4a261' }, { color: '#2a9d8f' }, { color: '#f1faee' }], captions: ['一', '二', '三', '四', '五'] }));
     expect((await runCli(rt, ['video', 'retarget', 'ref', '--plan', 'plan.json', '--out', 'retargeted'])).code).toBe(0);
-    expect(json()).toMatchObject({ ok: true, dir: at('retargeted'), project: at('retargeted/video.json'), written: ['video.json'], segments: 4 });
+    expect(json()).toMatchObject({ ok: true, dir: at('retargeted'), project: at('retargeted/video.json'), written: ['video.json', 'reference.measure.json'], segments: 4 });
+    expect(JSON.parse(await read('retargeted/reference.measure.json'))).toEqual(measure);
+    expect(await referenceSeconds(rt, at('retargeted'))).toBe(10);
     await put('short.json', JSON.stringify({ shots: [{ color: '#000000' }] }));
     expect((await runCli(rt, ['video', 'retarget', 'ref', '--plan', 'short.json', '--out', 'nothing'])).code).toBe(2);
     expect((json().problems as { at: string }[])[0]?.at).toBe('shots');
+  });
+
+  it.skipIf(!ffmpeg)('retarget keeps the spoken clock for preview but checks the original duration until a new length is requested', async () => {
+    const source = { ...measure.source, width: 180, height: 320, frames: 90, duration: 3 };
+    await put('single/measure.json', JSON.stringify({ ...measure, source, boundaries: [], shots: [shot(0, 0, 90)] }));
+    await put('single/text.json', JSON.stringify({ ...text, cues: [cue('hello', 0, 90)] }));
+    await put('spoken.json', JSON.stringify({ shots: [{ color: '#203040' }], captions: ['hello'] }));
+    await runFfmpegOk(rt, ['-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', at('one.wav')]);
+    await put('speaker.mjs', "import { copyFileSync } from 'node:fs'; copyFileSync(new URL('one.wav', import.meta.url), process.argv[3]);");
+    const speaker = withEnv({ POPOST_TTS_CMD: process.execPath + ' ' + at('speaker.mjs') });
+    const made = await runCli(speaker, ['video', 'retarget', 'single', '--plan', 'spoken.json', '--out', 'spoken', '--speak', '--fps', '24']);
+    expect(made.code, made.stdout).toBe(0);
+    const moved = JSON.parse(await read('spoken/reference.measure.json')) as Measure;
+    // One second of audio plus the four frames left after a spoken line.
+    expect(moved.source).toMatchObject({ fps: 24, frames: 28, duration: 28 / 24 });
+    expect(moved.shots[0]?.end).toBe(28);
+    expect(await referenceSeconds(rt, at('spoken'))).toBe(3);
+    const check = await runCli(rt, ['video', 'check', 'spoken']);
+    expect(check.code, check.stdout).toBe(2);
+    expect(json().problems).toContainEqual(expect.objectContaining({ at: '(length)', message: expect.stringContaining('its reference is 3.0 s') }));
+    await recordLengthAsked(rt, at('spoken'), { seconds: 1.2, asked: '1.2 seconds please' });
+    const again = await runCli(rt, ['video', 'check', 'spoken']);
+    expect(again.code, again.stdout).toBe(0);
+    await put('spoken/reference.facts.json', JSON.stringify({ canvas: { fps: 30 }, shots: [{ frames: 60 }] }));
+    expect(await referenceSeconds(rt, at('spoken'))).toBe(2);
   });
 
   it.skipIf(!ffmpeg)('readback reads a render with the text reader and writes readback.json', async () => {

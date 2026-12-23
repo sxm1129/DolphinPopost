@@ -41,6 +41,7 @@ export interface ComposeMasterClipInput {
   secondaryClips: readonly SecondaryClipInput[];
   outPath: string;
   targetTotalDurationSec?: number;
+  templateClock?: { fps: number; frames: number; lastShotFrames: number };
   signal?: AbortSignal;
   redact?: string;
 }
@@ -246,6 +247,16 @@ export async function composeMasterClip(input: ComposeMasterClipInput): Promise<
   const w = roundDim(input.width);
   const h = roundDim(input.height);
   const fps = Math.max(1, Math.round(input.fps));
+  const hostExpectedTotalSec = input.hostClips.reduce(
+    (sum, c) => sum + (Number.isFinite(c.targetDurationSec) && c.targetDurationSec > 0 ? c.targetDurationSec : 0),
+    0,
+  );
+  const clock = input.templateClock;
+  const requestedSec = clock ? clock.frames / clock.fps : input.targetTotalDurationSec;
+  const targetSec =
+    typeof requestedSec === 'number' && Number.isFinite(requestedSec) && requestedSec > 0
+      ? requestedSec
+      : hostExpectedTotalSec;
 
   try {
     // 1. Normalize each host segment (strict duration trim/pad + strip stray audio in clone_narration).
@@ -284,9 +295,20 @@ export async function composeMasterClip(input: ComposeMasterClipInput): Promise<
       const concatStreams = Array.from({ length: n }, (_, idx) =>
         input.stripHostAudio ? `[${idx}:v:0]` : `[${idx}:v:0][${idx}:a:0]`,
       ).join('');
-      const filterGraph = input.stripHostAudio
-        ? `${concatStreams}concat=n=${n}:v=1:a=0[vout]`
-        : `${concatStreams}concat=n=${n}:v=1:a=1[vout][aout]`;
+      // Each segment's -t is rounded separately. Enforce the full timeline in frames during
+      // the existing concat encode so the last template frame still has a source sample.
+      let frames = Math.ceil(targetSec * fps);
+      if (clock) {
+        // A "continue" shot starts at a rounded source frame. Fill rounds the remaining
+        // span separately, so the last sample can fall just beyond the duration ceiling.
+        const start = Math.round(((clock.frames - clock.lastShotFrames) * fps) / clock.fps);
+        const lastOffset = Math.round(((clock.lastShotFrames - 1) * fps) / clock.fps);
+        frames = Math.max(Math.ceil((clock.frames * fps) / clock.fps), start + lastOffset + 1);
+      }
+      const concat = input.stripHostAudio
+        ? `${concatStreams}concat=n=${n}:v=1:a=0[video]`
+        : `${concatStreams}concat=n=${n}:v=1:a=1[video][audio];[audio]apad,atrim=duration=${fmtSec(targetSec)}[aout]`;
+      const filterGraph = `${concat};[video]fps=${fps},tpad=stop_mode=clone:stop=${frames},trim=end_frame=${frames}[vout]`;
       concatArgs.push('-filter_complex', filterGraph, '-map', '[vout]');
       if (!input.stripHostAudio) {
         concatArgs.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2');
@@ -320,15 +342,7 @@ export async function composeMasterClip(input: ComposeMasterClipInput): Promise<
       }
     }
 
-    const hostExpectedTotalSec = input.hostClips.reduce(
-      (sum, c) => sum + (Number.isFinite(c.targetDurationSec) && c.targetDurationSec > 0 ? c.targetDurationSec : 0),
-      0,
-    );
-    const needsFinalTrim =
-      typeof input.targetTotalDurationSec === 'number' &&
-      Number.isFinite(input.targetTotalDurationSec) &&
-      input.targetTotalDurationSec > 0 &&
-      Math.abs(hostExpectedTotalSec - input.targetTotalDurationSec) >= 0.05;
+    const needsFinalTrim = normHosts.length === 1 && Math.abs(hostExpectedTotalSec - targetSec) >= 0.05;
 
     // 3. Ensure master track alone is emitted if there are no secondary windows.
     const validSecondary = input.secondaryClips.filter((c) => existsSync(c.path) && c.endSec > c.startSec);

@@ -227,6 +227,43 @@ describe('composer', () => {
     ).rejects.toThrow(/无有效音轨/);
   });
 
+  it.skipIf(!hasFfmpeg())('covers every template frame after joining fractional 24 fps host clips without a final encode', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-comp-frames-'));
+    dirs.push(dir);
+    const host = join(dir, 'host.mp4');
+    const out = join(dir, 'out.mp4');
+    makeColorMp4(host, 'red', 11);
+    for (const frames of [603, 606, 618, 621]) {
+      const duration = frames / 30;
+      const clip = { path: host, targetDurationSec: duration / 2, hasAudio: false };
+      let encodes = 0;
+      await composeMasterClip({
+        workDir: dir,
+        ffmpegBin: 'ffmpeg',
+        ffmpegEnv: process.env,
+        runner: (...args) => {
+          encodes++;
+          return realRunner(...args);
+        },
+        width: 160,
+        height: 284,
+        fps: 24,
+        stripHostAudio: true,
+        hostClips: [clip, clip],
+        secondaryClips: [],
+        outPath: out,
+        targetTotalDurationSec: duration,
+      });
+      const decoded = execFileSync('ffprobe', [
+        '-v', 'error', '-select_streams', 'v:0', '-count_frames', '-show_entries', 'stream=nb_read_frames',
+        '-of', 'csv=p=0', out,
+      ], { encoding: 'utf8' });
+      expect(Number(decoded)).toBeGreaterThanOrEqual(Math.round(((frames - 1) * 24) / 30) + 1);
+      expect(Number(decoded)).toBeLessThanOrEqual(Math.ceil(duration * 24));
+      expect(encodes).toBe(3);
+    }
+  }, 30_000);
+
   it.skipIf(!hasFfmpeg())('[R1] respects targetTotalDurationSec even when secondary clips are present', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'wb-comp-target-'));
     dirs.push(dir);

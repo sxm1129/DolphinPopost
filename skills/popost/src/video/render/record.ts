@@ -42,6 +42,8 @@ export interface RenderEntry {
   at: string;
   /** A render made with --draft while these speaking clips had no measured speech (sound/speech-gate.ts): never delivered. */
   draft?: string[];
+  /** The MP4 missed the reference or requested duration by more than the tolerance (project/check-length.ts). */
+  lengthFailed?: boolean;
   /** The render's frame rate, and its shots and transitions with their states (a shot's kind is left out), and its person windows. */
   fps?: number;
   units?: StoredUnit[];
@@ -183,8 +185,8 @@ const compareCommand = async (rt: Runtime, out: string, last: CompareEntry | und
 
 /** What a render lacks before it can be delivered, as render, compare, look and readback print it. */
 export interface Delivery {
-  review: { unseen: Record<string, unknown>[]; worstUnseen: { shot: number; look?: string }[]; compared?: boolean; unplaced?: string[] };
-  /** Every shot, transition and person window seen, every worst shot of the last compare seen since it, compared when the project was, no draft, every person window with its subject. */
+  review: { unseen: Record<string, unknown>[]; worstUnseen: { shot: number; look?: string }[]; compared?: boolean; unplaced?: string[]; lengthFailed?: boolean };
+  /** Fully reviewed, no draft, correct length, every person window with its subject. */
   deliverable: boolean;
   /** The sentences of next that say what is left (none when nothing is). */
   left: string[];
@@ -212,17 +214,19 @@ const unseenLook = async (rt: Runtime, render: RenderEntry, s: SeenState, last: 
 
 /** What the record says of a render's review; compare: whether next names the compare of a state never compared (render names it anyway). */
 const deliveryOf = async (rt: Runtime, record: ProjectRecord, render: RenderEntry, o: { compare: boolean }): Promise<Delivery | undefined> => {
-  const s = seenState(record, render);
+  const s: SeenState | undefined = seenState(record, render) ?? (render.lengthFailed ? { unseen: [], worstUnseen: [] } : undefined);
   if (!s) return undefined;
   const last = s.last ?? record.compares.at(-1);
   const compare = o.compare && s.compared === false ? await compareCommand(rt, shown(rt, render.out), last) : undefined;
   const fps = render.fps ?? 30;
   const unplaced = unplacedOf(render);
   const look = await unseenLook(rt, render, s, last);
+  const left = leftSentences(s, { unseenLook: look, ...(look.includes(' --unseen') ? {} : { windowLook: 'popost video look ' + shown(rt, render.out) + ' --unseen --out review/unseen-' + render.video.slice(0, 6) }), ...(compare ? { compare } : {}), ...(unplaced.length ? { unplaced } : {}) });
+  if (render.lengthFailed) left.unshift('This render failed the length check. Run popost video check ' + shown(rt, record.project) + ', correct the length and render again.');
   return {
-    review: { unseen: s.unseen.map((u) => unitEntry(u, fps)), worstUnseen: s.worstUnseen.map((w) => ({ shot: w.shot, ...(w.look ? { look: w.look } : {}) })), ...(s.compared === undefined ? {} : { compared: s.compared }), ...(unplaced.length ? { unplaced } : {}) },
-    deliverable: !render.draft?.length && !s.unseen.length && !s.worstUnseen.length && s.compared !== false && !unplaced.length,
-    left: leftSentences(s, { unseenLook: look, ...(look.includes(' --unseen') ? {} : { windowLook: 'popost video look ' + shown(rt, render.out) + ' --unseen --out review/unseen-' + render.video.slice(0, 6) }), ...(compare ? { compare } : {}), ...(unplaced.length ? { unplaced } : {}) }),
+    review: { unseen: s.unseen.map((u) => unitEntry(u, fps)), worstUnseen: s.worstUnseen.map((w) => ({ shot: w.shot, ...(w.look ? { look: w.look } : {}) })), ...(s.compared === undefined ? {} : { compared: s.compared }), ...(unplaced.length ? { unplaced } : {}), ...(render.lengthFailed ? { lengthFailed: true } : {}) },
+    deliverable: !render.lengthFailed && !render.draft?.length && !s.unseen.length && !s.worstUnseen.length && s.compared !== false && !unplaced.length,
+    left,
   };
 };
 
@@ -245,7 +249,7 @@ const storedUnit = (u: PictureUnit, video: string): StoredUnit => {
  * clips without measured speech of a render made with --draft, kept with it so that no later step delivers it. units
  * and fps: its shots and transitions (render/units.ts), what a look at it covers.
  */
-export const reviewRender = async (rt: Runtime, projectDir: string, out: string, o: { draft?: readonly string[]; units?: readonly PictureUnit[]; fps?: number; unplaced?: readonly string[] } = {}): Promise<RenderReview> => {
+export const reviewRender = async (rt: Runtime, projectDir: string, out: string, o: { draft?: readonly string[]; units?: readonly PictureUnit[]; fps?: number; unplaced?: readonly string[]; lengthFailed?: boolean } = {}): Promise<RenderReview> => {
   const project = await real(rt, projectDir);
   const file = recordFile(rt, project);
   const found = await readRecord(rt, file);
@@ -255,6 +259,7 @@ export const reviewRender = async (rt: Runtime, projectDir: string, out: string,
   const units = (o.units ?? []).map((u) => storedUnit(u, video));
   const entry: RenderEntry = {
     out: outAbs, video, picture: await pictureHash(rt, projectDir), at: rt.now().toISOString(), ...(o.draft?.length ? { draft: [...o.draft] } : {}),
+    ...(o.lengthFailed ? { lengthFailed: true } : {}),
     ...(o.fps ? { fps: o.fps } : {}), ...(units.length ? { units } : {}), ...(o.unplaced?.length ? { unplaced: [...o.unplaced] } : {}),
   };
   const before = record.renders.at(-1);
@@ -273,7 +278,7 @@ export interface CompareReview extends RoundReview {
   delivery?: Delivery;
 }
 
-/** The render of a project that a file is: by its bytes (it may have moved), else the latest render written there. */
+/** Identical bytes can have different length requirements. Prefer the original output, then a moved file, then the path alone. */
 const findRender = async (rt: Runtime, video: string, path: string): Promise<{ file: string; record: ProjectRecord; render: RenderEntry } | undefined> => {
   const dir = reviewsDir(rt);
   const names = (await rt.fs.readdir(dir).catch(() => [] as string[])).filter((n) => n.endsWith('.json'));
@@ -283,7 +288,7 @@ const findRender = async (rt: Runtime, video: string, path: string): Promise<{ f
   }))).flat();
   const latest = (test: (r: RenderEntry) => boolean) =>
     records.flatMap(({ file, record }) => record.renders.filter(test).map((render) => ({ file, record, render }))).sort((a, b) => a.render.at.localeCompare(b.render.at)).at(-1);
-  return latest((r) => r.video === video) ?? latest((r) => r.out === path);
+  return latest((r) => r.video === video && r.out === path) ?? latest((r) => r.video === video) ?? latest((r) => r.out === path);
 };
 
 /** The project directory a render was made from, when the file is a render the record knows. */

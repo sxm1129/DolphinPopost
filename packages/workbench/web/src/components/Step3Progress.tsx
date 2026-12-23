@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { JobRecord, JobStage, JobStatus } from '../../../shared/types.ts';
 import { api } from '../api.ts';
+import { getReanalyzeWarning } from '../hooks/useJobDraft.ts';
+import { requiresMultiShotCostConfirm } from './Step2ReviewPlan.tsx';
 
 const STAGES: Array<{ id: JobStage; label: string }> = [
   { id: 'trim', label: '区间裁切' },
@@ -36,7 +38,7 @@ interface Props {
 
 export function getStep3ActionConfirmMessage(
   action: 'retry_produce' | 'retry_analyze' | 'reanalyze',
-  job: Pick<JobRecord, 'plan' | 'result'>,
+  job: Pick<JobRecord, 'plan' | 'status' | 'result' | 'assets'>,
 ): string | null {
   const hasStudioMod = Boolean(job.result?.studioModifiedAt);
   if (action === 'retry_produce') {
@@ -45,16 +47,7 @@ export function getStep3ActionConfirmMessage(
     }
     return null;
   }
-  if (action === 'reanalyze' || action === 'retry_analyze') {
-    if (hasStudioMod) {
-      return '检测到该任务已在 Popost Video Studio 中手动修改过，重新拆解规划将清空当前脚本方案、定妆照与已有成片，并覆盖 Studio 的手动修改。确定继续吗？';
-    }
-    if (job.plan) {
-      return '重新拆解规划将清空当前的脚本方案、预估费用与已生成的定妆照，并从阶段一重新执行拆解。确定继续吗？';
-    }
-    return null;
-  }
-  return null;
+  return getReanalyzeWarning(job);
 }
 
 export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
@@ -83,6 +76,7 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
   const isCancelled = job.status === 'cancelled';
   const canRetry = isFailed || isCancelled;
   const shouldRetryProduce = STAGE2_STAGES.has(job.stage) && Boolean(job.plan);
+  const reviewRetryCost = shouldRetryProduce && job.plan && requiresMultiShotCostConfirm(job.plan);
   const hasRefVideo = Boolean(job.assets?.some((a) => a.role === 'ref_video'));
   const hasPersonImage = Boolean(job.assets?.some((a) => a.role === 'person_image'));
   const hasRefAudio = Boolean(job.assets?.some((a) => a.role === 'ref_audio'));
@@ -132,6 +126,11 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
 
   const handleRetry = async () => {
     if (actionBusy) return;
+    if (reviewRetryCost) {
+      if (onGoStep) onGoStep(2);
+      else onError('请返回步骤②核对多镜头生成费用后再重试');
+      return;
+    }
     const confirmMsg = getStep3ActionConfirmMessage(
       shouldRetryProduce ? 'retry_produce' : 'retry_analyze',
       job,
@@ -239,12 +238,14 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
                     ? '克隆旁白模式需要先上传参考人声'
                     : !shouldRetryProduce && !hasRefVideo
                       ? '请先上传参考视频'
-                      : shouldRetryProduce
-                        ? '从阶段二断点续跑生视频与渲染'
-                        : '从阶段一重试拆解与规划'
+                      : reviewRetryCost
+                        ? '返回步骤②核对多镜头生成费用后重试'
+                        : shouldRetryProduce
+                          ? '从阶段二断点续跑生视频与渲染'
+                          : '从阶段一重试拆解与规划'
                 }
               >
-                {retrying ? '启动中...' : '断点续跑 / 重试'}
+                {retrying ? '启动中...' : reviewRetryCost ? '返回步骤②确认费用后重试' : '断点续跑 / 重试'}
               </button>
             </>
           )}

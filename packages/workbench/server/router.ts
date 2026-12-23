@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   copyFileSync,
   createReadStream,
@@ -160,6 +160,7 @@ const DEFAULT_JOB_TITLE = '新爆款视频复刻';
 const PROBE_TIMEOUT_MS = 30_000;
 const SAFE_LANGUAGE_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
 const STUDIO_SYNC_MTIME_SKEW_MS = 2000;
+const MAX_STUDIO_SOURCE_BYTES = 16 * 1024 * 1024;
 
 function createBoundedProbeRunner(signal: AbortSignal, timeoutMs = PROBE_TIMEOUT_MS): ChildRunner {
   return (cmd, args) =>
@@ -909,6 +910,35 @@ function findNewestStudioExport(projectDir: string): StudioExportCandidate | nul
   return candidates[0] ?? null;
 }
 
+// Studio renders a snapshot. A save during rendering can predate the resulting MP4.
+function studioExportIsStale(projectDir: string, candidate: StudioExportCandidate): boolean {
+  const videoPath = resolveInside(projectDir, 'video.json');
+  if (!videoPath) return true;
+  try {
+    if (candidate.relPath.startsWith('project/.studio/exports/')) {
+      const markerPath = resolveInside(projectDir, '.studio/last-export.json');
+      if (!markerPath) return true;
+      const marker = readSafeMarkerFile(markerPath);
+      if (marker.exists) {
+        if (marker.error) return true;
+        const info = JSON.parse(marker.content);
+        const file = typeof info?.file === 'string' ? resolve(projectDir, info.file) : null;
+        const matchesExport = file === candidate.absPath || file === join(dirname(projectDir), candidate.relPath);
+        if (matchesExport && typeof info.sourceHash === 'string') {
+          const source = readSafeMarkerFile(videoPath, MAX_STUDIO_SOURCE_BYTES);
+          if (!source.exists || source.error) return true;
+          const hash = createHash('sha256').update(JSON.stringify(JSON.parse(source.content))).digest('hex');
+          return hash !== info.sourceHash;
+        }
+      }
+    }
+    // Legacy exports have no snapshot metadata.
+    return existsSync(videoPath) && statSync(videoPath).mtimeMs > candidate.mtimeMs;
+  } catch {
+    return true;
+  }
+}
+
 function enrichJobWithStudioState(
   job: JobRecord,
   db: WorkbenchDb,
@@ -933,13 +963,14 @@ function enrichJobWithStudioState(
 
     const finalAsset = db.getAssetByRole(job.id, 'final_mp4');
     const finalAssetMs = finalAsset ? Date.parse(finalAsset.createdAt) || 0 : 0;
-    const baselineMs = Math.max(finalMtimeMs, finalAssetMs);
+    // Recording the asset can happen after a new Studio save. Use the actual file when present.
+    const baselineMs = hasFinalFile ? finalMtimeMs : finalAssetMs;
 
     let studioModifiedAt: string | undefined;
     if (baselineMs > 0) {
       try {
         const vjStat = statSync(join(projectDir, 'video.json'));
-        if (vjStat.isFile() && vjStat.mtimeMs > baselineMs + STUDIO_SYNC_MTIME_SKEW_MS) {
+        if (vjStat.isFile() && vjStat.mtimeMs > baselineMs) {
           studioModifiedAt = new Date(vjStat.mtimeMs).toISOString();
         }
       } catch {
@@ -949,7 +980,8 @@ function enrichJobWithStudioState(
 
     const newestExport = baselineMs > 0 ? findNewestStudioExport(projectDir) : null;
     const studioExportAvailable = Boolean(
-      newestExport && newestExport.mtimeMs > (hasFinalFile ? finalMtimeMs : baselineMs) + STUDIO_SYNC_MTIME_SKEW_MS,
+      newestExport && newestExport.mtimeMs > baselineMs + STUDIO_SYNC_MTIME_SKEW_MS &&
+        !studioExportIsStale(projectDir, newestExport),
     );
 
     let anchorPromptStale = false;
@@ -2616,6 +2648,12 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               sendJson(res, 404, { error: '未找到可用的 Studio 导出成片（project/.studio/exports/*.mp4 或 project/out.mp4）' });
               return;
             }
+            const ensureCurrentExport = () => {
+              if (studioExportIsStale(projectDir, newest)) {
+                throw new HttpError(409, 'Studio 工程已修改，请重新导出后再同步成片');
+              }
+            };
+            ensureCurrentExport();
             const outDir = resolveInside(currentJob.workDir, 'project/out');
             if (!outDir) {
               throw new HttpError(403, 'Forbidden output directory');
@@ -2646,6 +2684,8 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                 safeRmPath(tmpCopy);
                 throw new HttpError(400, 'Studio 导出文件未完成或无法读取，请等待导出完成后重试');
               }
+              // The Studio session can save changes while the media probe is running.
+              ensureCurrentExport();
               renameSync(tmpCopy, finalAbs);
               finalStat = statSync(finalAbs);
               if (finalStat.mtimeMs < newest.mtimeMs) {
