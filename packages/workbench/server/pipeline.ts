@@ -2669,17 +2669,22 @@ export class ReplicationPipeline {
         // Keep the actual source audio. The video model only supplies picture.
         activeClipRel = 'assets/source-edit-mux.mp4';
         activeClipAbs = join(job.workDir, 'project', activeClipRel);
-        // Resolve "continue" in the template clock so per-cut rounding cannot
-        // demand an extra frame at the end of a full-length 24 fps response.
         const fps = safeFpsFromProbe(template?.canvas?.fps);
         const frames = template?.frames ?? Math.round(plan.referenceDurationSec * fps);
+        // Preserve cut times. Some edits end 3 frames early at 24 fps. Bound the
+        // hold to ~125 ms on the template clock, regardless of the audio length.
+        const tailFrames = Math.max(1, Math.round(fps * 0.125));
         const mux = await this.runner(ffmpegBin, [
-          '-y', '-v', 'error', '-i', hostOut, '-i', refClipAbs, '-map', '0:v:0', '-map', '1:a:0?',
-          '-vf', `setpts=PTS-STARTPTS,fps=${fps},tpad=stop_mode=clone:stop=1,trim=end_frame=${frames}`,
+          '-y', '-v', 'error', '-progress', 'pipe:1', '-i', hostOut, '-i', refClipAbs, '-map', '0:v:0', '-map', '1:a:0?',
+          '-vf', `setpts=PTS-STARTPTS,fps=${fps},tpad=stop_mode=clone:stop=${tailFrames},trim=end_frame=${frames}`,
           '-t', String(frames / fps), '-c:v', 'libx264', '-crf', '16', '-pix_fmt', 'yuv420p', '-c:a', 'copy', activeClipAbs,
         ], { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey });
         assertNotAborted(signal);
         if (mux.code !== 0 || !existsSync(activeClipAbs)) throw new Error('原视频编辑结果无法与原声合并，请检查视频输出。');
+        const written = [...mux.stdout.matchAll(/^frame= *(\d+)/gm)].at(-1)?.[1];
+        if (written !== undefined && Number(written) < frames) {
+          throw new Error(`原视频编辑回片过短，补尾后仅 ${written}/${frames} 帧，无法保持原切点和时长。`);
+        }
       }
       // Independent materials stay editable. Native speech needs a continuous audio receipt,
       // and secondary windows or long shots need a master track on the template's exact clock.

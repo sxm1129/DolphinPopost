@@ -3239,6 +3239,7 @@ describe('ReplicationPipeline & helpers', () => {
         db: h.db,
         configStore: asrCfg,
         hub: h.hub,
+        fetchImpl: makeStandardFetch(),
         runner: async (cmd, args) => {
           const joined = args.join(' ');
           if (cmd.includes('ffmpeg')) {

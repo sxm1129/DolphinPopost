@@ -533,6 +533,23 @@ it('separates missed events from motion amount and seeks both players to the wor
   expect(request).not.toHaveBeenCalled();
 });
 
+it('separates mean target improvement from the lowest individual frame match', () => {
+  withSourceEdit();
+  withOutput();
+  job.result!.quality = {
+    status: 'needs_review', checkedAt: job.updatedAt, reasons: [], issues: [],
+    shots: [{ shot: 1, fromSec: 0, toSec: 5, atSec: 3, status: 'needs_review',
+      score: .96, scores: {}, visual: [{ clipId: 'source-edit', target: 'anchor', subject: .86, semantic: .99,
+        editMatch: { before: .913, after: .909 }, direction: 'left', otherDirection: 'left',
+        atSec: 3, outputAtSec: 3, reversed: false, status: 'needs_review' }] }],
+  };
+  act(() => root.render(createElement(Step4Deliver, { ...props, job })));
+  const text = container.querySelector('[aria-label="成片质检"]')!.textContent;
+  expect(text).toContain('主体外观 86%');
+  expect(text).toContain('目标图平均匹配度 91.3% → 90.9%');
+  expect(text).toContain('-0.4 个百分点');
+});
+
 it('explains paired visual evidence and seeks directly to the affected clip', async () => {
   withOutput();
   job.result!.quality = {

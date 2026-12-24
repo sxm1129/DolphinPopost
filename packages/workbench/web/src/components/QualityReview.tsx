@@ -72,6 +72,10 @@ function ShotDiagnosis({ shot, issues, onSeek }: {
           <span className={scoreClass('subject', check.subject)}>
             主体外观 {pct(check.subject)}（{check.target === 'anchor' ? check.clipId === 'source-edit' ? '目标图' : '指定人物图' : '参考片'}）
           </span>
+          {check.editMatch && <span>
+            目标图平均匹配度 {pct(check.editMatch.before)} → {pct(check.editMatch.after)}
+            （原片 → 成片，变化 {Number(((check.editMatch.after - check.editMatch.before) * 100).toFixed(2))} 个百分点）
+          </span>}
           <span className={scoreClass('semantic', check.semantic)}>场景语义 {pct(check.semantic)}</span>
           {check.reversed && <strong className="wb-quality-low">起止顺序相反</strong>}
           {check.temporal === 'frozen' && <strong className="wb-quality-low">成片定格</strong>}

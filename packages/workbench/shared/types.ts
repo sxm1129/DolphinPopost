@@ -165,6 +165,8 @@ export interface VisualCheck {
   clipId?: string;
   target: 'anchor' | 'reference';
   subject: number;
+  /** Mean target similarity at the same five phases, independent of the worst frame. */
+  editMatch?: { before: number; after: number };
   semantic: number;
   direction: keyof typeof MOTION_LABELS;
   otherDirection: keyof typeof MOTION_LABELS;

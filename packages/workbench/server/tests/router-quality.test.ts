@@ -14,6 +14,7 @@ import { JobQueue } from '../queue.ts';
 import { mapReferenceShots } from '../reference-shots.ts';
 import { createRequestHandler } from '../router.ts';
 import { sourceEditPlan } from '../source-edit.ts';
+import { visualStamp } from '../vision.ts';
 import { StudioProcessPool } from '../studio-pool.ts';
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -336,6 +337,24 @@ it('refuses manual approval of hard similarity failures even for a current repor
   expect(report).toMatchObject({ status: 'needs_iteration', composite: 0.5 });
   expect(report.canApprove).toBeFalsy();
   expect((await call('quality/approve', report)).status).toBe(409);
+});
+
+it('expires a source edit approval without the paired target check, but keeps ordinary visual stamps', async () => {
+  const { job, db, jobs, call, plan, produce } = await setupEdit();
+  const edited = db.updateJob(job.id, { plan, status: 'completed', stage: 'done',
+    result: { outputMp4Url: '/project/out/final.mp4' } })!;
+  const legacy = visualStamp({ ...edited, assets: db.listAssets(job.id), anchorStrategy: 'raw_original' });
+  expect((await call('quality/recheck')).status).toBe(200);
+  const current = db.getJob(job.id)!.result!;
+  expect(current.quality?.visualStamp).not.toBe(legacy);
+  const stale = { ...current.quality!, visualStamp: legacy, canApprove: true, status: 'needs_review' as const };
+  db.updateJob(job.id, { result: { ...current, quality: stale } });
+  expect((await call('quality/approve', stale)).status).toBe(409);
+  db.updateJob(job.id, { result: { ...current, quality: { ...stale, status: 'accepted', canApprove: false } } });
+  const detail = await (await fetch(jobs + '/' + job.id)).json() as { job: JobRecord };
+  expect(detail.job.result?.quality?.status).toBe('needs_review');
+  expect(detail.job.result?.quality?.reasons.join('')).toContain('重新质检');
+  expect(produce).not.toHaveBeenCalled();
 });
 
 it('expires approvals and pending review permissions made under the old thresholds on list, detail and approve', async () => {

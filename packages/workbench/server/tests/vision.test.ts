@@ -152,6 +152,16 @@ it.runIf(tools.vision && tools.ffmpegAvailable)('distinguishes temporal agreemen
   }
 }, 190_000);
 
+it.runIf(tools.vision)('keeps repeated phases above the floor and the one-point edit boundary stable', () => {
+  const result = execFileSync(tools.vision!.python, ['-I', '-c', [
+    'import json, runpy, sys, numpy as np',
+    'mean = runpy.run_path(sys.argv[1])["target_mean"]',
+    'levels = [.9965500235557556, .49985000491142273, .8406500220298767, .8506500124931335]',
+    'print(json.dumps([mean(np.array([x]*5 + [0], dtype=np.float32)) for x in levels]))',
+  ].join('\n'), join(tools.repoRoot, 'packages/workbench/tools/vision.py')], { encoding: 'utf8' });
+  expect(JSON.parse(result)).toEqual([.9966, .4999, .8407, .8507]);
+}, 60_000);
+
 it.runIf(tools.vision && tools.ffmpegAvailable)('keeps rounded cuts half-open on each clock and accepts the final frame at 2 fps', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wb-vision-cut-'));
   try {
@@ -163,12 +173,20 @@ it.runIf(tools.vision && tools.ffmpegAvailable)('keeps rounded cuts half-open on
       execFileSync(tools.ffmpegBin, ['-nostdin', '-v', 'error', '-f', 'lavfi', '-i', `color=red:s=160x90:r=${fps}:d=4`,
         '-vf', `drawbox=color=blue:t=fill:enable='gte(n,${frames})'`, '-c:v', 'libx264', join(dir, name)]);
     }
+    execFileSync(tools.ffmpegBin, ['-nostdin', '-v', 'error', '-i', join(dir, 'project/out/final.mp4'),
+      '-frames:v', '1', join(dir, 'inputs/target.png')]);
     const rows = await readEvidence(reader, [
       { reference: { from: 0, to: .42 }, other: { from: 0, to: .5 } },
       { reference: { from: .42, to: 4 }, other: { from: .5, to: 4 } },
       { reference: { from: .44, to: .45 }, other: { from: .5, to: 1 }, exactStart: true, exactEnd: true },
       { reference: { from: .42, to: .47 }, other: { from: .5, to: 1 }, exactStart: true, exactEnd: true },
-    ], signal);
+      { reference: { from: 0, to: .42 }, other: { from: 0, to: .5 }, sourceEdit: true, useAnchor: true },
+      { reference: { from: .42, to: 4 }, other: { from: 0, to: .5 }, sourceEdit: true, useAnchor: true },
+    ], signal, 'inputs/target.png');
+    expect(rows?.[0]?.editMatch).toBeUndefined();
+    expect(rows?.[4]?.editMatch?.before).toBeGreaterThan(.99);
+    expect(rows?.[4]?.editMatch?.after).toBeGreaterThan(.99);
+    expect(rows?.[5]?.editMatch?.before).toBeLessThan(rows?.[5]?.editMatch?.after ?? 0);
     expect(rows?.[0]?.outputAtSec).toBe(0);
     expect(rows?.[0]?.atSec).toBeLessThan(10 / 24);
     expect(rows?.[0]?.semantic).toBeGreaterThan(.99);

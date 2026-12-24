@@ -168,6 +168,34 @@ describe('pipeline multi-clip orchestration', () => {
     }
   });
 
+  it.skipIf(spawnSync('ffmpeg', ['-version']).status !== 0).each([117, 116])(
+    'only bridges a short edit tail across the original cut (%i of 120 frames)', async returned => {
+      const source = execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=24:d=5',
+        '-c:v', 'libx264', '-f', 'matroska', 'pipe:1']);
+      const { db, workDir, job, pipeline, signal, template } = editFixture(async (_, args) => {
+        execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=24',
+          '-frames:v', String(returned), '-c:v', 'libx264', args[3]!]);
+        return { code: 0, stdout: '', stderr: '' };
+      }, source);
+      db.updateJob(job.id, { trimEndSec: 5 });
+      template.canvas.fps = 24;
+      template.frames = 120;
+      template.shots = [{ frames: 72 }, { frames: 48 }];
+      await pipeline.runAnalyzeStage(job.id, signal);
+      await pipeline.runProduceStage(job.id, signal, [], () => true);
+      if (returned === 116) {
+        expect(db.getJob(job.id)?.errorMessage).toContain('回片过短');
+        expect(existsSync(join(workDir, 'project/out/final.mp4'))).toBe(false);
+        return;
+      }
+      expect(db.getJob(job.id)?.errorMessage).toBeNull();
+      const count = (file: string) => execFileSync('ffmpeg', ['-v', 'error', '-i', join(workDir, 'project/assets', file),
+        '-map', '0:v', '-f', 'framemd5', 'pipe:1'], { encoding: 'utf8' }).match(/^0,/gm)?.length;
+      expect(count('source-edit.mp4')).toBe(117);
+      expect(count('source-edit-mux.mp4')).toBe(120);
+    },
+  );
+
   it.each(['approval', 'target', 'clip', 'strategy', 'duration'])('does not post edits with invalid %s', async fault => {
     const { db, job, target, pipeline, workDir, signal, paid } = editFixture();
     if (fault === 'duration') db.updateJob(job.id, { trimEndSec: 16 });

@@ -125,8 +125,9 @@ it('uses measured temporal agreement only to resolve ambiguous motion, preservin
   }
 });
 
-it('uses the uploaded target for every original edit cut and limits repairs to the affected interval', async () => {
-  const { job, run, compare, success } = fixture();
+function sourceEditFixture() {
+  const context = fixture();
+  const { job } = context;
   job.anchorStrategy = 'source_edit';
   job.plan!.editInputKey = 'bound';
   job.plan!.shots = [{ id: 'source-edit', kind: 'host_talk', prompt: '更换商品', seconds: 6,
@@ -134,10 +135,42 @@ it('uses the uploaded target for every original edit cut and limits repairs to t
   job.assets = (['anchor_image', 'person_image'] as const).map(role => ({
     id: role, role, relPath: role + '.png', createdAt: '', url: '', sizeBytes: 1, filename: role, mime: 'image/png', jobId: job.id,
   }));
+  return context;
+}
+
+it('checks for target improvement on each edit, even for a close target and nearly exact copy', async () => {
+  const { run, success } = sourceEditFixture();
+  const edits = [{ before: .57, after: .97 }, { before: .96, after: .97 }, { before: .99, after: .96 }];
+  const { quality } = await run(success, { vision: async spans => spans.map((s, index) =>
+    ({ index, ...match, subject: .92, editMatch: s.sourceEdit ? edits[index] : undefined })) });
+  expect(quality.status).toBe('needs_review');
+  expect(quality.canApprove).toBe(true);
+  expect(quality.shots?.map(s => s.status)).toEqual(['accepted', 'needs_review', 'needs_review']);
+  expect(quality.shots?.[1]?.visual?.[0]?.editMatch).toEqual(edits[1]);
+  expect(quality.issues.map(i => i.shot)).toEqual([2, 3]);
+  for (const issue of quality.issues) {
+    expect(issue.reason).toContain('替换');
+    expect(issue.repairs).toBeUndefined();
+  }
+});
+
+it('requires a complete original and edited target comparison before a source edit can pass', async () => {
+  const { run, success } = sourceEditFixture();
+  for (const editMatch of [undefined, { before: .6 }, { before: .1, after: 3 }, { before: false, after: .9 }]) {
+    const { quality } = await run(success, { vision: async spans => spans.map((_, index) =>
+      ({ index, ...match, editMatch })) });
+    expect(quality.status).toBe('needs_review');
+    expect(quality.canApprove).toBeFalsy();
+  }
+});
+
+it('uses the uploaded target for every original edit cut and limits repairs to the affected interval', async () => {
+  const { job, run, compare, success } = sourceEditFixture();
   compare.shots[1]!.scores.picture = .2;
   const { quality } = await run(success, { vision: async (spans, target) => {
     if (target !== 'person_image.png' || spans.some(s => !s.useAnchor)) return [];
-    return spans.map((_, index) => ({ ...match, index, subject: index === 1 ? .5 : .95 }));
+    return spans.map((_, index) => ({ ...match, index, subject: index === 1 ? .5 : .95,
+      editMatch: { before: .4, after: index === 1 ? .6 : .97 } }));
   } });
   expect(quality.shots?.[1]?.visual?.[0]).toMatchObject({ target: 'anchor', clipId: 'source-edit', status: 'needs_iteration' });
   expect(quality.issues).toHaveLength(2);

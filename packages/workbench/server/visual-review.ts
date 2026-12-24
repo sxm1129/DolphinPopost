@@ -56,6 +56,11 @@ export function visualVerdict(row: Evidence, anchored: boolean, sourceEdit = fal
       : `保持${row.subjectLabel ?? '主体'}的外形、配色与画面占比，避免中途更换主体`);
     else hints.push(`还原参考镜头的语义，保持${row.action ?? '主体与场景的交互'}的起始状态、过程和结果`);
   }
+  if (sourceEdit && anchored && row.editMatch) {
+    // A close match can already exist in the original. Allow small codec fluctuations.
+    const gain = Math.round((row.editMatch.after - row.editMatch.before) * 10_000);
+    if (gain <= 100) review.push('目标图平均匹配度提升不超过 1 个百分点，请核实是否完成指定替换');
+  }
   const a = row.direction, b = row.otherDirection;
   const joint = !anchored && !failures.length && row.pairedFloor !== undefined && row.pairedFloor < JOINT_VISUAL_MIN;
   if (joint) {
@@ -99,7 +104,7 @@ export async function inspectVisual(job: JobRecord, comparison: FidelityComparis
   const anchor = subjectAnchor(job);
   const editing = job.anchorStrategy === 'source_edit';
   const requests = pairs.map(({ reference, other, host, mixed, exactStart, exactEnd }) =>
-    ({ reference, other, mixed, exactStart, exactEnd, useAnchor: !!anchor && host }));
+    ({ reference, other, mixed, exactStart, exactEnd, useAnchor: !!anchor && host, sourceEdit: editing && host }));
   const rows = reader && pairs.length && (!editing || anchor) ? await readEvidence(reader, requests, signal,
     pairs.some(p => p.host) ? anchor?.relPath : undefined) : undefined;
   let index = 0, missing = 0, failed = 0, pending = 0;
@@ -129,7 +134,7 @@ export async function inspectVisual(job: JobRecord, comparison: FidelityComparis
       const outputAtSec = (joint ? row.pairedOutputAtSec : undefined) ?? row.outputAtSec ?? time(span.other, row.phase);
       const { direction, otherDirection, action, otherAction, subject, semantic, reversed, continuity, temporal, pairedFloor } = row;
       checks.push({ clipId: span.clipId, target: anchored ? 'anchor' : 'reference', status, subject, semantic, direction,
-        otherDirection, action, otherAction, reversed, continuity, temporal, pairedFloor, atSec, outputAtSec });
+        otherDirection, action, otherAction, reversed, continuity, temporal, pairedFloor, editMatch: row.editMatch, atSec, outputAtSec });
       if (status === 'accepted') continue;
       if (status === 'needs_iteration') failed++;
       else pending++;

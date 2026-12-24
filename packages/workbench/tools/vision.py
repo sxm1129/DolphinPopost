@@ -226,6 +226,12 @@ def embed(features):
     return torch.nn.functional.normalize(matrix, dim=-1).cpu().numpy()
 
 
+def target_mean(scores):
+    # Keep a trajectory outlier in the hard floor, not in the paired mean.
+    # Float32 accumulation can round the mean below even a constant minimum.
+    return round(float(scores[:len(PHASES)].mean(dtype=np.float64)), 4)
+
+
 def classify(vectors, labels, text):
     scores = vectors @ text.T
     first, second = np.argsort(scores.mean(axis=0))[-2:][::-1]
@@ -284,6 +290,9 @@ def inspect(request):
             semantic = (full * scenes).sum(axis=1).clip(0, 1)
             anchored = anchor is not None and windows[index].get("useAnchor", False)
             subject = ((anchor if anchored else crops) * subjects).sum(axis=1).clip(0, 1)
+            if anchored and windows[index].get("sourceEdit"):
+                before = (anchor * crops[:len(PHASES)]).sum(axis=1).clip(0, 1)
+                row["editMatch"] = dict(before=target_mean(before), after=target_mean(subject))
             # Demand both a substantial state change and a better match at
             # *both* ends when swapped. Static scenes have no testable order.
             last = len(PHASES) - 1
