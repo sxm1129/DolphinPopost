@@ -91,7 +91,9 @@ def video_windows(file, windows, key):
                 yield None
                 continue
             samples = [min(frames, key=lambda pair: abs(pair[0] - start - p * (end-start))) for p in PHASES]
-            yield [f for _, f in samples], motion([f for _, f in frames]), [t for t, _ in samples], frames
+            pan = np.zeros((len(frames), 2))
+            direction = motion([f for _, f in frames], pan)
+            yield [f for _, f in samples], direction, [t for t, _ in samples], frames, pan.cumsum(axis=0)
     finally:
         capture.release()
 
@@ -155,14 +157,14 @@ def trajectory(ref, other):
     return None, extra
 
 
-def motion(frames):
+def motion(frames, pan=None):
     """Signed local optical flow after subtracting coherent background translation."""
     if len(frames) < 3:
         return "unknown"
     gray = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames]
     h, w = gray[0].shape
     vectors, change, central = [], [], []
-    for a, b in zip(gray, gray[1:]):
+    for i, (a, b) in enumerate(zip(gray, gray[1:]), 1):
         change.append(np.mean(cv2.absdiff(a, b) > 14))
         points = cv2.goodFeaturesToTrack(a, 180, .01, 5)
         if points is None:
@@ -175,7 +177,10 @@ def motion(frames):
         delta = screen.copy()
         border = np.max(abs(origin - .5), axis=1) > .38
         if border.sum() >= 6 and np.ptp(origin[border], axis=0).min() > .55:
-            delta -= np.median(delta[border], axis=0)
+            shift = np.median(delta[border], axis=0)
+            delta -= shift
+            if pan is not None:
+                pan[i] = shift
         active = delta[np.linalg.norm(delta, axis=1) > .003]
         if len(active) >= 2:
             vectors.append(np.median(active, axis=0))
@@ -260,21 +265,30 @@ def inspect(request):
     paired = "other" in windows[0]
     reference = video_windows("inputs/ref-clip.mp4", windows, "reference")
     output = video_windows("project/out/final.mp4", windows, "other") if paired else None
-    anchor = None
+    anchor = regions = None
     if request.get("anchor"):
         path = Path(request["anchor"]).resolve(strict=True)
         if not path.is_relative_to(Path.cwd()):
             raise ValueError("invalid anchor")
-        anchor = encode([foreground(cv2.imread(str(path)))])
+        image = cv2.imread(str(path))
+        anchor = encode([foreground(image)])
+        if any(window.get("edit") for window in windows):
+            # Isolated Python excludes the script directory. Only import the
+            # bundled adapter, never a module in the job's working directory.
+            sys.dont_write_bytecode = True
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from edit_regions import MODEL, Regions
+            if MODEL.is_file():
+                regions = Regions(image, encode)
     results, recurring = [], []
     for index, sample in enumerate(reference):
         other_sample = next(output) if paired else None
         if sample is None or (paired and other_sample is None):
             results.append(None)
             continue
-        ref, direction, times, ref_frames = sample
+        ref, direction, times, ref_frames, ref_pan = sample
         if paired:
-            other, other_direction, other_times, other_frames = other_sample
+            other, other_direction, other_times, other_frames, other_pan = other_sample
             temporal, extra = trajectory(ref_frames, other_frames)
             if extra and extra[1][0] not in other_times:
                 for (t, frame), images, stamps in zip(extra, (ref, other), (times, other_times)):
@@ -293,6 +307,10 @@ def inspect(request):
             if anchored and windows[index].get("sourceEdit"):
                 before = (anchor * crops[:len(PHASES)]).sum(axis=1).clip(0, 1)
                 row["editMatch"] = dict(before=target_mean(before), after=target_mean(subject))
+                edit = windows[index].get("edit")
+                if edit and regions:
+                    row["regions"] = regions.inspect(edit, ref_frames, other_frames, ref_pan, other_pan,
+                                                     times, other_times, len(PHASES))
             # Demand both a substantial state change and a better match at
             # *both* ends when swapped. Static scenes have no testable order.
             last = len(PHASES) - 1

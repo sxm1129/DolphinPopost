@@ -5,11 +5,14 @@ import { MOTION_LABELS, type JobPlan, type JobRecord, type PlannedShot, type Qua
 import { isActiveSecondaryShot, resolveShotMode } from './storyboard.ts';
 import type { ResolvedToolPaths } from './config.ts';
 import type { ChildRunner } from './pipeline.ts';
+import { editIntent, type EditIntent } from './edit-intent.ts';
+import { validRegions } from './edit-review.ts';
 
 type Span = { from: number; to: number };
 export type WindowPair = {
   reference: Span; other?: Span; useAnchor?: boolean; mixed?: boolean;
   exactStart?: boolean; exactEnd?: boolean; sourceEdit?: boolean;
+  edit?: EditIntent;
 };
 export const CUT_ROUNDING_SEC = .005001;
 export type VisionReader = (windows: WindowPair[], anchor?: string) => Promise<unknown>;
@@ -45,7 +48,7 @@ export function visualStamp(job: JobRecord) {
   return createHash('sha256').update(JSON.stringify([
     stamp('inputs/ref-clip.mp4'), anchor && [anchor.id, stamp(anchor.relPath)],
     layoutStamp(job.plan),
-    ...(job.anchorStrategy === 'source_edit' ? ['edit-match-v1'] : []),
+    ...(job.anchorStrategy === 'source_edit' ? ['edit-regions-v1', editIntent(job)] : []),
   ])).digest('hex');
 }
 
@@ -58,7 +61,7 @@ export function expireVisual(report: QualityReport, reason = '视觉参考已变
 }
 type Cue = { direction: Direction; action?: string; subjectLabel?: string };
 export type Evidence = Cue & Pick<VisualCheck, 'otherDirection' | 'otherAction' | 'subject' | 'semantic' |
-  'reversed' | 'continuity' | 'temporal' | 'pairedFloor' | 'editMatch'>
+  'reversed' | 'continuity' | 'temporal' | 'pairedFloor' | 'editMatch' | 'editTarget' | 'regions'>
   & { phase: number; atSec?: number; outputAtSec?: number; pairedAtSec?: number; pairedOutputAtSec?: number };
 
 // The adapter receives local times, never captions, topic, prompt text or credentials.
@@ -118,7 +121,14 @@ function evidence(row: Record<string, unknown>, window: WindowPair): Evidence | 
         !similarity(pair.before) || !similarity(pair.after) || pair.after < row.subject) return;
     editMatch = { before: pair.before, after: pair.after };
   }
-  return { ...reference, ...times, ...pairedTimes, editMatch, otherDirection: row.otherDirection, otherAction: label(row.otherAction),
+  const regions = window.edit && row.regions != null ? row.regions : undefined;
+  if (regions !== undefined && !validRegions(regions)) return;
+  const tracked = window.edit?.target !== 'unknown' && regions;
+  const editTarget = window.edit?.target;
+  return { ...reference, ...times, ...pairedTimes, editMatch, editTarget, regions,
+    direction: tracked && reference.direction === 'unknown' ? tracked.direction : reference.direction,
+    otherDirection: tracked && row.otherDirection === 'unknown' ? tracked.otherDirection : row.otherDirection,
+    otherAction: label(row.otherAction),
     temporal: row.temporal, pairedFloor: row.pairedFloor,
     subject: row.subject, semantic: row.semantic, phase: row.phase, reversed: row.reversed, continuity: row.continuity };
 }

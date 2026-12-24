@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { complete, inspectComparison, type FidelityComparison } from './fidelity.ts';
-import { inspectVisual } from './visual-review.ts';
+import { inspectVisual, measureVisual } from './visual-review.ts';
 import type { VisionReader } from './vision.ts';
 import { QUALITY_POLICY_VERSION, type JobRecord, type QualityReport } from '../shared/types.ts';
 import { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
@@ -92,8 +92,9 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
   const comparison = await run<Comparison>('compare', remeasure ? 'inputs/ref-clip.mp4' : 'ref/measure.json', OUTPUT);
   const compared = comparison.ok && comparison.body && complete(comparison.body, basis.shotCount) ? comparison.body : null;
   if (compared) {
-    inspectComparison(compared, quality, { failures, review, missing }, plan, input.templateFps);
-    await inspectVisual(job, compared, quality, { failures, review, missing }, input.vision, signal);
+    const visual = await measureVisual(job, compared, input.vision, signal);
+    inspectComparison(compared, quality, { failures, review, missing }, plan, input.templateFps, visual.verified);
+    inspectVisual(job, quality, { failures, review, missing }, visual);
   }
   else missing.push(remeasure ? '旧版分镜与当前测量未能对齐，请重新拆解参考片后再验收。'
     : '未取得完整的逐镜对比结果，请检查参考片测量文件后重新验收。');

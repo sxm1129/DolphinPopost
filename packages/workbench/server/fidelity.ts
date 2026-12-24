@@ -187,6 +187,7 @@ interface ShotChecks {
   cutIssue: boolean;
   eventMismatch: boolean;
   cameraMismatch: boolean;
+  editAligned: boolean;
 }
 
 function evidenceProblem(scores: ShotQuality['scores'], events: EventCounts | undefined, checks: Pick<ShotChecks, 'eventMismatch' | 'cameraMismatch'>) {
@@ -226,7 +227,13 @@ function inspectShot(s: Shot, checks: ShotChecks, plan: JobPlan | null, report: 
   const actions: string[] = [];
   const missing = evidenceProblem(scores, events, checks);
   if (missing) local.review.push(missing);
-  if (checks.cutIssue) local.failures.push('对照参考片核准切镜时刻');
+  // A recognisable edit can still miss the delivery cut. Keep that failure
+  // on the film and report the affected boundary alongside the local result.
+  const amount = s.motionAmount;
+  const localEdit = checks.editAligned && !missing && !checks.still && !!events && !events.reference &&
+    !!amount && Math.min(amount.reference, amount.other) >= 2 && amount.ratio >= .8 && amount.ratio <= 1.25 &&
+    Math.abs(amount.other / amount.reference - amount.ratio) <= .02;
+  if (checks.cutIssue && !localEdit) local.failures.push('对照参考片核准切镜时刻');
   if (checks.still) {
     local.failures.push('画面静止，检查动作是否持续');
     actions.push('保持主体动作贯穿全镜，动作结束前不要停帧');
@@ -234,17 +241,18 @@ function inspectShot(s: Shot, checks: ShotChecks, plan: JobPlan | null, report: 
   const uncertain = possibleMiss(s);
   if (missed.length) local.failures.push(`${missed.length} 个运动事件未匹配，首个在 ${missed[0]!.fromSec.toFixed(2)} 秒` +
     (uncertain ? '，画面高度接近，请先对照局部动作以排除漏检' : ''));
-  if (events && events.other > events.matched) {
+  if (!localEdit && events && events.other > events.matched) {
     local.review.push('出现参考片未匹配的动作');
     actions.push('减少额外的局部变化、闪烁和突然入画的元素');
   }
-  const amount = s.motionAmount;
   // The same noise floor and range as popost video compare's motionAmount.less/more.
   if (amount && Math.max(amount.reference, amount.other) >= 2 && (amount.ratio < 0.5 || amount.ratio > 2)) {
     local.failures.push(`运动量为参考片的 ${amount.ratio} 倍，超出 0.5–2 倍范围`);
     actions.push(amount.ratio < 0.5 ? '增加主体动作的幅度与持续时间，避免空等' : '减小主体动作幅度，减少不必要的快速运镜');
   }
-  grade('shot', s.score, local);
+  // A deliberate replacement changes pixels. Only independent region and
+  // trajectory evidence may resolve soft picture/shot warnings. Keep hard floors.
+  if (!localEdit || s.score < FIDELITY_LIMITS.shot[0]) grade('shot', s.score, local);
   const details = [
     ['picture', 'picture', '还原主体在画面中的占比、位置、轮廓和明暗分布'],
     ['colour', 'colour', '严格保持指定背景色、主色占比与明暗对比，不添加额外滤镜'],
@@ -255,6 +263,7 @@ function inspectShot(s: Shot, checks: ShotChecks, plan: JobPlan | null, report: 
   for (const [part, key, hint] of details) {
     const value = scores[part];
     if (value === undefined || value >= FIDELITY_LIMITS[key][1]) continue;
+    if (localEdit && (part === 'motion' || part === 'picture') && value >= FIDELITY_LIMITS[key][0]) continue;
     grade(key, value, local, part === 'motion' ? '镜内运动' : LABELS[key]);
     if (part !== 'motion' || !uncertain) actions.push(hint);
   }
@@ -267,24 +276,32 @@ function inspectShot(s: Shot, checks: ShotChecks, plan: JobPlan | null, report: 
   }
   return {
     shot: s.shot, fromSec: from, toSec: to, ...times, score: s.score, scores, status,
+    ...(localEdit ? { continuousEdit: true, cutIssue: checks.cutIssue } : {}),
     ...(amount ? { motionRatio: amount.ratio } : {}),
     ...(events ? { motionEvents: { reference: events.reference, other: events.other, matched: events.matched } } : {}),
   };
 }
 
-export function inspectComparison(c: FidelityComparison, report: QualityReport, findings: Findings, plan: JobPlan | null, fps?: number) {
+export function inspectComparison(c: FidelityComparison, report: QualityReport, findings: Findings, plan: JobPlan | null,
+  fps?: number, verified: boolean[] = []) {
   const { paired, reference, other, offset } = c.dimensions.structure.detail!;
   report.composite = c.composite;
   report.cuts = { matched: paired, reference, actual: other };
   report.dimensions = {};
   grade('composite', c.composite, findings);
+  const motion = checkMotionTotals(c, report, findings);
+  const noEvents = !!plan?.editInputKey && motion === 'verified' && report.motionEvents?.reference === 0;
   for (const key of DIMENSIONS) {
     const part = c.dimensions[key];
     if (!part.n) continue;
+    if (key === 'motion' && noEvents && verified.length === c.shots.length && verified.every(Boolean)) {
+      findings.review.push('参考片无离散运动事件，请核对成片新增的局部变化。连续运动见逐镜轨迹。');
+      continue;
+    }
     report.dimensions[key] = part.score;
     grade(key, part.score, findings);
   }
-  const eventMismatch = checkMotionTotals(c, report, findings) === 'mismatch';
+  const eventMismatch = motion === 'mismatch';
   const cameraDelta = c.dimensions.camera.n - c.shots.filter(s => s.cameraScore !== undefined).length;
   if (!c.dimensions.picture.n || !c.dimensions.colour.n || !c.dimensions.structure.n ||
       (reference && !c.dimensions.transitions.n) ||
@@ -299,7 +316,10 @@ export function inspectComparison(c: FidelityComparison, report: QualityReport, 
   const still = new Set(c.stillShots?.shots.map(s => s.shot));
   if (still.size) findings.failures.push('参考镜头持续运动，成片出现长时间静止，请补足动作。');
   const unpaired = c.shots.some(s => s.paired === 'share');
-  report.shots = c.shots.map(s => inspectShot(s, {
+  report.shots = c.shots.map((s, i) => inspectShot(s, {
+    editAligned: noEvents && !!verified[i] && reference === other &&
+      s.paired === 'cuts' && !!s.other && Math.max(Math.abs(s.reference.from - s.other.from),
+        Math.abs(s.reference.to - s.other.to)) <= .25,
     still: still.has(s.shot),
     cutIssue: misaligned && (s.paired === 'share' || !unpaired || !!offset),
     eventMismatch,

@@ -1,0 +1,74 @@
+import { MOTION_LABELS, type EditRegions, type RegionMatch } from '../shared/types.ts';
+
+function unit(n: unknown) {
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 1;
+}
+function comparable(row: RegionMatch): row is Required<RegionMatch> {
+  return unit(row.before) && unit(row.after) && unit(row.improved) && typeof row.reverted === 'boolean';
+}
+function region(row?: RegionMatch) {
+  return !!row && unit(row.retention) && unit(row.floor) && row.floor <= row.retention &&
+    (comparable(row) || (row.before === undefined && row.after === undefined && row.improved === undefined && row.reverted === undefined));
+}
+
+export function validRegions(value: unknown): value is EditRegions {
+  if (!value || typeof value !== 'object') return false;
+  const r = value as EditRegions, c = r.clock;
+  return region(r.person) && region(r.object) && region(r.masked) &&
+    Number.isInteger(r.samples) && r.samples >= 3 && r.samples <= 5 &&
+    unit(r.paletteGain) && Number.isFinite(r.displacement) && r.displacement >= 0 && r.displacement <= Math.SQRT2 &&
+    typeof r.direction === 'string' && Object.hasOwn(MOTION_LABELS, r.direction) &&
+    typeof r.otherDirection === 'string' && Object.hasOwn(MOTION_LABELS, r.otherDirection) &&
+    (c === null || (!!c && typeof c.interrupted === 'boolean' && unit(c.backgroundError) && Number.isFinite(c.lag) && Math.abs(c.lag) <= 125 &&
+      Number.isFinite(c.jitter) && c.jitter >= 0 && c.jitter <= 125));
+}
+
+const gain = (m: RegionMatch) => comparable(m) ? Math.round((m.after - m.before) * 10000) / 10000 : 0;
+
+// Compare a target against its own unedited baseline across time. The original
+// scene and target may have very different backgrounds, poses and scales.
+export function checkEdit(target: 'person' | 'object', r: EditRegions,
+  failures: string[], review: string[], hints: string[]) {
+  const person = target === 'person', name = person ? '人物' : '物品';
+  const change = person ? r.person : r.object;
+  const keep = person ? r.masked : r.person;
+  const preserved = person ? '物品' : '人物';
+  const wrongPerson = r.paletteGain >= .05 && gain(r.person) >= .04;
+  const wrongItem = gain(r.object) >= .08 && gain(r.masked) > .01 && r.object.retention < .86;
+  const contamination = person ? wrongItem : wrongPerson;
+  if (contamination || keep.retention < .72 || keep.floor < .60) {
+    failures.push(`应保留的${preserved}被改动，疑似连同${name}一起替换`);
+    hints.push(`仅替换${name}，保留原片中${preserved}的轮廓、材质与配色`);
+  } else if (keep.retention < .84 || keep.floor < .70) {
+    review.push(`原片${preserved}的保留程度不足，请核对遮挡和外观`);
+  }
+  if (!comparable(change) || (!person && !comparable(r.masked))) {
+    review.push('目标区域匹配证据不完整');
+  } else if (gain(change) <= .01 || change.after < .55 || change.retention >= .98) {
+    failures.push(`未验证到指定${name}的有效替换`);
+    hints.push(`按目标图还原${name}外观，保持其余主体不变`);
+  } else if (change.reverted || (!person && r.masked.reverted)) {
+    review.push('连续采样与原片高度相似，请核对替换对象是否中途恢复原样');
+  } else if (change.after < .65 || gain(change) < .04 || change.improved < .6 ||
+      (!person && (gain(r.masked) <= .01 || (r.masked.improved ?? 0) < .5))) {
+    review.push(`目标${name}的局部匹配提升不稳定`);
+  }
+  if (r.samples < 4) review.push('可定位的主体画面不足，请核对遮挡段');
+  if (r.direction === 'unknown' || r.otherDirection === 'unknown') {
+    review.push('局部主体运动方向不明确，请核对轨迹');
+  } else if (r.direction !== r.otherDirection) {
+    failures.push('局部主体运动方向与原片不符');
+    hints.push('保持被替换主体在原镜头中的运动方向');
+  }
+  const clock = r.clock;
+  if (!clock || clock.jitter > .125 || clock.backgroundError > .15) {
+    review.push('背景跟拍进度不确定，请核对连续运动');
+  } else if (Math.abs(clock.lag) > .25) {
+    failures.push(`连续跟拍${clock.lag > 0 ? '滞后' : '提前'} ${Math.round(Math.abs(clock.lag) * 1000)} 毫秒`);
+    hints.push('按原片逐段对齐主体位置和运镜进度，避免动作整体提前或延后');
+  } else if (clock.interrupted || Math.abs(clock.lag) > .2) {
+    review.push('跟拍存在持续偏移，请核对局部停顿或跳帧');
+  }
+  if (r.displacement > .2) failures.push('主体运动轨迹与参考画面明显错位');
+  else if (r.displacement > .15) review.push('主体轨迹偏离参考位置');
+}

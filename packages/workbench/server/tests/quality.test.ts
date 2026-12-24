@@ -184,6 +184,82 @@ it('uses the uploaded target for every original edit cut and limits repairs to t
   expect(missing.canApprove).toBeFalsy();
 });
 
+function selectiveEdit() {
+  const context = sourceEditFixture();
+  const edited = { before: .55, after: .84, retention: .73, floor: .62, improved: 1, reverted: false };
+  const regions = {
+    object: edited, masked: edited, person: { before: .58, after: .59, retention: .94, floor: .9, improved: .2, reverted: false },
+    direction: 'left', otherDirection: 'left', samples: 5, paletteGain: .01, displacement: .04,
+    clock: { lag: .05, jitter: .02, backgroundError: .04, interrupted: false },
+  };
+  const clip = context.job.plan!.shots[0]!;
+  const check = async (prompt: string, changes: object = {}, extra: object = {}) => {
+    clip.prompt = prompt;
+    return (await context.run(context.success, { vision: async spans => spans.map((_, index) => ({
+      index, ...match, subject: .55, direction: 'unknown', otherDirection: 'unknown',
+      editMatch: { before: .6, after: .65 }, regions: { ...regions, ...changes }, ...extra,
+    })) })).quality;
+  };
+  return { ...context, regions, check };
+}
+
+it('requires improvements on the requested side and rejects collateral edits on the other side', async () => {
+  const { check, regions } = selectiveEdit();
+  const prompt = '只换车，保留骑手';
+  expect((await check(prompt)).status).toBe('accepted');
+  const swapped = await check('只换骑手，不要换车');
+  expect(swapped.status).toBe('needs_iteration');
+  expect((await check('只换骑手但车保持不变')).status).toBe('needs_iteration');
+  expect((await check('替换骑手手里的手机，保留原车')).status).toBe('needs_review');
+  expect((await check('仅需更换骑手，其余不变', {}, { subject: .95, editMatch: { before: .6, after: .97 },
+    regions: undefined, direction: 'left', otherDirection: 'left' })).status).toBe('needs_review');
+  expect(swapped.issues[0]?.reason).toContain('应保留的物品');
+  const both = await check(prompt, { paletteGain: .12, person: { ...regions.person, after: .79 } });
+  expect(both.status).toBe('needs_iteration');
+  expect(both.issues[0]?.reason).toContain('应保留的人物');
+  expect((await check(prompt, { masked: regions.person })).status).toBe('needs_review');
+  expect((await check('换人和车')).status).toBe('needs_review');
+  for (const changes of [{ samples: 3 }, { clock: null }, { person: { retention: .9, floor: .68 } },
+    { object: { ...regions.object, reverted: true } }, { clock: { ...regions.clock, interrupted: true } },
+    { clock: { ...regions.clock, lag: .9167, jitter: .5 } }]) {
+    expect((await check(prompt, changes)).status).toBe('needs_review');
+  }
+  expect((await check(prompt, {}, { subject: .95, editMatch: { before: .6, after: .97 },
+    regions: undefined, direction: 'left', otherDirection: 'left' })).status).toBe('needs_review');
+  for (const changes of [{ samples: 20 }, { displacement: -1 }, { clock: { ...regions.clock, lag: NaN } }]) {
+    expect((await check(prompt, changes)).canApprove).toBeFalsy();
+  }
+});
+
+it('keeps delivery cuts, movement, semantic and picture floors independent of selective replacement', async () => {
+  const { check, regions, compare } = selectiveEdit();
+  const prompt = '只换车，保留骑手';
+  compare.composite = .646;
+  compare.dimensions.structure.detail.paired = 1;
+  compare.dimensions.motion = { score: 0, n: 3, detail: { reference: 0, other: 3 } };
+  const motionAmount = { reference: 25, other: 24, ratio: .96 };
+  for (const shot of compare.shots) {
+    Object.assign(shot, { motionAmount, motionEvents: { reference: 0, other: 1, matched: 0, missed: [] } });
+    shot.scores = { motion: .48, picture: .64, colour: .9 };
+    shot.score = .68;
+  }
+  const delivery = await check(prompt);
+  expect(delivery.status).toBe('needs_iteration');
+  expect(delivery.shots?.[0]).toMatchObject({ status: 'accepted', continuousEdit: true, cutIssue: true });
+  expect(delivery.reasons.join(' ')).toMatch(/64.6%/);
+  const delayed = await check(prompt, { clock: { ...regions.clock, lag: .625 } });
+  expect(delayed.issues.some(i => i.reason.includes('滞后 625 毫秒'))).toBe(true);
+  for (const extra of [{ semantic: .5 }, { temporal: 'frozen' }, { temporal: 'mirrored' }, { reversed: true }]) {
+    expect((await check(prompt, {}, extra)).shots?.[0]?.status).toBe('needs_iteration');
+  }
+  expect((await check(prompt, { otherDirection: 'right' }, { direction: 'left', otherDirection: 'left' }))
+    .shots?.[0]?.status).toBe('needs_iteration');
+  compare.shots[0]!.scores.picture = .3;
+  compare.shots[1]!.scores.motion = 0;
+  Object.assign(compare.shots[2]!, { motionAmount: { reference: 25, other: .2, ratio: .01 } });
+  expect((await check(prompt)).shots?.every(s => s.status === 'needs_iteration')).toBe(true);
+});
+
 it('rechecks an old cut analysis against the actual clip and explains a changed shot count', async () => {
   const { job, run, success, compare, calls } = fixture();
   mkdirSync(join(job.workDir, 'ref'));

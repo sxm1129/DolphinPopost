@@ -1,4 +1,4 @@
-import { FIDELITY_LIMITS, MOTION_LABELS, VISUAL_LIMITS, type EventCounts, type QualityReport, type ShotQuality } from '../../../shared/types.ts';
+import { FIDELITY_LIMITS, MOTION_LABELS, VISUAL_LIMITS, type EventCounts, type QualityReport, type ShotQuality, type VisualCheck } from '../../../shared/types.ts';
 
 export function qualityBadge(report?: Pick<QualityReport, 'status' | 'manual'>) {
   if (report?.status === 'accepted') {
@@ -34,14 +34,34 @@ function motionSummary({ reference, other, matched }: EventCounts) {
   return `${matches} · 成片 ${other} 个`;
 }
 
+function EditDiagnosis({ check }: { check: VisualCheck }) {
+  const { regions, editTarget } = check;
+  if (!editTarget) return null;
+  if (editTarget === 'unknown') return <span>替换对象待确认</span>;
+  const person = editTarget === 'person';
+  const target = person ? regions?.person : regions?.object;
+  const keep = person ? regions?.masked : regions?.person;
+  const clock = regions?.clock;
+  return <>
+    <strong>替换{person ? '人物' : '物品'}</strong>
+    {target?.before !== undefined && target.after !== undefined &&
+      <span>目标区域匹配 {pct(target.before)} → {pct(target.after)}</span>}
+    {keep && <span>原{person ? '物品' : '人物'}保留相似度 {pct(keep.retention)}（最低 {pct(keep.floor)}）</span>}
+    {regions && <span>轨迹采样 {regions.samples}/5 · 位置偏差 {pct(regions.displacement)}</span>}
+    {regions && <span>{clock ? clock.lag === 0 ? clock.interrupted ? '局部跟拍偏移' : '跟拍同步' :
+      `跟拍${clock.lag > 0 ? '滞后' : '提前'} ${Math.round(Math.abs(clock.lag)*1000)} 毫秒` : '跟拍偏差待核实'}</span>}
+  </>;
+}
+
 function ShotDiagnosis({ shot, issues, onSeek }: {
   shot: ShotQuality;
   issues: QualityReport['issues'];
   onSeek: SeekPair;
 }) {
-  const badge = shot.status === 'accepted' ? { cls: 'wb-badge-muted', label: '单镜达标' } : qualityBadge(shot);
+  const badge = shot.status === 'accepted' ? { cls: 'wb-badge-muted', label: shot.continuousEdit ? '替换达标' : '单镜达标' } : qualityBadge(shot);
   const { atSec: at, outputAtSec: outputAt } = shot;
   const weak = shotMetrics.flatMap((key) => {
+    if (shot.continuousEdit && key === 'motion' && (shot.scores?.motion ?? 0) >= FIDELITY_LIMITS.motion[0]) return [];
     const metric = key === 'transition' ? 'transitions' : key;
     const score = shot.scores?.[key];
     if (score === undefined || score >= FIDELITY_LIMITS[metric][1]) return [];
@@ -56,6 +76,7 @@ function ShotDiagnosis({ shot, issues, onSeek }: {
         </button>
         <strong className={scoreClass('shot', shot.score)}>{pct(shot.score)}</strong>
         <span className={`wb-badge ${badge.cls}`}>{badge.label}</span>
+        {shot.cutIssue && <strong className="wb-quality-low">整片切点未对齐</strong>}
         {weak.length > 0 && <span className="wb-row wb-label">弱项 {weak}</span>}
       </div>
       <div className="wb-row wb-label">
@@ -69,8 +90,9 @@ function ShotDiagnosis({ shot, issues, onSeek }: {
             onClick={() => onSeek(check.atSec, check.outputAtSec)}>
             定位片段 {index + 1} · {seekLabel(check.atSec, check.outputAtSec)}
           </button>
-          <span className={scoreClass('subject', check.subject)}>
-            主体外观 {pct(check.subject)}（{check.target === 'anchor' ? check.clipId === 'source-edit' ? '目标图' : '指定人物图' : '参考片'}）
+          <EditDiagnosis check={check} />
+          <span className={check.regions ? undefined : scoreClass('subject', check.subject)}>
+            {check.regions ? '整体前景参考值' : '主体外观'} {pct(check.subject)}（{check.target === 'anchor' ? check.clipId === 'source-edit' ? '目标图' : '指定人物图' : '参考片'}）
           </span>
           {check.editMatch && <span>
             目标图平均匹配度 {pct(check.editMatch.before)} → {pct(check.editMatch.after)}
@@ -138,6 +160,7 @@ export function QualityReview({ report, sourceEdit, disabled, pending, onCheck, 
       {report && (
         <>
           <div className="wb-row">
+            {shots.some(s => s.continuousEdit) && <span className="wb-label">替换达标仅表示局部编辑可用，整片仍按综合分和切点验收。</span>}
             {typeof report.composite === 'number' && (
               <>
                 <strong className={scoreClass('composite', report.composite)}>综合相似度 {pct(report.composite)}</strong>

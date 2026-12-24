@@ -1,6 +1,8 @@
 import { JOINT_VISUAL_MIN, MOTION_LABELS, VISUAL_LIMITS, type JobRecord, type QualityReport, type VisualCheck } from '../shared/types.ts';
 import type { FidelityComparison } from './fidelity.ts';
 import { isActiveSecondaryShot } from './storyboard.ts';
+import { editIntent } from './edit-intent.ts';
+import { checkEdit } from './edit-review.ts';
 import { CUT_ROUNDING_SEC, readEvidence, subjectAnchor, visibleParts, type Evidence, type VisionReader } from './vision.ts';
 
 type Shot = FidelityComparison['shots'][number];
@@ -43,9 +45,15 @@ function intervals(s: Shot, plan: JobRecord['plan']) {
   });
 }
 
-export function visualVerdict(row: Evidence, anchored: boolean, sourceEdit = false) {
+export function visualVerdict(row: Evidence, anchored: boolean, sourceEdit = false, protect = false) {
   const failures: string[] = [], review: string[] = [], hints: string[] = [];
+  const target = sourceEdit && anchored ? row.editTarget : undefined;
+  const scoped = !!target && (target === 'unknown' || protect || !!row.regions);
+  if (target === 'unknown') review.push('替换指令不明确，请指定仅替换人物或物品');
+  else if (target && row.regions) checkEdit(target, row.regions, failures, review, hints);
+  else if (scoped) review.push('无法分别定位人物和物品，请检查遮挡和本地模型 ~/.cache/popost/object_detection_yolox_2022nov.onnx');
   for (const key of ['subject', 'semantic'] as const) {
+    if (scoped && key === 'subject') continue;
     const [min, auto] = VISUAL_LIMITS[key];
     const score = row[key];
     if (score >= auto) continue;
@@ -56,7 +64,7 @@ export function visualVerdict(row: Evidence, anchored: boolean, sourceEdit = fal
       : `保持${row.subjectLabel ?? '主体'}的外形、配色与画面占比，避免中途更换主体`);
     else hints.push(`还原参考镜头的语义，保持${row.action ?? '主体与场景的交互'}的起始状态、过程和结果`);
   }
-  if (sourceEdit && anchored && row.editMatch) {
+  if (!scoped && sourceEdit && anchored && row.editMatch) {
     // A close match can already exist in the original. Allow small codec fluctuations.
     const gain = Math.round((row.editMatch.after - row.editMatch.before) * 10_000);
     if (gain <= 100) review.push('目标图平均匹配度提升不超过 1 个百分点，请核实是否完成指定替换');
@@ -96,18 +104,34 @@ export function visualVerdict(row: Evidence, anchored: boolean, sourceEdit = fal
   return { status, reason: [...failures, ...review].join('，'), hints, joint } as const;
 }
 
-export async function inspectVisual(job: JobRecord, comparison: FidelityComparison, report: QualityReport,
-  findings: Findings, reader: VisionReader | null, signal: AbortSignal) {
-  const shots = report.shots!;
+export async function measureVisual(job: JobRecord, comparison: FidelityComparison,
+  reader: VisionReader | null, signal: AbortSignal) {
   const windows = comparison.shots.map(s => intervals(s, job.plan));
   const pairs = windows.flat();
   const anchor = subjectAnchor(job);
   const editing = job.anchorStrategy === 'source_edit';
+  const edit = editing ? editIntent(job) : undefined;
   const requests = pairs.map(({ reference, other, host, mixed, exactStart, exactEnd }) =>
-    ({ reference, other, mixed, exactStart, exactEnd, useAnchor: !!anchor && host, sourceEdit: editing && host }));
+    ({ reference, other, mixed, exactStart, exactEnd, useAnchor: !!anchor && host, sourceEdit: editing && host,
+      ...(edit && host ? { edit } : {}) }));
   const rows = reader && pairs.length && (!editing || anchor) ? await readEvidence(reader, requests, signal,
     pairs.some(p => p.host) ? anchor?.relPath : undefined) : undefined;
-  let index = 0, missing = 0, failed = 0, pending = 0;
+  let next = 0;
+  const evidence = windows.map(group => group.map(span => {
+    const row = rows?.[next++];
+    if (!row) return;
+    const verdict = visualVerdict(row, !!anchor && span.host, editing, edit?.protect);
+    return { row, verdict };
+  }));
+  const verified = evidence.map((group, i) => editing && !!anchor && group.length === 1 &&
+    windows[i]?.[0]?.host === true && !!group[0]?.row.regions && group[0].verdict.status === 'accepted');
+  return { evidence, verified, windows, editing, anchor, reader };
+}
+
+export function inspectVisual(job: JobRecord, report: QualityReport, findings: Findings,
+  { evidence, windows, editing, anchor, reader }: Awaited<ReturnType<typeof measureVisual>>) {
+  const shots = report.shots!;
+  let missing = 0, failed = 0, pending = 0;
   for (const [i, group] of windows.entries()) {
     const shot = shots[i]!;
     // Existing CLI advice applies to the whole shot. Do not send it to a
@@ -123,18 +147,20 @@ export async function inspectVisual(job: JobRecord, comparison: FidelityComparis
     }
     const checks: VisualCheck[] = [];
     shot.visual = checks;
-    for (const span of group) {
-      const row = rows?.[index++];
-      if (!row) continue;
+    for (const [j, span] of group.entries()) {
+      const result = evidence[i]![j];
+      if (!result) continue;
+      const { row, verdict } = result;
       const anchored = !!anchor && span.host;
       const { status, hints, reason, joint } = span.mixed
         ? { status: 'needs_review' as const, hints: [], joint: false, reason: '画面有多层素材，请分别核对主轨和副轨，无法自动指定重做素材' }
-        : visualVerdict(row, anchored, editing);
+        : verdict;
       const atSec = (joint ? row.pairedAtSec : undefined) ?? row.atSec ?? time(span.reference, row.phase);
       const outputAtSec = (joint ? row.pairedOutputAtSec : undefined) ?? row.outputAtSec ?? time(span.other, row.phase);
       const { direction, otherDirection, action, otherAction, subject, semantic, reversed, continuity, temporal, pairedFloor } = row;
       checks.push({ clipId: span.clipId, target: anchored ? 'anchor' : 'reference', status, subject, semantic, direction,
-        otherDirection, action, otherAction, reversed, continuity, temporal, pairedFloor, editMatch: row.editMatch, atSec, outputAtSec });
+        otherDirection, action, otherAction, reversed, continuity, temporal, pairedFloor, editMatch: row.editMatch,
+        editTarget: row.editTarget, regions: row.regions, atSec, outputAtSec });
       if (status === 'accepted') continue;
       if (status === 'needs_iteration') failed++;
       else pending++;

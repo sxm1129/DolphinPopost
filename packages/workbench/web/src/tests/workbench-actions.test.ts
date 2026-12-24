@@ -550,6 +550,28 @@ it('separates mean target improvement from the lowest individual frame match', (
   expect(text).toContain('-0.4 个百分点');
 });
 
+it('distinguishes a usable local replacement from the delivery cut and shows region evidence', () => {
+  withSourceEdit();
+  withOutput();
+  const change = { before: .58, after: .73, retention: .82, floor: .7, improved: 1 };
+  job.result!.quality = {
+    status: 'needs_iteration', checkedAt: job.updatedAt, reasons: ['切点偏移'], issues: [],
+    shots: [{ shot: 1, fromSec: 0, toSec: 5, atSec: 3, status: 'accepted', continuousEdit: true, cutIssue: true,
+      score: .68, scores: { motion: .48 }, visual: [{ clipId: 'source-edit', target: 'anchor', subject: .66,
+        semantic: .97, editTarget: 'object', direction: 'left', otherDirection: 'left',
+        regions: { person: { retention: .9, floor: .81 }, masked: change, object: change,
+          direction: 'left', otherDirection: 'left', paletteGain: 0, samples: 5, displacement: .05,
+          clock: { lag: .16, jitter: .03, backgroundError: .05, interrupted: false } },
+        atSec: 3, outputAtSec: 3, reversed: false, status: 'accepted' }] }],
+  };
+  act(() => root.render(createElement(Step4Deliver, { ...props, job })));
+  const text = container.querySelector('[aria-label="成片质检"]')!.textContent;
+  for (const word of ['替换达标', '整片切点未对齐', '目标区域匹配 58% → 73%', '原人物保留相似度 90%', '跟拍滞后 160 毫秒']) {
+    expect(text).toContain(word);
+  }
+  expect(text).not.toContain('质检通过');
+});
+
 it('explains paired visual evidence and seeks directly to the affected clip', async () => {
   withOutput();
   job.result!.quality = {

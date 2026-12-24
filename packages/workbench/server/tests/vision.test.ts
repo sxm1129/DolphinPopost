@@ -152,6 +152,38 @@ it.runIf(tools.vision && tools.ffmpegAvailable)('distinguishes temporal agreemen
   }
 }, 190_000);
 
+it.runIf(tools.vision)('measures continuous lag on the original clock and rejects ambiguous pairs and static evidence', () => {
+  const result = execFileSync(tools.vision!.python, ['-I', '-c', [
+    'import runpy, sys, numpy as np, json',
+    'r = runpy.run_path(sys.argv[1])',
+    'img = np.random.default_rng(14).integers(0, 255, (72, 128, 3), dtype=np.uint8)',
+    'ref = [(i/20, np.roll(img, 4*i, axis=1)) for i in range(30)]',
+    'late = [(i/20, ref[max(i-9, 0)][1]) for i in range(30)]',
+    'flat = [(i/20, img) for i in range(30)]',
+    'a = (0, .9, (10, 0, 38, 50))',
+    'b = (3, .9, (4, 30, 60, 70))',
+    'assert r["pair"]([a, b], "vehicle") and not r["pair"]([a, b, b], "vehicle")',
+    'assert not r["pair"]([a, b], "item")',
+    'assert r["direction"](np.array([[.7, .2], [.5, .2], [.2, .2]])) == "left"',
+    'assert r["clock"](flat, flat) is None',
+    'repeat = [(i/12, np.full_like(img, (i%2)*255)) for i in range(24)]',
+    'assert r["clock"](repeat, repeat) is None',
+    'timeline = [(i/12, f) for i, (_, f) in enumerate(ref)]',
+    'stall = [(t, timeline[min(i,19)][1]) for i, (t, _) in enumerate(timeline)]',
+    'assert r["clock"](timeline, stall)["interrupted"]',
+    'assert not r["clock"](timeline, timeline)["interrupted"]',
+    'ambiguous = timeline.copy()',
+    'ambiguous[10] = (10/12, timeline[7][1])',
+    'stuck = [(t, timeline[7 if i>=15 else i+int(i in (7,10))][1]) for i, (t, _) in enumerate(timeline)]',
+    'assert r["clock"](ambiguous, stuck) is None',
+    'assert not r["visible_item"]((a[2], (12, 25, 23, 46), 67))',
+    'assert r["visible_item"]((a[2], b[2], 3))',
+    'assert r["reverted"](np.array([.55]*5), np.array([.84]*3+[.55]*2), np.array([.73]*3+[1]*2))',
+    'print(json.dumps([r["clock"](ref, seq)["lag"] for seq in (ref, late)]))',
+  ].join('\n'), join(tools.repoRoot, 'packages/workbench/tools/edit_regions.py')], { encoding: 'utf8' });
+  expect(JSON.parse(result)).toEqual([0, .45]);
+});
+
 it.runIf(tools.vision)('keeps repeated phases above the floor and the one-point edit boundary stable', () => {
   const result = execFileSync(tools.vision!.python, ['-I', '-c', [
     'import json, runpy, sys, numpy as np',

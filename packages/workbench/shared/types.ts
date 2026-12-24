@@ -161,12 +161,35 @@ export const JOINT_VISUAL_MIN = 0.8;
 export const MOTION_LABELS = {
   left: '向左', right: '向右', up: '向上', down: '向下', still: '静止', unknown: '方向不确定',
 };
+export interface RegionMatch {
+  before?: number;
+  after?: number;
+  retention: number;
+  floor: number;
+  improved?: number;
+  reverted?: boolean;
+}
+
+export interface EditRegions {
+  person: RegionMatch;
+  object: RegionMatch;
+  masked: RegionMatch;
+  samples: number;
+  paletteGain: number;
+  displacement: number;
+  direction: keyof typeof MOTION_LABELS;
+  otherDirection: keyof typeof MOTION_LABELS;
+  clock: { lag: number; jitter: number; backgroundError: number; interrupted: boolean } | null;
+}
+
 export interface VisualCheck {
   clipId?: string;
   target: 'anchor' | 'reference';
   subject: number;
   /** Mean target similarity at the same five phases, independent of the worst frame. */
   editMatch?: { before: number; after: number };
+  editTarget?: 'person' | 'object' | 'unknown';
+  regions?: EditRegions;
   semantic: number;
   direction: keyof typeof MOTION_LABELS;
   otherDirection: keyof typeof MOTION_LABELS;
@@ -198,6 +221,8 @@ export interface ShotQuality {
   score: number;
   scores: Partial<Record<'motion' | 'picture' | 'colour' | 'camera' | 'transition', number>>;
   motionRatio?: number;
+  continuousEdit?: boolean;
+  cutIssue?: boolean;
   visual?: VisualCheck[];
   motionEvents?: EventCounts;
   status: 'accepted' | 'needs_review' | 'needs_iteration';
