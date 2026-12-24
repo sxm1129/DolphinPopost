@@ -46,6 +46,8 @@ interface MuxRequest {
   cwd: string; input: string; edited: string; out: string; ffmpeg: string; fps: number; frames: number;
   track?: EditTrack; width?: number; height?: number; runner: ChildRunner; options: ChildRunOptions;
   tools?: ResolvedToolPaths;
+  /** A temporary raw mask. Consume it before the callback resolves. */
+  onLayer?: (coverage: string) => Promise<void>;
 }
 
 // Match only isolated hard cuts visible in both streams. A gradual pan,
@@ -119,7 +121,7 @@ async function pairedMasks(req: MuxRequest, dir: string, clock: string, referenc
   options.signal?.throwIfAborted();
   const failed = '原片与回片的主体分割未完成，请检查本地视觉环境和回片时长。';
   if (analysis.code !== 0 || timeout.aborted) throw new Error(failed);
-  let stats: { adapted: number; expanded: number; repaired: number; vetoed?: number; motion?: [number,number][] };
+  let stats: { adapted: number; expanded: number; repaired: number; vetoed?: number; neural?: number; generated?: number; reused?: number; motion?: [number,number][] };
   try { stats = JSON.parse(analysis.stdout); } catch { throw new Error(failed); }
   if (!stats || ![stats.adapted,stats.expanded,stats.repaired].every(n =>
     Number.isSafeInteger(n) && n >= 0 && n <= frames*W*H) || stats.adapted > frames) throw new Error(failed);
@@ -127,6 +129,11 @@ async function pairedMasks(req: MuxRequest, dir: string, clock: string, referenc
   // reach FFmpeg, without claiming a positive foreground match.
   const vetoed = stats.vetoed ?? 0;
   if (!Number.isSafeInteger(vetoed) || vetoed < 0 || stats.adapted + vetoed > frames) throw new Error(failed);
+  const counts = [stats.neural,stats.generated,stats.reused];
+  if (counts.some(n => n !== undefined) &&
+      (!counts.every(n => n !== undefined && Number.isSafeInteger(n) && n >= 0) ||
+        stats.neural! > stats.adapted || stats.generated! > stats.neural! ||
+        stats.generated! + stats.reused! > stats.adapted || (!stats.generated && stats.reused))) throw new Error(failed);
   if (!stats.adapted && !vetoed) return;
   if (stats.motion !== undefined && (!Array.isArray(stats.motion) || stats.motion.length !== frames ||
     !stats.motion.every(pair => Array.isArray(pair) && pair.length === 2 &&
@@ -149,8 +156,31 @@ async function registration(folder: string, shifts: [number,number][], width: nu
   return `,format=yuv444p,pad=${w+2*x}:${h+2*y}:${x}:${y},sendcmd=f=${basename(folder)}/motion.cmd,crop@align=${w}:${h}:${x}:${y}:exact=1,format=yuv420p`;
 }
 
+// Capture the support of the resulting layer, including repairs and feathered
+// edges. The rendered RGB already contains the blend against the original.
+async function layerCoverage(folder: string, paired: boolean, frames: number, signal?: AbortSignal) {
+  const path = join(folder,'coverage.gray');
+  const size = W*H;
+  const out = await open(path,'wx',0o600);
+  let masks, patches;
+  try {
+    masks = await open(join(folder,paired?'blend.gray':'source.gray'),'r');
+    if (paired) patches = await open(join(folder,'repair.bgra'),'r');
+    const pixels = Buffer.alloc(size), patch = Buffer.alloc(4*size);
+    for (let i=0; i<frames; i++) {
+      signal?.throwIfAborted();
+      if ((await masks.read(pixels)).bytesRead !== size ||
+          (patches && (await patches.read(patch)).bytesRead !== 4*size)) throw new Error('合成图层数据不完整。');
+      for (let j=0; j<size; j++) pixels[j] = pixels[j] || patch[4*j+3] ? 255 : 0;
+      await out.writeFile(pixels);
+    }
+  } finally { await Promise.all([out.close(),masks?.close(),patches?.close()]); }
+  return path;
+}
+
 export async function muxEdit(req: MuxRequest) {
   const { cwd, input, edited, out, ffmpeg, fps, frames, track, width, height, runner, options } = req;
+  if (req.onLayer && !track) throw new Error('独立编辑需要框选轨迹。');
   // Preserve the original audio and limit missing tails to 125 ms.
   const reference = `setpts=PTS-STARTPTS,fps=${fps}`;
   const {clock,boundaries} = await alignCuts(req,`${reference},tpad=stop_mode=clone:stop=${Math.max(1, Math.round(fps*.125))},trim=end_frame=${frames}`,reference);
@@ -194,6 +224,10 @@ export async function muxEdit(req: MuxRequest) {
     const written = [...mux.stdout.matchAll(/^frame= *(\d+)/gm)].at(-1)?.[1];
     if (written !== undefined && Number(written) < frames) {
       throw new Error(`原视频编辑回片过短，补尾后仅 ${written}/${frames} 帧，无法保持原切点和时长。`);
+    }
+    if (req.onLayer && dir) {
+      await req.onLayer(await layerCoverage(dir, !!stats, frames, options.signal));
+      options.signal?.throwIfAborted();
     }
     return stats;
   } finally { if (dir) await rm(dir,{recursive:true,force:true}); }

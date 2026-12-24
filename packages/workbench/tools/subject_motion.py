@@ -73,3 +73,34 @@ def translate(shift, image, target, blocked, certain, width, height):
     excluded = cv.dilate(move(blocked,1).astype(np.uint8),margin) != 0
     return (cv.warpAffine(image, matrix, (WIDTH,HEIGHT)), move(target), excluded,
             None if certain is None else move(certain))
+
+
+def contact(ref, edited, source, protected):
+    """Locate the same contact surface independently of the replacement shape."""
+    radius = int(np.clip(np.sqrt(source.sum())*.5, 8, 32))
+    adjacent = cv.dilate(source.astype(np.uint8), np.ones((2*radius+1,)*2,np.uint8))
+    support = protected & ~source & (adjacent != 0)
+    # Motion of a nearby independent subject is not a registration cue.
+    # Only use components whose boundary touches the original foreground.
+    edge = cv.dilate(source.astype(np.uint8), np.ones((3,3),np.uint8)) != 0
+    _, components = cv.connectedComponents(support.astype(np.uint8))
+    touching = components[edge & support]
+    if touching.size < 4:
+        return None
+    support &= np.isin(components, np.unique(touching))
+    if support.sum() < max(160,.2*source.sum()):
+        return None
+    a,b = [cv.cvtColor(view,cv.COLOR_BGR2GRAY) for view in (ref,edited)]
+    if a[support].std() < 16:
+        return None
+    x,y,w,h = cv.boundingRect(support.astype(np.uint8))
+    u,v = max(0,x-radius),max(0,y-radius)
+    window = b[v:y+h+radius,u:x+w+radius]
+    scores = cv.matchTemplate(window,a[y:y+h,x:x+w],cv.TM_CCOEFF_NORMED,
+                              mask=support[y:y+h,x:x+w].astype(np.uint8))
+    scores[~np.isfinite(scores)] = -1
+    _,score,_,(i,j) = cv.minMaxLoc(scores)
+    scores[max(0,j-2):j+3,max(0,i-2):i+3] = -1
+    if score < .65 or score - scores.max() < .05:
+        return None
+    return np.array([x-u-i,y-v-j])

@@ -182,6 +182,7 @@ def track(request, detect=None):
         sys.dont_write_bytecode = True
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from edit_regions import Detector
+        from subject_gap import confirm
         from subject_link import reconnect, recover
         from subject_masks import Segmenter
         from subject_time import observe, refine
@@ -263,10 +264,11 @@ def track(request, detect=None):
                         p.pop("embedded", None)
                     else:
                         p.update(planes)
+            if segmenter.kind == "sam2":
+                refine(result["points"], observations)
+                confirm(capture, result["points"], order, frames, chosen, recovered, segmenter, protected)
         finally:
             capture.release()
-        if segmenter.kind == "sam2":
-            refine(result["points"], observations)
         relink = linked.get(0)
         for j, p in enumerate(result["points"]):
             if p["box"] and j in recovered:

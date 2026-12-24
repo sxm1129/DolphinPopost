@@ -32,7 +32,7 @@ def neighbours(bank, anchor, index, fps):
     return [selected[k] for k in sorted(selected, key=lambda k:abs(k-index))]
 
 
-def register(current, donor):
+def register(current, donor, *, with_motion=False):
     # Match only features visible in both backgrounds. The camera can pan
     # farther between probes than the convergence basin of local optical flow.
     dst, desc = current.features
@@ -72,7 +72,7 @@ def register(current, donor):
     context = cv.boxFilter(visible.astype(np.float32),-1,(41,41),normalize=False)
     hits = cv.boxFilter((visible & (error.mean(2)<22)).astype(np.float32),-1,(41,41),normalize=False)
     valid[(context >= 60) & (hits < context*.5)] = 0
-    return aligned, valid
+    return (aligned, valid, matrix) if with_motion else (aligned, valid)
 
 
 def recover(ref, source, veto, donors, holes=None):
@@ -110,6 +110,99 @@ def recover(ref, source, veto, donors, holes=None):
     known[region] = accept
     clean[known] = selected[accept]
     return clean, known
+
+
+def _extrapolate(image, gap, veto, result, cost):
+    """Fit a local repeat distance along each scanline from two visible edges."""
+    edges = np.diff(gap.astype(np.int8), prepend=0, append=0)
+    rows, left = np.nonzero(edges > 0)
+    _, right = np.nonzero(edges < 0)
+    # Never read across another unmeasured strip, an occluder or an image edge.
+    context, limit = 9, 18
+    wide = (right-left >= 3) & (left > context) & (right+context < gap.shape[1])
+    if not wide.any():
+        return
+    rows, left, right = rows[wide], left[wide], right[wide]
+    length = right-left
+    offsets = np.arange(limit*2)
+    a, b = left[:,None]-1-offsets, right[:,None]+offsets
+    clear = ~(gap | veto)
+    valid = (a>=0) & (b<gap.shape[1])
+    a, b = a.clip(0), b.clip(max=gap.shape[1]-1)
+    valid &= clear[rows[:,None],a] & clear[rows[:,None],b]
+    extent = np.logical_and.accumulate(valid, axis=1).sum(1)
+    start = image[rows[:,None],a].astype(np.int16)
+    end = image[rows[:,None],b].astype(np.int16)
+    best = np.full(len(rows), 10.)
+    period = np.zeros(len(rows), int)
+    for lag in range(1, limit+1):
+        n = max(context, lag)
+        eligible = np.flatnonzero((extent >= n+lag) & (best > 0))
+        if not len(eligible):
+            break
+        # Both strips must repeat and agree *through* the hole at its
+        # actual width. This locks texture phase to the scene during pans.
+        l, r = start[eligible,:n], end[eligible,:n]
+        phase = (-1-length[eligible,None]-offsets[:n]) % lag
+        error = np.maximum.reduce([
+            np.abs(l-start[eligible,lag:lag+n]).mean((1,2)),
+            np.abs(r-end[eligible,lag:lag+n]).mean((1,2)),
+            np.abs(r-start[eligible[:,None],phase]).mean((1,2)),
+        ])
+        take = error < best[eligible]
+        period[eligible[take]] = lag
+        best[eligible[take]] = error[take]
+    # Extend original exemplars only. Never promote a synthetic pixel to
+    # measured evidence for the other axis or for the next frame.
+    widths = length*(period>0)
+    run = np.repeat(np.arange(len(rows)), widths)
+    if not len(run):
+        return
+    pos = np.arange(len(run))-np.cumsum(widths)[run]+length[run]
+    y, x = rows[run], left[run]+pos
+    preferred = best[run] < cost[y,x]
+    run, pos, y, x = run[preferred], pos[preferred], y[preferred], x[preferred]
+    distance = length[run]-1-pos
+    u = start[run,(-1-pos)%period[run]]
+    v = end[run,(-1-distance)%period[run]]
+    result[y,x] = np.rint(u+(v-u)*((pos+1)/(length[run]+1))[:,None])
+    cost[y,x] = best[run]
+
+
+def synthesize(base, holes, source, veto, confirmed, neural=None, vacancy=None):
+    """Complete the unseen plate without treating estimated fill as a real observation."""
+    gap = ((holes != 0) | source) & ~confirmed & ~veto
+    if not gap.any() or (gap | veto).all():
+        return base
+    result = base.copy()
+    # Invalid foreground must not bleed into the fallback at mask edges,
+    # even if an occluding subject entirely surrounds a vacancy.
+    unknown = (holes != 0) & ~confirmed & ~veto
+    if unknown.any():
+        mask = unknown | veto
+        result[mask] = 0
+        filled = cv.inpaint(result, mask.astype(np.uint8), 3, cv.INPAINT_NS)
+        result[unknown] = filled[unknown]
+        result[veto] = base[veto]
+    estimate = result.copy()
+    cost = np.full(gap.shape, np.inf, np.float32)
+    _extrapolate(base, gap, veto, estimate, cost)
+    _extrapolate(base.transpose(1,0,2), gap.T, veto.T, estimate.transpose(1,0,2), cost.T)
+    if neural is not None and vacancy is not None:
+        needed = unknown & vacancy & (cost > 6)
+        prediction = neural.paint(base, gap, veto, needed)
+        if prediction is not None:
+            plate, use = prediction
+            result[use] = plate[use]
+    # Isolated scanline matches can produce streaks. Require support on
+    # adjacent lines and fade marginal matches into the low-frequency plate.
+    supported = np.isfinite(cost)
+    if supported.any():
+        density = cv.blur(supported.astype(np.float32), (3,3))
+        weight = np.clip(1.5*density-.5,0,1)*np.clip((10-cost)/4,0,1)
+        delta = cv.subtract(estimate, result, dtype=cv.CV_32F)
+        result = cv.add(result, delta*weight[:,:,None], dtype=cv.CV_8U)
+    return result
 
 
 def blend_rim(ref, filled, source, veto, known):

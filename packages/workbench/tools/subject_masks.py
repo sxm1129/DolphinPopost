@@ -51,6 +51,39 @@ def region(box):
             slice(int(x*WIDTH), int(np.ceil((x+w)*WIDTH))))
 
 
+def compete(scores, boxes, reprompt):
+    """Resolve double claims only. Neither prompt can acquire a new region."""
+    masks = np.zeros(scores.shape, np.uint8)
+    for plane, rect, logits in zip(masks, boxes, scores):
+        plane[region(rect)] = logits[region(rect)] > 0
+    selected = masks[0] != 0
+
+    def interior(support):
+        depth = cv.distanceTransform(support.astype(np.uint8), cv.DIST_L2, 3)
+        _, radius, _, (x, y) = cv.minMaxLoc(depth)
+        if radius >= 2.5:
+            return x+.5, y+.5
+
+    for i in range(1, len(masks)):
+        other = masks[i] != 0
+        common = selected & other
+        if common.sum() < max(24, .06*min(selected.sum(), other.sum())):
+            continue
+        # A deep positive point exclusive to each subject is simultaneously
+        # a negative prompt for its neighbour. No separation for nested boxes.
+        points = [interior(selected & ~other), interior(other & ~selected)]
+        if None in points:
+            continue
+        ours, theirs = reprompt(i, points)
+        # Both subjects must survive re-prompting. Discard collapsed masks.
+        if ((ours[selected & ~other] > 0).mean() < .7 or
+                (theirs[other & ~selected] > 0).mean() < .7):
+            continue
+        won = common & (scores[0] > scores[i]+1) & (ours > 1) & (theirs < 0)
+        masks[i, won] = 0
+    return list(masks)
+
+
 class Segmenter:
     """Box-prompted local SAM 2, or classical foreground extraction offline."""
     def __init__(self):
@@ -84,8 +117,20 @@ class Segmenter:
             prompts = torch.tensor([[[x, y, x+w, y+h] for x, y, w, h in boxes]], device=self.device)*1024
             prediction = self.model(pixel_values=image.permute(2, 0, 1)[None].to(self.device),
                                     input_boxes=prompts, multimask_output=False)
-            return [(cv.resize(logits, (WIDTH, HEIGHT)) > 0).astype(np.uint8)
-                    for logits in prediction.pred_masks[0, :, 0].cpu().numpy()]
+            def logits(result):
+                return np.stack([cv.resize(plane, (WIDTH, HEIGHT))
+                                 for plane in result.pred_masks[0, :, 0].cpu().numpy()])
+
+            def reprompt(i, points):
+                # Share the expensive image encoder across all competing pairs.
+                coords = [(x*1024/WIDTH, y*1024/HEIGHT) for x,y in points]
+                hints = torch.tensor([coords, coords[::-1]], device=self.device)[None]
+                labels = torch.tensor([[[1,0],[1,0]]], device=self.device)
+                return logits(self.model(image_embeddings=prediction.image_embeddings,
+                                         input_boxes=prompts[:,[0,i]], input_points=hints,
+                                         input_labels=labels, multimask_output=False))
+
+            return compete(logits(prediction), boxes, reprompt)
 
     @staticmethod
     def foreground(frame, box):

@@ -10,8 +10,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from edit_regions import Detector, MODEL
 from subject_masks import WIDTH, HEIGHT, decode, region, Segmenter
-from subject_motion import recover_visible, trajectory, translate
-from subject_plate import Plate, blend_rim, neighbours, recover
+from subject_motion import contact, recover_visible, trajectory, translate
+from subject_plate import Plate, blend_rim, neighbours, recover, synthesize
 from subject_time import Observation, Layer, project
 from track_edit import Detection, select, protected, overlap, area
 
@@ -87,7 +87,7 @@ def source_plate(scene, frame, point):
     return Plate(scene, cv.resize(frame,(WIDTH,HEIGHT),interpolation=cv.INTER_AREA), excluded)
 
 
-def restore(ref, source, veto, donors, edited, occupied):
+def restore(ref, source, veto, donors, edited, occupied, neural=None, vacancy=None):
     """Borrow background only where two source observations agree after camera motion."""
     kernel = np.ones((5, 5), np.uint8)
     holes = cv.dilate(source.astype(np.uint8), kernel)
@@ -102,13 +102,13 @@ def restore(ref, source, veto, donors, edited, occupied):
     flat = (cv.dilate(edited, kernel)-cv.erode(edited, kernel)).max(2) < 25
     seeds = source & ~near & flat & (support > .1) & (np.abs(mean-edited).max(2) < 28)
     base, confirmed = recover(ref, source, veto, donors, holes)
-    seeds &= ~confirmed
+    seeds &= ~confirmed & ~veto
     base[seeds] = edited[seeds]
     holes[seeds | confirmed] = 0
-    return blend_rim(ref, cv.inpaint(base, holes, 3, cv.INPAINT_NS), source, veto, confirmed)
+    return blend_rim(ref, synthesize(base, holes, source, veto, confirmed, neural=neural, vacancy=vacancy), source, veto, confirmed)
 
 
-def compose(ref, edited, source, target, blocked, veto, donors=(), certain=None):
+def compose(ref, edited, source, target, blocked, veto, donors=(), certain=None, neural=None):
     # A continuous spatial budget limits an erroneous return mask even when
     # its main component overlaps the source well.
     radius = np.clip(np.sqrt(source.sum())*.32, 3, 36)
@@ -142,7 +142,7 @@ def compose(ref, edited, source, target, blocked, veto, donors=(), certain=None)
         occupied = target | blocked
         if certain is not None:
             occupied |= ~certain
-        patch[:,:,:3] = restore(ref, source, veto, donors, edited, occupied)
+        patch[:,:,:3] = restore(ref, source, veto, donors, edited, occupied, neural, abandoned)
         patch[:,:,3] = abandoned.astype(np.uint8)*255
         if not aligned:
             # Feather only the immediate source rim. No returned foreground
@@ -166,11 +166,30 @@ def transport(image, left, right, flow):
     return foreground & (agreed | one), blocked, (visible & agreed) | one
 
 
+def source_layers(gray, left, right, flow, original):
+    """Sample each layer at the output instant instead of freezing two occluders."""
+    here = Observation(gray, None, [])
+    a, b = [project(here, view, flow) for view in (left,right)]
+    reliable = a[0] & b[0]
+    # Both temporal directions must place the same visible material here.
+    # A single positive occlusion vote always blocks it. Where observations
+    # disagree, retain the conservative union of the original two protections.
+    clear = reliable & a[1] & b[1]
+    kept = (left.layers[0].mask | right.layers[0].mask) != 0
+    veto = (kept & ~clear) | (a[0] & a[2][0][1]) | (b[0] & b[2][0][1])
+    mask = (original | clear) & ~veto & ~(reliable & ~a[1] & ~b[1])
+    return mask, veto
+
+
+def source_view(plate, point):
+    return Observation(cv.cvtColor(plate.image,cv.COLOR_BGR2GRAY), decode(point["mask"]),
+                       [Layer(0,protection(point).astype(np.uint8),0,1.,True,True)])
+
+
 def at_boundary(frame, plate, point, label, detect, segmenter, flow):
     """Fresh measurements, never interpolate a missing detection or a cut."""
     a,b = np.hsplit(frame,2)
-    anchor = Observation(cv.cvtColor(plate.image,cv.COLOR_BGR2GRAY), decode(point["mask"]),
-                         [Layer(0,protection(point).astype(np.uint8),0,1.,True,True)])
+    anchor = source_view(plate, point)
     gray = cv.cvtColor(cv.resize(a,(WIDTH,HEIGHT),interpolation=cv.INTER_AREA),cv.COLOR_BGR2GRAY)
     found = recover_visible(gray, [(point,anchor)], flow)
     if found is None:
@@ -231,6 +250,8 @@ def run(detect, segmenter):
     finally:
         capture.release()
     shifts = trajectory(pts, offsets, data["fps"])
+    from neural_plate import NeuralPlate
+    net = NeuralPlate()
     motion = [[0,0]]*count
     attempts = 0
     # Decode sequentially on both passes. No random seeking, no frame cache
@@ -243,13 +264,21 @@ def run(detect, segmenter):
                 if not ok:
                     raise ValueError("short frame pair")
                 original = np.frombuffer(masks.read(WIDTH*HEIGHT), np.uint8).reshape(HEIGHT,WIDTH)
+                if i in pts and (pts[i].get("cut") or not pts[i]["box"]):
+                    net.reset()
+                net.advance(i, data["fps"])
                 pixels = original
                 patch = np.zeros((HEIGHT, WIDTH, 4), np.uint8)
                 lo = max((k for k in samples if k <= i), default=None)
                 hi = min((k for k in samples if k >= i), default=None)
                 missing = not original.any()
                 left, right = samples.get(lo), samples.get(hi)
-                if missing:
+                # A moving occluder can erase the whole interpolated mask.
+                # Re-observe that instant, but never treat a lost sample or
+                # a cut as permission to synthesize new foreground.
+                paired = (missing and i not in pts and left is not None and right is not None
+                          and not pts[hi].get("cut") and hi-lo <= .26*data["fps"])
+                if missing and not paired:
                     left = right = None
                     # An explicit loss is final for that frame. At adjacent
                     # unsampled instants only use the visible side of the gap.
@@ -266,9 +295,16 @@ def run(detect, segmenter):
                 if left and right and (lo == hi or not pts[hi].get("cut")):
                     ref, edit = [cv.resize(part, (WIDTH,HEIGHT), interpolation=cv.INTER_AREA)
                                  for part in np.hsplit(frame, 2)]
-                    if not missing:
+                    if not missing or paired:
                         source = original != 0
-                        veto = protection(pts[lo]) | protection(pts[hi])
+                        if lo == hi:
+                            veto = protection(pts[lo])
+                        else:
+                            source, veto = source_layers(cv.cvtColor(ref,cv.COLOR_BGR2GRAY),
+                                                         source_view(plates[lo], pts[lo]),
+                                                         source_view(plates[hi], pts[hi]), flow, source)
+                            if not missing:
+                                pixels = source.astype(np.uint8)*255
                     certain = None
                     if lo == hi:
                         target, blocked = left.target != 0, left.layers[0].mask != 0
@@ -276,14 +312,20 @@ def run(detect, segmenter):
                         target, blocked, certain = transport(edit, left, right, flow)
                     shift = np.zeros(2, int)
                     common = (source & target & ~blocked).sum()
-                    if missing and common >= .2*source.sum():
+                    if not source.any():
+                        # Both projections can find a complete occlusion that
+                        # was absent in the linearly interpolated source mask.
+                        stats["vetoed"] += 1
+                    elif missing and common >= .2*source.sum():
                         # A recovery authorizes only the measured intersection,
                         # never expansion or background synthesis.
                         pixels = (source & target & ~blocked).astype(np.uint8)*255
                         stats["adapted"] += 1
                     elif not missing and common >= .2*source.sum():
-                        if lo in shifts and hi in shifts:
+                        delta = contact(ref, edit, source, veto)
+                        if delta is None and lo in shifts and hi in shifts:
                             delta = shifts[lo]+(shifts[hi]-shifts[lo])*(i-lo)/max(1,hi-lo)
+                        if delta is not None and np.any(np.rint(delta)):
                             moved = translate(np.rint(delta), edit, target, blocked, certain,
                                               data.get("width",WIDTH),data.get("height",HEIGHT))
                             if (source & moved[1] & ~moved[2]).sum() >= common:
@@ -291,18 +333,20 @@ def run(detect, segmenter):
                                 edit,target,blocked,certain = moved
                         motion[i] = shift.tolist()
                         donors = neighbours(plates, lo, i, data["fps"])
-                        pixels, patch, added, fixed = compose(ref, edit, source, target, blocked, veto, donors, certain)
+                        pixels, patch, added, fixed = compose(ref, edit, source, target, blocked, veto, donors, certain, net)
                         stats["adapted"] += 1
                         stats["expanded"] += added
                         stats["repaired"] += fixed
-                    elif (source & blocked).any() and not missing:
-                        pixels = original.copy()
-                        pixels[blocked] = 0
-                        stats["vetoed"] += 1
+                    elif not missing:
+                        pixels = (source & ~blocked).astype(np.uint8)*255
+                        if not np.array_equal(pixels, original):
+                            stats["vetoed"] += 1
                 out.write(pixels)
                 repair.write(patch)
     finally:
         capture.release()
+    if net.calls:
+        stats.update(neural=net.calls, generated=net.accepted, reused=net.reused)
     if any(x or y for x,y in motion):
         stats["motion"] = motion
     print(json.dumps(stats))
