@@ -25,6 +25,8 @@ export function validInstance(value: unknown): value is InstanceEvidence {
   }
   if (r.recovered !== undefined && (!r.segmentation || !Number.isInteger(r.recovered) ||
       r.recovered < 0 || r.recovered > r.total)) return false;
+  if (r.sceneStretched !== undefined && (r.sceneStretched !== true ||
+      r.identity?.status !== 'matched' || r.identity.matched !== r.samples || r.tracked !== r.total || r.interrupted)) return false;
   if (r.identity !== undefined) {
     const identity = r.identity;
     if (!r.segmentation || !r.targetFound || !identity) return false;
@@ -36,6 +38,8 @@ export function validInstance(value: unknown): value is InstanceEvidence {
     const status = matched >= quorum && !conflicts && !aliased ? 'matched'
       : repeated >= quorum && !matched ? 'mismatch' : 'uncertain';
     if (identity.status !== status) return false;
+    if (identity.stretched !== undefined &&
+        (identity.stretched !== true || status !== 'matched' || matched < 4)) return false;
   }
   if (r.attributed !== undefined && (r.segmentation !== 'sam2' && r.attributed !== 0 ||
       !Number.isInteger(r.attributed) || r.attributed < 0 || r.attributed > r.tracked*r.others)) return false;
@@ -50,6 +54,8 @@ export function validInstance(value: unknown): value is InstanceEvidence {
 }
 
 export function checkInstance(r: InstanceEvidence, failures: string[], review: string[]) {
+  if (r.identity?.stretched || r.sceneStretched)
+    review.push('主体比例变化时目标纹理多帧保持固定，请检查贴图拉伸或动作失真');
   if (r.identity?.status === 'mismatch') failures.push('多次采样的替换纹理与目标图明显不符，请检查目标身份');
   if (r.identity?.status === 'uncertain' || (r.segmentation && !r.identity))
     review.push('目标图的局部纹理证据不足或不一致，请核对主体身份');
@@ -130,14 +136,20 @@ export function checkEdit(target: 'person' | 'object', r: EditRegions,
     hints.push('保持被替换主体在原镜头中的运动方向');
   }
   const clock = r.clock;
-  if (!clock || clock.jitter > .125 || clock.backgroundError > .15) {
+  const syncLimit = .2, backgroundLimit = .15, positionLimit = .15;
+  if (!clock || clock.jitter > .125 || clock.backgroundError > backgroundLimit) {
     review.push('背景跟拍进度不确定，请核对连续运动');
   } else if (Math.abs(clock.lag) > .25) {
     failures.push(`连续跟拍${clock.lag > 0 ? '滞后' : '提前'} ${Math.round(Math.abs(clock.lag) * 1000)} 毫秒`);
     hints.push('按原片逐段对齐主体位置和运镜进度，避免动作整体提前或延后');
-  } else if (clock.interrupted || Math.abs(clock.lag) > .2) {
+  } else if (clock.interrupted || Math.abs(clock.lag) > syncLimit) {
     review.push('跟拍存在持续偏移，请核对局部停顿或跳帧');
+  } else if (r.displacement <= positionLimit && Math.hypot(r.displacement / positionLimit,
+      clock.lag / syncLimit, clock.backgroundError / backgroundLimit) > 1) {
+    // Express each component in units of its existing review limit. Combined
+    // drift calls for a playback check, not a claim of identity failure.
+    review.push('主体位置、跟拍时间和背景偏差叠加，请对照原片核对动作、遮挡时机和其他主体');
   }
   if (r.displacement > .2) failures.push('主体运动轨迹与参考画面明显错位');
-  else if (r.displacement > .15) review.push('主体轨迹偏离参考位置');
+  else if (r.displacement > positionLimit) review.push('主体轨迹偏离参考位置');
 }

@@ -50,8 +50,8 @@ export function visualStamp(job: JobRecord) {
   return createHash('sha256').update(JSON.stringify([
     stamp('inputs/ref-clip.mp4'), anchor && [anchor.id, stamp(anchor.relPath)],
     layoutStamp(job.plan),
-    ...(job.anchorStrategy === 'source_edit' ? ['edit-regions-v2', job.editTarget ?? 'auto', editIntent(job)] : []),
-    ...(job.editBox ? ['identity-v4', job.editBox, job.plan?.editTrack] : []),
+    ...(job.anchorStrategy === 'source_edit' ? ['edit-regions-v3', job.editTarget ?? 'auto', editIntent(job)] : []),
+    ...(job.editBox ? ['identity-v5', job.editBox, job.plan?.editTrack] : []),
   ])).digest('hex');
 }
 

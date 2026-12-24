@@ -6,7 +6,7 @@ import { expect, it } from 'vitest';
 import { detectTools } from '../config.ts';
 import { muxEdit } from '../instance-guard.ts';
 import { defaultChildRunner } from '../pipeline.ts';
-import type { EditTrack } from '../../shared/types.ts';
+import { sourceEditPrompt, type EditTrack } from '../../shared/types.ts';
 
 const tools = detectTools(resolve(import.meta.dirname, '../../../..'));
 const setup = `
@@ -24,6 +24,100 @@ point=dict(box=[100/384,60/216,100/384,100/216], others=[[187/384,90/216,31/384,
            mask=encode(old),protected=encode(keep))
 `;
 const local = (code: string) => execFileSync(tools.vision!.python, ['-I','-c',setup+code,join(tools.repoRoot,'packages/workbench/tools')]);
+
+it('anchors the first visible subject after each cut, including a hidden first frame', () => {
+  const seen = { box: [.1,.1,.3,.5] as [number,number,number,number], others: [] };
+  const points = Array.from({length:24}, (_,i) => i===4 ? {t:1,cut:true,box:null,others:[]} :
+    {...seen,t:i/4,cut:i===11});
+  const guide = sourceEditPrompt('object','保持原速',{label:2,points});
+  expect(guide).toContain('1.25秒[');
+  expect(guide).toContain('2.75秒[');
+  expect(guide).toContain('同一');
+  expect(guide).toContain('遮挡');
+  expect(guide).toContain('保持原速');
+});
+
+it.runIf(tools.vision)('requires textured, current-frame support and never borrows a cut or a protected layer', () => {
+  local(`
+from subject_motion import recover_visible
+frame=np.random.default_rng(7).integers(0,255,old.shape,np.uint8)
+flow=cv.DISOpticalFlow_create(cv.DISOPTICAL_FLOW_PRESET_FAST)
+anchor=Observation(frame,old,[Layer(0,keep,0,1.,True,True)])
+other=dict(point,cut=True)
+assert recover_visible(frame,[(point,anchor),(other,anchor)],flow) is None
+assert recover_visible(frame*0,[(point,anchor)],flow) is None
+visible,veto=recover_visible(frame,[(point,anchor)],flow)
+assert visible[70,120] and not visible[100,193] and veto[100,193]
+`);
+});
+
+it.runIf(tools.vision && tools.ffmpegAvailable)('moves the complete native-resolution return without stretching or moving the protection plane', async () => {
+  const cwd=mkdtempSync(join(tmpdir(),'guard move-'));
+  try {
+    const input=join(cwd,'input.mp4'), edited=join(cwd,'edited.mp4'), out=join(cwd,'out.mp4');
+    for (const [file,x,color] of [[input,100,'black'],[edited,121,'gray']] as const) {
+      execFileSync(tools.ffmpegBin,['-v','error','-f','lavfi','-i',`color=${color}:s=384x216:r=8:d=1`,
+        '-vf',`drawbox=x=${x}:y=60:w=100:h=100:color=white:t=fill,drawbox=x=${x+12}:y=60:w=12:h=100:color=black:t=fill`,file]);
+    }
+    const p=JSON.parse(String(local('print(json.dumps(point))')));
+    const track: EditTrack={label:2,fps:8,segmentation:'sam2',points:Array.from({length:8},(_,i)=>({...p,t:i/8}))};
+    const stats=await muxEdit({cwd,input,edited,out,tools,ffmpeg:tools.ffmpegBin,fps:8,frames:8,track,
+      width:384,height:216,options:{cwd},runner:(cmd,args,options)=>{
+        if (cmd!==tools.vision!.python) return defaultChildRunner(cmd,args,options);
+        return defaultChildRunner(cmd,['-I','-c',setup+`
+class Model:
+    kind='sam2'
+    def measure(self,frame,box,others):
+        m=np.zeros_like(old)
+        m[60:160,121:221]=1
+        return m,[]
+run(lambda f:[(2,.95,(202,100,368,267)),(0,.92,(490,100,530,260))],Model())
+`,join(tools.repoRoot,'packages/workbench/tools'),...args.slice(2)],options);
+      }});
+    expect(stats?.adapted).toBe(8);
+    const pixels=execFileSync(tools.ffmpegBin,['-v','error','-i',out,'-f','rawvideo','-pix_fmt','gray','-']);
+    for (const i of [0,3,7]) {
+      const px=(x:number)=>pixels[(i*216+78)*384+x]!;
+      expect(px(106)).toBeGreaterThan(235);
+      expect(px(112)).toBeLessThan(20);
+      expect(px(118)).toBeLessThan(15);
+      expect(px(139)).toBeGreaterThan(235);
+      expect(px(217)).toBeLessThan(15);
+      expect(pixels[(i*216+100)*384+193]).toBeGreaterThan(235);
+    }
+  } finally {rmSync(cwd,{recursive:true,force:true});}
+});
+
+it.runIf(tools.ffmpegAvailable)('pins an early or late return cut to the source in the final mux, without changing frame count', async () => {
+  const cwd=mkdtempSync(join(tmpdir(),'cut-'));
+  try {
+    const input=join(cwd,'input.mp4'), edited=join(cwd,'edited.mp4'), out=join(cwd,'out.mp4');
+    const mask = Buffer.from([0,...Array(325).fill(255),69]).toString('base64');
+    const track: EditTrack={label:0,segmentation:'sam2',fps:8,points:Array.from({length:16},(_,i) =>
+      ({t:i/8,cut:i===8,box:[0,0,1,1],others:[],mask}))};
+    for (const [cut,selection] of [[7,track],[9,track],[7,undefined],[9,undefined]] as const) {
+      for (const [file,n] of [[input,8],[edited,cut]] as const) {
+        execFileSync(tools.ffmpegBin,['-y','-v','error','-f','lavfi','-i','color=black:s=128x72:r=8:d=2',
+          '-vf',`drawbox=color=white:t=fill:enable='gte(n,${n})'`,file]);
+      }
+      await muxEdit({cwd,input,edited,out,ffmpeg:tools.ffmpegBin,fps:8,frames:16,track:selection,
+        width:128,height:72,options:{cwd},runner:defaultChildRunner});
+      const frames = execFileSync(tools.ffmpegBin,['-v','error','-i',out,'-f','rawvideo','-pix_fmt','gray','-']);
+      expect(frames.length).toBe(16*128*72);
+      expect(frames[7*128*72+1000]).toBeLessThan(12);
+      expect(frames[8*128*72+1000]).toBeGreaterThan(240);
+    }
+    // At 24 fps the first 8 Hz sample reporting a cut is frame 24.
+    for (const [file,n] of [[input,22],[edited,26]] as const)
+      execFileSync(tools.ffmpegBin,['-y','-v','error','-f','lavfi','-i','color=black:s=128x72:r=24:d=2',
+        '-vf',`drawbox=color=white:t=fill:enable='gte(n,${n})'`,file]);
+    await muxEdit({cwd,input,edited,out,ffmpeg:tools.ffmpegBin,fps:24,frames:48,track:{...track,fps:24},
+      width:128,height:72,options:{cwd},runner:defaultChildRunner});
+    const frames = execFileSync(tools.ffmpegBin,['-v','error','-i',out,'-f','rawvideo','-pix_fmt','gray','-']);
+    expect(frames[21*128*72+1000]).toBeLessThan(12);
+    expect(frames[24*128*72+1000]).toBeGreaterThan(240);
+  } finally {rmSync(cwd,{recursive:true,force:true});}
+});
 
 it.runIf(tools.vision)('requires a mutual, unambiguous match and a visible silhouette before expansion', () => {
   local(`

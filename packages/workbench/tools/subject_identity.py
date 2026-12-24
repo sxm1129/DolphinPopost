@@ -192,6 +192,45 @@ def matches_target(row):
     return bool(not alias and score >= .75 and error <= 28 and score > source+.1)
 
 
+def stretched_texture(pairs, rows, target, quorum):
+    # Check direct full-support texture before any affine/perspective recovery.
+    # A genuine zoom or translation preserves aspect and normalised contours.
+    def resize(im):
+        return cv.resize(im,(48,48),interpolation=cv.INTER_AREA)
+    ref = resize(target)
+    locked = []
+    for (src, _, mask), row in zip(pairs, rows):
+        if row is None or not matches_target(row):
+            continue
+        support = resize(mask.astype(np.float32)) > .95
+        score, error = register(row[0], ref, support)
+        if score >= .84 and error <= 19:
+            locked.append((mask.shape[1]/mask.shape[0], support, row[0], resize(src)))
+    if len(locked) < max(4,quorum):
+        return False
+    # Require two disjoint comparisons. A single bad detection or occlusion
+    # cannot establish that the texture deformed with the tracking box.
+    edges = []
+    for i,(ratio, mask, out, src) in enumerate(locked):
+        for j,(other, region, image, original) in enumerate(locked[:i]):
+            common = mask & region
+            if common.sum() < max(240, .5*(mask | region).sum()):
+                continue
+            stretch = max(ratio/other,other/ratio)
+            if stretch < 1.2:
+                if stretch < 1.06 or common.sum() > .85*(mask | region).sum():
+                    continue
+                prior, loss = register(src,original,common)
+                if prior > .5 or loss < 36:
+                    continue
+            score, error = register(out,image,common)
+            if score >= .83 and error <= 18:
+                if any(edge.isdisjoint((i,j)) for edge in edges):
+                    return True
+                edges.append({i,j})
+    return False
+
+
 def verify(pairs, target):
     # A changed viewpoint can defeat image registration. Only call a mismatch
     # for a repeated, internally consistent alternative appearance.
@@ -220,5 +259,7 @@ def verify(pairs, target):
         status = "matched"
     elif repeated >= quorum and not matched:
         status = "mismatch"
+    risk = status == "matched" and stretched_texture(pairs, observations, target, quorum)
     return dict(status=status, usable=len(evidence), matched=matched, conflicts=len(conflicts),
+                **({"stretched": True} if risk else {}),
                 repeated=repeated, aliased=sum(row[5] for row in evidence))

@@ -1,5 +1,5 @@
-import { mkdtemp, open, rm, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdtemp, open, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { trackAt, type EditTrack } from '../shared/types.ts';
 import { MASK_WIDTH as W, MASK_HEIGHT as H, pixelMaskAt } from '../shared/subject-mask.ts';
 import type { ChildRunner, ChildRunOptions } from './pipeline.ts';
@@ -48,9 +48,56 @@ interface MuxRequest {
   tools?: ResolvedToolPaths;
 }
 
+// Match only isolated hard cuts visible in both streams. A gradual pan,
+// ambiguous double cut or truncated response cannot authorize retiming.
+async function alignCuts(req: MuxRequest, clock: string, reference: string) {
+  const {track, runner, ffmpeg, options, input, edited, fps, frames} = req;
+  const unchanged = {clock, boundaries:{}};
+  const anchors = track?.points.flatMap((p,i,all) => p.cut && i ?
+    [{at: Math.round(p.t*fps), prev: Math.round(all[i-1]!.t*fps)}] : []);
+  if (anchors && !anchors.length) return unchanged;
+  async function changes(file: string, timing: string) {
+    const result = await runner(ffmpeg, ['-v','error','-i',file,'-vf',
+      `${timing},trim=end_frame=${frames},scale=40:24:flags=area,tblend=all_mode=difference,` +
+      'signalstats,metadata=mode=print:key=lavfi.signalstats.YAVG:file=-','-an','-f','null','-'],options);
+    options.signal?.throwIfAborted();
+    const delta = [...result.stdout.matchAll(/lavfi\.signalstats\.YAVG=([\d.]+)/g)].map(m => Number(m[1]));
+    return result.code === 0 && delta.length === frames-1 ? [0,...delta] : [];
+  }
+  const peak = (values: number[], t: number) => {
+    const nearby = values.map((v,i) => ({v,i})).filter(p => Math.abs(p.i-t) <= fps*.25).sort((a,b)=>b.v-a.v);
+    const [a,b] = nearby;
+    return a && b && a.v >= 30 && a.v >= b.v*1.8 ? a.i : undefined;
+  };
+  const source = await changes(input,reference);
+  // A track marks the first probe in the new shot, not its exact first frame.
+  const cuts = anchors?.map(({at,prev}) => {
+    const exact = peak(source,at);
+    return exact !== undefined && exact > prev && exact <= at ? exact : at;
+  }) ?? source.flatMap((value,i) => value >= 30 && peak(source,i) === i ? [i] : []);
+  if (!cuts.length || cuts.length > 60 || !source.length) return unchanged;
+  const output = await changes(edited,clock);
+  const knots = [0,...cuts,frames];
+  const boundaries: Record<number,number> = {};
+  const matched = cuts.map((t,i) => {
+    const found = peak(source,t) === t ? peak(output,t) : undefined;
+    if (found !== undefined && anchors) boundaries[anchors[i]!.at] = t;
+    return found ?? t;
+  });
+  if (matched.every((v,i)=>v===cuts[i])) return {clock,boundaries};
+  const raw = [0,...matched,frames];
+  let expr = 'N';
+  for (let i=0; i<raw.length-1; i++) {
+    const n = raw[i+1]!-raw[i]!, span = knots[i+1]!-knots[i]!;
+    if (n <= 0 || Math.abs(span-n) > n*.2) return unchanged;
+    if (n !== span) expr += `+clip(N-${raw[i]},0,${n})*(${span-n})/${n}`;
+  }
+  return {boundaries,clock:`${clock},settb=1/(${fps}*1000),setpts='round(1000*(${expr}))',fps=${fps},trim=end_frame=${frames}`};
+}
+
 // Decode both inputs on the very same presentation clock as the final mux.
 // OpenCV seeking by frame number would drift on VFR and different-rate edits.
-async function pairedMasks(req: MuxRequest, dir: string, clock: string, reference: string) {
+async function pairedMasks(req: MuxRequest, dir: string, clock: string, reference: string, boundaries: Record<number,number>) {
   const { tools, runner, options, ffmpeg, edited, input, fps, frames, track, width, height } = req;
   if (!tools?.vision || !track?.segmentation || !width || !height) return;
   const pair = join(dir,'pair.mkv');
@@ -64,7 +111,7 @@ async function pairedMasks(req: MuxRequest, dir: string, clock: string, referenc
   const { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE } = process.env;
   const timeout = AbortSignal.timeout(360000);
   const analysis = await runner(tools.vision.python, ['-I',join(tools.repoRoot,'packages/workbench/tools/adaptive_guard.py'),dir], {
-    cwd: req.cwd, stdinText: JSON.stringify({track, fps, frames}),
+    cwd: req.cwd, stdinText: JSON.stringify({track, fps, frames, boundaries, width, height}),
     signal: options.signal ? AbortSignal.any([options.signal,timeout]) : timeout,
     env: { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE,
       HF_HUB_OFFLINE:'1', HF_HUB_DISABLE_TELEMETRY:'1' },
@@ -72,7 +119,7 @@ async function pairedMasks(req: MuxRequest, dir: string, clock: string, referenc
   options.signal?.throwIfAborted();
   const failed = '原片与回片的主体分割未完成，请检查本地视觉环境和回片时长。';
   if (analysis.code !== 0 || timeout.aborted) throw new Error(failed);
-  let stats: { adapted: number; expanded: number; repaired: number; vetoed?: number };
+  let stats: { adapted: number; expanded: number; repaired: number; vetoed?: number; motion?: [number,number][] };
   try { stats = JSON.parse(analysis.stdout); } catch { throw new Error(failed); }
   if (!stats || ![stats.adapted,stats.expanded,stats.repaired].every(n =>
     Number.isSafeInteger(n) && n >= 0 && n <= frames*W*H) || stats.adapted > frames) throw new Error(failed);
@@ -81,15 +128,32 @@ async function pairedMasks(req: MuxRequest, dir: string, clock: string, referenc
   const vetoed = stats.vetoed ?? 0;
   if (!Number.isSafeInteger(vetoed) || vetoed < 0 || stats.adapted + vetoed > frames) throw new Error(failed);
   if (!stats.adapted && !vetoed) return;
+  if (stats.motion !== undefined && (!Array.isArray(stats.motion) || stats.motion.length !== frames ||
+    !stats.motion.every(pair => Array.isArray(pair) && pair.length === 2 &&
+      pair.every((n,j) => Number.isSafeInteger(n) && Math.abs(n) <= (j ? H : W)*.17)))) throw new Error(failed);
   if ((await stat(join(dir,'blend.gray'))).size !== W*H*frames ||
       (await stat(join(dir,'repair.bgra'))).size !== W*H*frames*4) throw new Error(failed);
   return stats;
 }
 
+// Use the source clock and translate the full-resolution return before
+// applying the matte. Only the generated temp basename enters the filter.
+async function registration(folder: string, shifts: [number,number][], width: number, height: number, fps: number) {
+  const w = Math.ceil(width/2)*2, h = Math.ceil(height/2)*2;
+  const x = 2*Math.ceil(w/10), y = 2*Math.ceil(h/10);
+  const commands = shifts.map(([u,v],i) => {
+    const left = x-Math.round(u*w/W), top = y-Math.round(v*h/H);
+    return `${Math.max(0,(i-.5)/fps).toFixed(6)} crop@align x ${left}, crop@align y ${top};`;
+  });
+  await writeFile(join(folder,'motion.cmd'),commands.join('\n'),{flag:'wx',mode:0o600});
+  return `,format=yuv444p,pad=${w+2*x}:${h+2*y}:${x}:${y},sendcmd=f=${basename(folder)}/motion.cmd,crop@align=${w}:${h}:${x}:${y}:exact=1,format=yuv420p`;
+}
+
 export async function muxEdit(req: MuxRequest) {
   const { cwd, input, edited, out, ffmpeg, fps, frames, track, width, height, runner, options } = req;
   // Preserve the original audio and limit missing tails to 125 ms.
-  const clock = `setpts=PTS-STARTPTS,fps=${fps},tpad=stop_mode=clone:stop=${Math.max(1, Math.round(fps*.125))},trim=end_frame=${frames}`;
+  const reference = `setpts=PTS-STARTPTS,fps=${fps}`;
+  const {clock,boundaries} = await alignCuts(req,`${reference},tpad=stop_mode=clone:stop=${Math.max(1, Math.round(fps*.125))},trim=end_frame=${frames}`,reference);
   let video = ['-map', '0:v:0', '-map', '1:a:0?', '-vf', clock];
   let dir: string | undefined;
   let stats;
@@ -107,13 +171,13 @@ export async function muxEdit(req: MuxRequest) {
         }
       } finally { await handle.close(); }
       const scale = `scale=${Math.ceil(width/2)*2}:${Math.ceil(height/2)*2},setsar=1`;
-      const reference = `setpts=PTS-STARTPTS,fps=${fps}`;
-      stats = await pairedMasks(req, dir, clock, reference);
+      stats = await pairedMasks(req, dir, clock, reference, boundaries);
+      const align = stats?.motion ? await registration(folder,stats.motion,width,height,fps) : '';
       const raw = (format: string, file: string) => ['-f','rawvideo','-pixel_format',format,
         '-video_size',`${W}x${H}`,'-framerate',String(fps),'-i',join(folder,file)];
       video = [...raw('gray',stats?'blend.gray':'source.gray'), ...(stats ? raw('bgra','repair.bgra') : []),
         '-filter_complex', [
-          `[0:v]${clock},${scale},format=yuv420p[edit]`,
+          `[0:v]${clock},${scale},format=yuv420p${align}[edit]`,
           `[1:v]${reference},${scale},format=yuv420p[${stats?'original':'ref'}]`,
           ...(stats ? [`[3:v]${scale},format=yuva420p[patch]`,'[original][patch]overlay=shortest=1[ref]'] : []),
           `[2:v]${scale},format=gray[alpha]`,
@@ -124,7 +188,7 @@ export async function muxEdit(req: MuxRequest) {
     const mux = await runner(ffmpeg, [
       '-y', '-v', 'error', '-progress', 'pipe:1', '-i', edited, '-i', input, ...video,
       '-t', String(frames / fps), '-c:v', 'libx264', '-crf', '16', '-pix_fmt', 'yuv420p', '-c:a', 'copy', out,
-    ], options);
+    ], stats?.motion ? {...options,cwd} : options);
     options.signal?.throwIfAborted();
     if (mux.code !== 0) throw new Error('无法合成原视频和编辑画面，请检查回片尺寸与时长。');
     const written = [...mux.stdout.matchAll(/^frame= *(\d+)/gm)].at(-1)?.[1];

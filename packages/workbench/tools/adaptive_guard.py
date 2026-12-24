@@ -10,6 +10,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from edit_regions import Detector, MODEL
 from subject_masks import WIDTH, HEIGHT, decode, region, Segmenter
+from subject_motion import recover_visible, trajectory, translate
 from subject_plate import Plate, blend_rim, neighbours, recover
 from subject_time import Observation, Layer, project
 from track_edit import Detection, select, protected, overlap, area
@@ -32,7 +33,7 @@ def associate(frame, point, person, detect):
     return candidate.box, protected(rows, candidate)
 
 
-def observed(frame, point, person, detect, segmenter):
+def observed(frame, point, person, detect, segmenter, offsets=None, frame_id=None, ref=None):
     if not point["box"]:
         return None
     pair = associate(frame, point, person, detect)
@@ -54,7 +55,17 @@ def observed(frame, point, person, detect, segmenter):
     common = (source & target).sum()
     if common < max(12, .3*np.sqrt(source.sum()*target.sum())) or not .32 <= target.sum()/source.sum() <= 2.8:
         return None
-    gray = cv.cvtColor(cv.resize(frame, (WIDTH, HEIGHT), interpolation=cv.INTER_AREA), cv.COLOR_BGR2GRAY)
+    image = cv.resize(frame, (WIDTH, HEIGHT), interpolation=cv.INTER_AREA)
+    if offsets is not None:
+        delta = (np.array(point["box"])-box)*[WIDTH, HEIGHT, WIDTH, HEIGHT]
+        shift = delta[:2] + delta[2:]*[.5, .5 if person else .9]
+        # A registered edit can change shape without moving. Align only
+        # displaced returns, never a locally edited, already registered plate.
+        far = (source | target | excluded) == 0
+        if (np.all(np.abs(shift) <= [.16*WIDTH, .16*HEIGHT]) and far.sum() > 200
+                and np.mean(cv.absdiff(ref,image).mean(2)[far] < 12) < .72):
+            offsets[frame_id] = shift
+    gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
     return Observation(gray, target, [Layer(0, excluded, 0, 1., True, True)])
 
 
@@ -155,6 +166,37 @@ def transport(image, left, right, flow):
     return foreground & (agreed | one), blocked, (visible & agreed) | one
 
 
+def at_boundary(frame, plate, point, label, detect, segmenter, flow):
+    """Fresh measurements, never interpolate a missing detection or a cut."""
+    a,b = np.hsplit(frame,2)
+    anchor = Observation(cv.cvtColor(plate.image,cv.COLOR_BGR2GRAY), decode(point["mask"]),
+                         [Layer(0,protection(point).astype(np.uint8),0,1.,True,True)])
+    gray = cv.cvtColor(cv.resize(a,(WIDTH,HEIGHT),interpolation=cv.INTER_AREA),cv.COLOR_BGR2GRAY)
+    found = recover_visible(gray, [(point,anchor)], flow)
+    if found is None:
+        return None
+    visible, veto = found
+    rows = [Detection(a, *d) for d in detect(a)]
+    current = select(rows, label == 0, point["box"])
+    if (not isinstance(current,Detection) or current.label != label or current.confidence < .5
+            or affinity(current.box,point["box"]) < .65
+            or any(affinity(current.box,r) >= .9*affinity(current.box,point["box"]) for r in point["others"])):
+        return None
+    others = protected(rows,current)
+    target,layers = segmenter.measure(a,current.box,others)
+    planes = Segmenter.planes(current.box,target,[m for _,m,_ in layers])
+    if not planes:
+        return None
+    fresh = dict(box=current.box, others=others, **planes)
+    veto |= protection(fresh)
+    source = visible & (decode(planes["mask"]) != 0) & ~veto
+    if source.sum() < .5*visible.sum():
+        return None
+    result = observed(b,fresh,label == 0,detect,segmenter)
+    if result:
+        return source, veto, result
+
+
 def run(detect, segmenter):
     root = Path(sys.argv[1])
     data = json.load(sys.stdin)
@@ -168,7 +210,7 @@ def run(detect, segmenter):
     flow = cv.DISOpticalFlow_create(cv.DISOPTICAL_FLOW_PRESET_FAST)
     capture = cv.VideoCapture(str(root/"pair.mkv"))
     try:
-        samples, plates = {}, {}
+        samples, plates, offsets = {}, {}, {}
         scene = 0
         for i in range(count):
             if not capture.grab():
@@ -179,13 +221,18 @@ def run(detect, segmenter):
                     raise ValueError("invalid frame pair")
                 p = pts[i]
                 a,b = np.hsplit(frame,2)
-                samples[i] = observed(b, p, track["label"] == 0, detect, segmenter)
+                samples[i] = None
                 if not p["box"] or p.get("cut"):
                     scene += 1
                 if p["box"]:
                     plates[i] = source_plate(scene, a, p)
+                    samples[i] = observed(b, p, track["label"] == 0, detect, segmenter,
+                                          offsets, i, plates[i].image)
     finally:
         capture.release()
+    shifts = trajectory(pts, offsets, data["fps"])
+    motion = [[0,0]]*count
+    attempts = 0
     # Decode sequentially on both passes. No random seeking, no frame cache
     # proportional to the resolution or duration of the user's video.
     capture = cv.VideoCapture(str(root/"pair.mkv"))
@@ -200,24 +247,55 @@ def run(detect, segmenter):
                 patch = np.zeros((HEIGHT, WIDTH, 4), np.uint8)
                 lo = max((k for k in samples if k <= i), default=None)
                 hi = min((k for k in samples if k >= i), default=None)
+                missing = not original.any()
                 left, right = samples.get(lo), samples.get(hi)
-                if original.any() and left and right and (lo == hi or not pts[hi].get("cut")):
+                if missing:
+                    left = right = None
+                    # An explicit loss is final for that frame. At adjacent
+                    # unsampled instants only use the visible side of the gap.
+                    k = lo if lo in plates else hi if hi in plates and not pts[hi].get("cut") else None
+                    if (i not in pts and lo is not None and hi is not None and k is not None
+                            and (lo not in plates or hi not in plates or pts[hi].get("cut"))
+                            and (not pts[hi].get("cut") or i < data.get("boundaries",{}).get(str(hi),0))
+                            and abs(i-k) <= data["fps"]*.125 and attempts < 24):
+                        attempts += 1
+                        measured = at_boundary(frame, plates[k], pts[k], track["label"], detect, segmenter, flow)
+                        if measured:
+                            source, veto, left = measured
+                            right, lo, hi = left, k, k
+                if left and right and (lo == hi or not pts[hi].get("cut")):
                     ref, edit = [cv.resize(part, (WIDTH,HEIGHT), interpolation=cv.INTER_AREA)
                                  for part in np.hsplit(frame, 2)]
-                    source = original != 0
-                    veto = protection(pts[lo]) | protection(pts[hi])
+                    if not missing:
+                        source = original != 0
+                        veto = protection(pts[lo]) | protection(pts[hi])
                     certain = None
                     if lo == hi:
                         target, blocked = left.target != 0, left.layers[0].mask != 0
                     else:
                         target, blocked, certain = transport(edit, left, right, flow)
-                    if (source & target & ~blocked).sum() >= .2*source.sum():
+                    shift = np.zeros(2, int)
+                    common = (source & target & ~blocked).sum()
+                    if missing and common >= .2*source.sum():
+                        # A recovery authorizes only the measured intersection,
+                        # never expansion or background synthesis.
+                        pixels = (source & target & ~blocked).astype(np.uint8)*255
+                        stats["adapted"] += 1
+                    elif not missing and common >= .2*source.sum():
+                        if lo in shifts and hi in shifts:
+                            delta = shifts[lo]+(shifts[hi]-shifts[lo])*(i-lo)/max(1,hi-lo)
+                            moved = translate(np.rint(delta), edit, target, blocked, certain,
+                                              data.get("width",WIDTH),data.get("height",HEIGHT))
+                            if (source & moved[1] & ~moved[2]).sum() >= common:
+                                shift = np.rint(delta).astype(int)
+                                edit,target,blocked,certain = moved
+                        motion[i] = shift.tolist()
                         donors = neighbours(plates, lo, i, data["fps"])
                         pixels, patch, added, fixed = compose(ref, edit, source, target, blocked, veto, donors, certain)
                         stats["adapted"] += 1
                         stats["expanded"] += added
                         stats["repaired"] += fixed
-                    elif (source & blocked).any():
+                    elif (source & blocked).any() and not missing:
                         pixels = original.copy()
                         pixels[blocked] = 0
                         stats["vetoed"] += 1
@@ -225,6 +303,8 @@ def run(detect, segmenter):
                 repair.write(patch)
     finally:
         capture.release()
+    if any(x or y for x,y in motion):
+        stats["motion"] = motion
     print(json.dumps(stats))
 
 

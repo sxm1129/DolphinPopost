@@ -231,6 +231,18 @@ it('requires improvements on the requested side and rejects collateral edits on 
   }
 });
 
+it('reviews combined motion drift even when each measurement passes in isolation', async () => {
+  const {check,regions}=selectiveEdit();
+  const clock = {...regions.clock,lag:0,backgroundError:0};
+  const run = async (displacement: number, lag: number, backgroundError: number) =>
+    (await check('只换车，保留骑手',{displacement,clock:{...clock,lag,backgroundError}})).status;
+  for (const [position,lag,error] of [[.12,0,0],[0,.16,0],[0,0,.12]] as const)
+    expect(await run(position,lag,error)).toBe('accepted');
+  expect(await run(.12,0,.12)).toBe('needs_review');
+  expect(await run(.09,-.16,.09)).toBe('needs_review');
+  expect(await run(.09,.3,.09)).toBe('needs_iteration');
+});
+
 it('requires scoped evidence, correct target and protected neighbours for a selected instance', async () => {
   const { job, check } = selectiveEdit();
   job.editTarget = 'object';

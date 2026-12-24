@@ -29,8 +29,8 @@ export type EditTarget = typeof EDIT_TARGETS[number];
 export const EDIT_LABEL = { auto: '按指令识别', person: '只替换人物', object: '只替换物品' } as const;
 export const EDIT_RULE = {
   auto: '',
-  person: '只替换人物，使用图片1中人物的外观。保留原片物品及其颜色、形状和位置，不引入图片中的物品。',
-  object: '只替换物品，使用图片1中物品的外观。保留原片人物及其服装、姿态和动作，不引入图片中的人物。',
+  person: '只替换人物，使用图片1中人物的外观。保留原片物品及其颜色、形状和位置，不引入图片中的物品。遮挡后和切镜后仍是同一人物，保持面部、发型、衣着和肢体动作连贯，不残留原人物或多余肢体。',
+  object: '只替换物品，使用图片1中物品的外观。保留原片人物及其服装、姿态和动作，不引入图片中的人物。遮挡后和切镜后仍是同一物品，保持部件数量、连接、比例和透视，随原动作转动，不拉伸或叠加旧物轮廓。',
 } as const;
 
 /** Selection time is absolute in the upload. Track times start at the trim. */
@@ -71,12 +71,13 @@ export function trackAt(track: EditTrack, t: number): EditTrack['points'][number
 /** The confirmation dialog and the provider must show/use the same immutable instruction. */
 export function sourceEditPrompt(target: EditTarget = 'auto', prompt: string, track?: EditTrack): string {
   const timeline = track?.points ?? [];
-  const starts = new Set(timeline.filter((p,i) => p.recovered && (!timeline[i-1]?.recovered || p.cut)));
+  const starts = new Set(timeline.filter((p,i) => p.cut || !timeline[i-1]?.box ||
+    (p.recovered && !timeline[i-1]?.recovered)));
   const points = timeline.filter(p => p.box);
   const guide = points.filter((p, i) => p.reidentified !== undefined || starts.has(p) ||
     i % Math.ceil(points.length / 8) === 0 || i === points.length - 1)
     .map(p => `${p.t.toFixed(2)}秒[${p.box!.map(v => (v * 100).toFixed(1)).join(',')}]`).join('，');
-  const focus = guide && `只跟踪并替换一个指定主体。位置按视频1左上角起的百分比[左,上,宽,高]，${guide}。其他人物与物品全部保持原样，遮挡时不换人、不换物，不要画框。`;
+  const focus = guide && `只跟踪并替换一个指定主体。位置按视频1左上角起的百分比[左,上,宽,高]，${guide}。其他人物与物品全部保持原样，遮挡时不换人、不换物，不要画框。保留切点、运动轨迹、接触位置和前后遮挡关系。被挡住的部分不可透出。`;
   return [EDIT_RULE[target], focus, prompt].filter(Boolean).join('\n');
 }
 
@@ -254,6 +255,7 @@ export interface EditRegions {
 
 export interface InstanceEvidence {
   segmentation?: EditTrack['segmentation'];
+  sceneStretched?: true;
   reidentified?: number;
   recovered?: number;
   identity?: {
@@ -263,6 +265,7 @@ export interface InstanceEvidence {
     conflicts: number;
     repeated: number;
     aliased?: number;
+    stretched?: true;
   };
   attributed?: number;
   total: number;

@@ -177,6 +177,10 @@ def measure_scene(regions, track, window, instance, reference, output, times, ot
     # Earlier tracking samples can differ from these semantic timestamps.
     # Require an independent target match at every actual scene probe.
     verified = verify(pairs,target)
+    if verified.get("stretched"):
+        # The scene clock and the tracking clock probe different instants.
+        # Keep their sample counts and identity votes independent.
+        instance["sceneStretched"] = True
     if verified["status"] != "matched" or verified["matched"] != count:
         return None
     desired = encode(expected)

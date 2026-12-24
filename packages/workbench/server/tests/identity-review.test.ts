@@ -62,6 +62,100 @@ sys.path.insert(0,sys.argv[1])
 ${code}`,resolve(tools.repoRoot, 'packages/workbench/tools')], {encoding:'utf8'}).trim();
 }
 
+it.runIf(tools.vision)('reviews a texture stretched with a changing silhouette, preserving stationary and rigid edits', () => {
+  const rows = JSON.parse(local(`
+import json
+from types import SimpleNamespace
+from instance_check import inspect_track
+from subject_masks import encode
+cv.setNumThreads(1)
+rng=np.random.default_rng(31)
+target=cv.resize(rng.integers(30,255,(12,12,3),np.uint8),(96,96))
+regions=SimpleNamespace(image=target,objects=[(2,.94,(0,0,96,96))],
+    encode=lambda batch:np.array([[1.,0.] if f.mean()>60 else [0.,1.] for f in batch]))
+def scene(mode):
+    before,after,points=[],[],[]
+    span={'from':0,'to':1.}
+    for i in range(8):
+        t=i/8
+        w=48+i*6 if mode!='still' else 48
+        h=48 if mode=='stretch' else w
+        if mode=='outlier' and i==6: h=48
+        if mode=='turn': w,h=(70 if i<4 else 76),72
+        x=10 if mode=='still' else 10+2*i
+        area=np.s_[24:24+h,x:x+w]
+        frame=np.zeros((216,384,3),np.uint8)
+        scope=np.zeros(frame.shape[:2],np.uint8)
+        scope[area]=1
+        if mode=='stretch': frame[area]=rng.integers(0,80,(h,w,3),np.uint8)
+        if mode=='turn':
+            frame[area]=rng.integers(0,16,(h,w,3),np.uint8)
+            frame[area][:,:,int(i>=4)]+=110
+            if i>=4: scope[24:48,x:x+w//2]=0
+        before.append((t,frame.copy()))
+        frame[area]=cv.resize(target,(w,h),interpolation=cv.INTER_AREA)
+        frame[scope==0]=before[-1][1][scope==0]
+        after.append((t,frame))
+        points.append(dict(t=t,box=[x/384,24/216,w/384,h/216],others=[],mask=encode(scope)))
+    return inspect_track(regions,dict(points=points,segmentation='sam2'),
+        dict(reference=span,other=span,edit=dict(target='object')),before,after)
+print(json.dumps([scene(mode) for mode in ['stretch','turn','still','rigid','outlier']]))
+`));
+  for (const [i,row] of rows.entries()) {
+    expect(validInstance(row)).toBe(true);
+    expect(row.identity.status).toBe('matched');
+    const failures: string[] = [], review: string[] = [];
+    checkInstance(row,failures,review);
+    expect(failures).toEqual([]);
+    if (i<2) expect(review.join()).toContain('拉伸');
+    else expect(review).toEqual([]);
+  }
+  expect(validInstance({...rows[0],identity:{...rows[0].identity,stretched:1}})).toBe(false);
+}, 20000);
+
+it.runIf(tools.vision)('keeps deformation evidence seen only on the independent scene clock', () => {
+  const row=JSON.parse(local(`
+import json
+from types import SimpleNamespace
+from instance_check import inspect_track
+from subject_masks import encode
+from scene_context import measure_scene
+rng=np.random.default_rng(31)
+target=cv.resize(rng.integers(30,255,(12,12,3),np.uint8),(96,96))
+regions=SimpleNamespace(image=target,objects=[(2,.94,(0,0,96,96))],
+    encode=lambda batch:np.array([[1.,0.] if f.mean()>60 else [0.,1.] for f in batch]))
+before,after,points=[],[],[]
+span={'from':0,'to':4.}
+window=dict(reference=span,other=span,edit=dict(target='object',protect=True))
+for i in range(32):
+    t=i/8
+    w=96 if i in (8,9,15,16) else 60
+    area=np.s_[48:108,96:96+w]
+    frame=rng.integers(0,76,(216,384,3),np.uint8)
+    mask=np.zeros(frame.shape[:2],np.uint8)
+    mask[area]=1
+    before.append((t,frame.copy()))
+    frame[area]=cv.resize(target,(w,60),interpolation=cv.INTER_AREA)
+    after.append((t,frame))
+    points.append(dict(t=t,box=[96/384,48/216,w/384,60/216],others=[],mask=encode(mask)))
+track=dict(points=points,segmentation='sam2',fps=8,label=2)
+inst=inspect_track(regions,track,window,before,after)
+assert inst['identity']['matched']==10 and not inst['identity'].get('stretched')
+ids=[round(32*t) for t in (.08,.29,.5,.71,.92)]
+times=[before[i][0] for i in ids]
+features=np.tile([1.,0.],(len(times),1))
+scene=measure_scene(regions,track,window,inst,[before[i][1] for i in ids],[after[i][1] for i in ids],
+                    times,times,features,lambda x:features)
+assert scene['expected']==1
+print(json.dumps(inst))
+`));
+  expect(validInstance(row)).toBe(true);
+  const review: string[]=[];
+  checkInstance(row,[],review);
+  expect(review.join()).toContain('拉伸');
+  expect(validInstance({...row,sceneStretched:1})).toBe(false);
+});
+
 it.runIf(tools.vision)('recovers a distinctive track after a long loss in either direction without filling the gap', () => {
   expect(local(`
 from track_edit import Detection
