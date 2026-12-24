@@ -184,6 +184,7 @@ def track(request, detect=None):
         from edit_regions import Detector
         from subject_link import reconnect
         from subject_masks import Segmenter
+        from subject_time import observe, refine
         detect = Detector()
     capture = cv.VideoCapture(str(path))
     try:
@@ -235,7 +236,7 @@ def track(request, detect=None):
         capture = cv.VideoCapture(str(path))
         try:
             by_index = dict(zip(order, enumerate(result["points"])))
-            relink = linked.get(0)
+            observations = [None]*len(order)
             for i in range(count):
                 if not capture.grab():
                     return {"error": "unavailable"}
@@ -244,24 +245,33 @@ def track(request, detect=None):
                 j, p = by_index[i]
                 if j in cuts:
                     p["cut"] = True
-                    relink = linked.get(j)
                 if not p["box"]:
                     continue
                 ok, frame = capture.retrieve()
                 if not ok:
                     return {"error": "unavailable"}
-                planes = segmenter.extract(frame, p["box"], p["others"])
-                if planes is None:
-                    p["box"] = None
+                embedded = embedded_candidates(frames[j], chosen[j], p["others"])
+                if embedded:
+                    p["embedded"] = embedded
+                if segmenter.kind == "sam2":
+                    observations[j] = observe(segmenter, frame, p, frames[j], detect)
                 else:
-                    p.update(planes)
-                    embedded = embedded_candidates(frames[j], chosen[j], p["others"])
-                    if embedded:
-                        p["embedded"] = embedded
-                    if relink is not None:
-                        p["reidentified"], relink = relink, None
+                    planes = segmenter.extract(frame, p["box"], p["others"])
+                    if planes is None:
+                        p["box"] = None
+                        p.pop("embedded", None)
+                    else:
+                        p.update(planes)
         finally:
             capture.release()
+        if segmenter.kind == "sam2":
+            refine(result["points"], observations)
+        relink = linked.get(0)
+        for j, p in enumerate(result["points"]):
+            if j in cuts:
+                relink = linked.get(j)
+            if p["box"] and relink is not None:
+                p["reidentified"], relink = relink, None
     return result
 
 

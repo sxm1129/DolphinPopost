@@ -6,6 +6,8 @@ function unit(n: unknown) {
 export function validInstance(value: unknown): value is InstanceEvidence {
   if (!value || typeof value !== 'object') return false;
   const r = value as InstanceEvidence;
+  if (r.attributed !== undefined && (r.segmentation !== 'sam2' && r.attributed !== 0 ||
+      !Number.isInteger(r.attributed) || r.attributed < 0 || r.attributed > r.tracked*r.others)) return false;
   if (r.segmentation !== undefined && ((r.segmentation !== 'sam2' && r.segmentation !== 'grabcut') ||
       typeof r.reidentified !== 'number' || !Number.isInteger(r.reidentified) ||
       r.reidentified < 0 || r.reidentified > r.total)) return false;

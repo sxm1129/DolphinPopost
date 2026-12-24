@@ -65,6 +65,7 @@ export function TrackReview({ asset, track, duration }: { asset: JobAsset; track
     </div>
     {track.segmentation && <div className="wb-label">
       可见轮廓 · {track.segmentation === 'sam2' ? 'SAM 2' : 'GrabCut 估算，请仔细核对遮挡处'}
+      {track.points.some(p => p.temporal) && ` · 前后帧联合分割 ${track.points.filter(p => p.temporal).length} 点`}
       {' · '}检测到 {track.points.filter(p => p.cut).length} 次切镜，跨镜重识别 {matches.length} 次
       {matches.map(p => <span key={p.t}> · {p.t.toFixed(2)}s</span>)}
       {matches.length > 0 && '。请确认切镜前后是同一主体。'}

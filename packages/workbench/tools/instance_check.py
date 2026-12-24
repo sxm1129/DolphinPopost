@@ -65,6 +65,37 @@ def measured_directions(detect, label, samples):
     return directions if all(directions) else None
 
 
+def part_residual(target, point, roi, pixels, original, edited):
+    """Verify the actual replacement texture, not just co-motion or proximity."""
+    if target is None or pixels.sum() < 12:
+        return None
+    y,x = roi
+    top,left = bounds(point["box"], edited.shape)
+    w,h = left.stop-left.start, top.stop-top.start
+    if w < 1 or h < 1:
+        return None
+    # Register local context to the target image, within a small spatial
+    # tolerance. A flat, isolated or unrelated patch cannot establish ownership.
+    ref = cv.resize(target, (w,h), interpolation=cv.INTER_AREA)
+    pad = max(3,min(12,max(x.stop-x.start,y.stop-y.start)//2))
+    a,b = max(top.start,y.start-pad),max(left.start,x.start-pad)
+    sample = edited[a:min(top.stop,y.stop+pad),b:min(left.stop,x.stop+pad)]
+    if sample.size < 3*48 or np.std(cv.cvtColor(sample,cv.COLOR_BGR2GRAY)) < 10:
+        return None
+    _,score,_,(u,v) = cv.minMaxLoc(cv.matchTemplate(ref,sample,cv.TM_CCOEFF_NORMED))
+    if score < .85 or abs(u-b+left.start) > w*.1 or abs(v-a+top.start) > h*.1:
+        return None
+    u += x.start-b
+    v += y.start-a
+    if u < 0 or v < 0 or u+x.stop-x.start > w or v+y.stop-y.start > h:
+        return None
+    patch = ref[v:v+y.stop-y.start,u:u+x.stop-x.start]
+    before,after = [cv.absdiff(frame[roi],patch).mean(axis=2)[pixels] for frame in (original,edited)]
+    if after.mean() > 16 or before.mean()-after.mean() < 16:
+        return None
+    return (after > 32).mean()
+
+
 def inspect_track(regions, track, window, reference, output, motion=None):
     start, end = (window["reference"][k] for k in ("from", "to"))
     a, b = (window["other"][k] for k in ("from", "to"))
@@ -73,7 +104,7 @@ def inspect_track(regions, track, window, reference, output, motion=None):
     segmented = bool(track.get("segmentation"))
     target = target_crop(regions, role)
     collateral = enclosed = outside = None
-    others = tracked = 0
+    others = tracked = attributed = 0
     pairs, changes = [], []
     samples = []
     for point in points:
@@ -104,7 +135,7 @@ def inspect_track(regions, track, window, reference, output, motion=None):
         others = max(others, len(point["others"]))
         for index, box in enumerate(point["others"]):
             roi = bounds(box, original.shape)
-            if segmented and index in point.get("embedded", []):
+            if segmented and (index in point.get("embedded", []) or index in point.get("contested", [])):
                 # A changing target may contain a changing passenger. Even
                 # ambiguous joint changes must be reviewed independently.
                 y, x = roi
@@ -113,13 +144,49 @@ def inspect_track(regions, track, window, reference, output, motion=None):
                 around = scope.copy()
                 around[roi] = 0
                 context = delta[ring][around[ring] != 0]
-                if context.size >= 48 and context.mean() > .35:
+                together = context.size >= 48 and context.mean() > .35
+                disputed = index in point.get("contested", [])
+                # An isolated edit to the neighbour remains independent
+                # damage even when two source masks overlap.
+                # A large conflict may leave fewer than 48 independent
+                # target pixels. Such frames cannot prove ownership.
+                sparse = scope.sum() < 48 and context.size and context.mean() > .35
+                if together or (disputed and (sparse or context.sum() >= 48)):
+                    # Disagreement inside the selected box cannot explain
+                    # damage to an independently visible neighbour outside it.
+                    # Apply the same two-pixel boundary tolerance as exterior,
+                    # including where the protection cut a hole in the mask.
+                    top, left = bounds(point["box"], original.shape)
+                    remote = exterior[roi].copy()
+                    remote[max(0,top.start-2-y.start):max(0,top.stop+2-y.start),
+                           max(0,left.start-2-x.start):max(0,left.stop+2-x.start)] = False
+                    other_core = remote & core[roi]
+                    if other_core.sum() >= 16:
+                        collateral = max(collateral or 0., delta[roi][other_core].mean())
+                    if remote.sum() >= max(25, remote.size*.25):
+                        collateral = max(collateral or 0., delta[roi][remote].mean())
                     # Match the independent check below: resampling a binary
                     # plane into YUV can blend pixels along the outer edge.
                     pixels = core[roi] if core[roi].any() else protected[roi]
                     damage = delta[roi][pixels] if pixels.any() else delta[roi]
                     if damage.size:
-                        enclosed = max(enclosed or 0., damage.mean())
+                        residual = None
+                        if (together and point.get("temporal") and index in point.get("parts", [])
+                                and index in point.get("embedded", []) and index in point.get("contested", [])):
+                            residual = part_residual(target, point, roi, pixels, original, edited)
+                        if residual is not None:
+                            attributed += 1
+                        enclosed = max(enclosed or 0., damage.mean() if residual is None else residual)
+                        if disputed and residual is None:
+                            # Do not let contradictory masks silently hide damage.
+                            # Unattributable change has to go to human review.
+                            visible = exterior[roi]
+                            if index not in point.get("embedded", []) and protected[roi].any():
+                                local = cv.erode(protected[roi].astype(np.uint8), np.ones((3,3),np.uint8)) != 0
+                                check = local if local.sum() >= 16 else protected[roi]
+                                enclosed = max(enclosed, delta[roi][check].mean())
+                            if visible.sum() >= max(25, visible.size*.25):
+                                enclosed = max(enclosed, delta[roi][visible].mean())
                     continue
             if not segmented:
                 protected[roi] = True
@@ -179,7 +246,8 @@ def inspect_track(regions, track, window, reference, output, motion=None):
         before, after = np.median(pre), np.median(post)
         improved = (post > pre+.01).mean()
     return dict(total=len(points), tracked=tracked, samples=n, targetFound=target is not None,
-                **(dict(segmentation=track["segmentation"], reidentified=sum("reidentified" in p for p in points))
+                **(dict(segmentation=track["segmentation"], reidentified=sum("reidentified" in p for p in points),
+                        attributed=attributed)
                    if segmented else {}),
                 before=number(before), after=number(after), improved=number(improved),
                 changed=number(np.median(changes)) if changes else 0., others=others,

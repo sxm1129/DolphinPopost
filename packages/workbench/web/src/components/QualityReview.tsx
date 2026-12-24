@@ -48,7 +48,8 @@ function EditDiagnosis({ check }: { check: VisualCheck }) {
       <span>{m.targetFound && m.samples ? `框内匹配 ${pct(m.before)} → ${pct(m.after)}（${m.samples} 次采样）` : '框内目标待确认'}</span>
       <span>{m.outside === null || !m.tracked ? '框外变化待复核' : `框外变化峰值 ${pct(m.outside)}`} · {!m.tracked ? '保护范围待复核'
         : m.others ? `同时保护最多 ${m.others} 个主体，${m.collateral === null ? (m.enclosed == null ? '区域变化待复核' : '无独立可见区域') : '区域变化峰值 ' + pct(m.collateral)}` : '未检测到其他主体'}</span>
-      {m.enclosed != null && <span>目标框内保护区变化峰值 {pct(m.enclosed)}{m.enclosed > .08 && '，请核对重叠主体'}</span>}
+      {!!m.attributed && <span>经时序和目标图核对，{m.attributed} 处重叠区域与目标一致</span>}
+      {m.enclosed != null && <span>目标框内保护区{m.attributed ? '未解释的' : ''}变化峰值 {pct(m.enclosed)}{m.enclosed > .08 && '，请核对重叠主体'}</span>}
     </>;
   }
   const target = person ? regions?.person : regions?.object;

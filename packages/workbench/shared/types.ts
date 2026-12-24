@@ -43,6 +43,7 @@ export type EditTrack = {
   points: {
     t: number; box: EditRect | null; others: EditRect[];
     mask?: string; protected?: string; embedded?: number[]; cut?: boolean; reidentified?: number;
+    temporal?: boolean; contested?: number[]; parts?: number[];
   }[];
 };
 
@@ -240,6 +241,7 @@ export interface EditRegions {
 export interface InstanceEvidence {
   segmentation?: EditTrack['segmentation'];
   reidentified?: number;
+  attributed?: number;
   total: number;
   tracked: number;
   samples: number;

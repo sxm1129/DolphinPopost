@@ -41,11 +41,18 @@ export function validTrack(data: unknown, job: JobRecord): data is EditTrack {
         !validPlanes(p, !!track.segmentation) || (p.cut !== undefined && typeof p.cut !== 'boolean') ||
         (p.reidentified !== undefined && (!p.box || !Number.isFinite(p.reidentified) || p.reidentified < 0 || p.reidentified > 1)) ||
         !Array.isArray(p.others) || p.others.length > 12 || !p.others.every(validRect)) return false;
-    if (p.embedded !== undefined && (!track.segmentation || !p.box || !Array.isArray(p.embedded) ||
-        p.embedded.length > p.others.length ||
-        !p.embedded.every(i => Number.isInteger(i) && i >= 0 && i < p.others.length))) return false;
+    for (const list of [p.embedded, p.contested, p.parts]) {
+      if (list !== undefined && (!track.segmentation || !p.box || !Array.isArray(list) ||
+          list.length > p.others.length || new Set(list).size !== list.length ||
+          !list.every(i => Number.isInteger(i) && i >= 0 && i < p.others.length))) return false;
+    }
+    if ((p.temporal !== undefined || p.contested || p.parts) && (track.segmentation !== 'sam2' || !p.box)) return false;
+    if (p.temporal !== undefined && p.temporal !== true) return false;
+    if (p.parts && (!p.temporal || !p.protected ||
+        !p.parts.every(i => p.embedded?.includes(i) && p.contested?.includes(i)))) return false;
     previous = p.t;
   }
+  if (points.some((p,i) => p.temporal && (p.cut || points[i+1]?.cut || !points[i-1]?.box || !points[i+1]?.box))) return false;
   const time = selection.atSec - job.trimStartSec;
   const lastFrame = Math.round(span * fps) - 1;
   const seedTime = Math.min(Math.floor(time * fps + 1e-6), lastFrame) / fps;

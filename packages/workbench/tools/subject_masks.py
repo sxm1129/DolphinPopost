@@ -99,23 +99,37 @@ class Segmenter:
         cv.grabCut(image, mask, None, None, None, 3, cv.GC_INIT_WITH_MASK)
         return mask & 1
 
-    def extract(self, frame, box, others):
+    def measure(self, frame, box, others):
         # Only run extra prompts for actual overlaps. Pixels outside the selected
         # subject are already excluded, regardless of the number of detections.
         x, y, w, h = box
-        overlaps = [r for r in others if r[0] < x+w and r[0]+r[2] > x
-                    and r[1] < y+h and r[1]+r[3] > y]
+        indices = [i for i,r in enumerate(others) if r[0] < x+w and r[0]+r[2] > x
+                   and r[1] < y+h and r[1]+r[3] > y]
+        overlaps = [others[i] for i in indices]
         masks = self.predict(frame, [box, *overlaps])
         for rect, mask in zip([box, *overlaps], masks):
             limits = np.zeros_like(mask)
             limits[region(rect)] = 1
             mask &= limits
         target, *neighbours = masks
-        protected = np.zeros_like(target)
-        for rect, mask in zip(overlaps, neighbours):
+        layers = []
+        for index, rect, mask in zip(indices, overlaps, neighbours):
             # Unresolved occluders retain the conservative rectangle.
-            if mask.sum() < max(6, rect[2]*rect[3]*WIDTH*HEIGHT*.035):
+            resolved = mask.sum() >= max(6, rect[2]*rect[3]*WIDTH*HEIGHT*.035)
+            if not resolved:
                 mask[region(rect)] = 1
+            layers.append((index, mask, resolved))
+        return target, layers
+
+    def extract(self, frame, box, others):
+        target, layers = self.measure(frame, box, others)
+        return self.planes(box, target, [m for _, m, _ in layers])
+
+    @staticmethod
+    def planes(box, target, neighbours):
+        w, h = box[2:]
+        protected = np.zeros_like(target)
+        for mask in neighbours:
             protected |= mask
         visible = separate(target, [protected])
         if visible.sum() < max(12, w*h*WIDTH*HEIGHT*.025):
