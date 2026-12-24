@@ -7,6 +7,22 @@ export function validInstance(value: unknown): value is InstanceEvidence {
   if (!value || typeof value !== 'object') return false;
   const r = value as InstanceEvidence;
   if (r.unverifiedProtection !== undefined && r.unverifiedProtection !== true) return false;
+  if (r.localProtection !== undefined) {
+    if (!r.localProtection || r.segmentation !== 'sam2') return false;
+    const { checked, cleared, at, pixels, changed, nativePixels, nativeChanged, neighbors } = r.localProtection;
+    if (![checked, cleared, pixels, changed, nativePixels, nativeChanged, neighbors].every(Number.isSafeInteger) ||
+        !Number.isFinite(at) || at < 0 || at > 125 || checked < 1 || checked > 64 || cleared < 0 || cleared > checked ||
+        (pixels === 0 ? changed !== 0 || nativeChanged < 1 : changed < 1 || changed > pixels) ||
+        pixels > 12 || nativePixels <= pixels || nativePixels > 4096*2160 ||
+        nativeChanged < 0 || nativeChanged > nativePixels || neighbors < 0 || neighbors > 2 ||
+        (cleared === checked) !== (nativeChanged === 0 && neighbors === 2)) return false;
+    const floor = nativeChanged ? nativeChanged/nativePixels : neighbors === 2 ? 0 : changed/pixels;
+    if ((r.enclosed ?? 0) + .00005 < floor) return false;
+    const proofs = r.localProtection.proofs;
+    if (cleared === checked && (!Array.isArray(proofs) || proofs.length !== cleared ||
+        !proofs.every(p => p && Number.isFinite(p.at) && Array.isArray(p.cells) && p.cells.length > 0 &&
+          p.cells.length <= 48 && p.cells.every(Number.isSafeInteger)) || !proofs.some(p => p.at === at))) return false;
+  }
   if (r.recovered !== undefined && (!r.segmentation || !Number.isInteger(r.recovered) ||
       r.recovered < 0 || r.recovered > r.total)) return false;
   if (r.identity !== undefined) {
@@ -44,6 +60,8 @@ export function checkInstance(r: InstanceEvidence, failures: string[], review: s
   if (r.outside === null || r.unverifiedProtection || (r.others && r.collateral === null && r.enclosed == null))
     review.push('框外或其他主体的独立可见区域不足');
   if ((r.enclosed ?? 0) > .08) review.push('目标框内的保护区域发生明显变化，请核对重叠主体');
+  else if (r.localProtection && r.localProtection.cleared < r.localProtection.checked)
+    review.push('极小保护区仍有原分辨率像素变化，请核对重叠主体');
   if ((r.collateral ?? 0) > .20 || (r.outside ?? 0) > .08) failures.push('检测到框外画面或受保护主体被明显改动');
   else if ((r.collateral ?? 0) > .08 || (r.outside ?? 0) > .025) review.push('请核对框选边缘和其他主体的变化');
   if (r.tracked < r.total || r.interrupted) review.push('框选目标跟踪或替换中断，请检查遮挡和切镜位置');

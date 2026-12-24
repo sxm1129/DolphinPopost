@@ -48,6 +48,33 @@ const render = (report: QualityReport) => renderToStaticMarkup(createElement(Qua
   report, pending: null, disabled: false, onCheck() {}, onSeek() {},
 }));
 
+it('surfaces the native denominator and keeps a single damaged pixel in review even below 8%', async () => {
+  const localProtection = { checked: 2, cleared: 1, at: .5, pixels: 1, changed: 1,
+    nativePixels: 25, nativeChanged: 1, neighbors: 2 };
+  const fields = { instance: { ...instance, enclosed: .04, localProtection }, semantic: .97, scopedScene: undefined };
+  const result = await check(fields);
+  expect(result.status).toBe('needs_review');
+  const html = render(result.report);
+  expect(html).toContain('原分辨率 1/25 像素');
+  expect(html).toContain('排除缩放混色 1/2 次');
+  expect((await check({ ...fields, reversed: true })).status).toBe('needs_iteration');
+  const proofs = [.5, .625].map(at => ({ at, cells: [90] }));
+  const cleared = { ...fields, instance: { ...instance, enclosed: 0,
+    localProtection: { ...localProtection, nativeChanged: 0, cleared: 2, proofs } } };
+  // A disjoint one-pixel island at x=90 on the 384×216 segmentation plane.
+  const plane = btoa(String.fromCharCode(90, 1) + String.fromCharCode(255).repeat(324) + String.fromCharCode(233));
+  const supported = { ...track, points: track.points.map(p => ({ ...p, protected: plane })) };
+  expect((await check(cleared, { plan: { ...job.plan!, editTrack: supported } })).status).toBe('accepted');
+  expect((await check(cleared)).status).toBe('needs_review');
+  const gap = { ...supported, points: supported.points.map(p => p.t === .75 ? { ...p, protected: undefined } : p) };
+  expect((await check(cleared, { plan: { ...job.plan!, editTrack: gap } })).status).toBe('needs_review');
+  const wrong = { ...cleared.instance.localProtection, proofs: [proofs[0], { at: .625, cells: [89] }] };
+  expect((await check({ ...cleared, instance: { ...cleared.instance, localProtection: wrong } },
+    { plan: { ...job.plan!, editTrack: supported } })).status).toBe('needs_review');
+  expect((await check({ ...fields, instance: { ...fields.instance, localProtection: { ...localProtection, at: 1 } } })).status)
+    .not.toBe('accepted');
+});
+
 it('keeps the raw semantic floor while reporting both independent minimum scores on a verified edit', async () => {
   const { report, status, visual } = await check();
   expect(status).toBe('accepted');

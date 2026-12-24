@@ -61,7 +61,7 @@ def complete_edit(original, result, visible, patch):
     return row is not None and matches_target(row)
 
 
-def protected_damage(mask, changed):
+def protected_damage(mask, changed, *, detail=None, sample=None):
     # Use the same one-pixel inner boundary as instance_check. A projected
     # edge can mix colours from the edit. Thin components without a core
     # must still be checked in full, independently of larger neighbours.
@@ -73,10 +73,20 @@ def protected_damage(mask, changed):
     pixels = (mask != 0) & (core | ~has_core[labels])
     damage = np.bincount(labels[pixels & changed], minlength=count)
     sizes = np.bincount(labels[pixels], minlength=count)
-    return float((damage[1:] / sizes[1:]).max())
+    scores = damage[1:] / sizes[1:]
+    if detail is not None:
+        from protection_detail import MAX_PIXELS
+        area = np.bincount(labels.ravel(), minlength=count)
+        # Recompute each suspect before reducing. The next largest score
+        # can be damage to a different subject in the same frame.
+        tiny = (area <= MAX_PIXELS) & (area == sizes) & (damage > 0)
+        for i in np.flatnonzero(tiny[1:])[:64]:
+            region = labels == i+1
+            scores[i] = detail.check(*sample, region, int(damage[i+1]))
+    return float(scores.max())
 
 
-def protection_probes(points, reference, output, times, other_times):
+def protection_probes(points, reference, output, times, other_times, detail=None):
     """Collect every co-timed observation before any scene eligibility decision."""
     probes = []
     peak = 0.
@@ -87,14 +97,16 @@ def protection_probes(points, reference, output, times, other_times):
         if support is None:
             continue
         roi, mask, others, protected = support
+        if detail is not None:
+            detail.samples[t] = (ref,result)
         delta = cv.absdiff(ref, result).mean(axis=2)
-        peak = max(peak, protected_damage(protected, delta > 32))
+        peak = max(peak, protected_damage(protected, delta > 32, detail=detail, sample=(t,ref,result)))
         probes.append((ref, result, roi, mask, others, delta))
     return probes, peak
 
 
 def measure_scene(regions, track, window, instance, reference, output, times, other_times, scenes, encode,
-                  *, aligned=True):
+                  *, aligned=True, detail=None):
     """Compare against the requested edit and the independently visible surroundings.
 
     Keep the ordinary full-frame semantic scores in the caller. This additional
@@ -109,7 +121,9 @@ def measure_scene(regions, track, window, instance, reference, output, times, ot
     if any(abs(window["other"][k]-v) > 1e-6 for k,v in (("from",start),("to",end))):
         return None
     points = [p for p in track["points"] if start-1e-6 <= p["t"] < end-1e-6]
-    probes, peak = protection_probes(points, reference, output, times, other_times)
+    probes, peak = protection_probes(points, reference, output, times, other_times, detail if aligned else None)
+    if detail is not None:
+        peak = max(peak, detail.confirm())
     if peak:
         # A scene observation can increase the damage estimate, but it
         # cannot establish visibility at the independent tracking times.

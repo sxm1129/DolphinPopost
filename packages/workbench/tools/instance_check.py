@@ -97,7 +97,7 @@ def part_residual(target, point, roi, pixels, original, edited):
     return (after > 32).mean()
 
 
-def inspect_track(regions, track, window, reference, output, motion=None):
+def inspect_track(regions, track, window, reference, output, motion=None, *, detail=None):
     start, end = (window["reference"][k] for k in ("from", "to"))
     a, b = (window["other"][k] for k in ("from", "to"))
     points = [p for p in track["points"] if start - 1e-6 <= p["t"] < end - 1e-6]
@@ -118,6 +118,8 @@ def inspect_track(regions, track, window, reference, output, motion=None):
         # pair counts as interrupted evidence and requires human review.
         if abs(t-point["t"]) > 1e-5 or abs(out_time-u) > .025:
             continue
+        if detail is not None and point.get("protected") and abs(t-out_time) <= 1e-5:
+            detail.samples[t] = (original,edited)
         if edited.shape != original.shape:
             edited = cv.resize(edited, (original.shape[1], original.shape[0]))
         # Ignore small changes from scaling, video compression and edge ringing.
@@ -203,7 +205,15 @@ def inspect_track(regions, track, window, reference, output, motion=None):
                     collateral = max(collateral or 0., delta[roi][local].mean())
                 else:
                     # A different, intact neighbour cannot verify this sliver.
-                    enclosed = max(enclosed or 0., delta[roi][protected[roi]].mean())
+                    fraction = delta[roi][protected[roi]].mean()
+                    if detail is not None and fraction and abs(t-out_time) <= 1e-5:
+                        from protection_detail import MAX_PIXELS
+                        if protected[roi].sum() <= MAX_PIXELS:
+                            selected = np.zeros_like(protected)
+                            selected[roi] = protected[roi]
+                            fraction = detail.check(t, original, edited, selected, int(delta[selected].sum()),
+                                                    tracking=True)
+                    enclosed = max(enclosed or 0., fraction)
             if visible.sum() >= max(25, visible.size * .25):
                 collateral = max(collateral or 0., delta[roi][visible].mean())
             elif not segmented and visible.size >= 25 and scope[roi].all():

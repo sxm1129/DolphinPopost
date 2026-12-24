@@ -41,6 +41,7 @@ function EditDiagnosis({ check }: { check: VisualCheck }) {
   const person = editTarget === 'person';
   if (check.instance) {
     const m = check.instance;
+    const local = m.localProtection;
     return <>
       <strong>框选{person ? '人物' : '物品'} · 跟踪 {m.tracked}/{m.total} 点</strong>
       {m.segmentation && <span>按可见轮廓核验 · {m.segmentation === 'sam2' ? 'SAM 2' : 'GrabCut'}
@@ -52,6 +53,10 @@ function EditDiagnosis({ check }: { check: VisualCheck }) {
         {' · '}匹配 {m.identity.matched}/{m.samples} 帧，重复冲突 {m.identity.repeated} 帧，可比 {m.identity.usable} 帧</span>}
       {!!m.recovered && <span>遮挡后重新关联 {m.recovered} 点，请确认主体身份</span>}
       {!!m.attributed && <span>经时序和目标图核对，{m.attributed} 处重叠区域与目标一致</span>}
+      {local && <span>极小保护区 · {local.at.toFixed(3)} 秒 · {local.pixels ? `采样变化 ${local.changed}/${local.pixels} 像素` : '其他采样帧补查'}，
+        原分辨率 {local.nativeChanged}/{local.nativePixels} 像素{local.pixels > 0 && `，前后帧确认完好 ${local.neighbors}/2`}
+        {local.cleared > 0 && `，排除缩放混色 ${local.cleared}/${local.checked} 次`}
+        {local.cleared < local.checked && '，仍需复核'}</span>}
       {m.enclosed != null && <span>目标框内保护区{m.attributed ? '未解释的' : ''}变化峰值 {pct(m.enclosed)}{m.enclosed > .08 && '，请核对重叠主体'}</span>}
     </>;
   }

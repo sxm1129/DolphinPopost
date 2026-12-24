@@ -276,6 +276,18 @@ export interface InstanceEvidence {
   others: number;
   collateral: number | null;
   enclosed?: number | null;
+  /** Counts across small-island rechecks, with the strongest remaining local observation. */
+  localProtection?: {
+    checked: number;
+    cleared: number;
+    at: number;
+    pixels: number;
+    changed: number;
+    nativePixels: number;
+    nativeChanged: number;
+    neighbors: number;
+    proofs?: Array<{ at: number; cells: number[] }>;
+  };
   /** A scene peak was recorded without independent visibility in the track. */
   unverifiedProtection?: true;
   outside: number | null;

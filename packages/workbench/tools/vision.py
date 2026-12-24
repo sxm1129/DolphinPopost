@@ -338,12 +338,18 @@ def inspect(request):
                 edit = windows[index].get("edit")
                 if edit and regions and request.get("track"):
                     scoped_motion = [] if direction == other_direction == "unknown" else None
-                    row["instance"] = inspect_track(regions, request["track"], {**windows[index], **clock},
-                                                    ref_probes, out_probes, scoped_motion)
+                    from protection_detail import ProtectionDetail
                     from scene_context import measure_scene
-                    context = measure_scene(regions, request["track"], {**windows[index], **clock},
+                    window = {**windows[index], **clock}
+                    detail = ProtectionDetail(("inputs/ref-clip.mp4","project/out/final.mp4"),
+                                              request["track"], window, temporal == "aligned")
+                    row["instance"] = inspect_track(regions, request["track"], window, ref_probes,
+                                                    out_probes, scoped_motion, detail=detail)
+                    context = measure_scene(regions, request["track"], window,
                                             row["instance"], ref, other, times, other_times, scenes, encode,
-                                            aligned=temporal == "aligned")
+                                            aligned=temporal == "aligned", detail=detail)
+                    row["instance"].update(detail.summary())
+                    del detail
                     if context is not None:
                         row["scopedScene"] = context
                     if scoped_motion:

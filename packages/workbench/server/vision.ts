@@ -7,6 +7,7 @@ import type { ResolvedToolPaths } from './config.ts';
 import type { ChildRunner } from './pipeline.ts';
 import { editIntent, type EditIntent } from './edit-intent.ts';
 import { validInstance, validRegions } from './edit-review.ts';
+import { decodePlane } from '../shared/subject-mask.ts';
 
 type Span = { from: number; to: number };
 export type WindowPair = {
@@ -50,7 +51,7 @@ export function visualStamp(job: JobRecord) {
     stamp('inputs/ref-clip.mp4'), anchor && [anchor.id, stamp(anchor.relPath)],
     layoutStamp(job.plan),
     ...(job.anchorStrategy === 'source_edit' ? ['edit-regions-v2', job.editTarget ?? 'auto', editIntent(job)] : []),
-    ...(job.editBox ? ['identity-v3', job.editBox, job.plan?.editTrack] : []),
+    ...(job.editBox ? ['identity-v4', job.editBox, job.plan?.editTrack] : []),
   ])).digest('hex');
 }
 
@@ -154,8 +155,27 @@ function evidence(row: Record<string, unknown>, window: WindowPair, anchor?: str
     };
     const start = boundary(window.reference.from, window.exactStart);
     const end = boundary(window.reference.to, window.exactEnd);
+    const local = instance?.localProtection;
+    if (local && ((!row.reversed && row.temporal !== 'aligned') || !window.edit?.protect || !window.other ||
+        local.at < start-1e-6 || local.at >= end-1e-6 ||
+        Math.abs(start - boundary(window.other.from, window.exactStart)) > 1e-6 ||
+        Math.abs(end - boundary(window.other.to, window.exactEnd)) > 1e-6)) return;
     const points = window.track.points.filter(p =>
       p.t >= start - 1e-6 && p.t < end - 1e-6);
+    if (local && local.checked === local.cleared) {
+      if (!fps || !local.proofs) return;
+      for (const { at, cells } of local.proofs) {
+        const left = points.findLastIndex(p => p.t <= at-1/fps+1e-6);
+        const right = points.findIndex(p => p.t >= at+1/fps-1e-6);
+        if (left < 0 || right <= left || at-1/fps < start-1e-6 || at+1/fps >= end-1e-6) return;
+        for (let i = left; i <= right; i++) {
+          const p = points[i]!;
+          const plane = decodePlane(p.protected);
+          if (!p.box || !plane || p.cut || p.recovered || p.reidentified !== undefined ||
+              (i > left && p.t - points[i-1]!.t > .26) || !cells.every(cell => plane[cell])) return;
+        }
+      }
+    }
     if (instance?.total !== points.length || instance.tracked > points.filter(p => p.box).length ||
         instance.reidentified !== points.filter(p => p.reidentified !== undefined).length ||
         (instance.recovered ?? 0) !== points.filter(p => p.recovered).length ||
