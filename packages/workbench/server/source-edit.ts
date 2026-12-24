@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
-import type { JobPlan, JobRecord } from '../shared/types.ts';
+import { sourceEditPrompt, type JobPlan, type JobRecord } from '../shared/types.ts';
 import { sha256File } from './file-hash.ts';
+import { editConflict } from './edit-intent.ts';
 import { MAX_SINGLE_CLIP_SEC } from './storyboard.ts';
 
 export function validEditDuration(seconds: number) {
@@ -33,14 +34,15 @@ export function editInputKey(job: JobRecord) {
     if (!stat?.isFile() || !stat.size) throw new Error('原片或目标图缺失，请重新上传并拆解。');
     return [a.id, a.relPath, sha256File(file)];
   });
-  return createHash('sha256').update(JSON.stringify([job.trimStartSec, job.trimEndSec, inputs])).digest('hex');
+  const scope = job.editTarget && job.editTarget !== 'auto' ? [job.editTarget] : [];
+  return createHash('sha256').update(JSON.stringify([job.trimStartSec, job.trimEndSec, inputs, ...scope])).digest('hex');
 }
 
 export function sourceEditPlan(job: JobRecord, seconds: number, shotCount: number,
   canvasWidth: number, canvasHeight: number, aspect: string): JobPlan {
   checkEditInputs(job, seconds);
   const prompt = [
-    '编辑视频1，将指定人物或物品替换成图片1中的主体。', job.topic.trim(),
+    job.editTarget && job.editTarget !== 'auto' ? '编辑视频1。' : '编辑视频1，将指定人物或物品替换成图片1中的主体。', job.topic.trim(),
     '各镜保持目标外观一致，保留原视频的构图、切点、运镜、动作方向、遮挡关系和时长。只改变指定主体，不添加字幕或水印。',
   ].filter(Boolean).join('\n');
   return {
@@ -54,6 +56,8 @@ export function sourceEditPlan(job: JobRecord, seconds: number, shotCount: numbe
 
 export function sourceEditRequest(job: JobRecord, plan: JobPlan) {
   const image = checkEditInputs(job, plan.referenceDurationSec);
+  const conflict = editConflict({ ...job, plan });
+  if (conflict) throw new Error(conflict);
   const [shot] = plan.shots;
   if (plan.shots.length !== 1 || shot?.kind !== 'host_talk' || shot.id !== 'source-edit' ||
       shot.seconds !== Math.ceil(plan.referenceDurationSec) || !shot.prompt.trim() || plan.referenceShots ||
@@ -61,7 +65,7 @@ export function sourceEditRequest(job: JobRecord, plan: JobPlan) {
     throw new Error('原片、目标图或编辑方案已变化，请重新拆解并确认。');
   }
   return {
-    prompt: shot.prompt, seconds: shot.seconds, aspect: shot.aspect, audio: false,
+    prompt: sourceEditPrompt(job.editTarget, shot.prompt), seconds: shot.seconds, aspect: shot.aspect, audio: false,
     videos: [join(job.workDir, 'inputs/ref-clip.mp4')], images: [join(job.workDir, image.relPath)],
   };
 }

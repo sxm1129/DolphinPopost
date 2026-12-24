@@ -16,6 +16,8 @@ export function validRegions(value: unknown): value is EditRegions {
   const r = value as EditRegions, c = r.clock;
   return region(r.person) && region(r.object) && region(r.masked) &&
     Number.isInteger(r.samples) && r.samples >= 3 && r.samples <= 5 &&
+    (r.appearanceSamples === undefined || (Number.isInteger(r.appearanceSamples) &&
+      r.appearanceSamples >= r.samples && r.appearanceSamples <= 10)) &&
     unit(r.paletteGain) && Number.isFinite(r.displacement) && r.displacement >= 0 && r.displacement <= Math.SQRT2 &&
     typeof r.direction === 'string' && Object.hasOwn(MOTION_LABELS, r.direction) &&
     typeof r.otherDirection === 'string' && Object.hasOwn(MOTION_LABELS, r.otherDirection) &&

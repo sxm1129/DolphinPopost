@@ -105,6 +105,19 @@ describe('pipeline multi-clip orchestration', () => {
     return { ...h, target };
   }
 
+  it.each(['person', 'object'] as const)('sends the selected %s edit scope with the saved instruction', async editTarget => {
+    const { db, job, pipeline, signal, paid } = editFixture();
+    db.updateJob(job.id, { editTarget, topic: '画面左侧，保持左行' });
+    await pipeline.runAnalyzeStage(job.id, signal);
+    const plan = db.getJob(job.id)!.plan!;
+    db.updateJob(job.id, { plan: { ...plan, shots: [{ ...plan.shots[0]!, prompt: '只处理左侧，保持速度' }] } });
+    await pipeline.runProduceStage(job.id, signal, [], () => true);
+    expect(db.getJob(job.id)?.errorMessage).toBeNull();
+    expect(paid).toHaveLength(1);
+    expect(paid[0]?.prompt).toMatch(editTarget === 'person' ? /^只替换人物.*保留原片物品/ : /^只替换物品.*保留原片人物/);
+    expect(paid[0]?.prompt).toContain('只处理左侧，保持速度');
+  });
+
   it('confirms one original-video edit for two shots and sends only the trim and target via the actual adapter', async () => {
     const requests: Record<string, unknown>[] = [];
     const fetchImpl: typeof fetch = async (url, init) => {

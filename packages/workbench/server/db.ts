@@ -6,6 +6,7 @@ import type {
   AnchorStrategy,
   AssetRole,
   CostEstimate,
+  EditTarget,
   JobAsset,
   JobEvent,
   JobModels,
@@ -29,6 +30,7 @@ interface RawJobRow {
   trim_end_sec: number;
   ref_video_duration_sec: number | null;
   anchor_strategy: string;
+  edit_target: EditTarget;
   ref_audio_text: string;
   language?: string;
   models_json: string;
@@ -70,6 +72,7 @@ export interface CreateJobInput {
   trimStartSec: number;
   trimEndSec: number;
   anchorStrategy: AnchorStrategy;
+  editTarget?: EditTarget;
   refAudioText: string;
   language?: string;
   models: JobModels;
@@ -87,6 +90,7 @@ export interface UpdateJobPatch {
   trimEndSec?: number;
   refVideoDurationSec?: number | null;
   anchorStrategy?: AnchorStrategy;
+  editTarget?: EditTarget;
   refAudioText?: string;
   language?: string;
   models?: JobModels;
@@ -160,6 +164,7 @@ const rowToJob = (row: RawJobRow, assets?: JobAsset[]): JobRecord => ({
   trimEndSec: row.trim_end_sec,
   refVideoDurationSec: row.ref_video_duration_sec,
   anchorStrategy: row.anchor_strategy as AnchorStrategy,
+  ...(row.anchor_strategy === 'source_edit' ? { editTarget: row.edit_target } : {}),
   refAudioText: row.ref_audio_text,
   ...(row.language ? { language: row.language } : {}),
   models: parseJsonObject<JobModels>(row.models_json, `jobs(${row.id}).models_json`) ?? {
@@ -228,6 +233,7 @@ export class WorkbenchDb {
         trim_end_sec REAL NOT NULL DEFAULT 10.7,
         ref_video_duration_sec REAL,
         anchor_strategy TEXT NOT NULL DEFAULT 'faithful_bg',
+        edit_target TEXT NOT NULL DEFAULT 'auto' CHECK (edit_target IN ('auto', 'person', 'object')),
         ref_audio_text TEXT NOT NULL DEFAULT '',
         language TEXT NOT NULL DEFAULT '',
         models_json TEXT NOT NULL,
@@ -274,6 +280,13 @@ export class WorkbenchDb {
       }
       this.db.exec('PRAGMA user_version = 1;');
     }
+    if (version < 2) {
+      const cols = this.db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name?: string }>;
+      if (!cols.some(c => c.name === 'edit_target')) {
+        this.db.exec("ALTER TABLE jobs ADD COLUMN edit_target TEXT NOT NULL DEFAULT 'auto' CHECK (edit_target IN ('auto', 'person', 'object'));");
+      }
+      this.db.exec('PRAGMA user_version = 2;');
+    }
   }
 
   /** Marks jobs that were mid-flight during a previous server shutdown as failed so users can resume safely. */
@@ -297,8 +310,8 @@ export class WorkbenchDb {
         INSERT INTO jobs (
           id, title, status, stage, auto_run, voice_mode, topic,
           trim_start_sec, trim_end_sec, ref_video_duration_sec,
-          anchor_strategy, ref_audio_text, language, models_json, work_dir, created_at, updated_at
-        ) VALUES (?, ?, 'draft', 'upload', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+          anchor_strategy, edit_target, ref_audio_text, language, models_json, work_dir, created_at, updated_at
+        ) VALUES (?, ?, 'draft', 'upload', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         input.id,
@@ -309,6 +322,7 @@ export class WorkbenchDb {
         input.trimStartSec,
         input.trimEndSec,
         input.anchorStrategy,
+        input.editTarget ?? 'auto',
         input.refAudioText,
         input.language ?? '',
         JSON.stringify(input.models),
@@ -360,6 +374,7 @@ export class WorkbenchDb {
     if (patch.trimEndSec !== undefined) add('trim_end_sec', patch.trimEndSec);
     if (patch.refVideoDurationSec !== undefined) add('ref_video_duration_sec', patch.refVideoDurationSec);
     if (patch.anchorStrategy !== undefined) add('anchor_strategy', patch.anchorStrategy);
+    if (patch.editTarget !== undefined) add('edit_target', patch.editTarget);
     if (patch.refAudioText !== undefined) add('ref_audio_text', patch.refAudioText);
     if (patch.language !== undefined) add('language', patch.language);
     if (patch.models !== undefined) add('models_json', JSON.stringify(patch.models));

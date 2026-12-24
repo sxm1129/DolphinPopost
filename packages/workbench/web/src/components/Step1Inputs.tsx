@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   type AnchorStrategy,
+  EDIT_LABEL,
+  EDIT_RULE,
+  EDIT_TARGETS,
+  type EditTarget,
   type GroupedModels,
   type JobRecord,
   MAX_REF_AUDIO_TEXT_LEN,
@@ -388,6 +392,17 @@ export function Step1Inputs({
     }
   };
 
+  const changeTarget = async (editTarget: EditTarget) => {
+    if (controlsDisabled || editTarget === (job.editTarget ?? 'auto')) return;
+    if (hasExistingPlanOrResult && !window.confirm('更改替换对象' + EDIT_RESET_WARNING + '确定继续吗？')) return;
+    setSwitchingMode(true);
+    try {
+      await commitImmediate({ editTarget });
+    } finally {
+      if (mountedRef.current) setSwitchingMode(false);
+    }
+  };
+
   const handleStartAnalyze = async () => {
     if (controlsDisabled || editError) return;
     const jobIdAtStart = job.id;
@@ -657,6 +672,19 @@ export function Step1Inputs({
           <span>{sourceEdit ? '2. 替换指令与目标图' : '2. 复刻新主题 & 人物参考图'}</span>
           {personImage && <span className="wb-badge wb-badge-ok">已上传 · {personImage.filename}</span>}
         </div>
+        {sourceEdit && <div className="wb-field">
+          <span className="wb-label" id="step1-edit-target">替换对象</span>
+          <div className="wb-radio-group" role="radiogroup" aria-labelledby="step1-edit-target"
+            style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 136px), 1fr))' }}>
+            {EDIT_TARGETS.map(role => <label key={role} className={(job.editTarget ?? 'auto') === role ? 'wb-radio-card active' : 'wb-radio-card'}>
+              <input type="radio" name="edit-target" value={role} checked={(job.editTarget ?? 'auto') === role}
+                disabled={controlsDisabled} onChange={() => void changeTarget(role)} />
+              {EDIT_LABEL[role]}
+            </label>)}
+          </div>
+          <span className="wb-muted">{EDIT_RULE[job.editTarget ?? 'auto'] ||
+            '根据指令识别要替换的主体。目标图同时有人和物品时，建议明确选择一种。'}</span>
+        </div>}
         <div className={sourceEdit ? 'wb-field' : 'wb-grid-2'}>
           <div className="wb-field">
             <div className="wb-row" style={{ justifyContent: 'space-between' }}>
@@ -679,7 +707,8 @@ export function Step1Inputs({
               onFocus={() => onFieldFocus('topic')}
               onBlur={() => onFieldBlur('topic')}
               onChange={(e) => setTextField('topic', e.target.value)}
-              placeholder={sourceEdit ? '把左侧的水杯换为目标图里的保温瓶' : '例如：新能源家庭 SUV / 家用全自动咖啡机 / AI 智能眼镜'}
+              placeholder={sourceEdit ? job.editTarget === 'person' ? '画面左侧的骑手，保持原来的骑行姿势' :
+                '把左侧的水杯换为目标图里的保温瓶' : '例如：新能源家庭 SUV / 家用全自动咖啡机 / AI 智能眼镜'}
             />
             {draft.topic.trim().length > MAX_TITLE_LEN && (
               <span className="wb-muted" style={{ fontSize: 11 }}>

@@ -47,6 +47,8 @@ function EditDiagnosis({ check }: { check: VisualCheck }) {
     {target?.before !== undefined && target.after !== undefined &&
       <span>目标区域匹配 {pct(target.before)} → {pct(target.after)}</span>}
     {keep && <span>原{person ? '物品' : '人物'}保留相似度 {pct(keep.retention)}（最低 {pct(keep.floor)}）</span>}
+    {!person && regions?.appearanceSamples && regions.masked.improved !== undefined &&
+      <span>排除人物遮挡后，物品匹配提升超过 1 个百分点的采样 {Math.round(regions.masked.improved * regions.appearanceSamples)}/{regions.appearanceSamples}</span>}
     {regions && <span>轨迹采样 {regions.samples}/5 · 位置偏差 {pct(regions.displacement)}</span>}
     {regions && <span>{clock ? clock.lag === 0 ? clock.interrupted ? '局部跟拍偏移' : '跟拍同步' :
       `跟拍${clock.lag > 0 ? '滞后' : '提前'} ${Math.round(Math.abs(clock.lag)*1000)} 毫秒` : '跟拍偏差待核实'}</span>}

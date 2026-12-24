@@ -13,7 +13,7 @@ import { ReplicationPipeline } from '../pipeline.ts';
 import { JobQueue } from '../queue.ts';
 import { mapReferenceShots } from '../reference-shots.ts';
 import { createRequestHandler } from '../router.ts';
-import { sourceEditPlan } from '../source-edit.ts';
+import { sourceEditPlan, sourceEditRequest } from '../source-edit.ts';
 import { visualStamp } from '../vision.ts';
 import { StudioProcessPool } from '../studio-pool.ts';
 
@@ -103,6 +103,44 @@ async function setupEdit() {
     confirmedQuote: productionQuoteKey(saved, configStore.getResolved()) };
   return { ...h, plan, confirmation, ordinary: h.plan };
 }
+
+it('persists the edit target, rejects invalid roles and invalidates the previous quote on change', async () => {
+  const { db, job, call, jobs, confirmation, plan } = await setupEdit();
+  const create = (editTarget: unknown, anchorStrategy = 'source_edit') => fetch(jobs, { method: 'POST',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ anchorStrategy, editTarget }) });
+  expect((await create('both')).status).toBe(400);
+  expect((await create('person', 'faithful_bg')).status).toBe(400);
+  expect(await (await create('person')).json()).toMatchObject({ job: { editTarget: 'person' } });
+  const patch = (editTarget: unknown) => call('', { editTarget }, 'PATCH');
+  expect((await patch(null)).status).toBe(400);
+  expect((await patch('auto')).status).toBe(200);
+  expect(db.getJob(job.id)?.plan).toEqual(plan);
+  expect((await patch('object')).status).toBe(200);
+  expect(db.getJob(job.id)).toMatchObject({ editTarget: 'object', status: 'draft', plan: null, estimate: null, result: null });
+  expect(db.getAssetByRole(job.id, 'person_image')).toBeTruthy();
+  expect(db.getAssetByRole(job.id, 'ref_video')).toBeTruthy();
+  expect((await call('produce', confirmation)).ok).toBe(false);
+  expect((await call('', { anchorStrategy: 'faithful_bg' }, 'PATCH')).status).toBe(200);
+  expect(db.getJob(job.id)?.editTarget ?? 'auto').toBe('auto');
+});
+
+it('binds generation, confirmation and conflict handling to the explicit edit scope', async () => {
+  const { db, job, call, plan: auto, configStore } = await setupEdit();
+  const chosen = db.updateJob(job.id, { editTarget: 'object', topic: '镜头中央的车，亮绿色' })!;
+  const plan = sourceEditPlan(chosen, 6, 2, 1080, 1920, '9:16');
+  expect(plan.editInputKey).not.toBe(auto.editInputKey);
+  expect(() => sourceEditRequest(chosen, auto)).toThrow(/重新拆解/);
+  const request = sourceEditRequest(chosen, plan);
+  expect(request.prompt).toMatch(/^只替换物品.*保留原片人物/);
+  expect(request.prompt).toContain(chosen.topic);
+  const conflict = { ...plan, shots: [{ ...plan.shots[0]!, prompt: '只替换骑手，保留原车' }] };
+  const updated = db.updateJob(job.id, { plan: conflict })!;
+  expect(() => sourceEditRequest(updated, conflict)).toThrow(/冲突/);
+  const response = await call('produce', { confirmSourceEdit: true, confirmClips: true, confirmedPlan: conflict,
+    planVersion: conflict.planVersion, confirmedQuote: productionQuoteKey(updated, configStore.getResolved()) });
+  expect(response.status).toBe(400);
+  expect(await response.text()).toContain('冲突');
+});
 
 it('requires explicit source edit selection and prevents switching via paid anchor regeneration', async () => {
   const { db, job, call, jobs, plan, configStore, pipeline } = await setup();

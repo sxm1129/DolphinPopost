@@ -153,6 +153,29 @@ it('opts in only in Step 1, warns in both directions and switches from clone nar
   expect(JSON.parse(request.mock.calls[1]![1].body)).toMatchObject({ anchorStrategy: 'faithful_bg' });
 });
 
+it('saves an explicit target in Step 1, warns before a reset and displays the protected role at confirmation', async () => {
+  const render = () => act(() => root.render(createElement(Step1Inputs, { ...props, job })));
+  const radio = (role: string) => container.querySelector<HTMLInputElement>('input[name="edit-target"][value="' + role + '"]');
+  render();
+  expect(radio('auto')).toBeNull();
+  withSourceEdit();
+  render();
+  expect(radio('auto')?.checked).toBe(true);
+  await act(async () => radio('person')!.click());
+  expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/替换对象.*重新分析/));
+  expect(request).not.toHaveBeenCalled();
+  confirm.mockReturnValue(true);
+  await act(async () => radio('object')!.click());
+  expect(JSON.parse(request.mock.calls[0]![1].body)).toEqual({ editTarget: 'object' });
+  job = { ...job, editTarget: 'object' };
+  render();
+  expect(radio('object')?.checked).toBe(true);
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  expect(container.textContent).toContain('只替换物品');
+  await click('确认整段编辑');
+  expect(container.querySelector('[role=dialog]')?.textContent).toContain('保留原片人物');
+});
+
 it.each([3, 4, 15, 15.1])('checks the target and the %ss edit window before analysis, even with auto-run', async (seconds) => {
   withSourceEdit();
   job.status = 'draft';
@@ -560,7 +583,7 @@ it('distinguishes a usable local replacement from the delivery cut and shows reg
       score: .68, scores: { motion: .48 }, visual: [{ clipId: 'source-edit', target: 'anchor', subject: .66,
         semantic: .97, editTarget: 'object', direction: 'left', otherDirection: 'left',
         regions: { person: { retention: .9, floor: .81 }, masked: change, object: change,
-          direction: 'left', otherDirection: 'left', paletteGain: 0, samples: 5, displacement: .05,
+          direction: 'left', otherDirection: 'left', paletteGain: 0, samples: 5, appearanceSamples: 6, displacement: .05,
           clock: { lag: .16, jitter: .03, backgroundError: .05, interrupted: false } },
         atSec: 3, outputAtSec: 3, reversed: false, status: 'accepted' }] }],
   };
@@ -570,6 +593,7 @@ it('distinguishes a usable local replacement from the delivery cut and shows reg
     expect(text).toContain(word);
   }
   expect(text).not.toContain('质检通过');
+  expect(text).toContain('排除人物遮挡后，物品匹配提升超过 1 个百分点的采样 6/6');
 });
 
 it('explains paired visual evidence and seeks directly to the affected clip', async () => {

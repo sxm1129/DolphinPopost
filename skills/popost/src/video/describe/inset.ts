@@ -187,7 +187,7 @@ const captionPlace = (text: TextTrack | undefined, box: Box): Inset['captions'] 
 };
 
 /** The frame around the content, or undefined when the facts do not show one. Needs two shots or more. text: what the reader read, when it did. */
-export const findInset = (s: InsetSamples, m: Measure, text?: TextTrack): Inset | undefined => {
+const constantCandidate = (s: InsetSamples, m: Measure, text?: TextTrack): Inset | undefined => {
   const { width: w, height: h } = s;
   const pictures = shotPictures(s, m);
   if (pictures.length < 2) return undefined;
@@ -306,7 +306,13 @@ export const findMovingInset = (s: InsetSamples, m: Measure, text?: TextTrack): 
  * the ground to move, and a slow ground can still pass the constant reading's tolerance along two sides only, with the
  * box too tall), else constant.
  */
-export const frameOf = (s: InsetSamples, m: Measure, text?: TextTrack): Inset | undefined => findMovingInset(s, m, text) ?? findInset(s, m, text);
+export const frameOf = (s: InsetSamples, m: Measure, text?: TextTrack): Inset | undefined => findMovingInset(s, m, text) ?? constantCandidate(s, m, text);
+
+/** A slowly drifting border can satisfy the still-colour quorum. Resolve the temporal evidence first here too. */
+export const findInset = (s: InsetSamples, m: Measure, text?: TextTrack): Inset | undefined => {
+  const inset = frameOf(s, m, text);
+  return inset?.moving ? undefined : inset;
+};
 
 const listed = (b: Box): string => '[' + b.join(', ') + ']';
 const shotsText = (i: Inset, total: number): string =>

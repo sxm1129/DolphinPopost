@@ -24,6 +24,19 @@ export type JobStage =
 export type VoiceMode = 'native_host' | 'clone_narration';
 
 export type AnchorStrategy = 'faithful_bg' | 'creative' | 'raw_original' | 'source_edit';
+export const EDIT_TARGETS = ['auto', 'person', 'object'] as const;
+export type EditTarget = typeof EDIT_TARGETS[number];
+export const EDIT_LABEL = { auto: '按指令识别', person: '只替换人物', object: '只替换物品' } as const;
+export const EDIT_RULE = {
+  auto: '',
+  person: '只替换人物，使用图片1中人物的外观。保留原片物品及其颜色、形状和位置，不引入图片中的物品。',
+  object: '只替换物品，使用图片1中物品的外观。保留原片人物及其服装、姿态和动作，不引入图片中的人物。',
+} as const;
+
+/** The confirmation dialog and the provider must show/use the same immutable instruction. */
+export function sourceEditPrompt(target: EditTarget = 'auto', prompt: string): string {
+  return [EDIT_RULE[target], prompt].filter(Boolean).join('\n');
+}
 
 export type AssetRole =
   | 'ref_video'
@@ -129,12 +142,13 @@ export interface CostEstimate {
 
 /** Include unpriced requests: switching models or voice mode also needs fresh confirmation. */
 export function productionQuoteKey(job: Pick<JobRecord, 'models' | 'voiceMode' | 'estimate'> &
-  Partial<Pick<JobRecord, 'anchorStrategy' | 'plan' | 'assets'>>,
+  Partial<Pick<JobRecord, 'anchorStrategy' | 'plan' | 'assets' | 'editTarget'>>,
   config?: Pick<WorkbenchPublicConfig, 'defaults' | 'baseUrl'> | null): string {
   const { models, estimate, voiceMode } = job;
   const defaults = config?.defaults;
   return JSON.stringify([
     ...(job.anchorStrategy === 'source_edit' ? ['source_edit', job.plan?.editInputKey,
+      ...(job.editTarget && job.editTarget !== 'auto' ? [job.editTarget, EDIT_RULE[job.editTarget]] : []),
       job.assets?.find(a => a.role === 'person_image')?.id, job.assets?.find(a => a.role === 'ref_clip')?.id] : []),
     config?.baseUrl,
     models.video || defaults?.video, models.videoResolution || defaults?.videoResolution,
@@ -175,6 +189,7 @@ export interface EditRegions {
   object: RegionMatch;
   masked: RegionMatch;
   samples: number;
+  appearanceSamples?: number;
   paletteGain: number;
   displacement: number;
   direction: keyof typeof MOTION_LABELS;
@@ -302,6 +317,7 @@ export interface JobRecord {
   trimEndSec: number;
   refVideoDurationSec: number | null;
   anchorStrategy: AnchorStrategy;
+  editTarget?: EditTarget;
   refAudioText: string;
   language?: string;
   models: JobModels;

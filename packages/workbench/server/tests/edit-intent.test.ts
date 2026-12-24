@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import type { JobRecord } from '../../shared/types.ts';
-import { editIntent } from '../edit-intent.ts';
+import { editConflict, editIntent } from '../edit-intent.ts';
 import { visualStamp } from '../vision.ts';
 
 function plan(prompt: string) {
@@ -18,6 +18,9 @@ it.each([
   ['只允许替换骑手，其他元素保持不变', 'person'], ['仅需更换骑手，其余不变', 'person'],
   ['不要把车换掉，保留原车', 'unknown'], ['换车，不要换车', 'unknown'],
   ['replace only the rider on the motorcycle, keep the motorcycle', 'person'],
+  ['replace only the rider on the motorcycle and keep the motorcycle', 'person'],
+  ['replace only the rider holding the phone and keep the phone', 'person'],
+  ['replace the rider and the motorcycle and keep the street', 'unknown'],
   ['replace both the rider on the motorcycle and the motorcycle', 'unknown'],
   ['replace the rider holding the phone and the phone', 'unknown'],
   ['replace only the motorcycle rider', 'person'],
@@ -25,10 +28,63 @@ it.each([
   ["replace only the rider's phone", 'object'],
   ['将模特手中的手机替换为参考图商品，模特不变', 'object'],
   ['替换骑手手里的手机，保留原车', 'unknown'],
+  ['替换骑手手里的物品，保留原车', 'unknown'],
+  ['replace the product in her hand and keep the motorcycle', 'unknown'],
+  ['replace the product in her hand and keep the motorcycle!', 'unknown'],
+  ['保留原车并替换骑手', 'person'], ['保持原车不变并替换骑手', 'person'],
+  ['保留原车只替换骑手', 'person'], ['保留原车且替换骑手', 'person'],
+  ['保留原车并将骑手替换成图中人物', 'person'],
+  ['保留原车只替换车', 'unknown'],
+  ['替换骑手，不要同时替换摩托车', 'person'], ['替换摩托车，不要同时替换骑手', 'object'],
+  ['替换骑手，同时替换摩托车', 'unknown'], ['替换骑手，不要同时换人', 'unknown'],
+  ['替换骑手，不得同时换车', 'person'], ['仅换道具，保留原骑手', 'object'],
+  ['保留骑手换挡动作，只换骑手', 'person'], ['保留骑手换道动作，只换骑手', 'person'],
+  ['保留骑手并替换摩托车', 'object'], ['keep the motorcycle and replace the rider', 'person'],
+  ['keep the rider unchanged and only replace the motorcycle!', 'object'],
+  ['preserve the bike and replace the rider', 'person'],
+  ['keep the motorcycle and replace the motorcycle', 'unknown'],
+  ['替换物品（摩托车），保留原骑手', 'object'],
   ['replace the bike with the reference bike, keep the rider', 'object'],
   ['只换人和车', 'unknown'], ['换人，换车', 'unknown'], ['对齐构图', 'unknown'],
 ])('extracts bounded role codes from the editable plan: %s', (prompt, target) => {
   expect(editIntent(plan(prompt))).toMatchObject({ target, protect: true });
+});
+
+it.each([
+  ['person', '人物保持不变'], ['person', 'keep the rider unchanged'], ['person', '只换人，保留原骑手'],
+  ['person', '保留人物和车辆'], ['object', '保留人物和车辆'],
+  ['person', 'keep the rider unchanged!'], ['person', 'keep the rider on the motorcycle'],
+  ['object', 'replace the product in her hand and keep the motorcycle!'],
+  ['object', 'keep the motorcycle?'], ['person', '保留骑手并替换人物'],
+  ['object', '物品不变'], ['object', '保留原车'], ['object', 'keep the original product'],
+  ['object', '替换骑手手里的物品，保留原车'], ['object', 'replace the product in her hand and keep the motorcycle'],
+] as const)('blocks a conflicting %s selection before generation: %s', (editTarget, prompt) => {
+  expect(editConflict({ ...plan(prompt), editTarget })).toContain('冲突');
+});
+
+it.each([
+  ['person', '保持人物姿势，保留原车'], ['person', 'keep the rider’s pose unchanged'],
+  ['person', '保留原车并替换骑手'], ['object', '保留骑手并替换摩托车'],
+  ['person', '不要保留原骑手'], ['person', 'do not keep the rider'],
+  ['person', 'keep the motorcycle and replace the rider'],
+  ['person', 'keep the motorcycle and only replace the rider'],
+  ['object', 'keep the rider on the motorcycle'],
+  ['person', '替换骑手，保留骑手换挡动作'], ['person', '替换骑手，保留骑手换档动作'],
+  ['person', '替换骑手，不要同时替换摩托车'], ['object', '替换摩托车，禁止同时换人'],
+  ['object', '车的轨迹保持不变，保留原骑手'], ['object', '保持车手的姿势，物品（摩托车）'],
+] as const)('allows preserving attributes of the selected %s: %s', (editTarget, prompt) => {
+  expect(editConflict({ ...plan(prompt), editTarget })).toBeUndefined();
+});
+
+it('uses an explicit choice for descriptions without a verb and binds it to the visual evidence', () => {
+  const job = plan('图中左侧，绿色摩托车，白色头盔');
+  expect(editIntent(job).target).toBe('unknown');
+  job.editTarget = 'person';
+  expect(editIntent(job)).toEqual({ target: 'person', category: 'vehicle', protect: true });
+  const key = visualStamp(job);
+  job.editTarget = 'object';
+  expect(editIntent(job)).toEqual({ target: 'object', category: 'vehicle', protect: true });
+  expect(visualStamp(job)).not.toBe(key);
 });
 
 it('invalidates an approval on role changes, but not harmless prompt adjustments', () => {

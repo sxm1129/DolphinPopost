@@ -48,8 +48,9 @@ function intervals(s: Shot, plan: JobRecord['plan']) {
 export function visualVerdict(row: Evidence, anchored: boolean, sourceEdit = false, protect = false) {
   const failures: string[] = [], review: string[] = [], hints: string[] = [];
   const target = sourceEdit && anchored ? row.editTarget : undefined;
-  const scoped = !!target && (target === 'unknown' || protect || !!row.regions);
+  const scoped = !!target && (target === 'unknown' || protect || row.occluded || !!row.regions);
   if (target === 'unknown') review.push('替换指令不明确，请指定仅替换人物或物品');
+  else if (target && row.occluded) review.push('人物遮挡过多，可对比的物品区域不足 15%，请核对替换和保留效果');
   else if (target && row.regions) checkEdit(target, row.regions, failures, review, hints);
   else if (scoped) review.push('无法分别定位人物和物品，请检查遮挡和本地模型 ~/.cache/popost/object_detection_yolox_2022nov.onnx');
   for (const key of ['subject', 'semantic'] as const) {

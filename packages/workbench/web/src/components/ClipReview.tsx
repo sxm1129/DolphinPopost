@@ -1,5 +1,6 @@
 import type { CostEstimate, JobPlan, JobRecord, PlannedShot, QualityReport } from '../../../shared/types.ts';
 import { formatEstimatePrice, withCacheBuster } from '../api.ts';
+import { EDIT_LABEL, sourceEditPrompt } from '../../../shared/types.ts';
 
 export function isActiveClip(plan: JobPlan, clip: PlannedShot): boolean {
   return clip.kind !== 'broll' || plan.hasSplitScreen || clip.mode !== undefined;
@@ -101,7 +102,8 @@ export function SourceEditCostReview({ job, plan, model }: { job: JobRecord; pla
           <img className="wb-thumb-preview" alt="目标图" src={withCacheBuster(target?.url, target?.createdAt)} />
         </div>
       </div>
-      <span>{plan.shots[0]?.prompt}</span>
+      <strong>替换对象 · {EDIT_LABEL[job.editTarget ?? 'auto']}</strong>
+      <span style={{ whiteSpace: 'pre-wrap' }}>{sourceEditPrompt(job.editTarget, plan.shots[0]?.prompt ?? '')}</span>
       <strong>整段编辑 1 次 · {seconds(plan.shots[0]!.seconds)} · {job.models.videoResolution}</strong>
       <span>{complete ? '单次预估' : '单次视频输出预估'} · {formatEstimatePrice(
         complete ? estimate.totalCny : output ?? null, estimate?.currency, '暂无报价',

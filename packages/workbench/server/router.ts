@@ -23,6 +23,8 @@ import {
   MAX_TITLE_LEN,
   MAX_TOPIC_LEN,
   productionQuoteKey,
+  EDIT_TARGETS,
+  type EditTarget,
   QUALITY_POLICY_VERSION,
   type AnchorStrategy,
   type AssetRole,
@@ -39,6 +41,7 @@ import type { UpdateJobPatch, WorkbenchDb } from './db.ts';
 import type { JobEventHub } from './event-hub.ts';
 import { countTtsChars, estimateProductionCost, listGroupedModels, redactSecret } from './maas-client.ts';
 import { validEditDuration } from './source-edit.ts';
+import { editConflict } from './edit-intent.ts';
 import {
   MAX_SINGLE_CLIP_SEC,
   MAX_TOTAL_DURATION_SEC,
@@ -1108,6 +1111,12 @@ function enrichJobWithStudioState(
   }
 }
 
+function parseEditTarget(value: unknown, editing: boolean): EditTarget {
+  if (value === undefined) return 'auto';
+  if (!editing || !EDIT_TARGETS.includes(value as EditTarget)) throw new HttpError(400, '请在原视频编辑模式选择有效的替换对象。');
+  return value as EditTarget;
+}
+
 function validateEditSettings(voice: VoiceMode, duration?: number): void {
   if (voice !== 'native_host') throw new HttpError(400, '原视频编辑不支持克隆旁白。');
   if (duration !== undefined && !validEditDuration(duration)) {
@@ -1946,6 +1955,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           }
         }
         const anchorStrategy = (body.anchorStrategy ?? 'faithful_bg') as AnchorStrategy;
+        const editTarget = parseEditTarget(body.editTarget, anchorStrategy === 'source_edit');
         if (body.voiceMode !== undefined && body.voiceMode !== 'native_host' && body.voiceMode !== 'clone_narration') {
           throw new HttpError(400, 'Invalid voiceMode (native_host | clone_narration)');
         }
@@ -2007,6 +2017,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             trimStartSec,
             trimEndSec,
             anchorStrategy,
+            editTarget,
             refAudioText: refAudioTextStr,
             ...(language !== undefined ? { language } : {}),
             models: mergedModels,
@@ -2118,6 +2129,8 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             }
             const sourceEdit = (safePatch.anchorStrategy ?? currentJob.anchorStrategy) === 'source_edit';
             const switchedEdit = sourceEdit !== (currentJob.anchorStrategy === 'source_edit');
+            if (switchedEdit || raw.editTarget !== undefined) safePatch.editTarget = parseEditTarget(raw.editTarget, sourceEdit);
+            const changedTarget = safePatch.editTarget !== undefined && safePatch.editTarget !== (currentJob.editTarget ?? 'auto');
             if (sourceEdit) {
               validateEditSettings(safePatch.voiceMode ?? currentJob.voiceMode);
               safePatch.autoRun = false;
@@ -2155,7 +2168,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               };
             }
 
-            if (trimReallyChanged || switchedEdit) {
+            if (trimReallyChanged || switchedEdit || (changedTarget && (currentJob.plan || currentJob.result))) {
               await deps.studioPool.closeJobAndWait(jobId);
               currentJob = requireLiveEditableJob(jobId, op);
               if (switchedEdit) invalidateAnchorArtifacts(currentJob, deps.db);
@@ -2655,6 +2668,8 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             if (sourceEdit) {
               validateEditSettings(currentJob.voiceMode, plan.referenceDurationSec);
               validateSourceEditPlan(plan, plan);
+              const conflict = editConflict(currentJob);
+              if (conflict) throw new HttpError(400, conflict);
               if (!hasEditInput(currentJob, 'person_image') || !hasEditInput(currentJob, 'ref_clip')) {
                 throw new HttpError(409, '裁切原片或目标图缺失，请重新分析。');
               }

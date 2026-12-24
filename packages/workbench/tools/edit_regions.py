@@ -69,13 +69,33 @@ def visible_item(match):
     return hidden <= .85 * (a-u)*(d-v)
 
 
-def crops(frame, match):
+def overlap_mask(match):
+    (x, y, r, b), (u, v, a, d), _ = match
+    mask = np.zeros((d-v, a-u), dtype=np.uint8)
+    mask[max(0, y-v):b-v, max(0, x-u):r-u] = 1
+    return mask
+
+
+def crops(frame, match, mask=None):
     (x, y, r, b), (u, v, a, d), _ = match
     # Upper body avoids most of the held/ridden object. Exclude the human
     # overlap from the object view and keep a second crop for its outline.
     item = frame[v:d, u:a].copy()
-    item[max(0, y-v):b-v, max(0, x-u):r-u] = (104, 117, 123)
+    item[(overlap_mask(match) if mask is None else mask) != 0] = (104, 117, 123)
     return frame[y:y+round((b-y)*.6), x:r], item, frame[v:d, u:a]
+
+
+def paired_crops(a, source, b, result):
+    """Compare the same visible parts in normalized object coordinates."""
+    first, second = overlap_mask(source), overlap_mask(result)
+    views = []
+    for frame, match, own, other in ((a, source, first, second), (b, result, second, first)):
+        h, w = own.shape
+        mask = own | cv.resize(other, (w, h), interpolation=cv.INTER_NEAREST)
+        if mask.mean() > .85:
+            return None
+        views.append(crops(frame, match, mask))
+    return views
 
 
 def palette(frame):
@@ -183,7 +203,7 @@ class Regions:
             match = pair(self.objects, category)
             if match:
                 if not visible_item(match):
-                    return None
+                    return "occluded"
                 views = crops(self.image, match)
                 kind = match[2]
             else:
@@ -214,11 +234,14 @@ class Regions:
                 source, result = [pair(self.detect(f), category) for f in (a, b)]
                 if not source or not result:
                     continue
-                if not visible_item(source) or not visible_item(result) or result[2] != (kind if role == "object" else source[2]):
+                views = paired_crops(a, source, b, result)
+                if not views:
+                    return "occluded"
+                if result[2] != (kind if role == "object" else source[2]):
                     return None
                 used_a.add(x)
                 used_b.add(y)
-                samples.append([crops(a, source), crops(b, result)])
+                samples.append(views)
                 # An extra appearance probe can be earlier than the last phase.
                 if i < phases:
                     tracks.append([centers(a, source), centers(b, result)])
@@ -236,9 +259,12 @@ class Regions:
                 a, b = original[x][1], rendered[y][1]
                 source, result = [pair(self.detect(f), category) for f in (a, b)]
                 if source and result:
-                    if not visible_item(source) or not visible_item(result) or result[2] != (kind if role == "object" else source[2]):
+                    views = paired_crops(a, source, b, result)
+                    if not views:
+                        return "occluded"
+                    if result[2] != (kind if role == "object" else source[2]):
                         return None
-                    samples.append([crops(a, source), crops(b, result)])
+                    samples.append(views)
                     used_a.add(x)
                     used_b.add(y)
         inputs = [view for sample in samples for views in sample for view in views]
@@ -261,7 +287,7 @@ class Regions:
         pan_a, pan_b = np.array(shifts).transpose(1, 0, 2)
         primary = 0 if role == "person" else 1
         distance = np.linalg.norm(left-right, axis=2)
-        return dict(person=measure(0), masked=measure(1), object=measure(2), samples=len(tracks),
+        return dict(person=measure(0), masked=measure(1), object=measure(2), samples=len(tracks), appearanceSamples=len(samples),
                     paletteGain=number(np.minimum(np.maximum(colours-old, 0), np.maximum(new-old, 0)).sum()) if both else 0,
                     displacement=number(np.max(np.median(distance, axis=0))),
                     direction=direction(left[:, primary]-pan_a), otherDirection=direction(right[:, primary]-pan_b),

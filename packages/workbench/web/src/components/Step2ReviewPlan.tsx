@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { MAX_PLANNED_CLIPS, productionQuoteKey } from '../../../shared/types.ts';
+import { EDIT_RULE, MAX_PLANNED_CLIPS, productionQuoteKey } from '../../../shared/types.ts';
 import type {
   AnchorStrategy,
   GroupedModels,
@@ -984,6 +984,7 @@ export function Step2ReviewPlan({
               {saving ? '保存中...' : '保存修改'}
             </button>
           </div>
+          <div className="wb-muted">{EDIT_RULE[job.editTarget ?? 'auto'] || '按指令识别替换对象。'} 如需更改替换对象，请返回步骤①。</div>
           <label className="wb-label" htmlFor="step2-edit-prompt">整段编辑指令</label>
           {hostShot && <textarea id="step2-edit-prompt" className="wb-textarea" rows={5}
             value={hostShot.prompt} maxLength={MAX_ANCHOR_PROMPT_LEN} disabled={editDisabled}

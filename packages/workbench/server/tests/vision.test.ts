@@ -7,6 +7,7 @@ import { detectTools } from '../config.ts';
 import { defaultChildRunner } from '../pipeline.ts';
 import { mapReferenceShots } from '../reference-shots.ts';
 import { localVision, readEvidence, stageSubjects } from '../vision.ts';
+import { visualVerdict } from '../visual-review.ts';
 
 const tools = detectTools(resolve(import.meta.dirname, '../../../..'));
 
@@ -178,10 +179,40 @@ it.runIf(tools.vision)('measures continuous lag on the original clock and reject
     'assert r["clock"](ambiguous, stuck) is None',
     'assert not r["visible_item"]((a[2], (12, 25, 23, 46), 67))',
     'assert r["visible_item"]((a[2], b[2], 3))',
+    'box = (0, 0, 100, 60)',
+    'left = ((0, 0, 20, 60), box, 3)',
+    'right = ((70, 0, 100, 60), box, 3)',
+    'x, y = r["paired_crops"](img, left, img, right)',
+    'assert np.array_equal(x[1], y[1]) and np.array_equal(x[2], img[:60, :100])',
+    'assert np.array_equal(x[1][:,20:70], img[:60,20:70])',
+    'assert r["paired_crops"](img, ((0,0,65,60), box, 3), img, right) is None',
     'assert r["reverted"](np.array([.55]*5), np.array([.84]*3+[.55]*2), np.array([.73]*3+[1]*2))',
     'print(json.dumps([r["clock"](ref, seq)["lag"] for seq in (ref, late)]))',
   ].join('\n'), join(tools.repoRoot, 'packages/workbench/tools/edit_regions.py')], { encoding: 'utf8' });
   expect(JSON.parse(result)).toEqual([0, .45]);
+});
+
+it.runIf(tools.vision)('never accepts an occluded pair via the whole frame even in automatic mode', async () => {
+  const result = execFileSync(tools.vision!.python, ['-I', '-c', [
+    'import runpy, sys, numpy as np, json',
+    'regions = runpy.run_path(sys.argv[1])["Regions"]',
+    'r = regions.__new__(regions)',
+    'box = (3, .9, (0, 0, 100, 60))',
+    'r.detect = lambda f: [(0, .9, (70, 0, 100, 60) if f.any() else (0, 0, 65, 60)), box]',
+    'r.targets = {("vehicle", "object"): (None, None, 3, True)}',
+    'times = list(range(5))',
+    'frames = lambda n: [(i, np.full((72, 128, 3), n, dtype=np.uint8)) for i in times]',
+    'print(json.dumps(r.inspect(dict(category="vehicle", target="object"), frames(0), frames(1), [], [], times, times, 5)))',
+  ].join('\n'), join(tools.repoRoot, 'packages/workbench/tools/edit_regions.py')], { encoding: 'utf8' });
+  const span = { from: 0, to: 5 };
+  const window = { sourceEdit: true, reference: span, other: span,
+    edit: { category: 'vehicle', target: 'object', protect: false } } as const;
+  const rows = await readEvidence(async () => [JSON.parse(result), undefined].map((regions, index) => ({
+    index, regions, subject: .92, semantic: .97, phase: .5, reversed: false, direction: 'left', otherDirection: 'left',
+    editMatch: { before: .57, after: .97 },
+  })), [window, window], new AbortController().signal);
+  expect(visualVerdict(rows![0]!, true, true)).toMatchObject({ status: 'needs_review', reason: expect.stringContaining('遮挡') });
+  expect(visualVerdict(rows![1]!, true, true).status).toBe('accepted');
 });
 
 it.runIf(tools.vision)('keeps repeated phases above the floor and the one-point edit boundary stable', () => {

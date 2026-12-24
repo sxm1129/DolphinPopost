@@ -19,6 +19,27 @@ const FRAMES = 45;
 /** 640x360, the content in [80, 40, 480, 280]: [0.125, 0.111, 0.75, 0.778] of the canvas. */
 const BOX = [80, 40, 480, 280];
 
+it('distinguishes continuous drift within the colour tolerance from a constant border', () => {
+  const width = 48, height = 32;
+  const measure = {
+    source: { width, height },
+    shots: [0, 3, 6].map(start => ({ start, end: start + 3 })),
+    boundaries: [2, 5].map(start => ({ start, end: start + 1 })),
+  } as Parameters<typeof findInset>[1];
+  const samples = (speed: number) => ({
+    width, height, frames: Array.from({ length: 9 }, (_, frame) => {
+      const rgb = new Uint8Array(width * height * 3).fill(60 + speed * frame);
+      for (let y = 4; y < 28; y++) rgb.fill(80 * Math.floor(frame / 3), 3 * (y * width + 6), 3 * (y * width + 42));
+      return { frame, rgb };
+    }),
+  });
+  const slow = samples(3);
+  expect(findMovingInset(slow, measure)?.moving).toBe(true);
+  expect(findInset(slow, measure)).toBeUndefined();
+  expect(frameOf(slow, measure)).toMatchObject({ moving: true, pixels: [6, 4, 36, 24] });
+  expect(findInset(samples(0), measure)?.pixels).toEqual([6, 4, 36, 24]);
+});
+
 /** An abstract backdrop of three soft colour waves at 640x360, drifting a little every frame (t in seconds; speed 0: still). */
 const backdrop = (t: number, speed: number): Uint8Array => {
   const rgb = new Uint8Array(640 * 360 * 3);

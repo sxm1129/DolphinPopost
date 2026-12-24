@@ -1,5 +1,6 @@
 import type {
   AnchorStrategy,
+  EditTarget,
   AssetRole,
   GroupedModels,
   JobAsset,
@@ -228,6 +229,7 @@ export const api = {
     trimStartSec: number;
     trimEndSec: number;
     anchorStrategy: AnchorStrategy;
+    editTarget: EditTarget;
     refAudioText: string;
     language: string;
     models: Partial<JobModels>;
@@ -250,6 +252,7 @@ export const api = {
       trimStartSec: number;
       trimEndSec: number;
       anchorStrategy: AnchorStrategy;
+      editTarget: EditTarget;
       refAudioText: string;
       language: string;
       models: Partial<JobModels>;
