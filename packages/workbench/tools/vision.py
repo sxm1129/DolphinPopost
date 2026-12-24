@@ -332,8 +332,11 @@ def inspect(request):
                 row["editMatch"] = dict(before=target_mean(before), after=target_mean(subject))
                 edit = windows[index].get("edit")
                 if edit and regions and request.get("track"):
+                    scoped_motion = [] if direction == other_direction == "unknown" else None
                     row["instance"] = inspect_track(regions, request["track"], {**windows[index], **clock},
-                                                    ref_probes, out_probes)
+                                                    ref_probes, out_probes, scoped_motion)
+                    if scoped_motion:
+                        row["direction"], other_direction = scoped_motion
                 elif edit and regions:
                     row["regions"] = regions.inspect(edit, ref_frames, other_frames, ref_pan, other_pan,
                                                      times, other_times, len(PHASES))
@@ -376,4 +379,5 @@ def inspect(request):
 
 
 if __name__ == "__main__":
-    print(json.dumps(inspect(json.loads(sys.argv[1])), allow_nan=False))
+    request = json.load(sys.stdin) if sys.argv[1] == "-" else json.loads(sys.argv[1])
+    print(json.dumps(inspect(request), allow_nan=False))

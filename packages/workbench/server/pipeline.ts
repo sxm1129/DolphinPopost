@@ -87,6 +87,7 @@ const STDERR_SOFT_LINE_LIMIT = 65_536;
 const WIN_WRAPPER_ENV_KEYS = ['POPOST_GEN_CMD', 'POPOST_TTS_CMD', 'POPOST_ASR_CMD', 'POPOST_OCR_CMD'] as const;
 
 export interface ChildRunOptions {
+  stdinText?: string;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
@@ -225,12 +226,21 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
     }
 
     const useGroup = process.platform !== 'win32';
-    const proc = spawn(cmd, [...args], {
+    const options = {
       cwd: opts.cwd,
       env: opts.env,
       detached: useGroup,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    };
+    const proc = opts.stdinText === undefined
+      ? spawn(cmd, [...args], { ...options, stdio: ['ignore', 'pipe', 'pipe'] })
+      : spawn(cmd, [...args], { ...options, stdio: 'pipe' });
+    if (proc.stdin) {
+      // A child that exits early can close the pipe during cancellation.
+      proc.stdin.on('error', err => {
+        if ((err as NodeJS.ErrnoException).code !== 'EPIPE') reject(err);
+      });
+      proc.stdin.end(opts.stdinText);
+    }
     const activeEntry: ActivePipelineProcess = { proc, useGroup };
     activePipelineProcesses.add(activeEntry);
     const unregisterActive = () => {

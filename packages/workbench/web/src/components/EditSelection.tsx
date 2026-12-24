@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react';
 import { trackAt, type EditBox, type EditRect, type EditTrack, type JobAsset } from '../../../shared/types.ts';
 import { withCacheBuster } from '../api.ts';
+import { displayedTime, MASK_HEIGHT, MASK_WIDTH, pixelMaskAt } from '../../../shared/subject-mask.ts';
 import './EditSelection.css';
 
 interface SelectionProps {
@@ -54,6 +55,7 @@ export function EditSelection(props: SelectionProps) {
 
 export function TrackReview({ asset, track, duration }: { asset: JobAsset; track: EditTrack; duration: number }) {
   const covered = track.points.filter(p => p.box).length;
+  const matches = track.points.filter(p => p.reidentified !== undefined);
   return <div className="wb-field">
     <div className="wb-row">
       <strong>跟踪预览</strong>
@@ -61,9 +63,31 @@ export function TrackReview({ asset, track, duration }: { asset: JobAsset; track
       <span className="wb-edit-key">替换目标</span>
       <span className="wb-edit-key wb-edit-key-other">保护其他主体</span>
     </div>
+    {track.segmentation && <div className="wb-label">
+      可见轮廓 · {track.segmentation === 'sam2' ? 'SAM 2' : 'GrabCut 估算，请仔细核对遮挡处'}
+      {' · '}检测到 {track.points.filter(p => p.cut).length} 次切镜，跨镜重识别 {matches.length} 次
+      {matches.map(p => <span key={p.t}> · {p.t.toFixed(2)}s</span>)}
+      {matches.length > 0 && '。请确认切镜前后是同一主体。'}
+    </div>}
     <EditVideo asset={asset} start={0} end={duration} track={track} />
     <span className="wb-label">目标丢失时保留原画面。若框选偏移或跟错主体，请回到步骤①重画并重新分析。</span>
   </div>;
+}
+
+function Silhouette({ track, time }: { track: EditTrack; time: number }) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const ctx = canvas.current?.getContext('2d');
+    if (!ctx) return;
+    const mask = pixelMaskAt(track, time);
+    const image = ctx.createImageData(MASK_WIDTH, MASK_HEIGHT);
+    if (mask) for (let i = 0; i < mask.length; i++) {
+      if (mask[i]) image.data.set([33, 233, 158, 108], i * 4);
+    }
+    ctx.putImageData(image, 0, 0);
+  }, [track, time]);
+  return <canvas ref={canvas} aria-label="目标可见区域" width={MASK_WIDTH} height={MASK_HEIGHT}
+    style={{ pointerEvents: 'none', position: 'absolute', inset: 0, width: '100%', height: '100%' }} />;
 }
 
 function Overlay({ rect: [x, y, w, h], protect }: { rect: EditRect; protect?: boolean }) {
@@ -96,7 +120,8 @@ function EditVideo({ asset, start, end, editor, track }: VideoProps) {
   const [error, setError] = useState('');
   const [selection, setSelection] = useState(editor?.saved);
   const [drawing, setDrawing] = useState(false);
-  const point = track && ready ? trackAt(track, time) : undefined;
+  const frameTime = displayedTime(track, time);
+  const point = track && ready ? trackAt(track, frameTime) : undefined;
   const paused = ready && !playing && !editor?.disabled;
   const box = paused && selection && Math.abs(selection.atSec - time) < .001 ? selection : undefined;
   const small = box && !drawing && (box.w < .03 || box.h < .03);
@@ -196,7 +221,7 @@ function EditVideo({ asset, start, end, editor, track }: VideoProps) {
           onLostPointerCapture={e => { if (drag.current?.id === e.pointerId) reset(); }}
           onPointerCancel={e => { if (drag.current?.id === e.pointerId) reset(); }} />}
         {box && <Overlay rect={[box.x, box.y, box.w, box.h]} />}
-        {point?.box && <Overlay rect={point.box} />}
+        {point?.box && (track?.segmentation ? <Silhouette track={track} time={frameTime} /> : <Overlay rect={point.box} />)}
         {point?.others.map((rect, i) => <Overlay key={i} rect={rect} protect />)}
       </div>
     </div>

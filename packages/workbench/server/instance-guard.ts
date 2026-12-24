@@ -2,13 +2,18 @@ import { randomUUID } from 'node:crypto';
 import { open, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { trackAt, type EditTrack } from '../shared/types.ts';
+import { MASK_WIDTH as W, MASK_HEIGHT as H, pixelMaskAt } from '../shared/subject-mask.ts';
 import type { ChildRunner, ChildRunOptions } from './pipeline.ts';
 
 // A small alpha plane on the exact output clock. The generated video is
 // untrusted outside the tracked area, including other people inside the box.
-const W = 384, H = 216;
 function alpha(track: EditTrack, t: number) {
   const bytes = Buffer.alloc(W * H);
+  if (track.segmentation) {
+    const mask = pixelMaskAt(track, t);
+    if (mask) bytes.set(mask);
+    return bytes;
+  }
   const point = trackAt(track, t);
   if (!point?.box) return bytes;
   const [x,y,w,h] = point.box;

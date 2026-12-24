@@ -31,6 +31,7 @@ class Detection:
         height, width = frame.shape[:2]
         x, y, r, b = map(int, rect)
         left, top = round(x/width, 6), round(y/height, 6)
+        self.patch = cv.cvtColor(cv.resize(frame[y:b, x:r], (96, 96)), cv.COLOR_BGR2RGB)
         self.box = [left, top, min(1-left, round((r-x)/width, 6)), min(1-top, round((b-y)/height, 6))]
         self.size = np.array(self.box[2:])
         self.center = self.size/2 + self.box[:2]
@@ -131,6 +132,16 @@ def protected(detections, target):
     return [d.box for d in others[:12]]
 
 
+def embedded_candidates(rows, target, others):
+    # Weak, small detections nested in a different object may be parts of it.
+    # Keep them protected during composition regardless of attribution.
+    if target is None:
+        return []
+    return [i for i, box in enumerate(others) if area(box) <= .15*area(target.box)
+            and overlap(box, target.box) >= .65*area(box)
+            and all(d.label != target.label and d.confidence < .6 for d in rows if d.box == box)]
+
+
 def sample(capture, indices, detect):
     frames, cuts = [], set()
     previous = histogram = None
@@ -164,12 +175,15 @@ def track(request, detect=None):
     path = Path.cwd() / "inputs/ref-clip.mp4"
     if path.resolve() != path or not path.is_file():
         return {"error": "unavailable"}
-    if detect is None:
+    local = detect is None
+    if local:
         # Python -I excludes the script directory. Import only our bundled
         # detector, never a module in the job's current working directory.
         sys.dont_write_bytecode = True
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from edit_regions import Detector
+        from subject_link import reconnect
+        from subject_masks import Segmenter
         detect = Detector()
     capture = cv.VideoCapture(str(path))
     try:
@@ -209,10 +223,46 @@ def track(request, detect=None):
                 chosen[i], last = d, i
     if sum(d is not None for d in chosen) < 3:
         return {"error": "lost"}
-    return {"label": anchor.label, "fps": fps, "points": [
+    if local:
+        linked = reconnect(frames, cuts, start, anchor, chosen, times, match)
+    result = {"label": anchor.label, "fps": fps, "points": [
         dict(t=round(t, 6), box=d.box if d else None, others=protected(rows, d))
         for t, d, rows in zip(times, chosen, frames)
     ]}
+    if local:
+        segmenter = Segmenter()
+        result["segmentation"] = segmenter.kind
+        capture = cv.VideoCapture(str(path))
+        try:
+            by_index = dict(zip(order, enumerate(result["points"])))
+            relink = linked.get(0)
+            for i in range(count):
+                if not capture.grab():
+                    return {"error": "unavailable"}
+                if i not in by_index:
+                    continue
+                j, p = by_index[i]
+                if j in cuts:
+                    p["cut"] = True
+                    relink = linked.get(j)
+                if not p["box"]:
+                    continue
+                ok, frame = capture.retrieve()
+                if not ok:
+                    return {"error": "unavailable"}
+                planes = segmenter.extract(frame, p["box"], p["others"])
+                if planes is None:
+                    p["box"] = None
+                else:
+                    p.update(planes)
+                    embedded = embedded_candidates(frames[j], chosen[j], p["others"])
+                    if embedded:
+                        p["embedded"] = embedded
+                    if relink is not None:
+                        p["reidentified"], relink = relink, None
+        finally:
+            capture.release()
+    return result
 
 
 if __name__ == "__main__":

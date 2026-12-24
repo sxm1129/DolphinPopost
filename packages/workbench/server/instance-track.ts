@@ -3,6 +3,7 @@ import { type EditBox, type EditRect, type EditTrack, type JobRecord } from '../
 import type { ResolvedToolPaths } from './config.ts';
 import type { ChildRunner } from './pipeline.ts';
 import { hasEditablePixels } from './instance-guard.ts';
+import { validPlanes } from '../shared/subject-mask.ts';
 
 function validRect(r: unknown): r is EditRect {
   return Array.isArray(r) && r.length === 4 && r.every(Number.isFinite) &&
@@ -26,6 +27,7 @@ export function validTrack(data: unknown, job: JobRecord): data is EditTrack {
   if (!selection || !data || typeof data !== 'object') return false;
   const track = data as EditTrack;
   const { points, label, fps = 8 } = track;
+  if (track.segmentation !== undefined && track.segmentation !== 'sam2' && track.segmentation !== 'grabcut') return false;
   if (!Number.isFinite(fps) || fps < 1 || fps > 120) return false;
   const gap = Math.max(.26, 1 / fps + 1e-6);
   const span = job.trimEndSec - job.trimStartSec;
@@ -36,7 +38,12 @@ export function validTrack(data: unknown, job: JobRecord): data is EditTrack {
     if (!p || !Number.isFinite(p.t) || p.t < 0 || p.t <= previous ||
         (previous < 0 ? p.t !== 0 : p.t - previous > gap) || p.t >= span + .05 ||
         (p.box !== null && !validRect(p.box)) ||
+        !validPlanes(p, !!track.segmentation) || (p.cut !== undefined && typeof p.cut !== 'boolean') ||
+        (p.reidentified !== undefined && (!p.box || !Number.isFinite(p.reidentified) || p.reidentified < 0 || p.reidentified > 1)) ||
         !Array.isArray(p.others) || p.others.length > 12 || !p.others.every(validRect)) return false;
+    if (p.embedded !== undefined && (!track.segmentation || !p.box || !Array.isArray(p.embedded) ||
+        p.embedded.length > p.others.length ||
+        !p.embedded.every(i => Number.isInteger(i) && i >= 0 && i < p.others.length))) return false;
     previous = p.t;
   }
   const time = selection.atSec - job.trimStartSec;
@@ -58,12 +65,13 @@ export async function trackSelection(job: JobRecord, tools: ResolvedToolPaths, r
   if (!box) throw new Error('原视频或裁切时间已变，请重新框选目标。');
   const unavailable = '框选跟踪需要本地视觉环境和 YOLOX 检测模型，请检查配置或清除框选。';
   if (!tools.vision) throw new Error(unavailable);
-  const { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP } = process.env;
+  const { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE } = process.env;
   const { atSec, x, y, w, h } = box;
   const response = await runner(tools.vision.python, ['-I', join(tools.repoRoot, 'packages/workbench/tools/track_edit.py'),
     JSON.stringify({ target: job.editTarget, atSec: atSec - job.trimStartSec, x, y, w, h })], {
-    cwd: job.workDir, env: { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP },
-    signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]),
+    cwd: job.workDir, env: { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE,
+      HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_TELEMETRY: '1', POPOST_VISION_MODEL: tools.vision.model },
+    signal: AbortSignal.any([signal, AbortSignal.timeout(360000)]),
   });
   signal.throwIfAborted();
   if (response.code !== 0) throw new Error(unavailable);

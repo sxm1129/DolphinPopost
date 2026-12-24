@@ -75,7 +75,10 @@ export function localVision(tools: ResolvedToolPaths, cwd: string, runner: Child
     const { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE } = process.env;
     const track = windows.find(w => w.track)?.track;
     const request = { windows: windows.map(({ track: _, ...window }) => window), anchor, track };
-    const result = await runner(config.python, ['-I', script, JSON.stringify(request)], {
+    const payload = JSON.stringify(request);
+    const pipe = !!track?.segmentation || Buffer.byteLength(payload) > 24000;
+    const result = await runner(config.python, ['-I', script, pipe ? '-' : payload], {
+      ...(pipe && { stdinText: payload }),
       cwd, signal: AbortSignal.any([signal, AbortSignal.timeout(180_000)]),
       env: { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE,
         HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_TELEMETRY: '1', POPOST_VISION_MODEL: config.model },
@@ -128,6 +131,21 @@ function evidence(row: Record<string, unknown>, window: WindowPair): Evidence | 
   const boxed = window.track !== undefined;
   if (boxed && (!window.track || !validInstance(row.instance))) return;
   const instance = boxed && validInstance(row.instance) ? row.instance : undefined;
+  if (window.track?.segmentation !== instance?.segmentation) return;
+  if (window.track?.segmentation) {
+    // Match the decoder's half-open CFR window after CLI cut rounding.
+    const fps = window.track.fps;
+    const boundary = (t: number, exact?: boolean) => {
+      const snapped = fps && !exact ? Math.round(t * fps) / fps : t;
+      return Math.abs(t - snapped) <= .005001 ? snapped : t;
+    };
+    const start = boundary(window.reference.from, window.exactStart);
+    const end = boundary(window.reference.to, window.exactEnd);
+    const points = window.track.points.filter(p =>
+      p.t >= start - 1e-6 && p.t < end - 1e-6);
+    if (instance?.total !== points.length || instance.tracked > points.filter(p => p.box).length ||
+        instance.reidentified !== points.filter(p => p.reidentified !== undefined).length) return;
+  }
   const occluded = !!window.edit && row.regions === 'occluded';
   const regions = window.edit && !boxed && !occluded && row.regions != null ? row.regions : undefined;
   if (regions !== undefined && !validRegions(regions)) return;

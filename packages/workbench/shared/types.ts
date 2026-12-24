@@ -36,7 +36,15 @@ export const EDIT_RULE = {
 /** Selection time is absolute in the upload. Track times start at the trim. */
 export type EditBox = { assetId: string; atSec: number; x: number; y: number; w: number; h: number };
 export type EditRect = [x: number, y: number, w: number, h: number];
-export type EditTrack = { label: number; fps?: number; points: { t: number; box: EditRect | null; others: EditRect[] }[] };
+export type EditTrack = {
+  label: number;
+  fps?: number;
+  segmentation?: 'sam2' | 'grabcut';
+  points: {
+    t: number; box: EditRect | null; others: EditRect[];
+    mask?: string; protected?: string; embedded?: number[]; cut?: boolean; reidentified?: number;
+  }[];
+};
 
 export function selectionContext(job: JobRecord) {
   return JSON.stringify([job.id, job.anchorStrategy, job.editTarget, job.trimStartSec, job.trimEndSec,
@@ -52,6 +60,7 @@ export function trackAt(track: EditTrack, t: number): EditTrack['points'][number
   if (b && Math.abs(t - b.t) <= 1e-6) return b;
   if (t - a.t > Math.max(.26, 1 / (track.fps ?? 8) + 1e-6)) return;
   if (!b || Math.abs(t - a.t) <= 1e-6) return a;
+  if (b.cut) return { t, box: null, others: [] };
   const box = a.box && b.box ? a.box.map((v, k) =>
     v + (b.box![k]! - v) * (t - a.t) / (b.t - a.t)) as EditRect : null;
   // Protect both observations. Never interpolate across a lost target.
@@ -61,7 +70,7 @@ export function trackAt(track: EditTrack, t: number): EditTrack['points'][number
 /** The confirmation dialog and the provider must show/use the same immutable instruction. */
 export function sourceEditPrompt(target: EditTarget = 'auto', prompt: string, track?: EditTrack): string {
   const points = track?.points.filter(p => p.box) ?? [];
-  const guide = points.filter((_, i) => i % Math.ceil(points.length / 8) === 0 || i === points.length - 1)
+  const guide = points.filter((p, i) => p.reidentified !== undefined || i % Math.ceil(points.length / 8) === 0 || i === points.length - 1)
     .map(p => `${p.t.toFixed(2)}秒[${p.box!.map(v => (v * 100).toFixed(1)).join(',')}]`).join('，');
   const focus = guide && `只跟踪并替换一个指定主体。位置按视频1左上角起的百分比[左,上,宽,高]，${guide}。其他人物与物品全部保持原样，遮挡时不换人、不换物，不要画框。`;
   return [EDIT_RULE[target], focus, prompt].filter(Boolean).join('\n');
@@ -229,6 +238,8 @@ export interface EditRegions {
 }
 
 export interface InstanceEvidence {
+  segmentation?: EditTrack['segmentation'];
+  reidentified?: number;
   total: number;
   tracked: number;
   samples: number;

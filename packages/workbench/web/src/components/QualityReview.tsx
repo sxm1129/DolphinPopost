@@ -43,6 +43,8 @@ function EditDiagnosis({ check }: { check: VisualCheck }) {
     const m = check.instance;
     return <>
       <strong>框选{person ? '人物' : '物品'} · 跟踪 {m.tracked}/{m.total} 点</strong>
+      {m.segmentation && <span>按可见轮廓核验 · {m.segmentation === 'sam2' ? 'SAM 2' : 'GrabCut'}
+        {!!m.reidentified && ` · 跨镜重识别 ${m.reidentified} 次`}</span>}
       <span>{m.targetFound && m.samples ? `框内匹配 ${pct(m.before)} → ${pct(m.after)}（${m.samples} 次采样）` : '框内目标待确认'}</span>
       <span>{m.outside === null || !m.tracked ? '框外变化待复核' : `框外变化峰值 ${pct(m.outside)}`} · {!m.tracked ? '保护范围待复核'
         : m.others ? `同时保护最多 ${m.others} 个主体，${m.collateral === null ? (m.enclosed == null ? '区域变化待复核' : '无独立可见区域') : '区域变化峰值 ' + pct(m.collateral)}` : '未检测到其他主体'}</span>
