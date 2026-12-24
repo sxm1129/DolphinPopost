@@ -1,8 +1,9 @@
-import { JOINT_VISUAL_MIN, MOTION_LABELS, VISUAL_LIMITS, type JobRecord, type QualityReport, type VisualCheck } from '../shared/types.ts';
+import { JOINT_VISUAL_MIN, MOTION_LABELS, SCENE_LIMITS, VISUAL_LIMITS, formatVisualMetric, type JobRecord, type QualityReport, type VisualCheck } from '../shared/types.ts';
 import type { FidelityComparison } from './fidelity.ts';
 import { isActiveSecondaryShot } from './storyboard.ts';
 import { editIntent } from './edit-intent.ts';
 import { checkEdit, checkInstance } from './edit-review.ts';
+import { validTrack } from './instance-track.ts';
 import { CUT_ROUNDING_SEC, readEvidence, subjectAnchor, visibleParts, type Evidence, type VisionReader } from './vision.ts';
 
 type Shot = FidelityComparison['shots'][number];
@@ -54,13 +55,28 @@ export function visualVerdict(row: Evidence, anchored: boolean, sourceEdit = fal
   else if (target && row.occluded) review.push('人物遮挡过多，可对比的物品区域不足 15%，请核对替换和保留效果');
   else if (target && row.regions) checkEdit(target, row.regions, failures, review, hints);
   else if (scoped) review.push('无法分别定位人物和物品，请检查遮挡和本地模型 ~/.cache/popost/object_detection_yolox_2022nov.onnx');
+  const { instance, scopedScene } = row;
+  const eligible = scopedScene && target && protect && !row.occluded && !failures.length && !review.length &&
+    row.temporal === 'aligned' && !row.reversed && instance?.segmentation === 'sam2' &&
+    instance.recovered === 0 && instance.reidentified === 0 && instance.samples === Math.min(10, instance.tracked) &&
+    instance.identity?.status === 'matched' && instance.identity.matched === instance.samples &&
+    scopedScene.coverage >= SCENE_LIMITS.minCoverage && scopedScene.outside <= SCENE_LIMITS.maxOutside &&
+    scopedScene.error <= SCENE_LIMITS.maxError;
+  if (scopedScene !== undefined && !eligible) review.push('替换场景对照证据不足，请核对目标跟踪与背景变化');
+  // Review guards can block acceptance but cannot erase a measured failure.
+  const scene = scopedScene && (eligible || Math.min(scopedScene.expected, scopedScene.background) < VISUAL_LIMITS.semantic[0])
+    ? scopedScene : undefined;
   for (const key of ['subject', 'semantic'] as const) {
     if (scoped && key === 'subject') continue;
     const [min, auto] = VISUAL_LIMITS[key];
-    const score = row[key];
+    // The original hard floor is unconditional. For a verified replacement
+    // both independent comparisons must clear the same semantic thresholds.
+    const compareEdit = key === 'semantic' && scene && row.semantic >= min;
+    const score = compareEdit ? Math.min(scene.expected, scene.background) : row[key];
     if (score >= auto) continue;
-    const label = key === 'subject' ? '主体外观' : '场景语义';
-    (score < min ? failures : review).push(`${label}相似度 ${Number((score * 100).toFixed(2))}%，低于${score < min ? '最低要求' : '自动通过线'} ${Math.round((score < min ? min : auto) * 100)}%`);
+    const label = compareEdit ? (scene.expected <= scene.background ? '预期替换场景' : '目标外背景')
+      : key === 'subject' ? '主体外观' : '场景语义';
+    (score < min ? failures : review).push(`${label}相似度 ${formatVisualMetric(score, VISUAL_LIMITS[key])}，低于${score < min ? '最低要求' : '自动通过线'} ${Math.round((score < min ? min : auto) * 100)}%`);
     if (key === 'subject') hints.push(sourceEdit ? '将指定主体替换成目标图中的人物或物品，保持外形、材质和颜色一致'
       : anchored ? '按指定人物图还原主体外观、发型与服装，全段避免人物变化'
       : `保持${row.subjectLabel ?? '主体'}的外形、配色与画面占比，避免中途更换主体`);
@@ -119,10 +135,12 @@ export async function measureVisual(job: JobRecord, comparison: FidelityComparis
       ...(edit && host && job.editBox ? { track: job.plan?.editTrack ?? null } : {}) }));
   const rows = reader && pairs.length && (!editing || anchor) ? await readEvidence(reader, requests, signal,
     pairs.some(p => p.host) ? anchor?.relPath : undefined) : undefined;
+  const bound = !rows?.some(row => row?.scopedScene) || validTrack(job.plan?.editTrack, job);
   let next = 0;
   const evidence = windows.map(group => group.map(span => {
     const row = rows?.[next++];
     if (!row) return;
+    if (row.scopedScene && !bound) row.scopedScene = null;
     const verdict = visualVerdict(row, !!anchor && span.host, editing, edit?.protect);
     return { row, verdict };
   }));
@@ -164,7 +182,8 @@ export function inspectVisual(job: JobRecord, report: QualityReport, findings: F
       const { direction, otherDirection, action, otherAction, subject, semantic, reversed, continuity, temporal, pairedFloor } = row;
       checks.push({ clipId: span.clipId, target: anchored ? 'anchor' : 'reference', status, subject, semantic, direction,
         otherDirection, action, otherAction, reversed, continuity, temporal, pairedFloor, editMatch: row.editMatch,
-        editTarget: row.editTarget, regions: row.regions, instance: row.instance, atSec, outputAtSec });
+        editTarget: row.editTarget, regions: row.regions, instance: row.instance, scopedScene: row.scopedScene ?? undefined,
+        atSec, outputAtSec });
       if (status === 'accepted') continue;
       if (status === 'needs_iteration') failed++;
       else pending++;

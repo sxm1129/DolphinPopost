@@ -6,6 +6,7 @@ function unit(n: unknown) {
 export function validInstance(value: unknown): value is InstanceEvidence {
   if (!value || typeof value !== 'object') return false;
   const r = value as InstanceEvidence;
+  if (r.unverifiedProtection !== undefined && r.unverifiedProtection !== true) return false;
   if (r.recovered !== undefined && (!r.segmentation || !Number.isInteger(r.recovered) ||
       r.recovered < 0 || r.recovered > r.total)) return false;
   if (r.identity !== undefined) {
@@ -40,7 +41,8 @@ export function checkInstance(r: InstanceEvidence, failures: string[], review: s
   if (r.segmentation === 'grabcut') review.push('当前使用传统前景分割，请核对遮挡与主体轮廓');
   if (r.reidentified) review.push('跨镜重新定位了目标，请核对是否为同一主体');
   const gain = Math.round((r.after - r.before) * 10000) / 10000;
-  if (r.outside === null || (r.others && r.collateral === null && r.enclosed == null)) review.push('框外或其他主体的独立可见区域不足');
+  if (r.outside === null || r.unverifiedProtection || (r.others && r.collateral === null && r.enclosed == null))
+    review.push('框外或其他主体的独立可见区域不足');
   if ((r.enclosed ?? 0) > .08) review.push('目标框内的保护区域发生明显变化，请核对重叠主体');
   if ((r.collateral ?? 0) > .20 || (r.outside ?? 0) > .08) failures.push('检测到框外画面或受保护主体被明显改动');
   else if ((r.collateral ?? 0) > .08 || (r.outside ?? 0) > .025) review.push('请核对框选边缘和其他主体的变化');

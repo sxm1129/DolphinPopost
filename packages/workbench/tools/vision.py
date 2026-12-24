@@ -268,6 +268,11 @@ def classify(vectors, labels, text):
     return list(labels.values())[first]
 
 
+def visual_floors(subject, semantic):
+    return dict(subject=float(subject.min()), semantic=float(semantic.min()),
+                pairedFloor=float(np.maximum(subject, semantic).min()))
+
+
 @torch.inference_mode()
 def inspect(request):
     torch.set_num_threads(2)
@@ -335,6 +340,12 @@ def inspect(request):
                     scoped_motion = [] if direction == other_direction == "unknown" else None
                     row["instance"] = inspect_track(regions, request["track"], {**windows[index], **clock},
                                                     ref_probes, out_probes, scoped_motion)
+                    from scene_context import measure_scene
+                    context = measure_scene(regions, request["track"], {**windows[index], **clock},
+                                            row["instance"], ref, other, times, other_times, scenes, encode,
+                                            aligned=temporal == "aligned")
+                    if context is not None:
+                        row["scopedScene"] = context
                     if scoped_motion:
                         row["direction"], other_direction = scoped_motion
                 elif edit and regions:
@@ -368,9 +379,15 @@ def inspect(request):
             span = windows[index]["reference"]
             phase = PHASES[worst] if worst < len(PHASES) else float(np.clip(
                 (times[worst] - span["from"]) / (span["to"] - span["from"]), 0, .999999))
-            row.update(subject=round(float(subject.min()), 4), semantic=round(float(semantic.min()), 4),
-                       pairedFloor=round(float(np.maximum(subject, semantic).min()), 4),
-                       pairedAtSec=times[paired_worst], pairedOutputAtSec=other_times[paired_worst],
+            floors = visual_floors(subject, semantic)
+            if "scopedScene" in row:
+                # The raw hard floor must never round up to a pass. Keep
+                # paired comparisons and the corresponding means consistent.
+                row["editMatch"] = dict(before=float(before.mean(dtype=np.float64)),
+                                        after=float(subject[:len(PHASES)].mean(dtype=np.float64)))
+            else:
+                floors = {k: round(v, 4) for k,v in floors.items()}
+            row.update(**floors, pairedAtSec=times[paired_worst], pairedOutputAtSec=other_times[paired_worst],
                        atSec=times[worst], outputAtSec=other_times[worst],
                        reversed=bool(reversed_order), phase=phase, otherDirection=other_direction,
                        otherAction=classify(scenes[:len(PHASES)], ACTIONS, text[len(SUBJECTS):]))

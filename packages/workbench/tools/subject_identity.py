@@ -1,4 +1,4 @@
-"""Reference verification on changed, editable pixels only. All scores are local."""
+"""Local reference verification on changed pixels or the full visible subject."""
 import cv2 as cv
 import numpy as np
 
@@ -49,7 +49,59 @@ def align(target, edited, support):
     return cv.warpAffine(ref,transform,(144,144))
 
 
-def observe(original, edited, visible, target):
+def perspective(target, edited, support):
+    if min(*target.shape[:2], *edited.shape[:2]) < 32:
+        return None
+    shape = (192, 192)
+    ref, out = (cv.resize(image, shape) for image in (target, edited))
+    roi = cv.resize(support.astype(np.uint8), shape, interpolation=cv.INTER_NEAREST)
+    # Avoid descriptor centres on the boundary of the replacement.
+    interior = cv.erode(roi, np.ones((7, 7), np.uint8))
+    sift = cv.SIFT_create(nfeatures=384, contrastThreshold=.025)
+    a, desc = sift.detectAndCompute(cv.cvtColor(ref, cv.COLOR_BGR2GRAY), None)
+    b, query = sift.detectAndCompute(cv.cvtColor(out, cv.COLOR_BGR2GRAY), interior)
+    if min(len(a), len(b)) < 10:
+        return None
+    matcher = cv.BFMatcher()
+    def matches(left, right):
+        return {m.queryIdx: m.trainIdx for m, n in matcher.knnMatch(left, right, k=2)
+                if m.distance < .72*n.distance}
+    reverse = matches(query, desc)
+    # SIFT can assign multiple orientations to one location. They must not
+    # count as independent votes or let a single logo define a whole plane.
+    pairs = [(a[i].pt, b[j].pt) for i,j in matches(desc, query).items() if reverse.get(j) == i]
+    if len(pairs) < 10:
+        return None
+    src, dst = np.float32(pairs).transpose(1,0,2)
+    matrix, keep = cv.findHomography(src, dst, cv.RANSAC, 3.)
+    if matrix is None or not np.isfinite(matrix).all():
+        return None
+    valid, inverse = cv.invert(matrix)
+    if not valid:
+        return None
+    def project(points, transform):
+        return cv.perspectiveTransform(points[:,None,:], transform)[:,0,:]
+    ok = (keep[:,0] != 0) & (np.linalg.norm(project(dst, inverse)-src, axis=1) <= 3)
+    if ok.sum() < max(10, .7*len(src)):
+        return None
+    for landmarks in (src[ok], dst[ok]):
+        if len(np.unique(np.round(landmarks/4), axis=0)) < 10:
+            return None
+        if cv.contourArea(cv.convexHull(landmarks)) < .12*roi.sum():
+            return None
+    quad = project(np.float32([[0,0],[191,0],[191,191],[0,191]]), matrix)
+    # Reject folds, reflections and extreme local scaling.
+    sides = np.linalg.norm(quad-np.roll(quad, 1, axis=0), axis=1)
+    if (not cv.isContourConvex(quad) or cv.contourArea(quad, oriented=True) <= 0
+            or sides.min() < 96 or sides.max() > 336):
+        return None
+    valid = cv.warpPerspective(np.ones(shape, np.uint8), matrix, shape)
+    if valid[roi!=0].mean() < .9:
+        return None
+    return cv.warpPerspective(ref, matrix, shape, borderMode=cv.BORDER_REPLICATE)
+
+
+def observe(original, edited, visible, target, *, whole=False):
     if min(visible.shape) < 6 or visible.sum() < 48:
         return None
     def resize(image):
@@ -59,6 +111,9 @@ def observe(original, edited, visible, target):
     changed = support & (cv.absdiff(out,src).mean(axis=2) > 32)
     if changed.sum() < max(100, .25*support.sum()):
         return None
+    # A second pass may require unchanged parts of the subject to agree too.
+    if whole:
+        changed = support
     # Equal luminance does not mean flat colour: test spatial variance per channel.
     if any(im[changed].std(axis=0).mean() < 12 for im in (out,ref)):
         return None
@@ -77,6 +132,25 @@ def observe(original, edited, visible, target):
         native = cv.resize(target,visible.shape[::-1],interpolation=cv.INTER_AREA)
         native_score, native_error = register(out,resize(native),changed)
         alias = native_score >= .65 or native_error <= 36
+    if not alias and (score < .75 or error > 28):
+        # Geometry supplies a pose, never a vote. Compare the full changed
+        # support at the same resolution and require the same photometric gates.
+        projected = perspective(target, edited, changed)
+        if projected is not None:
+            other, residual = register(out, resize(projected), changed)
+            if other >= .75 and residual <= 28 and other > score and residual < error:
+                # A textured fragment can determine a perfectly plausible
+                # pose. Check that same pose on the whole visible subject.
+                full, loss = register(out, resize(projected), support)
+                prior, _ = register(out, src, support)
+                if full >= .75 and loss <= 28 and full > prior+.1:
+                    score, error = other, residual
+    # Apply the same geometric countercheck to every candidate, including
+    # affine matches. A perspective change of the old subject is not a swap.
+    if score >= .75 and error <= 28 and score > before+.1:
+        prior = perspective(original, edited, changed)
+        if prior is not None:
+            before = max(before, register(out, resize(prior), changed)[0])
     return out, changed, score, error, before, alias
 
 
@@ -113,13 +187,17 @@ def sustained_contrast(rows, target):
     return longest
 
 
+def matches_target(row):
+    _,_,score,error,source,alias = row
+    return bool(not alias and score >= .75 and error <= 28 and score > source+.1)
+
+
 def verify(pairs, target):
     # A changed viewpoint can defeat image registration. Only call a mismatch
     # for a repeated, internally consistent alternative appearance.
     observations = [observe(*pair,target) for pair in pairs]
     evidence = [row for row in observations if row is not None]
-    matched = sum(bool(score >= .75 and error <= 28 and score > source+.1)
-                  for _,_,score,error,source,_ in evidence)
+    matched = sum(map(matches_target, evidence))
     reliable = [row if row is not None and not row[5] else None for row in observations]
     conflicts = [row for row in reliable if row is not None and row[2] < .65 and row[3] > 36]
     quorum = max(3, int(np.ceil(len(pairs)*.7)))

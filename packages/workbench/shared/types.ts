@@ -214,6 +214,17 @@ export const QUALITY_POLICY_VERSION = 4;
 // Cosine similarities of foreground crops and whole frames. Kept separate
 // from the CLI composite, so a cut/colour match cannot mask a wrong subject.
 export const VISUAL_LIMITS = { subject: [0.72, 0.84], semantic: [0.72, 0.87] } as const;
+export const SCENE_LIMITS = { minCoverage: .60, maxOutside: .005, maxError: 4 } as const;
+
+// Rounding to the limit must not make a failing measurement look compliant.
+export function formatVisualMetric(value: number, limits: readonly number[], unit: '%' | '/255' = '%') {
+  const scale = unit === '%' ? 100 : 1;
+  const rounded = Number((value * scale).toFixed(2));
+  const limit = rounded / scale;
+  const sign = limits.includes(limit) && value !== limit ? (value < limit ? '<' : '>') : '';
+  return `${sign}${rounded}${unit}`;
+}
+
 // Both scores must fall below this line on the same frame, with no subject override.
 export const JOINT_VISUAL_MIN = 0.8;
 export const MOTION_LABELS = {
@@ -265,6 +276,8 @@ export interface InstanceEvidence {
   others: number;
   collateral: number | null;
   enclosed?: number | null;
+  /** A scene peak was recorded without independent visibility in the track. */
+  unverifiedProtection?: true;
   outside: number | null;
   interrupted: boolean;
 }
@@ -279,6 +292,15 @@ export interface VisualCheck {
   regions?: EditRegions;
   instance?: InstanceEvidence;
   semantic: number;
+  /** Worst paired samples against the intended edit and its unchanged surroundings. */
+  scopedScene?: {
+    samples: 5 | 6;
+    expected: number;
+    background: number;
+    coverage: number;
+    outside: number;
+    error: number;
+  };
   direction: keyof typeof MOTION_LABELS;
   otherDirection: keyof typeof MOTION_LABELS;
   action?: string;

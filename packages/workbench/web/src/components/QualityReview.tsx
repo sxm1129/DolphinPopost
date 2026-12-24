@@ -1,4 +1,4 @@
-import { FIDELITY_LIMITS, MOTION_LABELS, VISUAL_LIMITS, type EventCounts, type QualityReport, type ShotQuality, type VisualCheck } from '../../../shared/types.ts';
+import { FIDELITY_LIMITS, MOTION_LABELS, SCENE_LIMITS, VISUAL_LIMITS, formatVisualMetric, type EventCounts, type QualityReport, type ShotQuality, type VisualCheck } from '../../../shared/types.ts';
 
 export function qualityBadge(report?: Pick<QualityReport, 'status' | 'manual'>) {
   if (report?.status === 'accepted') {
@@ -110,13 +110,22 @@ function ShotDiagnosis({ shot, issues, onSeek }: {
           </button>
           <EditDiagnosis check={check} />
           <span className={check.regions || check.instance ? undefined : scoreClass('subject', check.subject)}>
-            {check.regions || check.instance ? '整体前景参考值' : '主体外观'} {pct(check.subject)}（{check.target === 'anchor' ? check.clipId === 'source-edit' ? '目标图' : '指定人物图' : '参考片'}）
+            {check.regions || check.instance ? '整体前景参考值' : '主体外观'} {formatVisualMetric(check.subject, VISUAL_LIMITS.subject)}（{check.target === 'anchor' ? check.clipId === 'source-edit' ? '目标图' : '指定人物图' : '参考片'}）
           </span>
           {check.editMatch && <span>
             目标图平均匹配度 {pct(check.editMatch.before)} → {pct(check.editMatch.after)}
             （原片 → 成片，变化 {Number(((check.editMatch.after - check.editMatch.before) * 100).toFixed(2))} 个百分点）
           </span>}
-          <span className={scoreClass('semantic', check.semantic)}>场景语义 {pct(check.semantic)}</span>
+          <span className={scoreClass('semantic', check.semantic)}>
+            {check.scopedScene ? '原片场景语义' : '场景语义'} {formatVisualMetric(check.semantic, VISUAL_LIMITS.semantic)}
+          </span>
+          {check.scopedScene && <>
+            <span className={scoreClass('semantic', check.scopedScene.expected)}>预期替换场景 {formatVisualMetric(check.scopedScene.expected, VISUAL_LIMITS.semantic)}</span>
+            <span className={scoreClass('semantic', check.scopedScene.background)}>目标外背景 {formatVisualMetric(check.scopedScene.background, VISUAL_LIMITS.semantic)}</span>
+            <span className="wb-label">{check.scopedScene.samples} 帧对照 · 背景最少可见 {formatVisualMetric(check.scopedScene.coverage, [SCENE_LIMITS.minCoverage])}
+              {' · '}目标外变化峰值 {formatVisualMetric(check.scopedScene.outside, [SCENE_LIMITS.maxOutside])}
+              {' · '}最大平均色差 {formatVisualMetric(check.scopedScene.error, [SCENE_LIMITS.maxError], '/255')}</span>
+          </>}
           {check.reversed && <strong className="wb-quality-low">起止顺序相反</strong>}
           {check.temporal === 'frozen' && <strong className="wb-quality-low">成片定格</strong>}
           {check.temporal === 'mirrored' && <strong className="wb-quality-low">左右镜像</strong>}
@@ -217,6 +226,11 @@ export function QualityReview({ report, sourceEdit, disabled, pending, onCheck, 
               {shots.some(s => s.visual?.length) && (
                 <p className="wb-label">本地视觉对比（参考 → 成片） · {shots.some(s => s.visual?.some(v => v.instance || v.regions))
                   ? '局部替换按目标与保护区域验收，整体前景仅供参考' : `主体外观 ≥ ${pct(VISUAL_LIMITS.subject[1])}`} · 场景语义 ≥ {pct(VISUAL_LIMITS.semantic[1])} · 分数为抽帧相似度，人物身份和复杂情节请结合画面核实。</p>
+              )}
+              {shots.some(s => s.visual?.some(v => v.scopedScene)) && (
+                <p className="wb-label">框选替换通过身份、轨迹和保护检查后，原片场景语义须 ≥ {pct(VISUAL_LIMITS.semantic[0])}，
+                  预期替换场景和目标外背景均须 ≥ {pct(VISUAL_LIMITS.semantic[1])}。背景至少可见 {pct(SCENE_LIMITS.minCoverage)}，
+                  目标外变化不超过 {pct(SCENE_LIMITS.maxOutside)}，平均色差不超过 {SCENE_LIMITS.maxError}/255。</p>
               )}
               <ol>
                 {shots.map((shot) => <ShotDiagnosis key={shot.shot} shot={shot}

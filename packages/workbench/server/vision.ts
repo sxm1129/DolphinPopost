@@ -50,7 +50,7 @@ export function visualStamp(job: JobRecord) {
     stamp('inputs/ref-clip.mp4'), anchor && [anchor.id, stamp(anchor.relPath)],
     layoutStamp(job.plan),
     ...(job.anchorStrategy === 'source_edit' ? ['edit-regions-v2', job.editTarget ?? 'auto', editIntent(job)] : []),
-    ...(job.editBox ? ['identity-v1', job.editBox, job.plan?.editTrack] : []),
+    ...(job.editBox ? ['identity-v3', job.editBox, job.plan?.editTrack] : []),
   ])).digest('hex');
 }
 
@@ -64,7 +64,9 @@ export function expireVisual(report: QualityReport, reason = '视觉参考已变
 type Cue = { direction: Direction; action?: string; subjectLabel?: string };
 export type Evidence = Cue & Pick<VisualCheck, 'otherDirection' | 'otherAction' | 'subject' | 'semantic' |
   'reversed' | 'continuity' | 'temporal' | 'pairedFloor' | 'editMatch' | 'editTarget' | 'regions' | 'instance'>
-  & { phase: number; occluded?: boolean; atSec?: number; outputAtSec?: number; pairedAtSec?: number; pairedOutputAtSec?: number };
+  & { phase: number; occluded?: boolean; atSec?: number; outputAtSec?: number; pairedAtSec?: number; pairedOutputAtSec?: number;
+    /** null means supplied but unusable. Keep raw evidence, including hard failures. */
+    scopedScene?: VisualCheck['scopedScene'] | null };
 
 // The adapter receives local times, never captions, topic, prompt text or credentials.
 export function localVision(tools: ResolvedToolPaths, cwd: string, runner: ChildRunner, signal: AbortSignal): VisionReader | null {
@@ -101,7 +103,17 @@ function cue(row: Record<string, unknown>): Cue | undefined {
   if (!isDirection(row.direction)) return;
   return { direction: row.direction, action: label(row.action), subjectLabel: label(row.subjectLabel) };
 }
-function evidence(row: Record<string, unknown>, window: WindowPair): Evidence | undefined {
+function sceneScores(value: unknown, phase: number) {
+  if (!value || typeof value !== 'object') return null;
+  const { samples, expected, background, coverage, outside, error } = value as Record<string, unknown>;
+  // The five regular phases plus any outlier found by the trajectory check.
+  if (samples !== 6 && !(samples === 5 && [.08, .29, .5, .71, .92].includes(phase))) return null;
+  if (!similarity(expected) || !similarity(background) || !similarity(coverage) || !similarity(outside) ||
+      typeof error !== 'number' || !Number.isFinite(error) || error < 0 || error > 255) return null;
+  return { samples, expected, background, coverage, outside, error } as const;
+}
+
+function evidence(row: Record<string, unknown>, window: WindowPair, anchor?: string): Evidence | undefined {
   const reference = cue(row);
   const within = (t: unknown, span?: Span): t is number => !!span && typeof t === 'number' && Number.isFinite(t) &&
     t >= 0 && t >= span.from - (window.exactStart ? 1e-6 : CUT_ROUNDING_SEC) &&
@@ -132,6 +144,7 @@ function evidence(row: Record<string, unknown>, window: WindowPair): Evidence | 
   if (boxed && (!window.track || !validInstance(row.instance))) return;
   const instance = boxed && validInstance(row.instance) ? row.instance : undefined;
   if (window.track?.segmentation !== instance?.segmentation) return;
+  let scopedScene: Evidence['scopedScene'] = row.scopedScene === undefined ? undefined : null;
   if (window.track?.segmentation) {
     // Match the decoder's half-open CFR window after CLI cut rounding.
     const fps = window.track.fps;
@@ -148,13 +161,23 @@ function evidence(row: Record<string, unknown>, window: WindowPair): Evidence | 
         (instance.recovered ?? 0) !== points.filter(p => p.recovered).length ||
         (instance.recovered !== undefined && instance.targetFound && instance.samples && !instance.identity) ||
         (instance.attributed ?? 0) > points.reduce((n,p) => n + (p.parts?.length ?? 0), 0)) return;
+    if (row.scopedScene !== undefined && anchor && window.useAnchor && window.sourceEdit && !window.mixed &&
+        window.edit?.protect && window.edit.target === (window.track.label === 0 ? 'person' : 'object') &&
+        window.track.segmentation === 'sam2' && points.every(p => p.box && p.mask && !p.cut) &&
+        instance.others === Math.max(...points.map(p => p.others.length)) &&
+        window.other && Math.abs(start - boundary(window.other.from, window.exactStart)) <= 1e-6 &&
+        Math.abs(end - boundary(window.other.to, window.exactEnd)) <= 1e-6 &&
+        times && Math.abs(times.atSec - times.outputAtSec) <= 1e-5 &&
+        pairedTimes && Math.abs(pairedTimes.pairedAtSec - pairedTimes.pairedOutputAtSec) <= 1e-5) {
+      scopedScene = sceneScores(row.scopedScene, row.phase);
+    }
   }
   const occluded = !!window.edit && row.regions === 'occluded';
   const regions = window.edit && !boxed && !occluded && row.regions != null ? row.regions : undefined;
   if (regions !== undefined && !validRegions(regions)) return;
   const tracked = window.edit?.target !== 'unknown' && regions;
   const editTarget = window.edit?.target;
-  return { ...reference, ...times, ...pairedTimes, editMatch, editTarget, regions, occluded, instance,
+  return { ...reference, ...times, ...pairedTimes, editMatch, editTarget, regions, occluded, instance, scopedScene,
     direction: tracked && reference.direction === 'unknown' ? tracked.direction : reference.direction,
     otherDirection: tracked && row.otherDirection === 'unknown' ? tracked.otherDirection : row.otherDirection,
     otherAction: label(row.otherAction),
@@ -176,7 +199,7 @@ async function readVisual<T>(reader: VisionReader, windows: WindowPair[], signal
   }
 }
 export const readEvidence = (reader: VisionReader, windows: WindowPair[], signal: AbortSignal, anchor?: string) =>
-  readVisual(reader, windows, signal, evidence, anchor);
+  readVisual(reader, windows, signal, (row, window) => evidence(row, window, anchor), anchor);
 
 // Intersect with the same enabled layers and defaults used by composeMasterClip.
 // A composite view has no single safe target for a paid redo.

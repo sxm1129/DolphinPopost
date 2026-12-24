@@ -10,6 +10,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from edit_regions import Detector, MODEL
 from subject_masks import WIDTH, HEIGHT, decode, region, Segmenter
+from subject_plate import Plate, blend_rim, neighbours, recover
 from subject_time import Observation, Layer, project
 from track_edit import Detection, select, protected, overlap, area
 
@@ -67,6 +68,14 @@ def protection(p):
     return veto != 0
 
 
+def source_plate(scene, frame, point):
+    # Two nearby masks may both miss the same limb. Only borrow outside
+    # the entire detection, including any mask overhang and other subjects.
+    excluded = protection(point).astype(np.uint8) | decode(point["mask"])
+    excluded[region(point["box"])] = 1
+    return Plate(scene, cv.resize(frame,(WIDTH,HEIGHT),interpolation=cv.INTER_AREA), excluded)
+
+
 def restore(ref, source, veto, donors, edited, occupied):
     """Borrow background only where two source observations agree after camera motion."""
     kernel = np.ones((5, 5), np.uint8)
@@ -81,36 +90,11 @@ def restore(ref, source, veto, donors, edited, occupied):
     near = cv.dilate(occupied.astype(np.uint8), kernel) != 0
     flat = (cv.dilate(edited, kernel)-cv.erode(edited, kernel)).max(2) < 25
     seeds = source & ~near & flat & (support > .1) & (np.abs(mean-edited).max(2) < 28)
-    base = ref.copy()
+    base, confirmed = recover(ref, source, veto, donors, holes)
+    seeds &= ~confirmed
     base[seeds] = edited[seeds]
-    holes[seeds] = 0
-    clean = cv.inpaint(base, holes, 3, cv.INPAINT_NS)
-    if len(donors) < 2:
-        return clean
-    gray = cv.cvtColor(ref, cv.COLOR_BGR2GRAY)
-    corners = cv.goodFeaturesToTrack(gray, 180, .01, 5, mask=visible.astype(np.uint8))
-    if corners is None or len(corners) < 12:
-        return clean
-    plates = []
-    for image, excluded in donors:
-        points, ok, err = cv.calcOpticalFlowPyrLK(gray, cv.cvtColor(image,cv.COLOR_BGR2GRAY), corners, None)
-        good = (ok[:,0] != 0) & (err[:,0] < 14)
-        if good.sum() < 10:
-            continue
-        matrix, fit = cv.estimateAffinePartial2D(points[good], corners[good], ransacReprojThreshold=1.5)
-        if matrix is None or fit.sum() < max(9, good.sum()*.55):
-            continue
-        plate = cv.warpAffine(image, matrix, (WIDTH,HEIGHT))
-        available = cv.warpAffine(1-cv.dilate(excluded, kernel), matrix, (WIDTH,HEIGHT), flags=cv.INTER_NEAREST)
-        support = visible & (available != 0)
-        if support.sum() < 200 or np.median(cv.absdiff(ref,plate)[support]) > 12:
-            continue
-        for prev, valid in plates:
-            agree = np.max(cv.absdiff(prev, plate),2) <= 14
-            use = source & agree & valid & (available != 0)
-            clean[use] = cv.addWeighted(prev, .5, plate, .5, 0)[use]
-        plates.append((plate, available != 0))
-    return clean
+    holes[seeds | confirmed] = 0
+    return blend_rim(ref, cv.inpaint(base, holes, 3, cv.INPAINT_NS), source, veto, confirmed)
 
 
 def compose(ref, edited, source, target, blocked, veto, donors=(), certain=None):
@@ -199,9 +183,7 @@ def run(detect, segmenter):
                 if not p["box"] or p.get("cut"):
                     scene += 1
                 if p["box"]:
-                    excluded = protection(p).astype(np.uint8)
-                    excluded[region(p["box"])] = 1
-                    plates[i] = scene, cv.resize(a,(WIDTH,HEIGHT),interpolation=cv.INTER_AREA), excluded
+                    plates[i] = source_plate(scene, a, p)
     finally:
         capture.release()
     # Decode sequentially on both passes. No random seeking, no frame cache
@@ -230,8 +212,7 @@ def run(detect, segmenter):
                     else:
                         target, blocked, certain = transport(edit, left, right, flow)
                     if (source & target & ~blocked).sum() >= .2*source.sum():
-                        donors = [row[1:] for k,row in plates.items() if row[0] == plates[lo][0]
-                                  and .1 <= abs(k-i)/data["fps"] <= .28]
+                        donors = neighbours(plates, lo, i, data["fps"])
                         pixels, patch, added, fixed = compose(ref, edit, source, target, blocked, veto, donors, certain)
                         stats["adapted"] += 1
                         stats["expanded"] += added
