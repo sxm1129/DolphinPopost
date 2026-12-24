@@ -50,7 +50,7 @@ export function visualStamp(job: JobRecord) {
     stamp('inputs/ref-clip.mp4'), anchor && [anchor.id, stamp(anchor.relPath)],
     layoutStamp(job.plan),
     ...(job.anchorStrategy === 'source_edit' ? ['edit-regions-v2', job.editTarget ?? 'auto', editIntent(job)] : []),
-    ...(job.editBox ? ['ownership-v1', job.editBox, job.plan?.editTrack] : []),
+    ...(job.editBox ? ['identity-v1', job.editBox, job.plan?.editTrack] : []),
   ])).digest('hex');
 }
 
@@ -145,6 +145,8 @@ function evidence(row: Record<string, unknown>, window: WindowPair): Evidence | 
       p.t >= start - 1e-6 && p.t < end - 1e-6);
     if (instance?.total !== points.length || instance.tracked > points.filter(p => p.box).length ||
         instance.reidentified !== points.filter(p => p.reidentified !== undefined).length ||
+        (instance.recovered ?? 0) !== points.filter(p => p.recovered).length ||
+        (instance.recovered !== undefined && instance.targetFound && instance.samples && !instance.identity) ||
         (instance.attributed ?? 0) > points.reduce((n,p) => n + (p.parts?.length ?? 0), 0)) return;
   }
   const occluded = !!window.edit && row.regions === 'occluded';

@@ -23,6 +23,68 @@ def candidate_run(frames, similarities):
     return []
 
 
+def recover(frames, cuts, chosen, times, encoder=None):
+    """Search past the short motion horizon, within each shot and in either direction."""
+    recovered = set()
+    edges = sorted({0, *cuts, len(frames)})
+    # Keep negatives from the original selection and all other trusted views.
+    # A bystander may re-enter alone, in a shot where it was never seen before.
+    rivals = [d for row, subject in zip(frames,chosen) if subject is not None
+              for d in row if d is not subject and d.label == subject.label]
+    if len(rivals) > 64:
+        return recovered
+    budget = 256
+    for start, end in zip(edges, edges[1:]):
+        # Freeze the reference gallery. Never learn from our own predictions.
+        known = [i for i in range(start, end) if chosen[i] is not None]
+        if len(known) < 3:
+            continue
+        label = chosen[known[0]].label
+        indices = [known[i] for i in np.linspace(0, len(known)-1, min(6,len(known)), dtype=int)]
+        gallery = [chosen[i] for i in indices]
+        searches = []
+        for last, stop, step in [(known[0],start-1,-1),(known[-1],end,1)]:
+            window = list(range(last+step,stop,step))
+            if len(window) < 3 or abs(times[window[-1]]-times[last]) <= .8:
+                continue
+            # Leave at least one unobserved point. Do not interpolate through
+            # a rejected local association, even if a later return is certain.
+            window = [i for i in window if abs(times[i]-times[last]) > .8]
+            rows = [[d for d in frames[i] if d.label == label] for i in window]
+            searches.append((window, rows))
+        pool = [d for _, rows in searches for row in rows for d in row]
+        if len(pool) < 3 or len(pool)+len(gallery)+len(rivals) > budget:
+            continue
+        batch = [*gallery, *rivals, *pool]
+        budget -= len(batch)
+        try:
+            vectors = (encoder or features)(batch)
+        except (ImportError, OSError):
+            continue
+        affinity = vectors[-len(pool):] @ vectors[:-len(pool)].T
+        scores, eligible = {}, set()
+        for d, row in zip(pool, affinity):
+            positive = float(np.median(row[:len(gallery)]))
+            negative = max(row[len(gallery):], default=-1.)
+            similar = np.median([d.difference(other) for other in gallery]) <= 32
+            # A rival remains a competitor even if it cannot itself win.
+            scores[d] = min(1.,positive) if np.isfinite(row).all() else 0.
+            if d.confidence >= .38 and similar and positive-negative >= .035:
+                eligible.add(d)
+        for window, rows in searches:
+            for j in range(len(rows)-2):
+                if j and window[j-1] in recovered and window[j] not in recovered:
+                    continue  # Never splice two unrelated runs at an unverified transition.
+                run = candidate_run(rows[j:j+3], scores)
+                if not run or any(d not in eligible for _,d,_ in run):
+                    continue
+                for offset, d, _ in run:
+                    i = window[j+offset]
+                    chosen[i] = d
+                    recovered.add(i)
+    return recovered
+
+
 def features(pool):
     import torch
     from vision import local_model, embed

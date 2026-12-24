@@ -4,6 +4,7 @@ import numpy as np
 
 from edit_regions import number, single_target
 from subject_masks import decode
+from subject_identity import verify
 
 
 def bounds(box, shape):
@@ -105,7 +106,7 @@ def inspect_track(regions, track, window, reference, output, motion=None):
     target = target_crop(regions, role)
     collateral = enclosed = outside = None
     others = tracked = attributed = 0
-    pairs, changes = [], []
+    pairs, changes, identity_pairs = [], [], []
     samples = []
     for point in points:
         if not point["box"] or not reference or not output:
@@ -215,6 +216,7 @@ def inspect_track(regions, track, window, reference, output, motion=None):
         if (visible.sum() >= 48 if segmented else visible.size >= 64 and visible.mean() >= .35):
             views = [f[roi].copy() for f in (original, edited)]
             if segmented and target is not None:
+                identity_pairs.append((original[roi], edited[roi], visible))
                 # Compare before/after to a reference with the exact same
                 # visible support. Neutral padding should not decide identity.
                 views.append(cv.resize(target, visible.shape[::-1], interpolation=cv.INTER_AREA))
@@ -234,8 +236,12 @@ def inspect_track(regions, track, window, reference, output, motion=None):
             motion.extend(directions)
     n = min(len(pairs), 10)
     before = after = improved = 0.
+    detail = {}
     if target is not None and n:
-        selected = [f for i in np.linspace(0, len(pairs)-1, n, dtype=int) for f in pairs[i]]
+        indices = np.linspace(0, len(pairs)-1, n, dtype=int)
+        if segmented:
+            detail["identity"] = verify([identity_pairs[i] for i in indices], target)
+        selected = [f for i in indices for f in pairs[i]]
         vectors = np.concatenate([regions.encode(selected[i:i+10]) for i in range(0, len(selected), 10)])
         if segmented:
             triplets = vectors.reshape(n, 3, -1)
@@ -246,7 +252,8 @@ def inspect_track(regions, track, window, reference, output, motion=None):
         before, after = np.median(pre), np.median(post)
         improved = (post > pre+.01).mean()
     return dict(total=len(points), tracked=tracked, samples=n, targetFound=target is not None,
-                **(dict(segmentation=track["segmentation"], reidentified=sum("reidentified" in p for p in points),
+                **detail, **(dict(segmentation=track["segmentation"], reidentified=sum("reidentified" in p for p in points),
+                        recovered=sum(bool(p.get("recovered")) for p in points),
                         attributed=attributed)
                    if segmented else {}),
                 before=number(before), after=number(after), improved=number(improved),

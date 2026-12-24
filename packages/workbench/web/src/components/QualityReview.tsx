@@ -48,6 +48,9 @@ function EditDiagnosis({ check }: { check: VisualCheck }) {
       <span>{m.targetFound && m.samples ? `框内匹配 ${pct(m.before)} → ${pct(m.after)}（${m.samples} 次采样）` : '框内目标待确认'}</span>
       <span>{m.outside === null || !m.tracked ? '框外变化待复核' : `框外变化峰值 ${pct(m.outside)}`} · {!m.tracked ? '保护范围待复核'
         : m.others ? `同时保护最多 ${m.others} 个主体，${m.collateral === null ? (m.enclosed == null ? '区域变化待复核' : '无独立可见区域') : '区域变化峰值 ' + pct(m.collateral)}` : '未检测到其他主体'}</span>
+      {m.identity && <span>目标图纹理 · {{matched:'匹配',mismatch:'明显不符',uncertain:'需复核'}[m.identity.status]}
+        {' · '}匹配 {m.identity.matched}/{m.samples} 帧，重复冲突 {m.identity.repeated} 帧，可比 {m.identity.usable} 帧</span>}
+      {!!m.recovered && <span>遮挡后重新关联 {m.recovered} 点，请确认主体身份</span>}
       {!!m.attributed && <span>经时序和目标图核对，{m.attributed} 处重叠区域与目标一致</span>}
       {m.enclosed != null && <span>目标框内保护区{m.attributed ? '未解释的' : ''}变化峰值 {pct(m.enclosed)}{m.enclosed > .08 && '，请核对重叠主体'}</span>}
     </>;

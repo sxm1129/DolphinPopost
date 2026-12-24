@@ -69,6 +69,7 @@ export function TrackReview({ asset, track, duration }: { asset: JobAsset; track
       {' · '}检测到 {track.points.filter(p => p.cut).length} 次切镜，跨镜重识别 {matches.length} 次
       {matches.map(p => <span key={p.t}> · {p.t.toFixed(2)}s</span>)}
       {matches.length > 0 && '。请确认切镜前后是同一主体。'}
+      {track.points.some(p => p.recovered) && ` · 遮挡后重新关联 ${track.points.filter(p => p.recovered).length} 点，请核对身份`}
     </div>}
     <EditVideo asset={asset} start={0} end={duration} track={track} />
     <span className="wb-label">目标丢失时保留原画面。若框选偏移或跟错主体，请回到步骤①重画并重新分析。</span>

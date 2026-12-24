@@ -182,7 +182,7 @@ def track(request, detect=None):
         sys.dont_write_bytecode = True
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from edit_regions import Detector
-        from subject_link import reconnect
+        from subject_link import reconnect, recover
         from subject_masks import Segmenter
         from subject_time import observe, refine
         detect = Detector()
@@ -226,6 +226,7 @@ def track(request, detect=None):
         return {"error": "lost"}
     if local:
         linked = reconnect(frames, cuts, start, anchor, chosen, times, match)
+        recovered = recover(frames, cuts, chosen, times)
     result = {"label": anchor.label, "fps": fps, "points": [
         dict(t=round(t, 6), box=d.box if d else None, others=protected(rows, d))
         for t, d, rows in zip(times, chosen, frames)
@@ -268,6 +269,8 @@ def track(request, detect=None):
             refine(result["points"], observations)
         relink = linked.get(0)
         for j, p in enumerate(result["points"]):
+            if p["box"] and j in recovered:
+                p["recovered"] = True
             if j in cuts:
                 relink = linked.get(j)
             if p["box"] and relink is not None:

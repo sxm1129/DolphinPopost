@@ -6,6 +6,20 @@ function unit(n: unknown) {
 export function validInstance(value: unknown): value is InstanceEvidence {
   if (!value || typeof value !== 'object') return false;
   const r = value as InstanceEvidence;
+  if (r.recovered !== undefined && (!r.segmentation || !Number.isInteger(r.recovered) ||
+      r.recovered < 0 || r.recovered > r.total)) return false;
+  if (r.identity !== undefined) {
+    const identity = r.identity;
+    if (!r.segmentation || !r.targetFound || !identity) return false;
+    const { usable, matched, conflicts, repeated, aliased = 0 } = identity;
+    if (![usable, matched, conflicts, repeated, aliased].every(n => Number.isInteger(n) && n >= 0) ||
+        usable > r.samples || matched + conflicts + aliased > usable || repeated > conflicts ||
+        (repeated > 0 && repeated < 3)) return false;
+    const quorum = Math.max(3, Math.ceil(r.samples * .7));
+    const status = matched >= quorum && !conflicts && !aliased ? 'matched'
+      : repeated >= quorum && !matched ? 'mismatch' : 'uncertain';
+    if (identity.status !== status) return false;
+  }
   if (r.attributed !== undefined && (r.segmentation !== 'sam2' && r.attributed !== 0 ||
       !Number.isInteger(r.attributed) || r.attributed < 0 || r.attributed > r.tracked*r.others)) return false;
   if (r.segmentation !== undefined && ((r.segmentation !== 'sam2' && r.segmentation !== 'grabcut') ||
@@ -19,6 +33,10 @@ export function validInstance(value: unknown): value is InstanceEvidence {
 }
 
 export function checkInstance(r: InstanceEvidence, failures: string[], review: string[]) {
+  if (r.identity?.status === 'mismatch') failures.push('多次采样的替换纹理与目标图明显不符，请检查目标身份');
+  if (r.identity?.status === 'uncertain' || (r.segmentation && !r.identity))
+    review.push('目标图的局部纹理证据不足或不一致，请核对主体身份');
+  if (r.recovered) review.push('遮挡或长时间失跟后重新关联了目标，请核对是否为同一主体');
   if (r.segmentation === 'grabcut') review.push('当前使用传统前景分割，请核对遮挡与主体轮廓');
   if (r.reidentified) review.push('跨镜重新定位了目标，请核对是否为同一主体');
   const gain = Math.round((r.after - r.before) * 10000) / 10000;

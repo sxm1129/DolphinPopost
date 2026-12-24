@@ -48,6 +48,7 @@ export function validTrack(data: unknown, job: JobRecord): data is EditTrack {
     }
     if ((p.temporal !== undefined || p.contested || p.parts) && (track.segmentation !== 'sam2' || !p.box)) return false;
     if (p.temporal !== undefined && p.temporal !== true) return false;
+    if (p.recovered !== undefined && (p.recovered !== true || !track.segmentation || !p.box)) return false;
     if (p.parts && (!p.temporal || !p.protected ||
         !p.parts.every(i => p.embedded?.includes(i) && p.contested?.includes(i)))) return false;
     previous = p.t;
@@ -58,7 +59,7 @@ export function validTrack(data: unknown, job: JobRecord): data is EditTrack {
   const seedTime = Math.min(Math.floor(time * fps + 1e-6), lastFrame) / fps;
   const seed = track.fps === undefined ? points.findLast(p => p.t <= time + 1e-6)
     : points.find(p => Math.abs(p.t - seedTime) <= 1e-6);
-  if (span - previous > Math.max(.26, 1.5 / fps + 1e-6) || !seed?.box ||
+  if (span - previous > Math.max(.26, 1.5 / fps + 1e-6) || !seed?.box || seed.recovered ||
       (track.fps === undefined && Math.abs(seed.t - time) > .15)) return false;
   const [x, y, w, h] = seed.box;
   return x < selection.x + selection.w && x + w > selection.x &&

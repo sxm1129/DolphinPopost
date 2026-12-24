@@ -2692,11 +2692,16 @@ export class ReplicationPipeline {
         activeClipAbs = join(job.workDir, 'project', activeClipRel);
         const fps = safeFpsFromProbe(template?.canvas?.fps);
         const frames = template?.frames ?? Math.round(plan.referenceDurationSec * fps);
-        await muxEdit({ cwd: job.workDir, input: refClipAbs, edited: hostOut, out: activeClipAbs,
+        const maskStats = await muxEdit({ cwd: job.workDir, input: refClipAbs, edited: hostOut, out: activeClipAbs, tools: resolved.tools,
           ffmpeg: ffmpegBin, fps, frames, track: plan.editTrack, width: plan.canvasWidth, height: plan.canvasHeight,
           runner: this.runner, options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey } });
         assertNotAborted(signal);
         if (!existsSync(activeClipAbs)) throw new Error('原视频编辑结果无法与原声合并，请检查视频输出。');
+        if (plan.editTrack?.segmentation) {
+          this.log(jobId, maskStats ? 'info' : 'warn', 'render', maskStats
+            ? `双向主体分割匹配 ${maskStats.adapted}/${frames} 帧，其余帧沿用原片保护范围。`
+            : '未获得可用的回片主体轮廓，已沿用原片保护范围，请核对边缘与遮挡。');
+        }
       }
       // Independent materials stay editable. Native speech needs a continuous audio receipt,
       // and secondary windows or long shots need a master track on the template's exact clock.

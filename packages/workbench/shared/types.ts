@@ -43,7 +43,7 @@ export type EditTrack = {
   points: {
     t: number; box: EditRect | null; others: EditRect[];
     mask?: string; protected?: string; embedded?: number[]; cut?: boolean; reidentified?: number;
-    temporal?: boolean; contested?: number[]; parts?: number[];
+    temporal?: boolean; contested?: number[]; parts?: number[]; recovered?: true;
   }[];
 };
 
@@ -70,8 +70,11 @@ export function trackAt(track: EditTrack, t: number): EditTrack['points'][number
 
 /** The confirmation dialog and the provider must show/use the same immutable instruction. */
 export function sourceEditPrompt(target: EditTarget = 'auto', prompt: string, track?: EditTrack): string {
-  const points = track?.points.filter(p => p.box) ?? [];
-  const guide = points.filter((p, i) => p.reidentified !== undefined || i % Math.ceil(points.length / 8) === 0 || i === points.length - 1)
+  const timeline = track?.points ?? [];
+  const starts = new Set(timeline.filter((p,i) => p.recovered && (!timeline[i-1]?.recovered || p.cut)));
+  const points = timeline.filter(p => p.box);
+  const guide = points.filter((p, i) => p.reidentified !== undefined || starts.has(p) ||
+    i % Math.ceil(points.length / 8) === 0 || i === points.length - 1)
     .map(p => `${p.t.toFixed(2)}秒[${p.box!.map(v => (v * 100).toFixed(1)).join(',')}]`).join('，');
   const focus = guide && `只跟踪并替换一个指定主体。位置按视频1左上角起的百分比[左,上,宽,高]，${guide}。其他人物与物品全部保持原样，遮挡时不换人、不换物，不要画框。`;
   return [EDIT_RULE[target], focus, prompt].filter(Boolean).join('\n');
@@ -241,6 +244,15 @@ export interface EditRegions {
 export interface InstanceEvidence {
   segmentation?: EditTrack['segmentation'];
   reidentified?: number;
+  recovered?: number;
+  identity?: {
+    status: 'matched' | 'mismatch' | 'uncertain';
+    usable: number;
+    matched: number;
+    conflicts: number;
+    repeated: number;
+    aliased?: number;
+  };
   attributed?: number;
   total: number;
   tracked: number;
