@@ -1,0 +1,229 @@
+"""Track a selected COCO detection on the workbench's local, constant-rate clip."""
+import json
+import math
+from pathlib import Path
+import sys
+
+try:
+    import cv2 as cv
+    import numpy as np
+except ImportError:
+    if __name__ == "__main__":
+        print('{"error":"unavailable"}')
+        sys.exit()
+    raise
+
+
+def area(box):
+    return box[2]*box[3]
+
+
+def overlap(a, b):
+    x, y, w, h = a
+    u, v, s, t = b
+    return max(0, min(x+w, u+s)-max(x, u)) * max(0, min(y+h, v+t)-max(y, v))
+
+
+class Detection:
+    def __init__(self, frame, label, confidence, rect):
+        self.label = label
+        self.confidence = confidence
+        height, width = frame.shape[:2]
+        x, y, r, b = map(int, rect)
+        left, top = round(x/width, 6), round(y/height, 6)
+        self.box = [left, top, min(1-left, round((r-x)/width, 6)), min(1-top, round((b-y)/height, 6))]
+        self.size = np.array(self.box[2:])
+        self.center = self.size/2 + self.box[:2]
+        # A small colour grid retains e.g. shirt vs trousers. Avoid the background
+        # on either side of the subject and downweight changes in illumination.
+        dx, dy = (r-x)//5, (b-y)//10
+        crop = cv.resize(frame[y+dy:b-dy, x+dx:r-dx], (6, 8), interpolation=cv.INTER_AREA)
+        self.colours = cv.cvtColor(crop, cv.COLOR_BGR2LAB).astype(np.float32)
+        self.colours[:, :, 0] *= .55
+
+    def difference(self, other):
+        return np.linalg.norm(self.colours - other.colours, axis=2).mean()
+
+
+def distinct(rows, target=None):
+    # Detector runs NMS per label. Conflicting labels for the *same* object
+    # would otherwise compete for the selection and also mask it as a bystander.
+    people = [d for d in rows if d.label == 0]
+    objects = [d for d in rows if d.label != 0]
+    if not objects:
+        return people
+    scores = [1.1 if d is target else d.confidence for d in objects]
+    keep = cv.dnn.NMSBoxes([d.box for d in objects], scores, 0, .83)
+    return people + [objects[i] for i in keep]
+
+
+def select(detections, person, rect):
+    # Geometric mean of coverage in each direction penalizes a box enclosing
+    # the entire group and still accepts a selection inside the target.
+    scored = [(overlap(rect, d.box) / math.sqrt(area(rect)*area(d.box)), d)
+              for d in distinct(detections) if (d.label == 0) == person]
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    if not scored or scored[0][0] < .3:
+        return "lost"
+    if len(scored) > 1 and scored[1][0] >= .78*scored[0][0]:
+        return "ambiguous"
+    return scored[0][1]
+
+
+def match(anchor, last, previous, current, velocity, elapsed, missed):
+    # Predict only to rank actual detections. Never emit an extrapolated box.
+    predicted = last.center + velocity*elapsed
+    scale = np.maximum(last.size, .075)
+    scores = []
+    for d in current:
+        if d.label != anchor.label:
+            continue
+        distance = np.linalg.norm((d.center - predicted)/scale)
+        change = np.max(np.abs(np.log(d.size/last.size)))
+        if distance > 1.15 or change > .65:
+            continue
+        recent, initial = d.difference(last), d.difference(anchor)
+        if recent > 35 or initial > 48 or (missed and max(recent, initial) > 32):
+            continue
+        cost = .35*distance + .25*change + .01*recent + .007*initial
+        if cost < .69:
+            scores.append((cost, d))
+    scores.sort(key=lambda pair: pair[0])
+    if not scores or (len(scores) > 1 and scores[1][0]-scores[0][0] < .1):
+        return None
+    best = scores[0][1]
+    # A small bystander inside the target box is still protected, but cannot
+    # hide most of the target. Measure coverage of the target itself.
+    for d in current:
+        if d is not best and d.label == best.label:
+            if overlap(d.box, best.box) > .55*area(best.box):
+                return None
+    # A merged or lone detection may belong to a neighbour from the preceding
+    # reliable sample. Require a clear advantage over that possible identity.
+    for d in previous:
+        if d is last or d.label != best.label or np.max(np.abs(np.log(d.size/best.size))) > .65:
+            continue
+        near = np.linalg.norm((d.center - best.center)/scale) < .85
+        # After a merge, either subject could have emerged on either side.
+        crossed = missed and np.linalg.norm((d.center-last.center)/scale) < 1.6 and d.difference(last) < 12
+        if (near or crossed) and best.difference(d) < best.difference(last) + 5:
+            return None
+    return best
+
+
+def protected(detections, target):
+    def significant(d):
+        if d is target or area(d.box) < .001:
+            return False
+        if target is None or d.label in (0, target.label):
+            return True
+        if d.confidence < .35:
+            return False
+        # Only small worn accessories (COCO backpack/tie) belong to the person.
+        return not (target.label == 0 and d.label in (24, 27) and area(d.box) < .2*area(target.box)
+                    and overlap(d.box, target.box) > .85*area(d.box))
+
+    def priority(d):
+        intersects = target is not None and overlap(d.box, target.box) > 0
+        return intersects, d.confidence*area(d.box)
+
+    others = sorted(filter(significant, distinct(detections, target)), key=priority, reverse=True)
+    return [d.box for d in others[:12]]
+
+
+def sample(capture, indices, detect):
+    frames, cuts = [], set()
+    previous = histogram = None
+    for i in range(max(indices)+1):
+        if not capture.grab():
+            raise ValueError("short clip")
+        if i not in indices:
+            continue
+        ok, frame = capture.retrieve()
+        if not ok:
+            raise ValueError("bad frame")
+        small = cv.resize(frame, (128, 88), interpolation=cv.INTER_AREA)
+        colours = cv.calcHist([small], [0, 1, 2], None, [8]*3, [0, 256]*3)
+        if previous is not None:
+            delta = cv.absdiff(small, previous).mean()
+            shift = cv.compareHist(histogram, colours, cv.HISTCMP_BHATTACHARYYA)
+            if (delta > 25 and shift > .35) or delta > 72:
+                cuts.add(len(frames))
+        previous, histogram = small, colours
+        frames.append([Detection(frame, *row) for row in detect(frame)])
+    return frames, cuts
+
+
+def track(request, detect=None):
+    if not isinstance(request, dict) or request.get("target") not in ("person", "object"):
+        return {"error": "invalid"}
+    t, x, y, w, h = values = [request.get(k) for k in ("atSec", "x", "y", "w", "h")]
+    if (any(type(v) not in (int, float) or not 0 <= v <= 15 for v in values)
+            or min(w, h) < .03 or x+w > 1.000001 or y+h > 1.000001):
+        return {"error": "invalid"}
+    path = Path.cwd() / "inputs/ref-clip.mp4"
+    if path.resolve() != path or not path.is_file():
+        return {"error": "unavailable"}
+    if detect is None:
+        # Python -I excludes the script directory. Import only our bundled
+        # detector, never a module in the job's current working directory.
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from edit_regions import Detector
+        detect = Detector()
+    capture = cv.VideoCapture(str(path))
+    try:
+        fps = capture.get(cv.CAP_PROP_FPS)
+        count = round(capture.get(cv.CAP_PROP_FRAME_COUNT))
+        if not 1 <= fps <= 1000 or count < 1:
+            return {"error": "unavailable"}
+        if count > 15*fps + .5 or t*fps > count:
+            return {"error": "invalid"}
+        # The source-edit trim is CFR. Include the exact frame displayed at
+        # the selection time and the last frame even between regular probes.
+        selected = min(int(t*fps+1e-6), count-1)
+        indices = {round(k*fps/8) for k in range(math.ceil(count*8/fps))}
+        indices = {i for i in indices if i < count} | {selected, count-1}
+        frames, cuts = sample(capture, indices, detect)
+    finally:
+        capture.release()
+    order = sorted(indices)
+    start = order.index(selected)
+    anchor = select(frames[start], request["target"] == "person", (x, y, w, h))
+    if isinstance(anchor, str):
+        return {"error": anchor}
+    times = [i/fps for i in order]
+    chosen = [None]*len(times)
+    chosen[start] = anchor
+    for step in (1, -1):
+        last, velocity = start, np.zeros(2)
+        for i in range(start+step, len(times) if step == 1 else -1, step):
+            elapsed = abs(times[i]-times[last])
+            if max(i, i-step) in cuts or elapsed > .8:
+                break
+            d = match(anchor, chosen[last], frames[last], frames[i], velocity, elapsed, i-step != last)
+            if d is not None:
+                # A seed next to a regular probe may be only one frame away.
+                weight = min(.65, 5*elapsed)
+                velocity = (1-weight)*velocity + weight*(d.center-chosen[last].center)/elapsed
+                chosen[i], last = d, i
+    if sum(d is not None for d in chosen) < 3:
+        return {"error": "lost"}
+    return {"label": anchor.label, "fps": fps, "points": [
+        dict(t=round(t, 6), box=d.box if d else None, others=protected(rows, d))
+        for t, d, rows in zip(times, chosen, frames)
+    ]}
+
+
+if __name__ == "__main__":
+    cv.setNumThreads(3)
+    try:
+        request = json.loads(sys.argv[1])
+    except (IndexError, ValueError):
+        result = {"error": "invalid"}
+    else:
+        try:
+            result = track(request)
+        except (ImportError, OSError, ValueError, cv.error):
+            result = {"error": "unavailable"}
+    print(json.dumps(result, separators=(",", ":"), allow_nan=False))

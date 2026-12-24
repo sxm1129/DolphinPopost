@@ -1,0 +1,95 @@
+.wb-edit-selection {
+  margin-top: 5px;
+}
+
+.wb-edit-dialog {
+  width: min(720px, 94vw);
+  max-height: 94dvh;
+  padding: clamp(12px, 3vw, 20px);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  color: var(--text-0);
+  background: var(--bg-1);
+}
+
+.wb-edit-dialog::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+
+.wb-edit-stage {
+  display: flex;
+  justify-content: center;
+  margin-top: 4px;
+  border-radius: 8px;
+  background: #07080b;
+  overflow: hidden;
+}
+
+.wb-edit-frame {
+  position: relative;
+}
+
+.wb-edit-frame video {
+  display: block;
+  width: 100%;
+}
+
+.wb-edit-surface {
+  position: absolute;
+  inset: 0;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.wb-edit-box, .wb-edit-key::before {
+  border: 2px solid var(--ok);
+  background: rgb(52 211 153 / 10%);
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 65%);
+}
+
+.wb-edit-box {
+  position: absolute;
+  pointer-events: none;
+}
+
+.wb-edit-protected, .wb-edit-key-other::before {
+  border: 2px dashed var(--warn);
+  background: rgb(251 191 36 / 8%);
+}
+
+.wb-edit-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-1);
+  font-size: 12px;
+}
+
+.wb-edit-key::before {
+  content: '';
+  width: 12px;
+  height: 9px;
+}
+
+.wb-edit-controls {
+  font: 12px var(--font-mono);
+  color: var(--text-1);
+}
+
+.wb-edit-controls input {
+  accent-color: var(--accent);
+  min-width: 60px;
+  flex: 1;
+  height: 32px;
+  margin: 0;
+}
+
+.wb-edit-actions {
+  margin-top: 8px;
+}
+
+.wb-edit-actions > :first-child {
+  margin-right: auto;
+}

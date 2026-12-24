@@ -7,6 +7,7 @@ import type {
   AssetRole,
   CostEstimate,
   EditTarget,
+  EditBox,
   JobAsset,
   JobEvent,
   JobModels,
@@ -31,6 +32,7 @@ interface RawJobRow {
   ref_video_duration_sec: number | null;
   anchor_strategy: string;
   edit_target: EditTarget;
+  edit_box_json: string | null;
   ref_audio_text: string;
   language?: string;
   models_json: string;
@@ -91,6 +93,7 @@ export interface UpdateJobPatch {
   refVideoDurationSec?: number | null;
   anchorStrategy?: AnchorStrategy;
   editTarget?: EditTarget;
+  editBox?: EditBox | null;
   refAudioText?: string;
   language?: string;
   models?: JobModels;
@@ -165,6 +168,8 @@ const rowToJob = (row: RawJobRow, assets?: JobAsset[]): JobRecord => ({
   refVideoDurationSec: row.ref_video_duration_sec,
   anchorStrategy: row.anchor_strategy as AnchorStrategy,
   ...(row.anchor_strategy === 'source_edit' ? { editTarget: row.edit_target } : {}),
+  ...(row.anchor_strategy === 'source_edit' && row.edit_box_json
+    ? { editBox: parseJsonObject<EditBox>(row.edit_box_json, `jobs(${row.id}).edit_box_json`) ?? undefined } : {}),
   refAudioText: row.ref_audio_text,
   ...(row.language ? { language: row.language } : {}),
   models: parseJsonObject<JobModels>(row.models_json, `jobs(${row.id}).models_json`) ?? {
@@ -234,6 +239,7 @@ export class WorkbenchDb {
         ref_video_duration_sec REAL,
         anchor_strategy TEXT NOT NULL DEFAULT 'faithful_bg',
         edit_target TEXT NOT NULL DEFAULT 'auto' CHECK (edit_target IN ('auto', 'person', 'object')),
+        edit_box_json TEXT,
         ref_audio_text TEXT NOT NULL DEFAULT '',
         language TEXT NOT NULL DEFAULT '',
         models_json TEXT NOT NULL,
@@ -286,6 +292,11 @@ export class WorkbenchDb {
         this.db.exec("ALTER TABLE jobs ADD COLUMN edit_target TEXT NOT NULL DEFAULT 'auto' CHECK (edit_target IN ('auto', 'person', 'object'));");
       }
       this.db.exec('PRAGMA user_version = 2;');
+    }
+    if (version < 3) {
+      const cols = this.db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name?: string }>;
+      if (!cols.some(c => c.name === 'edit_box_json')) this.db.exec('ALTER TABLE jobs ADD COLUMN edit_box_json TEXT;');
+      this.db.exec('PRAGMA user_version = 3;');
     }
   }
 
@@ -375,6 +386,7 @@ export class WorkbenchDb {
     if (patch.refVideoDurationSec !== undefined) add('ref_video_duration_sec', patch.refVideoDurationSec);
     if (patch.anchorStrategy !== undefined) add('anchor_strategy', patch.anchorStrategy);
     if (patch.editTarget !== undefined) add('edit_target', patch.editTarget);
+    if (patch.editBox !== undefined) add('edit_box_json', patch.editBox ? JSON.stringify(patch.editBox) : null);
     if (patch.refAudioText !== undefined) add('ref_audio_text', patch.refAudioText);
     if (patch.language !== undefined) add('language', patch.language);
     if (patch.models !== undefined) add('models_json', JSON.stringify(patch.models));

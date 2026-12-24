@@ -6,13 +6,14 @@ import { isActiveSecondaryShot, resolveShotMode } from './storyboard.ts';
 import type { ResolvedToolPaths } from './config.ts';
 import type { ChildRunner } from './pipeline.ts';
 import { editIntent, type EditIntent } from './edit-intent.ts';
-import { validRegions } from './edit-review.ts';
+import { validInstance, validRegions } from './edit-review.ts';
 
 type Span = { from: number; to: number };
 export type WindowPair = {
   reference: Span; other?: Span; useAnchor?: boolean; mixed?: boolean;
   exactStart?: boolean; exactEnd?: boolean; sourceEdit?: boolean;
   edit?: EditIntent;
+  track?: JobPlan['editTrack'] | null;
 };
 export const CUT_ROUNDING_SEC = .005001;
 export type VisionReader = (windows: WindowPair[], anchor?: string) => Promise<unknown>;
@@ -49,6 +50,7 @@ export function visualStamp(job: JobRecord) {
     stamp('inputs/ref-clip.mp4'), anchor && [anchor.id, stamp(anchor.relPath)],
     layoutStamp(job.plan),
     ...(job.anchorStrategy === 'source_edit' ? ['edit-regions-v2', job.editTarget ?? 'auto', editIntent(job)] : []),
+    ...(job.editBox ? [job.editBox, job.plan?.editTrack] : []),
   ])).digest('hex');
 }
 
@@ -61,7 +63,7 @@ export function expireVisual(report: QualityReport, reason = '视觉参考已变
 }
 type Cue = { direction: Direction; action?: string; subjectLabel?: string };
 export type Evidence = Cue & Pick<VisualCheck, 'otherDirection' | 'otherAction' | 'subject' | 'semantic' |
-  'reversed' | 'continuity' | 'temporal' | 'pairedFloor' | 'editMatch' | 'editTarget' | 'regions'>
+  'reversed' | 'continuity' | 'temporal' | 'pairedFloor' | 'editMatch' | 'editTarget' | 'regions' | 'instance'>
   & { phase: number; occluded?: boolean; atSec?: number; outputAtSec?: number; pairedAtSec?: number; pairedOutputAtSec?: number };
 
 // The adapter receives local times, never captions, topic, prompt text or credentials.
@@ -71,7 +73,9 @@ export function localVision(tools: ResolvedToolPaths, cwd: string, runner: Child
   return async (windows, anchor) => {
     const script = join(tools.repoRoot, 'packages/workbench/tools/vision.py');
     const { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE } = process.env;
-    const result = await runner(config.python, ['-I', script, JSON.stringify({ windows, anchor })], {
+    const track = windows.find(w => w.track)?.track;
+    const request = { windows: windows.map(({ track: _, ...window }) => window), anchor, track };
+    const result = await runner(config.python, ['-I', script, JSON.stringify(request)], {
       cwd, signal: AbortSignal.any([signal, AbortSignal.timeout(180_000)]),
       env: { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE,
         HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_TELEMETRY: '1', POPOST_VISION_MODEL: config.model },
@@ -121,12 +125,15 @@ function evidence(row: Record<string, unknown>, window: WindowPair): Evidence | 
         !similarity(pair.before) || !similarity(pair.after) || pair.after < row.subject) return;
     editMatch = { before: pair.before, after: pair.after };
   }
+  const boxed = window.track !== undefined;
+  if (boxed && (!window.track || !validInstance(row.instance))) return;
+  const instance = boxed && validInstance(row.instance) ? row.instance : undefined;
   const occluded = !!window.edit && row.regions === 'occluded';
-  const regions = window.edit && !occluded && row.regions != null ? row.regions : undefined;
+  const regions = window.edit && !boxed && !occluded && row.regions != null ? row.regions : undefined;
   if (regions !== undefined && !validRegions(regions)) return;
   const tracked = window.edit?.target !== 'unknown' && regions;
   const editTarget = window.edit?.target;
-  return { ...reference, ...times, ...pairedTimes, editMatch, editTarget, regions, occluded,
+  return { ...reference, ...times, ...pairedTimes, editMatch, editTarget, regions, occluded, instance,
     direction: tracked && reference.direction === 'unknown' ? tracked.direction : reference.direction,
     otherDirection: tracked && row.otherDirection === 'unknown' ? tracked.otherDirection : row.otherDirection,
     otherAction: label(row.otherAction),

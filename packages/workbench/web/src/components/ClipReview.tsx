@@ -103,7 +103,9 @@ export function SourceEditCostReview({ job, plan, model }: { job: JobRecord; pla
         </div>
       </div>
       <strong>替换对象 · {EDIT_LABEL[job.editTarget ?? 'auto']}</strong>
-      <span style={{ whiteSpace: 'pre-wrap' }}>{sourceEditPrompt(job.editTarget, plan.shots[0]?.prompt ?? '')}</span>
+      {plan.editTrack && <span className="wb-label">模型仍会收到整段裁切原片。本地合成仅采用目标框内的生成画面，
+        保护其他检测到的主体。跟踪丢失时保留原画面。</span>}
+      <span style={{ whiteSpace: 'pre-wrap' }}>{sourceEditPrompt(job.editTarget, plan.shots[0]?.prompt ?? '', plan.editTrack)}</span>
       <strong>整段编辑 1 次 · {seconds(plan.shots[0]!.seconds)} · {job.models.videoResolution}</strong>
       <span>{complete ? '单次预估' : '单次视频输出预估'} · {formatEstimatePrice(
         complete ? estimate.totalCny : output ?? null, estimate?.currency, '暂无报价',

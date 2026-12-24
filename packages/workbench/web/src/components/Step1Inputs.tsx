@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   type AnchorStrategy,
+  type EditBox,
   EDIT_LABEL,
+  selectionContext,
   EDIT_RULE,
   EDIT_TARGETS,
   type EditTarget,
@@ -25,6 +27,7 @@ import {
   useJobDraft,
 } from '../hooks/useJobDraft.ts';
 import { ModelPicker } from './SettingsDrawer.tsx';
+import { EditSelection } from './EditSelection.tsx';
 
 interface Props {
   job: JobRecord;
@@ -403,6 +406,17 @@ export function Step1Inputs({
     }
   };
 
+  const changeBox = async (editBox: EditBox | null) => {
+    if (controlsDisabled || savingDraft || trimDirty) return;
+    if (hasExistingPlanOrResult && !window.confirm((editBox ? '保存框选' : '清除框选') + EDIT_RESET_WARNING + '确定继续吗？')) return;
+    setSwitchingMode(true);
+    try {
+      return Boolean(await commitImmediate({ editBox, selectionContext: selectionContext(job) }));
+    } finally {
+      if (mountedRef.current) setSwitchingMode(false);
+    }
+  };
+
   const handleStartAnalyze = async () => {
     if (controlsDisabled || editError) return;
     const jobIdAtStart = job.id;
@@ -683,7 +697,12 @@ export function Step1Inputs({
             </label>)}
           </div>
           <span className="wb-muted">{EDIT_RULE[job.editTarget ?? 'auto'] ||
-            '根据指令识别要替换的主体。目标图同时有人和物品时，建议明确选择一种。'}</span>
+            '根据指令识别要替换的主体。如需框选，请先选择「只替换人物」或「只替换物品」。'}</span>
+          {refVideo && (job.editTarget === 'person' || job.editTarget === 'object') &&
+            <EditSelection key={JSON.stringify([job.id, refVideo.id, job.editTarget, job.trimStartSec, job.trimEndSec, job.editBox, isLocked])}
+              asset={refVideo} target={job.editTarget} start={job.trimStartSec} end={job.trimEndSec}
+              saved={job.editBox} disabled={controlsDisabled || savingDraft}
+              trimDirty={trimDirty} rangeInvalid={editRangeInvalid} onSave={changeBox} />}
         </div>}
         <div className={sourceEdit ? 'wb-field' : 'wb-grid-2'}>
           <div className="wb-field">

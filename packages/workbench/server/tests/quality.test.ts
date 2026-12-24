@@ -231,6 +231,33 @@ it('requires improvements on the requested side and rejects collateral edits on 
   }
 });
 
+it('requires scoped evidence, correct target and protected neighbours for a selected instance', async () => {
+  const { job, check } = selectiveEdit();
+  job.editTarget = 'object';
+  job.editBox = { assetId: 'source', atSec: 1, x: .2, y: .1, w: .2, h: .3 };
+  job.plan!.editTrack = { label: 2, points: Array.from({ length: 48 }, (_, i) =>
+    ({ t: i / 8, box: [.2,.1,.2,.3], others: [[.6,.1,.2,.3]] })) };
+  const evidence = { total: 16, tracked: 16, samples: 8, before: .54, after: .78, improved: .875,
+    changed: .54, others: 1, collateral: .01, outside: .001, targetFound: true, interrupted: false };
+  const run = (instance?: object) => check('换车', {}, { instance, direction: 'left', otherDirection: 'left' });
+  expect((await run(evidence)).status).toBe('accepted');
+  for (const before of [.56, .64]) expect((await run({ ...evidence, before, after: before + .01 })).status).toBe('needs_iteration');
+  for (const before of [.64, .66]) expect((await run({ ...evidence, before, after: Number((before + .04).toFixed(2)) })).status).toBe('accepted');
+  expect((await run({ ...evidence, collateral: null })).status).toBe('needs_review');
+  expect((await run({ ...evidence, collateral: null, enclosed: 1 })).status).toBe('needs_review');
+  expect((await run({ ...evidence, collateral: null, enclosed: 0 })).status).toBe('accepted');
+  expect((await run({ ...evidence, outside: null })).status).toBe('needs_review');
+  expect((await run({ ...evidence, others: 0, collateral: null })).status).toBe('accepted');
+  for (const delta of [{ collateral: .56 }, { outside: .3 }, { changed: .001 }, { after: .48 }]) {
+    expect((await run({ ...evidence, ...delta })).status).toBe('needs_iteration');
+  }
+  for (const delta of [{ tracked: 14 }, { samples: 2 }, { interrupted: true }, { targetFound: false }]) {
+    expect((await run({ ...evidence, ...delta })).status).toBe('needs_review');
+  }
+  expect((await run()).status).toBe('needs_review');
+  expect((await run({ ...evidence, tracked: 40 })).status).toBe('needs_review');
+});
+
 it('keeps delivery cuts, movement, semantic and picture floors independent of selective replacement', async () => {
   const { check, regions, compare } = selectiveEdit();
   const prompt = '只换车，保留骑手';

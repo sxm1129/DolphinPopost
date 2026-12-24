@@ -2,7 +2,7 @@ import { JOINT_VISUAL_MIN, MOTION_LABELS, VISUAL_LIMITS, type JobRecord, type Qu
 import type { FidelityComparison } from './fidelity.ts';
 import { isActiveSecondaryShot } from './storyboard.ts';
 import { editIntent } from './edit-intent.ts';
-import { checkEdit } from './edit-review.ts';
+import { checkEdit, checkInstance } from './edit-review.ts';
 import { CUT_ROUNDING_SEC, readEvidence, subjectAnchor, visibleParts, type Evidence, type VisionReader } from './vision.ts';
 
 type Shot = FidelityComparison['shots'][number];
@@ -48,8 +48,9 @@ function intervals(s: Shot, plan: JobRecord['plan']) {
 export function visualVerdict(row: Evidence, anchored: boolean, sourceEdit = false, protect = false) {
   const failures: string[] = [], review: string[] = [], hints: string[] = [];
   const target = sourceEdit && anchored ? row.editTarget : undefined;
-  const scoped = !!target && (target === 'unknown' || protect || row.occluded || !!row.regions);
+  const scoped = !!target && (target === 'unknown' || protect || row.occluded || !!row.regions || !!row.instance);
   if (target === 'unknown') review.push('替换指令不明确，请指定仅替换人物或物品');
+  else if (target && row.instance) checkInstance(row.instance, failures, review);
   else if (target && row.occluded) review.push('人物遮挡过多，可对比的物品区域不足 15%，请核对替换和保留效果');
   else if (target && row.regions) checkEdit(target, row.regions, failures, review, hints);
   else if (scoped) review.push('无法分别定位人物和物品，请检查遮挡和本地模型 ~/.cache/popost/object_detection_yolox_2022nov.onnx');
@@ -114,7 +115,8 @@ export async function measureVisual(job: JobRecord, comparison: FidelityComparis
   const edit = editing ? editIntent(job) : undefined;
   const requests = pairs.map(({ reference, other, host, mixed, exactStart, exactEnd }) =>
     ({ reference, other, mixed, exactStart, exactEnd, useAnchor: !!anchor && host, sourceEdit: editing && host,
-      ...(edit && host ? { edit } : {}) }));
+      ...(edit && host ? { edit } : {}),
+      ...(edit && host && job.editBox ? { track: job.plan?.editTrack ?? null } : {}) }));
   const rows = reader && pairs.length && (!editing || anchor) ? await readEvidence(reader, requests, signal,
     pairs.some(p => p.host) ? anchor?.relPath : undefined) : undefined;
   let next = 0;
@@ -125,7 +127,8 @@ export async function measureVisual(job: JobRecord, comparison: FidelityComparis
     return { row, verdict };
   }));
   const verified = evidence.map((group, i) => editing && !!anchor && group.length === 1 &&
-    windows[i]?.[0]?.host === true && !!group[0]?.row.regions && group[0].verdict.status === 'accepted');
+    windows[i]?.[0]?.host === true && !!(group[0]?.row.regions || group[0]?.row.instance) &&
+    group[0].verdict.status === 'accepted');
   return { evidence, verified, windows, editing, anchor, reader };
 }
 
@@ -161,7 +164,7 @@ export function inspectVisual(job: JobRecord, report: QualityReport, findings: F
       const { direction, otherDirection, action, otherAction, subject, semantic, reversed, continuity, temporal, pairedFloor } = row;
       checks.push({ clipId: span.clipId, target: anchored ? 'anchor' : 'reference', status, subject, semantic, direction,
         otherDirection, action, otherAction, reversed, continuity, temporal, pairedFloor, editMatch: row.editMatch,
-        editTarget: row.editTarget, regions: row.regions, atSec, outputAtSec });
+        editTarget: row.editTarget, regions: row.regions, instance: row.instance, atSec, outputAtSec });
       if (status === 'accepted') continue;
       if (status === 'needs_iteration') failed++;
       else pending++;

@@ -47,7 +47,7 @@ def local_model():
             CLIPProcessor.from_pretrained(folder, local_files_only=True))
 
 
-def video_windows(file, windows, key):
+def video_windows(file, windows, key, track=None, probes=None, clock=None):
     capture = cv2.VideoCapture(file)
     if not capture.isOpened():
         raise ValueError("cannot decode video")
@@ -64,6 +64,8 @@ def video_windows(file, windows, key):
             return nearest if abs(nearest - seconds) <= .005001 else seconds
 
         for window in windows:
+            if probes is not None:
+                probes.clear()
             span = window[key]
             # User-entered layer windows and analysis times are already exact.
             start = span["from"] if window.get("exactStart", "other" not in window) else boundary(span["from"])
@@ -75,18 +77,37 @@ def video_windows(file, windows, key):
                 raise ValueError("cannot seek")
             frames = []
             step = max(1 / 12, (end - start) / 90)
+            # Decode the exact CFR tracking frames as well as the regular
+            # motion samples. Extra probes must not change trajectory timing.
+            requested = set()
+            if track and window.get("edit") and probes is not None:
+                # Consume paired generators in lockstep. Both streams and
+                # inspect_track must use the decoder's half-open cut bounds.
+                if clock is not None:
+                    clock[key] = {"from": start, "to": end}
+                ref = (clock or {}).get("reference", window["reference"])
+                for p in track["points"]:
+                    if ref["from"] - 1e-6 <= p["t"] < ref["to"] - 1e-6:
+                        phase = (p["t"] - ref["from"]) / (ref["to"] - ref["from"])
+                        requested.add(round(rate * (start + phase * (end - start))))
             while capture.grab():
                 t = capture.get(cv2.CAP_PROP_POS_MSEC) / 1000
                 if t >= end - 1e-6:
                     break
-                if t < start - 1e-6 or (frames and t < frames[-1][0] + step - 1e-5):
+                regular = not frames or t >= frames[-1][0] + step - 1e-5
+                probe = round(t * rate) in requested
+                if t < start - 1e-6 or not (regular or probe):
                     continue
                 ok, frame = capture.retrieve()
                 if not ok:
                     raise ValueError("bad frame")
                 h, w = frame.shape[:2]
-                frames.append((t, cv2.resize(frame, (round(320*w/max(w, h)), round(320*h/max(w, h))),
-                                             interpolation=cv2.INTER_AREA)))
+                sample = (t, cv2.resize(frame, (round(320*w/max(w, h)), round(320*h/max(w, h))),
+                                        interpolation=cv2.INTER_AREA))
+                if regular:
+                    frames.append(sample)
+                if probe:
+                    probes.append(sample)
             if not frames or end - frames[-1][0] > max(1/rate + step, 2 * step) + .005001:
                 yield None
                 continue
@@ -263,8 +284,9 @@ def inspect(request):
 
     windows = request["windows"]
     paired = "other" in windows[0]
-    reference = video_windows("inputs/ref-clip.mp4", windows, "reference")
-    output = video_windows("project/out/final.mp4", windows, "other") if paired else None
+    ref_probes, out_probes, clock = [], [], {}
+    reference = video_windows("inputs/ref-clip.mp4", windows, "reference", request.get("track"), ref_probes, clock)
+    output = video_windows("project/out/final.mp4", windows, "other", request.get("track"), out_probes, clock) if paired else None
     anchor = regions = None
     if request.get("anchor"):
         path = Path(request["anchor"]).resolve(strict=True)
@@ -278,6 +300,7 @@ def inspect(request):
             sys.dont_write_bytecode = True
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             from edit_regions import MODEL, Regions
+            from instance_check import inspect_track
             if MODEL.is_file():
                 regions = Regions(image, encode)
     results, recurring = [], []
@@ -308,7 +331,10 @@ def inspect(request):
                 before = (anchor * crops[:len(PHASES)]).sum(axis=1).clip(0, 1)
                 row["editMatch"] = dict(before=target_mean(before), after=target_mean(subject))
                 edit = windows[index].get("edit")
-                if edit and regions:
+                if edit and regions and request.get("track"):
+                    row["instance"] = inspect_track(regions, request["track"], {**windows[index], **clock},
+                                                    ref_probes, out_probes)
+                elif edit and regions:
                     row["regions"] = regions.inspect(edit, ref_frames, other_frames, ref_pan, other_pan,
                                                      times, other_times, len(PHASES))
             # Demand both a substantial state change and a better match at

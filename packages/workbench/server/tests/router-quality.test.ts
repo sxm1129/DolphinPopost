@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
-import { productionQuoteKey, QUALITY_POLICY_VERSION, type JobPlan, type JobRecord } from '../../shared/types.ts';
+import { productionQuoteKey, QUALITY_POLICY_VERSION, selectionContext, type JobPlan, type JobRecord } from '../../shared/types.ts';
 import { ConfigStore } from '../config.ts';
 import { WorkbenchDb } from '../db.ts';
 import { JobEventHub } from '../event-hub.ts';
@@ -122,6 +122,45 @@ it('persists the edit target, rejects invalid roles and invalidates the previous
   expect((await call('produce', confirmation)).ok).toBe(false);
   expect((await call('', { anchorStrategy: 'faithful_bg' }, 'PATCH')).status).toBe(200);
   expect(db.getJob(job.id)?.editTarget ?? 'auto').toBe('auto');
+});
+
+it('binds a user box to one uploaded source and expires the old analysis when it moves', async () => {
+  const { call, db, job } = await setupEdit();
+  const box = { assetId: 'ref_video', atSec: 1, x: .15, y: .2, w: .25, h: .5 };
+  const patch = (editBox: unknown, extra = {}) => call('', { editBox, selectionContext: selectionContext(db.getJob(job.id)!), ...extra }, 'PATCH');
+  expect((await patch(box)).status).toBe(400);
+  for (const change of [{ w: .001 }, { y: .8 }, { x: -1 }, { atSec: 6 }, { assetId: 'stale' }, { h: '0.5' }]) {
+    expect((await patch({ ...box, ...change }, { editTarget: 'person' })).status).toBe(400);
+  }
+  expect(db.getJob(job.id)?.plan).toBeTruthy();
+  expect((await patch(box, { editTarget: 'person' })).status).toBe(200);
+  const current = db.getJob(job.id)!;
+  expect(current).toMatchObject({ editBox: box, plan: null });
+  addInput(db, current, 'ref_clip');
+  const track = { label: 0, points: Array.from({ length: 48 }, (_, i) => ({
+    t: i / 8, box: [.15, .2, .25, .5] as [number, number, number, number], others: [],
+  })) };
+  const plan = sourceEditPlan(db.getJob(job.id)!, 6, 2, 1080, 1920, '9:16', track);
+  const saved = db.updateJob(job.id, { plan })!;
+  for (const stale of [current, { ...saved, editTarget: 'object' as const }, { ...saved, editBox: undefined }]) {
+    for (const editBox of [null, { ...box, x: .45 }]) {
+      expect((await patch(editBox, { selectionContext: selectionContext(stale) })).status).toBe(409);
+    }
+  }
+  expect(db.getJob(job.id)?.plan).toEqual(plan);
+  expect(sourceEditRequest(saved, plan).prompt).toContain('跟踪');
+  const covered = { ...track, points: track.points.map(p => ({ ...p, others: [p.box] })) };
+  expect(() => sourceEditPlan(saved, 6, 2, 1080, 1920, '9:16', covered)).toThrow(/轨迹/);
+  expect(() => sourceEditRequest(saved, { ...plan, editTrack: undefined })).toThrow();
+  expect((await patch(box)).status).toBe(200);
+  expect(db.getJob(job.id)?.plan).toEqual(plan);
+  expect((await patch({ ...box, x: .4 })).status).toBe(200);
+  const moved = db.getJob(job.id)!;
+  expect(moved.plan).toBeNull();
+  expect(visualStamp(saved)).not.toBe(visualStamp(moved));
+  expect(productionQuoteKey(saved)).not.toBe(productionQuoteKey({ ...saved, editBox: moved.editBox }));
+  expect((await call('', { trimStartSec: .5 }, 'PATCH')).status).toBe(200);
+  expect(db.getJob(job.id)?.editBox).toBeUndefined();
 });
 
 it('binds generation, confirmation and conflict handling to the explicit edit scope', async () => {

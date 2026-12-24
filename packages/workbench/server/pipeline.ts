@@ -54,6 +54,8 @@ import { selectSourceFrame, type WindowMeasure } from './shot-window.ts';
 import { assessQuality, CUT_ANALYSIS_PREFIX } from './quality.ts';
 import { sha256File } from './file-hash.ts';
 import { checkEditInputs, sourceEditPlan, sourceEditRequest } from './source-edit.ts';
+import { trackSelection } from './instance-track.ts';
+import { hasEditablePixels, muxEdit } from './instance-guard.ts';
 import { expireVisual, layoutStamp, localVision, stageSubjects, visualStamp } from './vision.ts';
 export { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
 import { composeMasterClip, normalizeClip, type HostClipInput, type SecondaryClipInput } from './composer.ts';
@@ -1193,6 +1195,12 @@ function findReviewSheetRelPath(workDir: string, reviewDirRel: string, lookStdou
 function validateTemplateForPlan(plan: JobPlan, workDir: string): RawTemplateJson | null {
   const template = readOptionalJson<RawTemplateJson>(join(workDir, 'template/template.json'));
   checkReferenceTiming(plan, template);
+  if (plan.editTrack) {
+    const fps = safeFpsFromProbe(template?.canvas?.fps);
+    if (!hasEditablePixels(plan.editTrack, fps, template?.frames ?? Math.round(plan.referenceDurationSec * fps))) {
+      throw new Error('成片没有可编辑区域，目标可能被其他主体完全遮挡。请重新框选。');
+    }
+  }
   if (Array.isArray(template?.shots) && plan.shotCount !== template.shots.length) {
     throw new Error(
       `计划分镜数量 (${plan.shotCount}) 与模板分镜数量 (${template.shots.length}) 不一致，已中止付费生成。请重新拆解并确认计划。`,
@@ -1918,7 +1926,10 @@ export class ReplicationPipeline {
       if (job.anchorStrategy === 'source_edit') {
         const current = this.db.getJob(jobId);
         if (!current) return;
-        const plan = sourceEditPlan(current, refDurationSec, structured.shotCount, canvasWidth, canvasHeight, targetAspect);
+        if (current.editBox) this.log(jobId, 'info', 'plan', '正在本地跟踪框选目标，检测需要保留的其他主体。');
+        const track = await trackSelection(current, resolved.tools, this.runner, signal);
+        assertNotAborted(signal);
+        const plan = sourceEditPlan(current, refDurationSec, structured.shotCount, canvasWidth, canvasHeight, targetAspect, track);
         validateTemplateForPlan(plan, job.workDir);
         const estimate = await estimateProductionCost(resolved.baseUrl, resolved.apiKey, effectiveModels,
           plan.shots, job.voiceMode, 0, this.fetchImpl, signal, { sourceEdit: true });
@@ -2671,20 +2682,11 @@ export class ReplicationPipeline {
         activeClipAbs = join(job.workDir, 'project', activeClipRel);
         const fps = safeFpsFromProbe(template?.canvas?.fps);
         const frames = template?.frames ?? Math.round(plan.referenceDurationSec * fps);
-        // Preserve cut times. Some edits end 3 frames early at 24 fps. Bound the
-        // hold to ~125 ms on the template clock, regardless of the audio length.
-        const tailFrames = Math.max(1, Math.round(fps * 0.125));
-        const mux = await this.runner(ffmpegBin, [
-          '-y', '-v', 'error', '-progress', 'pipe:1', '-i', hostOut, '-i', refClipAbs, '-map', '0:v:0', '-map', '1:a:0?',
-          '-vf', `setpts=PTS-STARTPTS,fps=${fps},tpad=stop_mode=clone:stop=${tailFrames},trim=end_frame=${frames}`,
-          '-t', String(frames / fps), '-c:v', 'libx264', '-crf', '16', '-pix_fmt', 'yuv420p', '-c:a', 'copy', activeClipAbs,
-        ], { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey });
+        await muxEdit({ cwd: job.workDir, input: refClipAbs, edited: hostOut, out: activeClipAbs,
+          ffmpeg: ffmpegBin, fps, frames, track: plan.editTrack, width: plan.canvasWidth, height: plan.canvasHeight,
+          runner: this.runner, options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey } });
         assertNotAborted(signal);
-        if (mux.code !== 0 || !existsSync(activeClipAbs)) throw new Error('原视频编辑结果无法与原声合并，请检查视频输出。');
-        const written = [...mux.stdout.matchAll(/^frame= *(\d+)/gm)].at(-1)?.[1];
-        if (written !== undefined && Number(written) < frames) {
-          throw new Error(`原视频编辑回片过短，补尾后仅 ${written}/${frames} 帧，无法保持原切点和时长。`);
-        }
+        if (!existsSync(activeClipAbs)) throw new Error('原视频编辑结果无法与原声合并，请检查视频输出。');
       }
       // Independent materials stay editable. Native speech needs a continuous audio receipt,
       // and secondary windows or long shots need a master track on the template's exact clock.

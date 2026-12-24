@@ -20,6 +20,7 @@ import {
 import { getAnchorStrategyBoundaryConfirmMessage } from '../hooks/useJobDraft.ts';
 import { ModelPicker } from './SettingsDrawer.tsx';
 import { ClipCostReview, ClipReference, SourceEditCostReview, isActiveClip } from './ClipReview.tsx';
+import { TrackReview } from './EditSelection.tsx';
 
 export const MAX_ANCHOR_PROMPT_LEN = 2000;
 
@@ -313,6 +314,8 @@ function getPlanFingerprint(plan: PlanWithMeta | null): string {
     canvasHeight: plan.canvasHeight ?? null,
     aspect: plan.aspect ?? null,
     maxClipSec: plan.maxClipSec ?? null,
+    editTrack: plan.editTrack,
+    editInputKey: plan.editInputKey,
     rewriteWarning: plan.rewriteWarning ?? null,
     partialRewrite: plan.partialRewrite ?? null,
     detectedLanguage: plan.detectedLanguage ?? null,
@@ -355,6 +358,7 @@ export function Step2ReviewPlan({
 }: Props) {
   const serverPlan = job.plan as PlanWithMeta | null;
   const sourceEdit = job.anchorStrategy === 'source_edit';
+  const refClip = job.assets?.find(a => a.role === 'ref_clip');
   const editQuote = sourceEdit ? productionQuoteKey(job, config) : null;
 
   const [plan, setPlan] = useState<PlanWithMeta | null>(serverPlan);
@@ -985,6 +989,8 @@ export function Step2ReviewPlan({
             </button>
           </div>
           <div className="wb-muted">{EDIT_RULE[job.editTarget ?? 'auto'] || '按指令识别替换对象。'} 如需更改替换对象，请返回步骤①。</div>
+          {plan.editTrack && refClip && <TrackReview key={refClip.id} asset={refClip}
+            track={plan.editTrack} duration={plan.referenceDurationSec} />}
           <label className="wb-label" htmlFor="step2-edit-prompt">整段编辑指令</label>
           {hostShot && <textarea id="step2-edit-prompt" className="wb-textarea" rows={5}
             value={hostShot.prompt} maxLength={MAX_ANCHOR_PROMPT_LEN} disabled={editDisabled}

@@ -39,6 +39,16 @@ function EditDiagnosis({ check }: { check: VisualCheck }) {
   if (!editTarget) return null;
   if (editTarget === 'unknown') return <span>替换对象待确认</span>;
   const person = editTarget === 'person';
+  if (check.instance) {
+    const m = check.instance;
+    return <>
+      <strong>框选{person ? '人物' : '物品'} · 跟踪 {m.tracked}/{m.total} 点</strong>
+      <span>{m.targetFound && m.samples ? `框内匹配 ${pct(m.before)} → ${pct(m.after)}（${m.samples} 次采样）` : '框内目标待确认'}</span>
+      <span>{m.outside === null || !m.tracked ? '框外变化待复核' : `框外变化峰值 ${pct(m.outside)}`} · {!m.tracked ? '保护范围待复核'
+        : m.others ? `同时保护最多 ${m.others} 个主体，${m.collateral === null ? (m.enclosed == null ? '区域变化待复核' : '无独立可见区域') : '区域变化峰值 ' + pct(m.collateral)}` : '未检测到其他主体'}</span>
+      {m.enclosed != null && <span>目标框内保护区变化峰值 {pct(m.enclosed)}{m.enclosed > .08 && '，请核对重叠主体'}</span>}
+    </>;
+  }
   const target = person ? regions?.person : regions?.object;
   const keep = person ? regions?.masked : regions?.person;
   const clock = regions?.clock;
@@ -93,8 +103,8 @@ function ShotDiagnosis({ shot, issues, onSeek }: {
             定位片段 {index + 1} · {seekLabel(check.atSec, check.outputAtSec)}
           </button>
           <EditDiagnosis check={check} />
-          <span className={check.regions ? undefined : scoreClass('subject', check.subject)}>
-            {check.regions ? '整体前景参考值' : '主体外观'} {pct(check.subject)}（{check.target === 'anchor' ? check.clipId === 'source-edit' ? '目标图' : '指定人物图' : '参考片'}）
+          <span className={check.regions || check.instance ? undefined : scoreClass('subject', check.subject)}>
+            {check.regions || check.instance ? '整体前景参考值' : '主体外观'} {pct(check.subject)}（{check.target === 'anchor' ? check.clipId === 'source-edit' ? '目标图' : '指定人物图' : '参考片'}）
           </span>
           {check.editMatch && <span>
             目标图平均匹配度 {pct(check.editMatch.before)} → {pct(check.editMatch.after)}
@@ -199,7 +209,8 @@ export function QualityReview({ report, sourceEdit, disabled, pending, onCheck, 
                 <span className="wb-label">单镜自动通过线 {pct(FIDELITY_LIMITS.shot[1])}</span>
               </summary>
               {shots.some(s => s.visual?.length) && (
-                <p className="wb-label">本地视觉对比（参考 → 成片） · 主体外观 ≥ {pct(VISUAL_LIMITS.subject[1])} · 场景语义 ≥ {pct(VISUAL_LIMITS.semantic[1])} · 分数为抽帧相似度，人物身份和复杂情节请结合画面核实。</p>
+                <p className="wb-label">本地视觉对比（参考 → 成片） · {shots.some(s => s.visual?.some(v => v.instance || v.regions))
+                  ? '局部替换按目标与保护区域验收，整体前景仅供参考' : `主体外观 ≥ ${pct(VISUAL_LIMITS.subject[1])}`} · 场景语义 ≥ {pct(VISUAL_LIMITS.semantic[1])} · 分数为抽帧相似度，人物身份和复杂情节请结合画面核实。</p>
               )}
               <ol>
                 {shots.map((shot) => <ShotDiagnosis key={shot.shot} shot={shot}

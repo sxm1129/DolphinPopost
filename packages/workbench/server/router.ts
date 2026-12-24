@@ -23,6 +23,7 @@ import {
   MAX_TITLE_LEN,
   MAX_TOPIC_LEN,
   productionQuoteKey,
+  selectionContext,
   EDIT_TARGETS,
   type EditTarget,
   QUALITY_POLICY_VERSION,
@@ -42,6 +43,7 @@ import type { JobEventHub } from './event-hub.ts';
 import { countTtsChars, estimateProductionCost, listGroupedModels, redactSecret } from './maas-client.ts';
 import { validEditDuration } from './source-edit.ts';
 import { editConflict } from './edit-intent.ts';
+import { selectedBox } from './instance-track.ts';
 import {
   MAX_SINGLE_CLIP_SEC,
   MAX_TOTAL_DURATION_SEC,
@@ -789,7 +791,7 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim'
       result: null,
       errorMessage: null,
       ...(role === 'ref_video'
-        ? { refVideoDurationSec: null, trimStartSec: 0, trimEndSec: 10.7 }
+        ? { refVideoDurationSec: null, trimStartSec: 0, trimEndSec: 10.7, editBox: null }
         : {}),
       status: 'draft',
       stage: 'upload',
@@ -1956,6 +1958,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
         }
         const anchorStrategy = (body.anchorStrategy ?? 'faithful_bg') as AnchorStrategy;
         const editTarget = parseEditTarget(body.editTarget, anchorStrategy === 'source_edit');
+        if (body.editBox != null) throw new HttpError(400, '请先上传原视频，再框选替换对象。');
         if (body.voiceMode !== undefined && body.voiceMode !== 'native_host' && body.voiceMode !== 'clone_narration') {
           throw new HttpError(400, 'Invalid voiceMode (native_host | clone_narration)');
         }
@@ -2055,6 +2058,12 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           await withJobOp(jobId, async (op) => {
             const raw = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
             let currentJob = requireLiveEditableJob(jobId, op);
+            const assertSelectionCurrent = () => {
+              if (raw.editBox !== undefined && raw.selectionContext !== selectionContext(currentJob)) {
+                throw new HttpError(409, '任务已更新，请刷新后核对替换对象，再重新框选。');
+              }
+            };
+            assertSelectionCurrent();
             const safePatch: UpdateJobPatch = {};
             const rawTitle = validateOptionalBoundedString(raw.title, 'title', MAX_TITLE_LEN);
             if (rawTitle !== undefined) {
@@ -2115,7 +2124,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                 safePatch.errorMessage = null;
                 safePatch.status = 'draft';
                 safePatch.stage = 'upload';
-              } else if (currentJob.plan?.editInputKey) {
+              } else if (currentJob.plan?.editInputKey || currentJob.editBox) {
                 // Retain the exact timestamps bound to the analyzed bytes for sub-tolerance UI round trips.
                 delete safePatch.trimStartSec;
                 delete safePatch.trimEndSec;
@@ -2131,6 +2140,13 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             const switchedEdit = sourceEdit !== (currentJob.anchorStrategy === 'source_edit');
             if (switchedEdit || raw.editTarget !== undefined) safePatch.editTarget = parseEditTarget(raw.editTarget, sourceEdit);
             const changedTarget = safePatch.editTarget !== undefined && safePatch.editTarget !== (currentJob.editTarget ?? 'auto');
+            if (switchedEdit || changedTarget || trimReallyChanged || raw.editBox === null) safePatch.editBox = null;
+            if (raw.editBox != null) {
+              const box = selectedBox(raw.editBox, { ...currentJob, ...safePatch });
+              if (!box) throw new HttpError(400, '请选择人物或物品，在当前原片裁切范围内框选单个目标。');
+              safePatch.editBox = box;
+            }
+            const changedBox = safePatch.editBox !== undefined && !isDeepStrictEqual(safePatch.editBox, currentJob.editBox ?? null);
             if (sourceEdit) {
               validateEditSettings(safePatch.voiceMode ?? currentJob.voiceMode);
               safePatch.autoRun = false;
@@ -2168,9 +2184,10 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               };
             }
 
-            if (trimReallyChanged || switchedEdit || (changedTarget && (currentJob.plan || currentJob.result))) {
+            if (trimReallyChanged || switchedEdit || ((changedTarget || changedBox) && (currentJob.plan || currentJob.result))) {
               await deps.studioPool.closeJobAndWait(jobId);
               currentJob = requireLiveEditableJob(jobId, op);
+              assertSelectionCurrent();
               if (switchedEdit) invalidateAnchorArtifacts(currentJob, deps.db);
               invalidateJobArtifacts(currentJob, 'trim', deps.db);
             } else if (anchorStrategyCrossedRaw) {

@@ -33,9 +33,38 @@ export const EDIT_RULE = {
   object: '只替换物品，使用图片1中物品的外观。保留原片人物及其服装、姿态和动作，不引入图片中的人物。',
 } as const;
 
+/** Selection time is absolute in the upload. Track times start at the trim. */
+export type EditBox = { assetId: string; atSec: number; x: number; y: number; w: number; h: number };
+export type EditRect = [x: number, y: number, w: number, h: number];
+export type EditTrack = { label: number; fps?: number; points: { t: number; box: EditRect | null; others: EditRect[] }[] };
+
+export function selectionContext(job: JobRecord) {
+  return JSON.stringify([job.id, job.anchorStrategy, job.editTarget, job.trimStartSec, job.trimEndSec,
+    job.assets?.find(a => a.role === 'ref_video')?.id, job.assets?.find(a => a.role === 'person_image')?.id,
+    job.editBox, job.plan?.planVersion, job.updatedAt]);
+}
+
+export function trackAt(track: EditTrack, t: number): EditTrack['points'][number] | undefined {
+  const i = track.points.findIndex(p => p.t >= t);
+  const a = track.points[i < 0 ? track.points.length - 1 : Math.max(i - 1, 0)], b = track.points[i];
+  if (!a || t < 0) return;
+  // The detector serializes seconds to six decimals. Snap before checking gaps.
+  if (b && Math.abs(t - b.t) <= 1e-6) return b;
+  if (t - a.t > Math.max(.26, 1 / (track.fps ?? 8) + 1e-6)) return;
+  if (!b || Math.abs(t - a.t) <= 1e-6) return a;
+  const box = a.box && b.box ? a.box.map((v, k) =>
+    v + (b.box![k]! - v) * (t - a.t) / (b.t - a.t)) as EditRect : null;
+  // Protect both observations. Never interpolate across a lost target.
+  return { t, box, others: [...a.others, ...b.others] };
+}
+
 /** The confirmation dialog and the provider must show/use the same immutable instruction. */
-export function sourceEditPrompt(target: EditTarget = 'auto', prompt: string): string {
-  return [EDIT_RULE[target], prompt].filter(Boolean).join('\n');
+export function sourceEditPrompt(target: EditTarget = 'auto', prompt: string, track?: EditTrack): string {
+  const points = track?.points.filter(p => p.box) ?? [];
+  const guide = points.filter((_, i) => i % Math.ceil(points.length / 8) === 0 || i === points.length - 1)
+    .map(p => `${p.t.toFixed(2)}秒[${p.box!.map(v => (v * 100).toFixed(1)).join(',')}]`).join('，');
+  const focus = guide && `只跟踪并替换一个指定主体。位置按视频1左上角起的百分比[左,上,宽,高]，${guide}。其他人物与物品全部保持原样，遮挡时不换人、不换物，不要画框。`;
+  return [EDIT_RULE[target], focus, prompt].filter(Boolean).join('\n');
 }
 
 export type AssetRole =
@@ -102,6 +131,7 @@ export const MAX_PLANNED_CLIPS = 50;
 export interface JobPlan {
   /** Server-bound fingerprint of the trimmed source and target image for one video edit. */
   editInputKey?: string;
+  editTrack?: EditTrack;
   referenceShots?: ReferenceShot[];
   measuredSingleShot?: boolean;
   mappingWarning?: string;
@@ -142,13 +172,14 @@ export interface CostEstimate {
 
 /** Include unpriced requests: switching models or voice mode also needs fresh confirmation. */
 export function productionQuoteKey(job: Pick<JobRecord, 'models' | 'voiceMode' | 'estimate'> &
-  Partial<Pick<JobRecord, 'anchorStrategy' | 'plan' | 'assets' | 'editTarget'>>,
+  Partial<Pick<JobRecord, 'anchorStrategy' | 'plan' | 'assets' | 'editTarget' | 'editBox'>>,
   config?: Pick<WorkbenchPublicConfig, 'defaults' | 'baseUrl'> | null): string {
   const { models, estimate, voiceMode } = job;
   const defaults = config?.defaults;
   return JSON.stringify([
     ...(job.anchorStrategy === 'source_edit' ? ['source_edit', job.plan?.editInputKey,
       ...(job.editTarget && job.editTarget !== 'auto' ? [job.editTarget, EDIT_RULE[job.editTarget]] : []),
+      ...(job.editBox ? [job.editBox, sourceEditPrompt(job.editTarget, '', job.plan?.editTrack)] : []),
       job.assets?.find(a => a.role === 'person_image')?.id, job.assets?.find(a => a.role === 'ref_clip')?.id] : []),
     config?.baseUrl,
     models.video || defaults?.video, models.videoResolution || defaults?.videoResolution,
@@ -197,6 +228,22 @@ export interface EditRegions {
   clock: { lag: number; jitter: number; backgroundError: number; interrupted: boolean } | null;
 }
 
+export interface InstanceEvidence {
+  total: number;
+  tracked: number;
+  samples: number;
+  targetFound: boolean;
+  before: number;
+  after: number;
+  improved: number;
+  changed: number;
+  others: number;
+  collateral: number | null;
+  enclosed?: number | null;
+  outside: number | null;
+  interrupted: boolean;
+}
+
 export interface VisualCheck {
   clipId?: string;
   target: 'anchor' | 'reference';
@@ -205,6 +252,7 @@ export interface VisualCheck {
   editMatch?: { before: number; after: number };
   editTarget?: 'person' | 'object' | 'unknown';
   regions?: EditRegions;
+  instance?: InstanceEvidence;
   semantic: number;
   direction: keyof typeof MOTION_LABELS;
   otherDirection: keyof typeof MOTION_LABELS;
@@ -318,6 +366,7 @@ export interface JobRecord {
   refVideoDurationSec: number | null;
   anchorStrategy: AnchorStrategy;
   editTarget?: EditTarget;
+  editBox?: EditBox;
   refAudioText: string;
   language?: string;
   models: JobModels;

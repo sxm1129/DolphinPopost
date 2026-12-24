@@ -1,8 +1,30 @@
-import { MOTION_LABELS, type EditRegions, type RegionMatch } from '../shared/types.ts';
+import { MOTION_LABELS, type EditRegions, type InstanceEvidence, type RegionMatch } from '../shared/types.ts';
 
 function unit(n: unknown) {
   return typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 1;
 }
+export function validInstance(value: unknown): value is InstanceEvidence {
+  if (!value || typeof value !== 'object') return false;
+  const r = value as InstanceEvidence;
+  return [r.total,r.tracked,r.samples,r.others].every(n => Number.isInteger(n) && n >= 0) &&
+    r.total <= 160 && r.tracked <= r.total && r.samples <= Math.min(r.tracked, 10) && r.others <= 12 &&
+    typeof r.targetFound === 'boolean' && typeof r.interrupted === 'boolean' &&
+    [r.before,r.after,r.improved,r.changed].every(unit) &&
+    [r.collateral,r.outside].every(n => n === null || unit(n)) && (r.enclosed == null || unit(r.enclosed));
+}
+
+export function checkInstance(r: InstanceEvidence, failures: string[], review: string[]) {
+  const gain = Math.round((r.after - r.before) * 10000) / 10000;
+  if (r.outside === null || (r.others && r.collateral === null && r.enclosed == null)) review.push('框外或其他主体的独立可见区域不足');
+  if ((r.enclosed ?? 0) > .08) review.push('目标框内的保护区域发生明显变化，请核对重叠主体');
+  if ((r.collateral ?? 0) > .20 || (r.outside ?? 0) > .08) failures.push('检测到框外画面或受保护主体被明显改动');
+  else if ((r.collateral ?? 0) > .08 || (r.outside ?? 0) > .025) review.push('请核对框选边缘和其他主体的变化');
+  if (r.tracked < r.total || r.interrupted) review.push('框选目标跟踪或替换中断，请检查遮挡和切镜位置');
+  if (!r.targetFound || r.samples < 3) review.push('目标图或框内可见区域证据不足，请核对目标');
+  else if (r.changed <= .02 || gain <= .01 || r.after < .55) failures.push('框选区域未验证到指定替换');
+  else if (r.after < .65 || gain < .04 || r.improved < .6) review.push('框选区域的目标匹配提升不稳定');
+}
+
 function comparable(row: RegionMatch): row is Required<RegionMatch> {
   return unit(row.before) && unit(row.after) && unit(row.improved) && typeof row.reverted === 'boolean';
 }
