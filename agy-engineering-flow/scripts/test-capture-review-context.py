@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Unit & regression tests for capture-review-context.py (v2.10.0 — 48 checks).
+Unit & regression tests for capture-review-context.py (v2.10.0 — 54 checks).
 
 Verifies:
 1-42. All v2.8.0 guarantees (fail-closed non-git, large files, polyglot outlines + monolith landmarks,
@@ -889,7 +889,95 @@ def main() -> int:
         assert "billingGuard.quotaTitle" in syms_o and "billingGuard.legacyBanner" in syms_o, syms_o
         assert "QuotaPanel.tsx" in callers_o, callers_o
 
-    print("ALL 48 capture-review-context.py v2.10.0 UNIT TESTS PASSED")
+        # --- Fixture P: Scoped --paths missing_closure_deps detection on dirty working tree ---
+        repo_p = root / "repo-p-closure"
+        out_p = root / "out-p-closure"
+        repo_p.mkdir()
+        out_p.mkdir()
+        git(repo_p, "init")
+        git(repo_p, "config", "user.email", "test@example.com")
+        git(repo_p, "config", "user.name", "Test")
+        (repo_p / "src").mkdir()
+        (repo_p / "src/errors.ts").write_text("export class BaseError extends Error {}\n", encoding="utf-8")
+        (repo_p / "src/app.ts").write_text("import { BaseError } from './errors.ts';\nexport const x = BaseError;\n", encoding="utf-8")
+        git(repo_p, "add", ".")
+        git(repo_p, "commit", "-m", "init closure fixture")
+
+        # Create untracked helper + add new export in modified errors.ts, then scope ONLY to src/app.ts
+        (repo_p / "src/helper.ts").write_text("export const helperVal = 1;\n", encoding="utf-8")
+        (repo_p / "src/errors.ts").write_text(
+            "export class BaseError extends Error {}\nexport class AspectError extends Error {}\n",
+            encoding="utf-8",
+        )
+        (repo_p / "src/app.ts").write_text(
+            "import { helperVal } from './helper.ts';\n"
+            "import { BaseError, AspectError } from './errors.ts';\n"
+            "export const out = [helperVal, BaseError, AspectError];\n",
+            encoding="utf-8",
+        )
+        rc_p1, sum_p1 = run_scanner(repo_p, out_p, "--paths", "src/app.ts")
+        assert rc_p1 == 0, sum_p1
+        deps_p1 = sum_p1.get("missing_closure_deps", [])
+        callers_p1 = Path(sum_p1["callers_path"]).read_text(encoding="utf-8")
+        # Check 49: Scoped --paths detects BOTH untracked helper.ts and unscoped modified export AspectError
+        assert any(d["missing_path"] == "src/helper.ts" and d["reason"] == "untracked_outside_scope" for d in deps_p1), deps_p1
+        assert any(
+            d["missing_path"] == "src/errors.ts"
+            and d["reason"] == "unscoped_modified_export"
+            and "AspectError" in d.get("symbols", [])
+            for d in deps_p1
+        ), deps_p1
+        assert "Missing Closure Dependencies" in callers_p1 and "src/helper.ts" in callers_p1, callers_p1
+
+        # Check 50: Including all required files in --paths clears missing_closure_deps cleanly
+        rc_p2, sum_p2 = run_scanner(repo_p, out_p, "--paths", "src/app.ts", "src/helper.ts", "src/errors.ts")
+        assert rc_p2 == 0, sum_p2
+        assert not sum_p2.get("missing_closure_deps"), sum_p2
+
+        # Check 51: Leading ./ in --paths matches working-tree files cleanly (never falls back to HEAD~1..HEAD)
+        rc_p3, sum_p3 = run_scanner(repo_p, out_p, "--paths", "./src/app.ts", "./src/helper.ts", "./src/errors.ts")
+        assert rc_p3 == 0, sum_p3
+        assert "active working-tree vs HEAD" in sum_p3["comparison_mode"], sum_p3
+        assert not sum_p3.get("missing_closure_deps"), sum_p3
+
+        # Check 52: Staged new file (A ) with default import + git mv rename-source deletion + untracked subdir + sensitive exclusion
+        (repo_p / "src/legacy.ts").write_text("export const oldVal = 1;\n", encoding="utf-8")
+        git(repo_p, "add", "src/legacy.ts")
+        git(repo_p, "commit", "-m", "add legacy")
+        git(repo_p, "mv", "src/legacy.ts", "src/renamed.ts")
+        (repo_p / "src/default-helper.ts").write_text("export default 42;\n", encoding="utf-8")
+        git(repo_p, "add", "src/default-helper.ts")
+        (repo_p / "src/untracked-dir").mkdir()
+        (repo_p / "src/untracked-dir/sub.ts").write_text("export const sub = 1;\n", encoding="utf-8")
+        (repo_p / "src/credentials.json").write_text('{"secret":"nope"}\n', encoding="utf-8")
+        (repo_p / "src/errors.ts").write_text(
+            "export class BaseError extends Error {}\nexport const $count = 1;\nexport const stream$ = 2;\n",
+            encoding="utf-8",
+        )
+        (repo_p / "src/app.ts").write_text(
+            'const re = /`/g;\n'
+            'const msg = `err ${"x".replace("`", "\'")}`;\n'
+            "import defH from './default-helper.ts';\n"
+            "import { oldVal } from './legacy.ts';\n"
+            "import { $count, stream$ } from './errors.ts';\n"
+            "import creds from './credentials.json';\n"
+            "export async function run() { return [re, msg, defH, oldVal, $count, stream$, creds, await import('./untracked-dir/sub.ts')]; }\n",
+            encoding="utf-8",
+        )
+        rc_p4, sum_p4 = run_scanner(repo_p, out_p, "--paths", "./src/app.ts")
+        assert rc_p4 == 0, sum_p4
+        deps_p4 = sum_p4.get("missing_closure_deps", [])
+        # Check 52: Staged A default import & git mv source deletion detected
+        assert any(d["missing_path"] == "src/default-helper.ts" and d["reason"] == "added_outside_scope" for d in deps_p4), deps_p4
+        assert any(d["missing_path"] == "src/legacy.ts" and d["reason"] == "deleted_outside_scope" for d in deps_p4), deps_p4
+        # Check 53: Untracked subdir O(1) match detected AFTER regex/template interpolation, while sensitive credentials.json is excluded
+        assert any(d["missing_path"] == "src/untracked-dir/sub.ts" and d["reason"] == "untracked_outside_scope" for d in deps_p4), deps_p4
+        assert not any("credentials.json" in d["missing_path"] for d in deps_p4), deps_p4
+        # Check 54: $-prefixed and $-suffixed exports detected in unscoped modified file
+        err_dep = next((d for d in deps_p4 if d["missing_path"] == "src/errors.ts"), None)
+        assert err_dep is not None and set(err_dep.get("symbols", [])) >= {"$count", "stream$"}, deps_p4
+
+    print("ALL 54 capture-review-context.py v2.10.0 UNIT TESTS PASSED")
     return 0
 
 

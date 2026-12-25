@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -675,12 +676,20 @@ def extract_outline_from_lines(
     return [f"L{ln} {sym}" for ln, sym in sorted(selected.items())]
 
 
+def _norm_repo_rel(raw_path: str) -> str:
+    s = raw_path.replace("\\", "/").strip()
+    if not s:
+        return ""
+    norm = posixpath.normpath(s).lstrip("/")
+    return "" if norm == "." else norm
+
+
 def matches_path_filter(rel_path: str, path_filters: list[str]) -> bool:
     if not path_filters:
         return True
-    norm = rel_path.replace("\\", "/").strip("/")
+    norm = _norm_repo_rel(rel_path)
     for pf in path_filters:
-        clean_pf = pf.replace("\\", "/").strip("/")
+        clean_pf = _norm_repo_rel(pf)
         if not clean_pf or norm == clean_pf or norm.startswith(clean_pf + "/"):
             return True
     return False
@@ -1470,10 +1479,474 @@ def walk_untracked_dir(repo: Path, rel_dir: str) -> list[str]:
         for fn in sorted(filenames):
             fp = Path(cur_root) / fn
             try:
-                out.append(str(fp.relative_to(repo)))
+                out.append(str(fp.relative_to(repo)).replace("\\", "/"))
             except ValueError:
                 pass
     return out
+
+
+_CLOSURE_CODE_EXTS = {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
+_CLOSURE_REGEX_PREFIX_CHARS = set("=([,{;:!?&|^~+-*%")
+_CLOSURE_REGEX_PREFIX_KEYWORDS = {
+    "return", "case", "throw", "typeof", "void", "in", "of", "yield", "await", "delete", "new", "else", "do",
+}
+_CLOSURE_STATIC_RE = re.compile(
+    r"""(?:^|[;\n])[ \t]*(import|export)\s+(?:type\s+)?"""
+    r"""((?:[A-Za-z_$][\w$]*\s*,\s*)?(?:\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\{[^};]*\}|[A-Za-z_$][\w$]*))"""
+    r"""\s+from\s+(['"])(\.[^'"\r\n]+)\3"""
+)
+_CLOSURE_SIDE_EFFECT_RE = re.compile(r"""(?:^|[;\n])[ \t]*(import)\s+(['"])(\.[^'"\r\n]+)\2""")
+_CLOSURE_DYNAMIC_RE = re.compile(r"""(?<![.\w$'"`])(import)\(\s*(['"])(\.[^'"\r\n]+)\2\s*(?:,|\))""")
+_CLOSURE_REQUIRE_RE = re.compile(r"""(?<![.\w$'"`])(require)\(\s*(['"])(\.[^'"\r\n]+)\2\s*\)""")
+_CLOSURE_NAMED_RE = re.compile(r"\{([\s\S]*?)\}")
+
+
+def _scan_js_regex_end(source: str, start: int) -> int:
+    in_class = False
+    i = start + 1
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch in ("\n", "\r"):
+            return -1
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+        elif ch == "[":
+            in_class = True
+        elif ch == "/":
+            end = i
+            while end + 1 < n and source[end + 1].isalpha():
+                end += 1
+            return end
+        i += 1
+    return -1
+
+
+def _mask_js_source(source: str) -> tuple[str, str]:
+    masked: list[str] = []
+    code_only: list[str] = []
+    stack: list[list] = [["code", 0]]
+    last_token = ""
+    i = 0
+    n = len(source)
+
+    def push_both(c: str) -> None:
+        masked.append(c)
+        code_only.append(c)
+
+    def push_blank(c: str) -> None:
+        fill = "\n" if c == "\n" else " "
+        masked.append(fill)
+        code_only.append(fill)
+
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        top = stack[-1]
+        mode = top[0]
+
+        if mode == "line":
+            if ch == "\n":
+                stack.pop()
+                push_both("\n")
+            else:
+                push_blank(ch)
+            i += 1
+            continue
+        if mode == "block":
+            if ch == "*" and nxt == "/":
+                push_blank(" ")
+                push_blank(" ")
+                i += 2
+                stack.pop()
+            else:
+                push_blank(ch)
+                i += 1
+            continue
+        if mode in ("single", "double"):
+            q = "'" if mode == "single" else '"'
+            masked.append(ch)
+            code_only.append("\n" if ch == "\n" else " ")
+            if ch == "\\" and i + 1 < n:
+                masked.append(nxt)
+                code_only.append("\n" if nxt == "\n" else " ")
+                i += 2
+            elif ch == q or ch == "\n":
+                stack.pop()
+                last_token = "string"
+                i += 1
+            else:
+                i += 1
+            continue
+        if mode == "template":
+            if ch == "\\" and i + 1 < n:
+                push_blank(" ")
+                push_blank(nxt)
+                i += 2
+            elif ch == "$" and nxt == "{":
+                push_blank(" ")
+                push_blank(" ")
+                stack.append(["expr", 0])
+                last_token = "{"
+                i += 2
+            elif ch == "`":
+                push_blank(" ")
+                stack.pop()
+                last_token = "string"
+                i += 1
+            else:
+                push_blank(ch)
+                i += 1
+            continue
+
+        if ch == "/" and nxt == "/":
+            push_blank(" ")
+            push_blank(" ")
+            stack.append(["line", 0])
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            push_blank(" ")
+            push_blank(" ")
+            stack.append(["block", 0])
+            i += 2
+            continue
+        if ch == "`":
+            push_blank(" ")
+            stack.append(["template", 0])
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            masked.append(ch)
+            code_only.append(" ")
+            stack.append(["single" if ch == "'" else "double", 0])
+            i += 1
+            continue
+        if ch == "/" and (
+            last_token in ("", "=>")
+            or last_token in _CLOSURE_REGEX_PREFIX_CHARS
+            or last_token in _CLOSURE_REGEX_PREFIX_KEYWORDS
+        ):
+            rx_end = _scan_js_regex_end(source, i)
+            if rx_end > i:
+                for k in range(i, rx_end + 1):
+                    push_blank(source[k])
+                i = rx_end + 1
+                last_token = "regex"
+                continue
+        if mode == "expr":
+            if ch == "{":
+                top[1] += 1
+                push_both(ch)
+                last_token = "{"
+                i += 1
+                continue
+            if ch == "}":
+                if top[1] == 0:
+                    push_blank(" ")
+                    stack.pop()
+                    i += 1
+                    continue
+                top[1] -= 1
+                push_both(ch)
+                last_token = "}"
+                i += 1
+                continue
+
+        push_both(ch)
+        if ch.isalpha() or ch in ("_", "$"):
+            end = i
+            while end + 1 < n and (source[end + 1].isalnum() or source[end + 1] in ("_", "$")):
+                end += 1
+                push_both(source[end])
+            last_token = source[i:end + 1]
+            i = end + 1
+        elif ch == "=" and nxt == ">":
+            push_both(nxt)
+            last_token = "=>"
+            i += 2
+        else:
+            if not ch.isspace():
+                last_token = ch
+            i += 1
+
+    return "".join(masked), "".join(code_only)
+
+
+def _extract_js_relative_imports(source: str) -> list[tuple[str, list[str]]]:
+    masked, code_only = _mask_js_source(source)
+    specs: list[tuple[str, list[str]]] = []
+
+    def is_code_kw(m: re.Match, kw: str) -> bool:
+        pos = m.start(1)
+        return pos >= 0 and pos < len(code_only) and code_only[pos] == kw[0]
+
+    for m in _CLOSURE_STATIC_RE.finditer(masked):
+        if not is_code_kw(m, m.group(1)):
+            continue
+        clause = m.group(2)
+        spec = m.group(4)
+        names: list[str] = []
+        nm = _CLOSURE_NAMED_RE.search(clause)
+        if nm:
+            for part in nm.group(1).split(","):
+                cleaned = re.sub(r"^type\s+", "", part.strip())
+                cleaned = re.sub(r"\s+as\s+[\s\S]+$", "", cleaned).strip()
+                if re.match(r"^[A-Za-z_$][\w$]*$", cleaned):
+                    names.append(cleaned)
+        specs.append((spec, names))
+    for m in _CLOSURE_SIDE_EFFECT_RE.finditer(masked):
+        if is_code_kw(m, "import"):
+            specs.append((m.group(3), []))
+    for m in _CLOSURE_DYNAMIC_RE.finditer(masked):
+        if is_code_kw(m, "import"):
+            specs.append((m.group(3), []))
+    for m in _CLOSURE_REQUIRE_RE.finditer(masked):
+        if is_code_kw(m, "require"):
+            specs.append((m.group(3), []))
+    return specs
+
+
+def _resolve_js_import_candidates(from_file: str, spec: str) -> list[str]:
+    clean = re.split(r"[?#]", spec, maxsplit=1)[0]
+    if not clean.startswith("."):
+        return []
+    is_dir_spec = clean in (".", "..") or clean.endswith("/")
+    parent = posixpath.dirname(from_file.replace("\\", "/"))
+    base = posixpath.normpath(clean if not parent or parent == "." else f"{parent}/{clean}").rstrip("/")
+    if base.startswith("../") or base == "..":
+        return []
+    prefix = "" if base in ("", ".") else f"{base}/"
+    cands: list[str] = []
+    if not is_dir_spec and base not in ("", "."):
+        cands.append(base)
+        for ext in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json", ".css"):
+            cands.append(base + ext)
+        if re.search(r"\.(?:js|jsx|mjs|cjs)$", base):
+            stem = re.sub(r"\.(?:js|jsx|mjs|cjs)$", "", base)
+            for ext in (".ts", ".tsx", ".mts", ".cts"):
+                cands.append(stem + ext)
+    for idx in ("index.ts", "index.tsx", "index.mts", "index.cts", "index.js", "index.jsx", "index.mjs", "index.cjs"):
+        cands.append(prefix + idx)
+    return list(dict.fromkeys(cands))
+
+
+def _has_js_explicit_export(code_only: str, sym: str) -> bool:
+    esc = re.escape(sym)
+    if re.search(
+        rf"(?<![A-Za-z0-9_$])export\s+(?:declare\s+)?(?:async\s+)?(?:const|let|var|function\s*\*?|class|interface|type|enum)\s+{esc}(?![A-Za-z0-9_$])",
+        code_only,
+    ):
+        return True
+    if re.search(rf"(?<![A-Za-z0-9_$])export\s+\*\s+as\s+{esc}(?![A-Za-z0-9_$])", code_only):
+        return True
+    for m in re.finditer(r"(?<![A-Za-z0-9_$])export\s+(?:type\s+)?\{([^}]*)\}", code_only):
+        for part in m.group(1).split(","):
+            cleaned = re.sub(r"^type\s+", "", part.strip())
+            if not cleaned:
+                continue
+            as_parts = re.split(r"\s+as\s+", cleaned, maxsplit=1)
+            exported = (as_parts[1] if len(as_parts) > 1 else as_parts[0]).strip()
+            if exported == sym:
+                return True
+    for m in re.finditer(r"(?<![A-Za-z0-9_$])export\s+(?:const|let|var)\s+\{([^};]*)\}", code_only):
+        for part in m.group(1).split(","):
+            cleaned = re.sub(r"=[\s\S]*$", "", part.strip()).strip()
+            if not cleaned:
+                continue
+            colon_parts = cleaned.split(":", 1)
+            bound = (colon_parts[1] if len(colon_parts) > 1 else colon_parts[0]).strip()
+            if bound == sym:
+                return True
+    return False
+
+
+def find_missing_closure_deps(
+    repo: Path,
+    scoped_files: list[str],
+    touched_set: set[str],
+) -> list[dict]:
+    """Detect unscoped untracked/added/deleted files or unscoped modified exports imported by --paths files."""
+    js_scoped = [f for f in scoped_files if Path(f).suffix.lower() in _CLOSURE_CODE_EXTS]
+    if not js_scoped:
+        return []
+
+    wt_text_cache: dict[str, str] = {}
+    wt_code_cache: dict[str, str] = {}
+    head_code_cache: dict[str, str] = {}
+
+    def read_wt_text(rel_p: str) -> str:
+        if rel_p not in wt_text_cache:
+            fp = repo / rel_p
+            try:
+                wt_text_cache[rel_p] = (
+                    fp.read_text(encoding="utf-8", errors="replace")
+                    if fp.is_file() and fp.stat().st_size <= SYMBOL_SCAN_CAP_BYTES
+                    else ""
+                )
+            except OSError:
+                wt_text_cache[rel_p] = ""
+        return wt_text_cache[rel_p]
+
+    def read_wt_code_only(rel_p: str) -> str:
+        if rel_p not in wt_code_cache:
+            raw_t = read_wt_text(rel_p)
+            wt_code_cache[rel_p] = _mask_js_source(raw_t)[1] if raw_t else ""
+        return wt_code_cache[rel_p]
+
+    def read_head_code_only(rel_p: str) -> str:
+        if rel_p not in head_code_cache:
+            try:
+                raw_h = run_git(repo, ["show", f"HEAD:{rel_p}"], step=f"show HEAD:{rel_p}")
+                head_code_cache[rel_p] = _mask_js_source(raw_h)[1] if raw_h else ""
+            except GitCommandError:
+                head_code_cache[rel_p] = ""
+        return head_code_cache[rel_p]
+
+    # Step 1: Extract scoped relative imports first so repos with huge untracked trees incur zero git-status walk when unused.
+    scoped_imports: list[tuple[str, str, list[str]]] = []
+    for src_rel in js_scoped:
+        src_txt = read_wt_text(src_rel)
+        if not src_txt:
+            continue
+        for spec, names in _extract_js_relative_imports(src_txt):
+            scoped_imports.append((src_rel, spec, names))
+    if not scoped_imports:
+        return []
+
+    try:
+        raw_status = run_git(repo, ["status", "--porcelain", "-z"], step="status --porcelain -z (closure)")
+    except GitCommandError:
+        return []
+
+    norm_touched = {_norm_repo_rel(t) for t in touched_set}
+    unscoped_untracked_files: set[str] = set()
+    unscoped_untracked_dirs: list[str] = []
+    unscoped_added: dict[str, str] = {}
+    unscoped_modified: set[str] = set()
+    unscoped_deleted: set[str] = set()
+
+    def is_eligible(rel_p: str) -> bool:
+        return bool(rel_p) and rel_p not in norm_touched and not should_skip_path(rel_p) and not is_sensitive_filename(rel_p)
+
+    parts = raw_status.split("\0")
+    idx = 0
+    while idx < len(parts):
+        entry = parts[idx]
+        idx += 1
+        if len(entry) < 4:
+            continue
+        st_code = entry[:2]
+        rel_n = _norm_repo_rel(entry[3:])
+        if st_code[0] in ("R", "C") or st_code[1] in ("R", "C"):
+            old_rel = _norm_repo_rel(parts[idx]) if idx < len(parts) else ""
+            idx += 1
+            if is_eligible(rel_n):
+                unscoped_added[rel_n] = "renamed_outside_scope" if "R" in st_code else "copied_outside_scope"
+            if "R" in st_code and is_eligible(old_rel):
+                unscoped_deleted.add(old_rel)
+            continue
+        if st_code == "??":
+            if not rel_n or should_skip_path(rel_n) or is_sensitive_filename(rel_n):
+                continue
+            p = repo / rel_n
+            if p.is_file():
+                if rel_n not in norm_touched:
+                    unscoped_untracked_files.add(rel_n)
+            elif p.is_dir():
+                unscoped_untracked_dirs.append(rel_n.rstrip("/") + "/")
+        elif "D" in st_code:
+            if is_eligible(rel_n):
+                unscoped_deleted.add(rel_n)
+        elif "A" in st_code:
+            if is_eligible(rel_n):
+                unscoped_added[rel_n] = "added_outside_scope"
+        else:
+            if is_eligible(rel_n):
+                unscoped_modified.add(rel_n)
+
+    if not (unscoped_untracked_files or unscoped_untracked_dirs or unscoped_added or unscoped_modified or unscoped_deleted):
+        return []
+
+    def match_untracked(cands: list[str]) -> str | None:
+        for c in cands:
+            if c in unscoped_untracked_files:
+                return c
+            if unscoped_untracked_dirs and is_eligible(c) and any(c.startswith(d) for d in unscoped_untracked_dirs):
+                if (repo / c).is_file():
+                    return c
+        return None
+
+    missing: list[dict] = []
+    seen_simple: set[tuple[str, str, str]] = set()
+    mod_entries: dict[tuple[str, str], dict] = {}
+    for src_rel, spec, names in scoped_imports:
+        cands = _resolve_js_import_candidates(src_rel, spec)
+        hit_added = next((c for c in cands if c in unscoped_added), None)
+        if hit_added:
+            reason = unscoped_added[hit_added]
+            key = (src_rel, hit_added, reason)
+            if key not in seen_simple:
+                seen_simple.add(key)
+                missing.append({"from": src_rel, "spec": spec, "missing_path": hit_added, "reason": reason})
+            continue
+        hit_untracked = match_untracked(cands)
+        if hit_untracked:
+            key = (src_rel, hit_untracked, "untracked_outside_scope")
+            if key not in seen_simple:
+                seen_simple.add(key)
+                missing.append({
+                    "from": src_rel,
+                    "spec": spec,
+                    "missing_path": hit_untracked,
+                    "reason": "untracked_outside_scope",
+                })
+            continue
+        hit_deleted = next((c for c in cands if c in unscoped_deleted), None)
+        if hit_deleted:
+            key = (src_rel, hit_deleted, "deleted_outside_scope")
+            if key not in seen_simple:
+                seen_simple.add(key)
+                missing.append({
+                    "from": src_rel,
+                    "spec": spec,
+                    "missing_path": hit_deleted,
+                    "reason": "deleted_outside_scope",
+                })
+            continue
+        hit_mod = next((c for c in cands if c in unscoped_modified), None)
+        if hit_mod and names:
+            wt_code = read_wt_code_only(hit_mod)
+            if not wt_code:
+                continue
+            head_code = read_head_code_only(hit_mod)
+            missing_syms = [
+                sym for sym in names
+                if not _has_js_explicit_export(head_code, sym)
+                and _has_js_explicit_export(wt_code, sym)
+            ]
+            if missing_syms:
+                mkey = (src_rel, hit_mod)
+                if mkey not in mod_entries:
+                    rec = {
+                        "from": src_rel,
+                        "spec": spec,
+                        "missing_path": hit_mod,
+                        "symbols": list(dict.fromkeys(missing_syms)),
+                        "reason": "unscoped_modified_export",
+                    }
+                    mod_entries[mkey] = rec
+                    missing.append(rec)
+                else:
+                    existing = mod_entries[mkey]["symbols"]
+                    for sym in missing_syms:
+                        if sym not in existing:
+                            existing.append(sym)
+    return missing
 
 
 def main() -> int:
@@ -1957,6 +2430,12 @@ def main() -> int:
     # Full-Repo Parallel-Caller Scan (`git grep -w` for identifiers, `-F` for routes/qualified names)
     touched_set = set(touched_files)
     abs_file_list = "\n".join(f"- {repo / f}" for f in touched_files) or "- (none)"
+    missing_closure_deps = (
+        find_missing_closure_deps(repo, touched_files, touched_set)
+        if path_filters and base_ref == "HEAD" and touched_files
+        else []
+    )
+
     caller_header_sections: list[str] = [
         f"# Full-Repo Parallel-Caller & Blast-Radius Index (`review-{short_sha}-{diff_hash6}`)\n",
         f"- **Repository**: `{repo}` (`{branch}` @ `{short_sha}`)",
@@ -1966,6 +2445,19 @@ def main() -> int:
         "\n## 1. Touched Code Files\n",
         abs_file_list,
     ]
+    if missing_closure_deps:
+        caller_header_sections.append("\n## 1b. Missing Closure Dependencies (Outside `--paths` Scope)\n")
+        caller_header_sections.append(
+            "> [!WARNING] Scoped files import working-tree dependencies outside `--paths`; add them to the Closure-Set before committing!\n"
+        )
+        for dep in missing_closure_deps[:25]:
+            sym_note = f" (symbols: {', '.join(dep['symbols'])})" if dep.get("symbols") else ""
+            caller_header_sections.append(
+                f"- `{dep['from']}` imports `{dep['spec']}` -> **`{dep['missing_path']}`** [`{dep['reason']}`]{sym_note}"
+            )
+        if len(missing_closure_deps) > 25:
+            caller_header_sections.append(f"- _... +{len(missing_closure_deps) - 25} more missing closure dependencies_")
+        caller_header_sections.append("")
 
     external_caller_files: set[str] = set()
     external_caller_scores: dict[str, int] = {}
@@ -2141,6 +2633,7 @@ def main() -> int:
         "recommended_depth": "deep" if (risk_tags or len(touched_files) > 5) else "quick",
         "recommended_shards": recommended_shards,
         "coverage": coverage_summary,
+        **({"missing_closure_deps": missing_closure_deps} if missing_closure_deps else {}),
         "ledger_path": str(ledger_path),
         **({"ledger_scope_mismatch": True} if ledger_scope_mismatch else {}),
         **({"inherited_ledger": inherited_ledger} if inherited_ledger else {}),

@@ -288,6 +288,19 @@ def evaluate_payload(payload: dict) -> tuple[str, str]:
         target = _extract_path(args, cwd, workspace_paths)
         if target is None:
             return "allow", ""
+        start_val = _parse_pos_int(
+            args.get("StartLine") if args.get("StartLine") is not None else args.get("start_line")
+        )
+        end_val = _parse_pos_int(
+            args.get("EndLine") if args.get("EndLine") is not None else args.get("end_line")
+        )
+        if start_val is not None and end_val is not None and end_val < start_val:
+            return (
+                "deny",
+                f"BLOCKED (PreToolUse Invalid Line Range): `{target.name}` received `StartLine={start_val}` > `EndLine={end_val}`. "
+                "`EndLine` is an absolute 1-based line number (NOT a line count). "
+                f"Retry with `StartLine={start_val}` and `EndLine={start_val + 249}` (window <= {MAX_LARGE_READ_WINDOW_LINES} lines).",
+            )
         if (
             target.is_file()
             and target.suffix.lower() not in MEDIA_BINARY_EXTS
@@ -314,12 +327,6 @@ def evaluate_payload(payload: dict) -> tuple[str, str]:
                             f"`limit={limit_val}` exceeds the <= {MAX_LARGE_READ_WINDOW_LINES}-line cap. "
                             "Locate exact symbols with `git grep -n` or scanner `outline:` and pass `offset` + `limit <= 300`.",
                         )
-                    start_val = _parse_pos_int(
-                        args.get("StartLine") if args.get("StartLine") is not None else args.get("start_line")
-                    )
-                    end_val = _parse_pos_int(
-                        args.get("EndLine") if args.get("EndLine") is not None else args.get("end_line")
-                    )
                     if start_val is None or end_val is None:
                         return (
                             "deny",

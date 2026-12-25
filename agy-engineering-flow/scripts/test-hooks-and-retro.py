@@ -372,6 +372,12 @@ def test_large_file_guard_hook() -> None:
             r11 = run_pretool({**common, "toolCall": {"name": "read_file", "args": {"Path": str(med_prisma), "StartLine": 100, "EndLine": 399}}})
             assert r11["decision"] == "allow", r11
 
+            # Inverted line range (StartLine > EndLine) -> clear absolute-line correction on BOTH <150KB and >150KB files
+            r11b = run_pretool({**common, "toolCall": {"name": "read_file", "args": {"Path": str(small_plan), "StartLine": 1100, "EndLine": 250}}})
+            assert r11b["decision"] == "deny" and "absolute 1-based line number" in r11b["reason"] and "EndLine=1349" in r11b["reason"], r11b
+            r11c = run_pretool({**common, "toolCall": {"name": "read_file", "args": {"Path": str(med_prisma), "StartLine": 2921, "EndLine": 250}}})
+            assert r11c["decision"] == "deny" and "absolute 1-based line number" in r11c["reason"] and "EndLine=3170" in r11c["reason"], r11c
+
             # v2.10.0 Bypass B closure: ANY >500KB text/code/md file edit_file -> HARD DENY;
             # write_file(Append=True) allowed on .md for chunked writes, still denied on structured .json!
             r12 = run_pretool({**common, "toolCall": {"name": "edit_file", "args": {"Path": str(big_doc)}}})
