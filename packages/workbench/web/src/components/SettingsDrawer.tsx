@@ -99,7 +99,22 @@ export function ModelPicker({
 
   const normalized = normalizeModelPickerState(mergedOptions, value);
   const [manualCustom, setManualCustom] = useState(normalized.isCustom);
+  const [searchQuery, setSearchQuery] = useState('');
   const showCustomInput = manualCustom || normalized.isCustom;
+  const showSearch = mergedOptions.length >= 12 && !showCustomInput;
+  const queryNorm = showSearch ? searchQuery.trim().toLowerCase() : '';
+  const filteredPrimary = useMemo(() => {
+    if (!queryNorm) return dedupedPrimary;
+    return dedupedPrimary.filter((m) => m.toLowerCase().includes(queryNorm) || m === value.trim());
+  }, [dedupedPrimary, queryNorm, value]);
+  const filteredFallback = useMemo(() => {
+    if (!queryNorm) return fallbackOptions;
+    return fallbackOptions.filter((m) => m.toLowerCase().includes(queryNorm) || m === value.trim());
+  }, [fallbackOptions, queryNorm, value]);
+  const matchCount = useMemo(() => {
+    if (!queryNorm) return mergedOptions.length;
+    return mergedOptions.filter((m) => m.toLowerCase().includes(queryNorm)).length;
+  }, [mergedOptions, queryNorm]);
 
   useEffect(() => {
     const valueChanged = value !== prevValueRef.current;
@@ -118,6 +133,27 @@ export function ModelPicker({
 
   return (
     <div className="wb-model-picker">
+      {showSearch && (
+        <div className="wb-model-search-row">
+          <input
+            type="search"
+            className="wb-input wb-model-search-input"
+            aria-label={`${id} 搜索模型`}
+            value={searchQuery}
+            disabled={disabled}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') e.preventDefault();
+            }}
+            placeholder={`搜索筛选模型（共 ${mergedOptions.length} 个）...`}
+          />
+          {queryNorm && (
+            <span className="wb-muted wb-model-search-count">
+              匹配 {matchCount}/{mergedOptions.length}
+            </span>
+          )}
+        </div>
+      )}
       <select
         id={id}
         className="wb-select"
@@ -129,6 +165,7 @@ export function ModelPicker({
           const next = e.target.value;
           if (next === CUSTOM_MODEL_OPTION) {
             userTypedInCustomRef.current = value;
+            setSearchQuery('');
             setManualCustom(true);
             window.setTimeout(() => customInputRef.current?.focus(), 0);
             return;
@@ -139,18 +176,18 @@ export function ModelPicker({
         }}
       >
         <option value="">{placeholder}</option>
-        {dedupedPrimary.length > 0 && (
+        {filteredPrimary.length > 0 && (
           <optgroup label={primaryLabel}>
-            {dedupedPrimary.map((m) => (
+            {filteredPrimary.map((m) => (
               <option key={m} value={m}>
                 {m}
               </option>
             ))}
           </optgroup>
         )}
-        {fallbackOptions.length > 0 && (
-          <optgroup label={dedupedPrimary.length > 0 ? '全部可用模型' : '可用模型'}>
-            {fallbackOptions.map((m) => (
+        {filteredFallback.length > 0 && (
+          <optgroup label={filteredPrimary.length > 0 ? '全部可用模型' : '可用模型'}>
+            {filteredFallback.map((m) => (
               <option key={m} value={m}>
                 {m}
               </option>
@@ -169,6 +206,9 @@ export function ModelPicker({
           disabled={disabled}
           onFocus={onFocus}
           onBlur={onBlur}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') e.preventDefault();
+          }}
           onChange={(e) => {
             const nextValue = e.target.value;
             userTypedInCustomRef.current = nextValue;
@@ -202,6 +242,8 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   const [catalog, setCatalog] = useState<GroupedModels>(models);
   const [saving, setSaving] = useState(false);
   const [clearingKey, setClearingKey] = useState(false);
+  const [confirmClearKey, setConfirmClearKey] = useState(false);
+  const [showApiKey, setShowApiKey] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [dirtyDefaultsCount, setDirtyDefaultsCount] = useState(0);
   const [err, setErr] = useState('');
@@ -297,6 +339,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
       const updated = await api.updateConfig({ clearApiKey: true });
       if (seq !== actionSeqRef.current) return;
       videoExplicitlyClearedRef.current = false;
+      setConfirmClearKey(false);
       setApiKey('');
       setCatalog(EMPTY_MODELS);
       onSaved(updated, EMPTY_MODELS, 'unconfigured', '');
@@ -338,6 +381,8 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
       baseUrlDirtyRef.current = false;
       dirtyDefaultsRef.current.clear();
       setDirtyDefaultsCount(0);
+      setConfirmClearKey(false);
+      setShowApiKey(false);
       setBaseUrl(updated.baseUrl);
       setDefaults(updated.defaults);
       setApiKey('');
@@ -556,203 +601,256 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
         onKeyDown={handleDrawerKeyDown}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="wb-card-title">
-          <span>MaaS 平台与默认模型设置</span>
-          <button type="button" className="wb-btn wb-btn-sm" disabled={closeLocked} onClick={requestClose}>
-            关闭
-          </button>
-        </div>
-
-        {configLoadFailed && (
-          <div className="wb-alert-warn">
-            初始化读取本机配置失败，当前使用默认空配置显示；你仍可重新填写并保存以恢复连接。
+        <form
+          className="wb-drawer-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleSave();
+          }}
+        >
+          <div className="wb-drawer-head">
+            <span>MaaS 平台与默认模型设置</span>
+            <button type="button" className="wb-btn wb-btn-sm" disabled={closeLocked} onClick={requestClose}>
+              关闭
+            </button>
           </div>
-        )}
-        {err && (
-          <div className="wb-alert-err" role="alert">
-            {err}
-          </div>
-        )}
-        {notice && (
-          <div className="wb-alert-warn" role="status">
-            {notice}
-          </div>
-        )}
 
-        <div className="wb-field">
-          <label className="wb-label" htmlFor="settings-base-url">
-            MaaS Base URL
-          </label>
-          <input
-            id="settings-base-url"
-            className="wb-input"
-            value={baseUrl}
-            disabled={busy}
-            onChange={(e) => {
-              baseUrlDirtyRef.current = true;
-              setBaseUrl(e.target.value);
-            }}
-            placeholder="https://your-maas.example"
-          />
-        </div>
-
-        {willClearKeyOnOriginChange && (
-          <div className="wb-alert-warn">
-            检测到切换或清空了网关源站（{savedOrigin} → {nextOrigin ?? '空'}）且未填写新 API Key：保存时服务端将出于安全原因自动清除旧 API Key，避免将旧密钥发送到新主机。
-          </div>
-        )}
-
-        <div className="wb-field">
-          <div className="wb-row" style={{ justifyContent: 'space-between' }}>
-            <label className="wb-label" htmlFor="settings-api-key">
-              MaaS API Key（{config.hasApiKey ? `已配置 ${config.maskedApiKey}，留空则保持不变` : '未配置'}）
-            </label>
-            {config.hasApiKey && (
-              <button
-                type="button"
-                className="wb-btn wb-btn-danger wb-btn-sm"
-                style={{ padding: '2px 8px', fontSize: 11 }}
-                disabled={busy}
-                onClick={() => void handleClearKey()}
-              >
-                {clearingKey ? '清除中...' : '清除已存 API Key'}
-              </button>
+          <div className="wb-drawer-body">
+            {configLoadFailed && (
+              <div className="wb-alert-warn">
+                初始化读取本机配置失败，当前使用默认空配置显示；你仍可重新填写并保存以恢复连接。
+              </div>
             )}
-          </div>
-          <input
-            id="settings-api-key"
-            className="wb-input"
-            type="password"
-            autoComplete="off"
-            value={apiKey}
-            disabled={busy}
-            onChange={(e) => setApiKey(e.target.value)}
-            placeholder="仅存本机受限配置，永不回传浏览器"
-          />
-        </div>
+            {err && (
+              <div className="wb-alert-err" role="alert">
+                {err}
+              </div>
+            )}
+            {notice && (
+              <div className="wb-alert-warn" role="status">
+                {notice}
+              </div>
+            )}
 
-        <div className="wb-row" style={{ justifyContent: 'space-between' }}>
-          <span className="wb-muted">已拉取模型：{catalog.all.length} 个（分类优先，全量兜底）</span>
-          <button
-            type="button"
-            className="wb-btn wb-btn-sm"
-            onClick={() => void handleRefreshModels()}
-            disabled={busy}
-          >
-            {refreshing ? '拉取中...' : '刷新 /v1/models'}
-          </button>
-        </div>
+            <div className="wb-field">
+              <label className="wb-label" htmlFor="settings-base-url">
+                MaaS Base URL
+              </label>
+              <input
+                id="settings-base-url"
+                className="wb-input"
+                value={baseUrl}
+                disabled={busy}
+                onChange={(e) => {
+                  baseUrlDirtyRef.current = true;
+                  setBaseUrl(e.target.value);
+                }}
+                placeholder="https://your-maas.example"
+              />
+            </div>
 
-        {renderSelect('剧本改编 LLM / VLM 模型', 'llm', catalog.llm)}
-        {renderSelect('定妆照生图模型', 'image', catalog.image)}
-        {renderSelect('视频生成模型', 'video', catalog.video)}
-        {preferredVideo && <span className="wb-muted">
-          未配置上方默认模型时，将自动采用平台声明的默认视频模型（{preferredVideo}）。可在步骤①单独更换。
-        </span>}
+            {willClearKeyOnOriginChange && (
+              <div className="wb-alert-warn">
+                检测到切换或清空了网关源站（{savedOrigin} → {nextOrigin ?? '空'}）且未填写新 API Key：保存时服务端将出于安全原因自动清除旧 API Key，避免将旧密钥发送到新主机。
+              </div>
+            )}
 
-        <div className="wb-field">
-          <label className="wb-label" htmlFor="settings-video-resolution">
-            默认视频分辨率
-          </label>
-          <select
-            id="settings-video-resolution"
-            className="wb-select"
-            value={defaults.videoResolution}
-            disabled={busy}
-            onChange={(e) => {
-              dirtyDefaultsRef.current.add('videoResolution');
-              setDirtyDefaultsCount(dirtyDefaultsRef.current.size);
-              const value = e.target.value as JobModels['videoResolution'];
-              setDefaults((prev) => ({ ...prev, videoResolution: value }));
-            }}
-          >
-            <option value="480P">480P（低成本快速验证推荐）</option>
-            <option value="720P">720P（标准高清）</option>
-            <option value="1080P">1080P（超清）</option>
-          </select>
-          {(() => {
-            const effectiveVideoId = defaults.video.trim() || preferredVideo || '';
-            const meta = catalog.meta?.[effectiveVideoId];
-            const tiers = meta?.supportedResolutions?.length ? meta.supportedResolutions : meta?.resolutions;
-            if (!tiers || tiers.length === 0) return null;
-            const matched = tiers.some((t) => t.toUpperCase() === defaults.videoResolution.toUpperCase());
-            if (matched) return null;
-            const suggested = pickSupportedVideoResolution(meta, defaults.videoResolution);
-            return (
-              <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
-                <span className="wb-muted" style={{ fontSize: 11, color: 'var(--warn)' }}>
-                  当前视频模型仅声明支持：{tiers.join(' / ')}，所选 {defaults.videoResolution} 可能不被接受。
-                </span>
-                {suggested !== defaults.videoResolution && (
+            <div className="wb-field">
+              <div className="wb-row" style={{ justifyContent: 'space-between' }}>
+                <label className="wb-label" htmlFor="settings-api-key">
+                  MaaS API Key（{config.hasApiKey ? `已配置 ${config.maskedApiKey}，留空则保持不变` : '未配置'}）
+                </label>
+                {config.hasApiKey && !confirmClearKey && (
                   <button
                     type="button"
-                    className="wb-btn wb-btn-sm"
+                    className="wb-btn wb-btn-danger wb-btn-sm"
+                    style={{ padding: '2px 8px', fontSize: 11 }}
                     disabled={busy}
-                    onClick={() => {
-                      dirtyDefaultsRef.current.add('videoResolution');
-                      setDirtyDefaultsCount(dirtyDefaultsRef.current.size);
-                      setDefaults((prev) => ({ ...prev, videoResolution: suggested }));
-                    }}
+                    onClick={() => setConfirmClearKey(true)}
                   >
-                    切换为 {suggested}
+                    清除已存 API Key
                   </button>
                 )}
               </div>
-            );
-          })()}
-        </div>
-
-        {renderSelect('声音克隆 / TTS 模型', 'tts', catalog.tts)}
-
-        <div className="wb-card" style={{ padding: 12 }}>
-          <div className="wb-label" style={{ fontWeight: 600 }}>本机基础工具健康度</div>
-          <div className="wb-row">
-            <span className={`wb-badge ${config.tools.cliBuilt ? 'wb-badge-ok' : 'wb-badge-err'}`}>
-              Popost CLI {config.tools.cliBuilt ? '就绪' : '未构建'}
-            </span>
-            <span className={`wb-badge ${config.tools.ffmpeg ? 'wb-badge-ok' : 'wb-badge-err'}`}>
-              FFmpeg {config.tools.ffmpeg ? '就绪' : '缺失'}
-            </span>
-            <span className={`wb-badge ${config.tools.genAdapter ? 'wb-badge-ok' : 'wb-badge-err'}`}>
-              生图/视频适配器 {config.tools.genAdapter ? '就绪' : '缺失'}
-            </span>
-            <span className={`wb-badge ${config.tools.ttsAdapter ? 'wb-badge-ok' : 'wb-badge-err'}`}>
-              TTS 适配器 {config.tools.ttsAdapter ? '就绪' : '缺失'}
-            </span>
-            <span className={`wb-badge ${config.tools.asr ? 'wb-badge-ok' : 'wb-badge-warn'}`}>
-              本地 ASR {config.tools.asr ? '就绪' : '未配置'}
-            </span>
-            <span className={`wb-badge ${config.tools.ocr ? 'wb-badge-ok' : 'wb-badge-warn'}`}>
-              本地 OCR {config.tools.ocr ? '就绪' : '未配置'}
-            </span>
-            <span className={`wb-badge ${config.tools.vision ? 'wb-badge-muted' : 'wb-badge-warn'}`}>
-              本地视觉分析 {config.tools.vision ? '已配置' : '未配置'}
-            </span>
-          </div>
-          <details className="wb-label">
-            <summary>逐镜视觉质检配置</summary>
-            <p>设置 POPOST_VISION_PYTHON 为安装了 PyTorch、Transformers、OpenCV、NumPy 和 Pillow 的 Python 路径。POPOST_VISION_MODEL 指向本机 CLIP ViT-B/32 模型目录（含 model.safetensors 和处理器）。也可使用已缓存的 sentence-transformers/clip-ViT-B-32。</p>
-            <p>保存环境变量后重启工作台并重新质检。不会自动下载权重或上传视频，缺少视觉证据时无法验收。</p>
-          </details>
-          {toolHints.length > 0 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
-              {toolHints.map((hint) => (
-                <span key={hint} className="wb-muted" style={{ fontSize: 11 }}>
-                  · {hint}
-                </span>
-              ))}
+              {config.hasApiKey && confirmClearKey && (
+                <div className="wb-confirm-box" role="alert">
+                  <span className="wb-confirm-text">确定清除本机已保存的 MaaS API Key？清除后需重新填写才能调用模型。</span>
+                  <div className="wb-row" style={{ justifyContent: 'flex-end', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-sm"
+                      disabled={busy}
+                      onClick={() => setConfirmClearKey(false)}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-danger wb-btn-sm"
+                      disabled={busy}
+                      onClick={() => void handleClearKey()}
+                    >
+                      {clearingKey ? '清除中...' : '确认清除'}
+                    </button>
+                  </div>
+                </div>
+              )}
+              <div className="wb-password-row">
+                <input
+                  id="settings-api-key"
+                  className="wb-input"
+                  type={showApiKey ? 'text' : 'password'}
+                  autoComplete="off"
+                  value={apiKey}
+                  disabled={busy}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder="仅存本机受限配置，永不回传浏览器"
+                />
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-sm"
+                  aria-pressed={showApiKey}
+                  aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
+                  disabled={busy}
+                  onClick={() => setShowApiKey((prev) => !prev)}
+                >
+                  {showApiKey ? '隐藏' : '显示'}
+                </button>
+              </div>
             </div>
-          )}
-        </div>
 
-        <button
-          type="button"
-          className="wb-btn wb-btn-primary"
-          onClick={() => void handleSave()}
-          disabled={busy}
-        >
-          {saving ? '保存并校验中...' : '保存配置'}
-        </button>
+            <div className="wb-row" style={{ justifyContent: 'space-between' }}>
+              <span className="wb-muted">已拉取模型：{catalog.all.length} 个（分类优先，全量兜底）</span>
+              <button
+                type="button"
+                className="wb-btn wb-btn-sm"
+                onClick={() => void handleRefreshModels()}
+                disabled={busy}
+              >
+                {refreshing ? '拉取中...' : '刷新 /v1/models'}
+              </button>
+            </div>
+
+            {renderSelect('剧本改编 LLM / VLM 模型', 'llm', catalog.llm)}
+            {renderSelect('定妆照生图模型', 'image', catalog.image)}
+            {renderSelect('视频生成模型', 'video', catalog.video)}
+            {preferredVideo && <span className="wb-muted">
+              未配置上方默认模型时，将自动采用平台声明的默认视频模型（{preferredVideo}）。可在步骤①单独更换。
+            </span>}
+
+            <div className="wb-field">
+              <label className="wb-label" htmlFor="settings-video-resolution">
+                默认视频分辨率
+              </label>
+              <select
+                id="settings-video-resolution"
+                className="wb-select"
+                value={defaults.videoResolution}
+                disabled={busy}
+                onChange={(e) => {
+                  dirtyDefaultsRef.current.add('videoResolution');
+                  setDirtyDefaultsCount(dirtyDefaultsRef.current.size);
+                  const value = e.target.value as JobModels['videoResolution'];
+                  setDefaults((prev) => ({ ...prev, videoResolution: value }));
+                }}
+              >
+                <option value="480P">480P（低成本快速验证推荐）</option>
+                <option value="720P">720P（标准高清）</option>
+                <option value="1080P">1080P（超清）</option>
+              </select>
+              {(() => {
+                const effectiveVideoId = defaults.video.trim() || preferredVideo || '';
+                const meta = catalog.meta?.[effectiveVideoId];
+                const tiers = meta?.supportedResolutions?.length ? meta.supportedResolutions : meta?.resolutions;
+                if (!tiers || tiers.length === 0) return null;
+                const matched = tiers.some((t) => t.toUpperCase() === defaults.videoResolution.toUpperCase());
+                if (matched) return null;
+                const suggested = pickSupportedVideoResolution(meta, defaults.videoResolution);
+                return (
+                  <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                    <span className="wb-muted" style={{ fontSize: 11, color: 'var(--warn)' }}>
+                      当前视频模型仅声明支持：{tiers.join(' / ')}，所选 {defaults.videoResolution} 可能不被接受。
+                    </span>
+                    {suggested !== defaults.videoResolution && (
+                      <button
+                        type="button"
+                        className="wb-btn wb-btn-sm"
+                        disabled={busy}
+                        onClick={() => {
+                          dirtyDefaultsRef.current.add('videoResolution');
+                          setDirtyDefaultsCount(dirtyDefaultsRef.current.size);
+                          setDefaults((prev) => ({ ...prev, videoResolution: suggested }));
+                        }}
+                      >
+                        切换为 {suggested}
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+
+            {renderSelect('声音克隆 / TTS 模型', 'tts', catalog.tts)}
+
+            <div className="wb-card" style={{ padding: 12 }}>
+              <div className="wb-label" style={{ fontWeight: 600 }}>本机基础工具健康度</div>
+              <div className="wb-row">
+                <span className={`wb-badge ${config.tools.cliBuilt ? 'wb-badge-ok' : 'wb-badge-err'}`}>
+                  Popost CLI {config.tools.cliBuilt ? '就绪' : '未构建'}
+                </span>
+                <span className={`wb-badge ${config.tools.ffmpeg ? 'wb-badge-ok' : 'wb-badge-err'}`}>
+                  FFmpeg {config.tools.ffmpeg ? '就绪' : '缺失'}
+                </span>
+                <span className={`wb-badge ${config.tools.genAdapter ? 'wb-badge-ok' : 'wb-badge-err'}`}>
+                  生图/视频适配器 {config.tools.genAdapter ? '就绪' : '缺失'}
+                </span>
+                <span className={`wb-badge ${config.tools.ttsAdapter ? 'wb-badge-ok' : 'wb-badge-err'}`}>
+                  TTS 适配器 {config.tools.ttsAdapter ? '就绪' : '缺失'}
+                </span>
+                <span className={`wb-badge ${config.tools.asr ? 'wb-badge-ok' : 'wb-badge-warn'}`}>
+                  本地 ASR {config.tools.asr ? '就绪' : '未配置'}
+                </span>
+                <span className={`wb-badge ${config.tools.ocr ? 'wb-badge-ok' : 'wb-badge-warn'}`}>
+                  本地 OCR {config.tools.ocr ? '就绪' : '未配置'}
+                </span>
+                <span className={`wb-badge ${config.tools.vision ? 'wb-badge-muted' : 'wb-badge-warn'}`}>
+                  本地视觉分析 {config.tools.vision ? '已配置' : '未配置'}
+                </span>
+              </div>
+              <details className="wb-label">
+                <summary>逐镜视觉质检配置</summary>
+                <p>设置 POPOST_VISION_PYTHON 为安装了 PyTorch、Transformers、OpenCV、NumPy 和 Pillow 的 Python 路径。POPOST_VISION_MODEL 指向本机 CLIP ViT-B/32 模型目录（含 model.safetensors 和处理器）。也可使用已缓存的 sentence-transformers/clip-ViT-B-32。</p>
+                <p>保存环境变量后重启工作台并重新质检。不会自动下载权重或上传视频，缺少视觉证据时无法验收。</p>
+              </details>
+              {toolHints.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
+                  {toolHints.map((hint) => (
+                    <span key={hint} className="wb-muted" style={{ fontSize: 11 }}>
+                      · {hint}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="wb-drawer-foot">
+            <span className="wb-muted" style={{ fontSize: 11 }}>
+              {isDirty ? '有未保存修改' : '未修改（点击可重新校验连接）'}
+            </span>
+            <button
+              type="submit"
+              className={`wb-btn${isDirty ? ' wb-btn-primary' : ''}`}
+              disabled={busy}
+              onClick={(e) => {
+                e.preventDefault();
+                void handleSave();
+              }}
+            >
+              {saving ? '保存并校验中...' : '保存配置'}
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   );

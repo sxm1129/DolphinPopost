@@ -494,6 +494,14 @@ export function Step1Inputs({
   const handleStartAnalyze = async (portraitEdit = false, direction?: Direction) => {
     if (controlsDisabled || editError) return;
     const jobIdAtStart = job.id;
+    if (direction?.vision && (
+      trimDirty ||
+      direction.vision.start !== job.trimStartSec ||
+      direction.vision.end !== job.trimEndSec
+    )) {
+      onError('选段已变化，请先确认新选段并重新勾选付费视觉分析后再启动。');
+      return;
+    }
     const trimWarning = trimDirty ? getTrimInvalidationWarning(job, draft.trimStartSec, draft.trimEndSec) : null;
     const changingTarget = portraitEdit && job.editTarget !== 'person' && hasExistingPlanOrResult;
     const warning = changingTarget ? '一键换人会更改替换对象，' + EDIT_RESET_WARNING + '确定继续吗？'
@@ -515,6 +523,10 @@ export function Step1Inputs({
           ...(direction.video && { models: direction.video }),
         });
         if (!saved || !mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
+        if (direction.vision && (direction.vision.start !== saved.trimStartSec || direction.vision.end !== saved.trimEndSec)) {
+          onError('选段已变化，请重新确认付费视觉分析后再启动。');
+          return;
+        }
         const result = await api.startAnalyze(jobIdAtStart, undefined, true, {
           context: selectionContext(saved),
           confirmVision: direction.vision && { ...direction.vision, updatedAt: saved.updatedAt },
@@ -608,14 +620,28 @@ export function Step1Inputs({
   };
   const trimPendingConfirm = trimDirty && hasExistingPlanOrResult;
   const entryCards = (
-    <div className="wb-entry-cards" role="region" aria-label="主流程入口">
-      <button
-        type="button"
-        className={`wb-entry-card wb-entry-card-btn ${!simple && !sourceEdit ? 'active' : ''}`}
-        aria-pressed={!simple && !sourceEdit}
-        disabled={controlsDisabled || savingDraft}
-        onClick={() => void selectEntryMode('remake')}
+    <div className="wb-entry-cards wb-entry-cards-3" role="group" aria-label="创作模式">
+      <label
+        className={`wb-entry-card wb-entry-card-btn ${!simple && !sourceEdit ? 'active' : ''}${controlsDisabled || savingDraft ? ' disabled' : ''}`}
       >
+        <input
+          type="radio"
+          className="wb-entry-radio"
+          name="replication-mode"
+          id="step1-remake"
+          checked={!simple && !sourceEdit}
+          disabled={controlsDisabled || savingDraft}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+              e.preventDefault();
+              document.getElementById('step1-portrait')?.focus();
+            } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+              e.preventDefault();
+              document.getElementById('step1-source-edit')?.focus();
+            }
+          }}
+          onChange={() => void selectEntryMode('remake')}
+        />
         <div className="wb-entry-card-head">
           <strong>按镜头爆款复刻（改脚本/配音/分屏，最长 60s）</strong>
           <span className={`wb-badge ${!simple && !sourceEdit ? 'wb-badge-accent' : 'wb-badge-muted'}`}>
@@ -623,35 +649,169 @@ export function Step1Inputs({
           </span>
         </div>
         <span className="wb-muted">拆解镜头与字幕，改新主题、克隆配音、B-roll 分屏与定妆首帧。</span>
-      </button>
+      </label>
       <button
         type="button"
-        className={`wb-entry-card wb-entry-card-btn ${simple || (sourceEdit && job.editTarget === 'person') ? 'active' : ''}`}
-        aria-pressed={simple || (sourceEdit && job.editTarget === 'person')}
+        id="step1-portrait"
+        className={`wb-entry-card wb-entry-card-btn ${simple ? 'active' : ''}`}
+        aria-pressed={simple}
         disabled={controlsDisabled || savingDraft}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+            e.preventDefault();
+            document.getElementById('step1-source-edit')?.focus();
+          } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            document.getElementById('step1-remake')?.focus();
+          }
+        }}
         onClick={() => void selectEntryMode('portrait')}
       >
         <div className="wb-entry-card-head">
           <strong>一键换人（4–15s）</strong>
-          <span className={`wb-badge ${simple || (sourceEdit && job.editTarget === 'person') ? 'wb-badge-accent' : 'wb-badge-muted'}`}>
-            {simple || (sourceEdit && job.editTarget === 'person') ? '当前模式' : 'AI 导演'}
+          <span className={`wb-badge ${simple ? 'wb-badge-accent' : 'wb-badge-muted'}`}>
+            {simple ? '当前模式' : 'AI 导演'}
           </span>
         </div>
         <span className="wb-muted">上传原片与目标头像，自动定位主角整段换人，保留原声与动作。</span>
       </button>
+      <label
+        className={`wb-entry-card wb-entry-card-btn ${!simple && sourceEdit ? 'active' : ''}${controlsDisabled || savingDraft ? ' disabled' : ''}`}
+      >
+        <input
+          type="radio"
+          className="wb-entry-radio"
+          name="replication-mode"
+          id="step1-source-edit"
+          checked={!simple && sourceEdit}
+          disabled={controlsDisabled || savingDraft}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+              e.preventDefault();
+              document.getElementById('step1-remake')?.focus();
+            } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+              e.preventDefault();
+              document.getElementById('step1-portrait')?.focus();
+            }
+          }}
+          onChange={() => {
+            if (simple) {
+              setSimple(false);
+              return;
+            }
+            void switchEditMode(true);
+          }}
+        />
+        <div className="wb-entry-card-head">
+          <strong>原视频自由编辑（4–15s）</strong>
+          <span className={`wb-badge ${!simple && sourceEdit ? 'wb-badge-accent' : 'wb-badge-muted'}`}>
+            {!simple && sourceEdit ? '当前模式' : '专业编辑'}
+          </span>
+        </div>
+        <span className="wb-muted">自定义替换人物或商品，精确裁切区间与目标框选，保留原声。</span>
+      </label>
     </div>
   );
   if (simple) {
     const errors = [...preflightErrors];
     if (config?.tools.vision === false) errors.push('自动定位需要本地视觉环境，请在模型与密钥设置中检查，或切换「按镜头爆款复刻」继续。');
-    if (refVideo && (clipSec < 4 || clipSec > 15)) errors.push('换人需要 4–15 秒，请在专业模式调整选段。');
+    if (refVideo && (clipSec < 4 || clipSec > 15)) errors.push('一键换人需要 4–15 秒，请在下方直接拖动选段至 4–15 秒。');
+    const showDirectorTrim = Boolean(
+      refVideo && (clipSec < 4 || clipSec > 15 || (job.refVideoDurationSec && job.refVideoDurationSec > 15)),
+    );
+    const directorTrimControls = showDirectorTrim ? (
+      <div className="wb-dir-trim">
+        <div className="wb-card-title">
+          <span>快速裁切选段（目标 4–15 秒）</span>
+          <span className={clipSec < 4 || clipSec > 15 ? 'wb-badge wb-badge-err' : 'wb-badge wb-badge-ok'}>
+            当前 {clipSec.toFixed(1)}s
+          </span>
+        </div>
+        <div className="wb-grid-2">
+          <div className="wb-field">
+            <label className="wb-label" htmlFor="dir-trim-start">
+              起始时间：{clampedStart.toFixed(1)}s
+            </label>
+            <input
+              id="dir-trim-start"
+              type="range"
+              min={0}
+              max={startMax}
+              step={0.1}
+              value={clampedStart}
+              disabled={controlsDisabled}
+              onFocus={() => onFieldFocus('trimStartSec')}
+              onBlur={() => {
+                endTrimDrag();
+                onFieldBlur('trimStartSec');
+              }}
+              onPointerDown={beginTrimDrag}
+              onPointerUp={endTrimDrag}
+              onPointerCancel={endTrimDrag}
+              onTouchStart={beginTrimDrag}
+              onTouchEnd={endTrimDrag}
+              onTouchCancel={endTrimDrag}
+              onChange={(e) => {
+                const start = Math.max(0, Math.min(Number(e.target.value), startMax));
+                const end = Math.min(maxDur, Math.max(Number((start + minGap).toFixed(1)), clampedEnd));
+                setTrimRange(start, end);
+              }}
+            />
+          </div>
+          <div className="wb-field">
+            <label className="wb-label" htmlFor="dir-trim-end">
+              结束时间：{clampedEnd.toFixed(1)}s
+            </label>
+            <input
+              id="dir-trim-end"
+              type="range"
+              min={endMin}
+              max={maxDur}
+              step={0.1}
+              value={clampedEnd}
+              disabled={controlsDisabled}
+              onFocus={() => onFieldFocus('trimEndSec')}
+              onBlur={() => {
+                endTrimDrag();
+                onFieldBlur('trimEndSec');
+              }}
+              onPointerDown={beginTrimDrag}
+              onPointerUp={endTrimDrag}
+              onPointerCancel={endTrimDrag}
+              onTouchStart={beginTrimDrag}
+              onTouchEnd={endTrimDrag}
+              onTouchCancel={endTrimDrag}
+              onChange={(e) => {
+                const end = Math.max(endMin, Math.min(Number(e.target.value), maxDur));
+                setTrimRange(clampedStart, end);
+              }}
+            />
+          </div>
+        </div>
+        {trimPendingConfirm && (
+          <div className="wb-alert-warn wb-alert-dismissible" role="status">
+            <span>修改裁切区间将清空已有方案与旧产物，是否应用？</span>
+            <div className="wb-row">
+              <button type="button" className="wb-btn wb-btn-sm" disabled={controlsDisabled} onClick={resetTrimFromCurrentJob}>
+                恢复原区间
+              </button>
+              <button type="button" className="wb-btn wb-btn-sm wb-btn-primary" disabled={controlsDisabled} onClick={() => void handleConfirmApplyTrim()}>
+                确认应用新区间
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    ) : undefined;
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         {entryCards}
         <DirectorStart key={JSON.stringify([models.directorScope, refVideo?.id, job.trimStartSec, job.trimEndSec])}
           job={job} models={models} blocked={controlsDisabled || savingDraft} errors={errors}
-          uploading={uploading} progress={uploadProgress} starting={starting} onCancel={handleCancelUpload}
-          onUpload={handleUpload} onAdvanced={() => setSimple(false)} onStart={direction => void handleStartAnalyze(true, direction)}>
+          uploading={uploading} progress={uploadProgress} starting={starting} trimControls={directorTrimControls}
+          trimPending={trimDirty}
+          onCancel={handleCancelUpload} onUpload={handleUpload} onAdvanced={() => setSimple(false)}
+          onStart={direction => void handleStartAnalyze(true, direction)}>
           {refVideo && sourceEdit && job.editTarget === 'person' &&
             <EditSelection
               key={JSON.stringify([job.id, refVideo.id, job.editTarget, job.trimStartSec, job.trimEndSec, job.editBox, isLocked])}
@@ -693,16 +853,6 @@ export function Step1Inputs({
             )}
             {refVideo && <span className="wb-badge wb-badge-ok">已上传 · {refVideo.filename}</span>}
           </div>
-        </div>
-        <div className="wb-radio-group" role="radiogroup" aria-label="复刻方式">
-          {[false, true].map(edit => (
-            <label key={String(edit)} className={sourceEdit === edit ? 'wb-radio-card active' : 'wb-radio-card'}>
-              <input type="radio" name="replication-mode" id={edit ? 'step1-source-edit' : 'step1-remake'}
-                checked={sourceEdit === edit} disabled={controlsDisabled} onChange={() => void switchEditMode(edit)} />
-              <span><strong>{edit ? '原视频编辑' : '按镜头复刻'}</strong><br />
-                {edit ? '换人物或商品，保留原声 · 4–15 秒' : '改文案、分镜和配音 · 最长 60 秒'}</span>
-            </label>
-          ))}
         </div>
         {config && (!config.hasApiKey || !config.baseUrl) &&
           <span className="wb-muted">可先本地拆解。生成前请在右上角配置模型与密钥。</span>}

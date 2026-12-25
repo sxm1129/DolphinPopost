@@ -384,6 +384,7 @@ export function Step2ReviewPlan({
   const [regenLoading, setRegenLoading] = useState(false);
   const [producing, setProducing] = useState(false);
   const [showCostConfirm, setShowCostConfirm] = useState(false);
+  const [preflightBusy, setPreflightBusy] = useState(false);
   const [gapsAccepted, setGapsAccepted] = useState(false);
   const [redoSelection, setRedoSelection] = useState<string[]>([]);
   const [secondaryTimeDrafts, setSecondaryTimeDrafts] = useState<Record<string, string>>({});
@@ -1594,7 +1595,7 @@ export function Step2ReviewPlan({
           )}
         </div>
 
-        {!sourceEdit && <div className="wb-grid-2">
+        <div className="wb-grid-2">
           <div className="wb-field">
             <label className="wb-label" htmlFor="step2-model-video">
               视频生成模型
@@ -1708,7 +1709,7 @@ export function Step2ReviewPlan({
               );
             })()}
           </div>
-        </div>}
+        </div>
 
         {!sourceEdit && <div className="wb-radio-group">
           <label className={`wb-radio-card ${voiceMode === 'native_host' ? 'active' : ''}`}>
@@ -1799,7 +1800,24 @@ export function Step2ReviewPlan({
               <input type="checkbox" checked={gapsAccepted} onChange={e => setGapsAccepted(e.target.checked)} />
               我已检查未跟踪区间，接受这些位置保留原画面
             </label>}
-            {portrait && <PortraitModel choice={portrait} />}
+            {portrait && (
+              <PortraitModel
+                choice={portrait}
+                disabled={isLocked || producing || saving || preflightBusy}
+                onApply={(id, size) => {
+                  if (isLockedRef.current || producingRef.current || preflightBusy) return;
+                  videoModelDirtyRef.current = true;
+                  videoModelRef.current = id;
+                  setVideoModel(id);
+                  videoResolutionDirtyRef.current = true;
+                  videoResolutionRef.current = size;
+                  setVideoResolution(size);
+                  syncMetaDirty();
+                  setShowCostConfirm(false);
+                  void savePlanInternal();
+                }}
+              />
+            )}
           </>
         );
         return (
@@ -1829,6 +1847,7 @@ export function Step2ReviewPlan({
                   portrait={Boolean(plan.portraitEdit)}
                   disabled={reviewDisabled}
                   topNotices={modalNotices}
+                  onBusyChange={setPreflightBusy}
                   cancel={() => setShowCostConfirm(false)}
                   prepare={async () => {
                     onError('');

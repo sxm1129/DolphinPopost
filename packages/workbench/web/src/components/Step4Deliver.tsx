@@ -380,7 +380,7 @@ export function Step4Deliver({
   const safeBlockedStudioUrl = blockedStudioUrl && isSafeHttpUrl(blockedStudioUrl) ? blockedStudioUrl : null;
 
   const handleOpenStudio = async (inline: boolean) => {
-    if (!hasOutput || isLocked || openingStudio || checking) return;
+    if (!hasOutput || isLocked || openingStudio || syncingStudio || checking) return;
     const seq = ++openSeqRef.current;
     setOpeningStudio(true);
     setBlockedStudioUrl(null);
@@ -835,11 +835,46 @@ export function Step4Deliver({
     </>
   );
 
+  const directorActions = director ? (
+    <>
+      {job.plan && onGoStep && (
+        <button
+          type="button"
+          className="wb-btn wb-btn-sm"
+          disabled={isLocked || syncingStudio || openingStudio || Boolean(checking)}
+          onClick={() => onGoStep(2)}
+        >
+          {job.anchorStrategy === 'source_edit' ? '返回②修改整段编辑指令' : '返回②修改方案'}
+        </button>
+      )}
+      <button
+        type="button"
+        className="wb-btn wb-btn-sm"
+        disabled={isLocked || syncingStudio || Boolean(checking) || openingStudio || !hasOutput}
+        onClick={() => void handleOpenStudio(false)}
+      >
+        {openingStudio ? '启动 Studio...' : '在 Studio 精修 ↗'}
+      </button>
+      {job.result?.quality?.status === 'needs_review' &&
+        job.result.quality.canApprove &&
+        job.result.quality.artifactHash && (
+        <button
+          type="button"
+          className="wb-btn wb-btn-sm wb-btn-primary"
+          disabled={isLocked || syncingStudio || openingStudio || Boolean(checking)}
+          onClick={() => void handleQuality('approve')}
+        >
+          {checking === 'approve' ? '提交中…' : '人工验收通过'}
+        </button>
+      )}
+    </>
+  ) : undefined;
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       {director ? (
         <DirectorDelivery key={job.id} report={job.result?.quality} scenes={director.scenes}
-          comparison={comparison} download={download} onSeek={seekBoth}>
+          comparison={comparison} download={download} actions={directorActions} onSeek={seekBoth}>
           {tools}
         </DirectorDelivery>
       ) : tools}

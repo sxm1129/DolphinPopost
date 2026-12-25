@@ -226,7 +226,9 @@ it.each([1, 8])('confirms a single source edit for %i reference shots, including
   expect(container.textContent).not.toMatch(/定妆|克隆旁白|重做所选|分屏|逐句/);
   expect(container.textContent).toContain(`原片 ${count} 镜`);
   expect(container.querySelectorAll('textarea')).toHaveLength(1);
-  expect(container.querySelector('select, input[type="radio"], input[type="checkbox"]')).toBeNull();
+  expect(container.querySelector('input[type="radio"], input[type="checkbox"], #step2-image-model, #step2-anchor-strategy')).toBeNull();
+  expect(container.querySelector('#step2-model-video')).not.toBeNull();
+  expect(container.querySelector('#step2-video-resolution')).not.toBeNull();
   const prompt = container.querySelector('textarea')!;
   act(() => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(prompt, '替换商品');

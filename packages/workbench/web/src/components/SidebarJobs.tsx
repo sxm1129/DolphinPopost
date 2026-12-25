@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { JobRecord, JobStatus } from '../../../shared/types.ts';
 import { qualityBadge } from './QualityReview.tsx';
 
@@ -38,7 +38,7 @@ interface Props {
   loadingMore?: boolean;
   activeJobId: string | null;
   onSelect: (jobId: string) => void;
-  onCreate: () => void;
+  onCreate: (entry?: 'remake' | 'portrait') => void;
   onDelete: (jobId: string) => void | Promise<void>;
   onLoadMore?: () => void;
 }
@@ -55,12 +55,38 @@ export function SidebarJobs({
 }: Props) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [createMenuOpen, setCreateMenuOpen] = useState(false);
+  const splitRef = useRef<HTMLDivElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const menuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     if (confirmDeleteId && !jobs.some((j) => j.id === confirmDeleteId)) {
       setConfirmDeleteId(null);
     }
   }, [jobs, confirmDeleteId]);
+
+  useEffect(() => {
+    if (!createMenuOpen) return;
+    menuItemRefs.current[0]?.focus();
+    const onPointerDown = (e: PointerEvent) => {
+      if (splitRef.current && !splitRef.current.contains(e.target as Node)) {
+        setCreateMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setCreateMenuOpen(false);
+        toggleRef.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [createMenuOpen]);
 
   const handleConfirmDelete = async (jobId: string) => {
     setDeletingId(jobId);
@@ -81,9 +107,82 @@ export function SidebarJobs({
         <span style={{ fontWeight: 600 }}>
           历史任务 ({totalCount > jobs.length ? `${jobs.length}/${totalCount}` : totalCount})
         </span>
-        <button type="button" className="wb-btn wb-btn-primary wb-btn-sm" onClick={onCreate}>
-          + 新建
-        </button>
+        <div
+          className="wb-split-btn"
+          ref={splitRef}
+          onBlur={(e) => {
+            if (!splitRef.current?.contains(e.relatedTarget as Node | null)) {
+              setCreateMenuOpen(false);
+            }
+          }}
+        >
+          <button type="button" className="wb-btn wb-btn-primary wb-btn-sm wb-split-main" onClick={() => onCreate('remake')}>
+            + 新建
+          </button>
+          <button
+            ref={toggleRef}
+            type="button"
+            className="wb-btn wb-btn-primary wb-btn-sm wb-split-toggle"
+            aria-label="选择新建任务类型"
+            aria-haspopup="menu"
+            aria-expanded={createMenuOpen}
+            onClick={() => setCreateMenuOpen((prev) => !prev)}
+          >
+            ▾
+          </button>
+          {createMenuOpen && (
+            <div
+              className="wb-split-menu"
+              role="menu"
+              aria-label="新建任务类型"
+              onKeyDown={(e) => {
+                const items = menuItemRefs.current.filter((el): el is HTMLButtonElement => Boolean(el));
+                if (items.length === 0) return;
+                const cur = items.indexOf(document.activeElement as HTMLButtonElement);
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  items[(cur + 1) % items.length]?.focus();
+                } else if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  items[(cur - 1 + items.length) % items.length]?.focus();
+                } else if (e.key === 'Home') {
+                  e.preventDefault();
+                  items[0]?.focus();
+                } else if (e.key === 'End') {
+                  e.preventDefault();
+                  items[items.length - 1]?.focus();
+                }
+              }}
+            >
+              <button
+                ref={(el) => { menuItemRefs.current[0] = el; }}
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setCreateMenuOpen(false);
+                  toggleRef.current?.focus();
+                  onCreate('remake');
+                }}
+              >
+                <strong>按镜头爆款复刻</strong>
+                <span>改脚本 / 配音 / 分屏（≤60s）</span>
+              </button>
+              <button
+                ref={(el) => { menuItemRefs.current[1] = el; }}
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setCreateMenuOpen(false);
+                  toggleRef.current?.focus();
+                  onCreate('portrait');
+                }}
+              >
+                <strong>一键换人（AI 导演）</strong>
+                <span>锁主角换脸，保留原声（4–15s）</span>
+              </button>
+            </div>
+          )}
+        </div>
       </div>
       <div className="wb-job-list">
         {jobs.length === 0 && (

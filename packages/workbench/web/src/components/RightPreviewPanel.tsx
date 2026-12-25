@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { JobEvent, JobRecord } from '../../../shared/types.ts';
 import { deliveryPreviewUrls, withCacheBuster } from '../api.ts';
 
@@ -6,6 +6,28 @@ interface Props {
   job: JobRecord | null;
   events: JobEvent[];
   trimming?: boolean;
+  step?: 1 | 2 | 3 | 4;
+}
+
+type LogFilter = 'all' | 'progress' | 'issues';
+
+function isRunStartEvent(ev: JobEvent): boolean {
+  const msg = ev.message;
+  return (
+    ev.stage === 'trim' &&
+    /^(正在裁切参考片段|复用已裁切的参考片段)/.test(msg)
+  ) || (
+    ev.stage === 'video_gen' &&
+    /^(提交.+生成|提交切镜视频|复用参数与素材哈希一致的已生成)/.test(msg)
+  );
+}
+
+function isTerminalRunEvent(ev: JobEvent): boolean {
+  return (
+    ev.level === 'error' ||
+    ev.stage === 'done' ||
+    /^(任务|流水线)?(已取消|已中止)/.test(ev.message)
+  );
 }
 
 function formatLogTime(iso: string): string {
@@ -18,8 +40,9 @@ function formatLogTime(iso: string): string {
   return `${hh}:${mm}:${ss}`;
 }
 
-export function RightPreviewPanel({ job, events, trimming }: Props) {
+export function RightPreviewPanel({ job, events, trimming, step }: Props) {
   const [logsOpen, setLogsOpen] = useState(true);
+  const [logFilter, setLogFilter] = useState<LogFilter>('all');
   const [mediaTab, setMediaTab] = useState<'anchor' | 'ref'>('anchor');
   const [failedUrls, setFailedUrls] = useState<Record<string, true>>({});
   const logsBodyRef = useRef<HTMLDivElement>(null);
@@ -35,11 +58,49 @@ export function RightPreviewPanel({ job, events, trimming }: Props) {
       stickToBottomRef.current = true;
       setFailedUrls({});
       setMediaTab('anchor');
+      setLogFilter('all');
     }
     if (logsOpen && stickToBottomRef.current && logsBodyRef.current) {
       logsBodyRef.current.scrollTop = logsBodyRef.current.scrollHeight;
     }
-  }, [lastEventId, logsOpen, job?.id]);
+  }, [lastEventId, logsOpen, job?.id, logFilter]);
+
+  const { annotatedEvents, issueCount, progressCount } = useMemo(() => {
+    let lastRunStartIdx = -1;
+    let issues = 0;
+    let progress = 0;
+    const runBreaks = new Set<number>();
+    let sawTerminalOrError = false;
+    for (let i = 0; i < events.length; i += 1) {
+      const ev = events[i]!;
+      if (ev.level === 'error' || ev.level === 'warn') issues += 1;
+      if (ev.level === 'progress') progress += 1;
+      if (i > 0 && sawTerminalOrError && isRunStartEvent(ev)) {
+        runBreaks.add(i);
+        lastRunStartIdx = i;
+        sawTerminalOrError = false;
+      }
+      if (isTerminalRunEvent(ev)) {
+        sawTerminalOrError = true;
+      }
+    }
+    const items = events.map((ev, index) => ({
+      ev,
+      isRunBreak: runBreaks.has(index),
+      isStale: lastRunStartIdx > 0 && index < lastRunStartIdx,
+    }));
+    return { annotatedEvents: items, issueCount: issues, progressCount: progress };
+  }, [events]);
+
+  const visibleEvents = useMemo(() => {
+    if (logFilter === 'progress') {
+      return annotatedEvents.filter((item) => item.ev.level === 'progress' || item.isRunBreak);
+    }
+    if (logFilter === 'issues') {
+      return annotatedEvents.filter((item) => item.ev.level === 'error' || item.ev.level === 'warn');
+    }
+    return annotatedEvents;
+  }, [annotatedEvents, logFilter]);
 
   const markMediaFailed = (url: string) => {
     setFailedUrls((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
@@ -71,19 +132,14 @@ export function RightPreviewPanel({ job, events, trimming }: Props) {
   };
 
   if (!job) {
-    return (
-      <aside className="wb-right">
-        <div className="wb-preview-stage">
-          <div className="wb-muted">选择或新建一个任务以查看实时预览与日志</div>
-        </div>
-      </aside>
-    );
+    return null;
   }
 
   const refVideo = job.assets?.find((a) => a.role === 'ref_video');
   const reference = job.assets?.find(a => a.role === 'person_image');
   const anchorAsset = job.assets?.find((a) => a.role === 'anchor_image');
   const { outputUrl, reviewSheetUrl } = deliveryPreviewUrls(job);
+  const collapseMediaForDelivery = step === 4 && Boolean(outputUrl);
   const anchorUrl = withCacheBuster(
     job.result?.anchorImageUrl ?? anchorAsset?.url,
     anchorAsset?.createdAt,
@@ -100,106 +156,86 @@ export function RightPreviewPanel({ job, events, trimming }: Props) {
 
   return (
     <aside className="wb-right" aria-label="预览与执行日志">
-      <div className="wb-preview-stage">
-        <div className="wb-card-title">
-          <span>{trimming ? '素材核对' : '预览与对照'}</span>
-          <span className="wb-muted">{job.anchorStrategy === 'source_edit' ? '原视频编辑' : '按镜头复刻'}</span>
+      {collapseMediaForDelivery ? (
+        <div className="wb-preview-stage wb-preview-stage-compact">
+          <div className="wb-card-title">
+            <span>执行日志视图</span>
+            <span className="wb-muted">{job.anchorStrategy === 'source_edit' ? '原视频编辑' : '按镜头复刻'}</span>
+          </div>
+          <span className="wb-muted">成片对比、质检与下载操作已在左侧主视图展开，此处保留运行日志便于排查。</span>
         </div>
-
-        {trimming && !outputUrl && !anchorUrl && (
-          <div className="wb-field">
-            {reference ? <>
-              <span className="wb-label">{job.anchorStrategy === 'source_edit' ? '替换目标图' : '人物参考图'}</span>
-              <img className="wb-media-frame" src={withCacheBuster(reference.url, reference.createdAt)} alt="上传的参考图" />
-            </> : <span className="wb-muted">上传参考图后，可以在这里与选段对照。</span>}
-            {refVideo && <span className="wb-muted">请在选段预览中核对起止时间。{job.anchorStrategy === 'source_edit' &&
-              '多人同框时请只框选一个人，切镜和遮挡之后要再次核对。'}</span>}
+      ) : (
+        <div className="wb-preview-stage">
+          <div className="wb-card-title">
+            <span>{trimming ? '素材核对' : '预览与对照'}</span>
+            <span className="wb-muted">{job.anchorStrategy === 'source_edit' ? '原视频编辑' : '按镜头复刻'}</span>
           </div>
-        )}
-        {otherLimitations.length > 0 && (
-          <div className="wb-alert-warn" role="status">
-            <strong>质检说明：</strong>
-            {otherLimitations.join('；')}
-          </div>
-        )}
-        {zeroCaptionNotes.length > 0 && (
-          <details className="wb-modal-details">
-            <summary>未叠加新字幕（沿用原片画面）</summary>
-            <div className="wb-label">{zeroCaptionNotes.join(' ')}</div>
-          </details>
-        )}
 
-        {outputUrl && (
-          <div className="wb-field">
-            <span className="wb-label">最新成片 MP4</span>
-            {failedUrls[outputUrl] ? (
-              renderMediaError(outputUrl, '成片预览')
-            ) : (
-              <video
-                className="wb-media-frame"
-                controls
-                src={outputUrl}
-                onError={() => markMediaFailed(outputUrl)}
-              />
-            )}
-          </div>
-        )}
-
-        {showRefAndAnchorTabs ? (
-          <div className="wb-field">
-            <div className="wb-media-tabs" role="tablist" aria-label="预览素材切换">
-              {anchorUrl && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === 'anchor'}
-                  className={`wb-media-tab ${activeTab === 'anchor' ? 'active' : ''}`}
-                  onClick={() => setMediaTab('anchor')}
-                >
-                  定妆首帧
-                </button>
-              )}
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'ref'}
-                className={`wb-media-tab ${activeTab === 'ref' ? 'active' : ''}`}
-                onClick={() => setMediaTab('ref')}
-              >
-                参考视频
-              </button>
+          {trimming && !outputUrl && !anchorUrl && (
+            <div className="wb-field">
+              {reference ? <>
+                <span className="wb-label">{job.anchorStrategy === 'source_edit' ? '替换目标图' : '人物参考图'}</span>
+                <img className="wb-media-frame" src={withCacheBuster(reference.url, reference.createdAt)} alt="上传的参考图" />
+              </> : <span className="wb-muted">上传参考图后，可以在这里与选段对照。</span>}
+              {refVideo && <span className="wb-muted">请在选段预览中核对起止时间。{job.anchorStrategy === 'source_edit' &&
+                '多人同框时请只框选一个人，切镜和遮挡之后要再次核对。'}</span>}
             </div>
-            {activeTab === 'anchor' && anchorUrl && (
-              failedUrls[anchorUrl] ? (
-                renderMediaError(anchorUrl, '定妆首帧')
-              ) : (
-                <img
-                  className="wb-media-frame"
-                  src={anchorUrl}
-                  alt="人物定妆照"
-                  onError={() => markMediaFailed(anchorUrl)}
-                />
-              )
-            )}
-            {activeTab === 'ref' && refVideoUrl && (
-              failedUrls[refVideoUrl] ? (
-                renderMediaError(refVideoUrl, '参考视频')
+          )}
+          {otherLimitations.length > 0 && (
+            <div className="wb-alert-warn" role="status">
+              <strong>质检说明：</strong>
+              {otherLimitations.join('；')}
+            </div>
+          )}
+          {zeroCaptionNotes.length > 0 && (
+            <details className="wb-modal-details">
+              <summary>未叠加新字幕（沿用原片画面）</summary>
+              <div className="wb-label">{zeroCaptionNotes.join(' ')}</div>
+            </details>
+          )}
+
+          {outputUrl && (
+            <div className="wb-field">
+              <span className="wb-label">最新成片 MP4</span>
+              {failedUrls[outputUrl] ? (
+                renderMediaError(outputUrl, '成片预览')
               ) : (
                 <video
                   className="wb-media-frame"
                   controls
-                  src={refVideoUrl}
-                  onError={() => markMediaFailed(refVideoUrl)}
+                  src={outputUrl}
+                  onError={() => markMediaFailed(outputUrl)}
                 />
-              )
-            )}
-          </div>
-        ) : (
-          <>
-            {anchorUrl && (
-              <div className="wb-field">
-                <span className="wb-label">当前人物定妆首帧</span>
-                {failedUrls[anchorUrl] ? (
+              )}
+            </div>
+          )}
+
+          {showRefAndAnchorTabs ? (
+            <div className="wb-field">
+              <div className="wb-media-tabs" role="tablist" aria-label="预览素材切换">
+                {anchorUrl && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === 'anchor'}
+                    className={`wb-media-tab ${activeTab === 'anchor' ? 'active' : ''}`}
+                    onClick={() => setMediaTab('anchor')}
+                  >
+                    定妆首帧
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'ref'}
+                  className={`wb-media-tab ${activeTab === 'ref' ? 'active' : ''}`}
+                  onClick={() => setMediaTab('ref')}
+                >
+                  参考视频
+                </button>
+              </div>
+              {activeTab === 'anchor' && anchorUrl && (
+                failedUrls[anchorUrl] ? (
                   renderMediaError(anchorUrl, '定妆首帧')
                 ) : (
                   <img
@@ -208,14 +244,10 @@ export function RightPreviewPanel({ job, events, trimming }: Props) {
                     alt="人物定妆照"
                     onError={() => markMediaFailed(anchorUrl)}
                   />
-                )}
-              </div>
-            )}
-
-            {!outputUrl && !anchorUrl && refVideoUrl && (
-              <div className="wb-field">
-                <span className="wb-label">已上传参考视频</span>
-                {failedUrls[refVideoUrl] ? (
+                )
+              )}
+              {activeTab === 'ref' && refVideoUrl && (
+                failedUrls[refVideoUrl] ? (
                   renderMediaError(refVideoUrl, '参考视频')
                 ) : (
                   <video
@@ -224,30 +256,64 @@ export function RightPreviewPanel({ job, events, trimming }: Props) {
                     src={refVideoUrl}
                     onError={() => markMediaFailed(refVideoUrl)}
                   />
-                )}
-              </div>
-            )}
-          </>
-        )}
+                )
+              )}
+            </div>
+          ) : (
+            <>
+              {anchorUrl && (
+                <div className="wb-field">
+                  <span className="wb-label">当前人物定妆首帧</span>
+                  {failedUrls[anchorUrl] ? (
+                    renderMediaError(anchorUrl, '定妆首帧')
+                  ) : (
+                    <img
+                      className="wb-media-frame"
+                      src={anchorUrl}
+                      alt="人物定妆照"
+                      onError={() => markMediaFailed(anchorUrl)}
+                    />
+                  )}
+                </div>
+              )}
 
-        {reviewSheetUrl && (
-          <div className="wb-field">
-            <span className="wb-label">成片抽帧质检图</span>
-            {failedUrls[reviewSheetUrl] ? (
-              renderMediaError(reviewSheetUrl, '质检图')
-            ) : (
-              <img
-                className="wb-media-frame"
-                src={reviewSheetUrl}
-                alt="成片抽帧质检"
-                onError={() => markMediaFailed(reviewSheetUrl)}
-              />
-            )}
-          </div>
-        )}
-      </div>
+              {!outputUrl && !anchorUrl && refVideoUrl && (
+                <div className="wb-field">
+                  <span className="wb-label">已上传参考视频</span>
+                  {failedUrls[refVideoUrl] ? (
+                    renderMediaError(refVideoUrl, '参考视频')
+                  ) : (
+                    <video
+                      className="wb-media-frame"
+                      controls
+                      src={refVideoUrl}
+                      onError={() => markMediaFailed(refVideoUrl)}
+                    />
+                  )}
+                </div>
+              )}
+            </>
+          )}
 
-      <div className="wb-logs">
+          {reviewSheetUrl && (
+            <div className="wb-field">
+              <span className="wb-label">成片抽帧质检图</span>
+              {failedUrls[reviewSheetUrl] ? (
+                renderMediaError(reviewSheetUrl, '质检图')
+              ) : (
+                <img
+                  className="wb-media-frame"
+                  src={reviewSheetUrl}
+                  alt="成片抽帧质检"
+                  onError={() => markMediaFailed(reviewSheetUrl)}
+                />
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className={`wb-logs${collapseMediaForDelivery ? ' wb-logs-expanded' : ''}`}>
         <button
           type="button"
           className="wb-logs-head"
@@ -259,29 +325,57 @@ export function RightPreviewPanel({ job, events, trimming }: Props) {
           <span>{logsOpen ? '▼ 收起' : '▲ 展开'}</span>
         </button>
         {logsOpen && (
-          <div id="wb-logs-body" className="wb-logs-body" ref={logsBodyRef} onScroll={handleLogsScroll}>
-            {events.length === 0 && <span className="wb-muted">暂无日志</span>}
-            {events.map((ev) => {
-              const ts = formatLogTime(ev.createdAt);
-              return (
-                <div
-                  key={ev.id}
-                  style={{
-                    color:
-                      ev.level === 'error'
-                        ? 'var(--err)'
-                        : ev.level === 'warn'
-                          ? 'var(--warn)'
-                          : ev.level === 'progress'
-                            ? 'var(--accent)'
-                            : 'var(--text-1)',
-                  }}
-                >
-                  {ts && <span className="wb-log-time">{ts} </span>}[{ev.stage}] {ev.message}
-                </div>
-              );
-            })}
-          </div>
+          <>
+            {events.length > 0 && (
+              <div className="wb-logs-filters" role="group" aria-label="日志筛选">
+                {([
+                  ['all', `全部 ${events.length}`],
+                  ['progress', `进度 ${progressCount}`],
+                  ['issues', `警报 ${issueCount}`],
+                ] as const).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    aria-pressed={logFilter === key}
+                    className={`wb-log-filter-btn${logFilter === key ? ' active' : ''}`}
+                    onClick={() => setLogFilter(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div
+              id="wb-logs-body"
+              className="wb-logs-body"
+              role="log"
+              aria-live="polite"
+              ref={logsBodyRef}
+              onScroll={handleLogsScroll}
+            >
+              {visibleEvents.length === 0 && (
+                <span className="wb-muted">{events.length === 0 ? '暂无日志' : '当前筛选下无日志'}</span>
+              )}
+              {visibleEvents.map(({ ev, isRunBreak, isStale }) => {
+                const ts = formatLogTime(ev.createdAt);
+                const levelTag = ev.level === 'error' ? '[错误] ' : ev.level === 'warn' ? '[警告] ' : '';
+                return (
+                  <div key={ev.id}>
+                    {isRunBreak && (
+                      <div className="wb-log-divider" role="separator">新一轮运行</div>
+                    )}
+                    <div
+                      className={`wb-log-${ev.level === 'error' ? 'error' : ev.level === 'warn' ? 'warn' : ev.level === 'progress' ? 'progress' : 'info'}${isStale ? ' wb-log-stale' : ''}`}
+                    >
+                      {ts && <span className="wb-log-time">{ts} </span>}
+                      {levelTag}
+                      [{ev.stage}] {ev.message}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
         )}
       </div>
     </aside>

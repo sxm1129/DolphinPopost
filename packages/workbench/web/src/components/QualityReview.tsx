@@ -179,6 +179,22 @@ export function QualityReview({ report, sourceEdit, disabled, pending, onCheck, 
     if (score === undefined || (key === 'motion' && events && !events.reference && !events.other)) return [];
     return { key, score };
   });
+  const plainSummary = !report
+    ? '尚未执行本地质检。点击右上角「重新质检（本地）」即可免费对比原片与成片。'
+    : report.status === 'accepted'
+      ? report.manual
+        ? '已由人工确认验收通过，可放心下载交付或前往 Studio 精修。'
+        : '画面、切点与节奏均达到自动通过线，可直接下载成片交付。'
+      : report.status === 'needs_iteration'
+        ? `检测到 ${flagged > 0 ? `${flagged} 个镜头` : standalone.length > 0 ? `${standalone.length} 处问题` : '关键项'}存在明显偏差，建议对照原片定位后返回步骤②调整重做。`
+        : !report.canApprove
+          ? '自动质检尚未完成或缺少必要证据，暂不可人工验收，请查看下方原因并重新质检。'
+          : flagged > 0
+            ? `整体已接近原片，但有 ${flagged} 个镜头建议人工快速复核后再决定是否验收交付。`
+            : standalone.length > 0
+              ? `整体已生成完成，请核对下方 ${standalone.length} 处待定位差异后再确认验收。`
+              : '整体已生成完成，请播放整片核对人物、口型与声音后确认验收。';
+  const hasTechDetails = metrics.length > 0 || shots.length > 0;
   return (
     <section className="wb-card wb-quality" aria-label="成片质检" aria-busy={Boolean(pending)}>
       <div className="wb-card-title">
@@ -192,60 +208,48 @@ export function QualityReview({ report, sourceEdit, disabled, pending, onCheck, 
           {pending === 'recheck' ? '质检中…' : '重新质检（本地）'}
         </button>
       </div>
-      {!report && <span className="wb-muted">这份成片暂无质检报告。可在本地对比参考片，不会调用付费生成。</span>}
-      {report && (
-        <>
-          <div className="wb-row">
-            {shots.some(s => s.continuousEdit) && <span className="wb-label">替换达标仅表示局部编辑可用，整片仍按综合分和切点验收。</span>}
+      <div className="wb-quality-summary">
+        <div className="wb-quality-summary-text">
+          <strong>{plainSummary}</strong>
+          {report && shots.some(s => s.continuousEdit) && (
+            <span className="wb-label">替换达标仅表示局部编辑可用，整片仍按综合分和切点验收。</span>
+          )}
+        </div>
+        {report && (
+          <div className="wb-quality-summary-stats">
             {typeof report.composite === 'number' && (
-              <>
-                <strong className={scoreClass('composite', report.composite)}>综合相似度 {pct(report.composite)}</strong>
+              <div className="wb-quality-stat">
+                <span className="wb-label">综合相似度 </span>
+                <strong className={scoreClass('composite', report.composite)}>{pct(report.composite)}</strong>
                 <span className="wb-label">自动通过线 {pct(FIDELITY_LIMITS.composite[1])}</span>
-              </>
+              </div>
             )}
             {cuts && (
-              <span className="wb-label">
-                {cuts.reference ? `切点命中 ${cuts.matched}/${cuts.reference}` : '参考片无切点'} · 成片 {cuts.actual} 个切点
-              </span>
+              <div className="wb-quality-stat">
+                <span className="wb-label">切点对齐 </span>
+                <strong>{cuts.reference ? `${cuts.matched}/${cuts.reference}` : `${cuts.actual} 个`}</strong>
+                <span className="wb-label">{cuts.reference ? `成片 ${cuts.actual} 个切点` : '参考片无切点'}</span>
+              </div>
             )}
-            {events && <span className="wb-label">{motionSummary(events)}</span>}
+            {shots.length > 0 && (
+              <div className="wb-quality-stat">
+                <span className="wb-label">待复核镜头 </span>
+                <strong className={flagged > 0 ? 'wb-quality-borderline' : undefined}>{flagged}/{shots.length}</strong>
+                <span className="wb-label">{flagged > 0 ? '建议核对' : '全部达标'}</span>
+              </div>
+            )}
           </div>
-          {metrics.length > 0 && (
-            <div className="wb-quality-metrics">
-              {metrics.map(({ key, score }) => (
-                <div key={key} className="wb-field">
-                  <span className="wb-label">{dimensions[key]}</span>
-                  <strong className={scoreClass(key, score)}>{pct(score)}</strong>
-                  <span className="wb-label" title="自动通过线">≥ {pct(FIDELITY_LIMITS[key][1])}</span>
-                </div>
-              ))}
-            </div>
-          )}
+        )}
+      </div>
+      {report && events && (
+        <div className="wb-label">{motionSummary(events)}</div>
+      )}
+      {report && (
+        <>
           {report.reasons.length > 0 && (
             <ul className="wb-quality-reasons">
               {report.reasons.map((reason, i) => <li key={i}>{reason}</li>)}
             </ul>
-          )}
-          {shots.length > 0 && (
-            <details className="wb-quality-shots" key={report.checkedAt} open={flagged > 0}>
-              <summary>
-                分镜诊断 · {shots.length} 镜{flagged > 0 && ` · ${flagged} 镜需检查`}
-                <span className="wb-label">单镜自动通过线 {pct(FIDELITY_LIMITS.shot[1])}</span>
-              </summary>
-              {shots.some(s => s.visual?.length) && (
-                <p className="wb-label">本地视觉对比（参考 → 成片） · {shots.some(s => s.visual?.some(v => v.instance || v.regions))
-                  ? '局部替换按目标与保护区域验收，整体前景仅供参考' : `主体外观 ≥ ${pct(VISUAL_LIMITS.subject[1])}`} · 场景语义 ≥ {pct(VISUAL_LIMITS.semantic[1])} · 分数为抽帧相似度，人物身份和复杂情节请结合画面核实。</p>
-              )}
-              {shots.some(s => s.visual?.some(v => v.scopedScene)) && (
-                <p className="wb-label">框选替换通过身份、轨迹和保护检查后，原片场景语义须 ≥ {pct(VISUAL_LIMITS.semantic[0])}，
-                  预期替换场景和目标外背景均须 ≥ {pct(VISUAL_LIMITS.semantic[1])}。背景至少可见 {pct(SCENE_LIMITS.minCoverage)}，
-                  目标外变化不超过 {pct(SCENE_LIMITS.maxOutside)}，平均色差不超过 {SCENE_LIMITS.maxError}/255。</p>
-              )}
-              <ol>
-                {shots.map((shot) => <ShotDiagnosis key={shot.shot} shot={shot}
-                  issues={report.issues.filter((issue) => issue.shot === shot.shot)} onSeek={onSeek} />)}
-              </ol>
-            </details>
           )}
           {standalone.length > 0 && (
             <div className="wb-quality-issues">
@@ -258,6 +262,45 @@ export function QualityReview({ report, sourceEdit, disabled, pending, onCheck, 
                 </div>
               ))}
             </div>
+          )}
+          {hasTechDetails && (
+            <details className="wb-quality-tech" open={report.status === 'needs_iteration'}>
+              <summary>
+                技术指标与分镜诊断{shots.length > 0 ? `（${shots.length} 镜${flagged > 0 ? ` · ${flagged} 镜需检查` : ''}）` : ''}
+              </summary>
+              {metrics.length > 0 && (
+                <div className="wb-quality-metrics" style={{ marginTop: 8 }}>
+                  {metrics.map(({ key, score }) => (
+                    <div key={key} className="wb-field">
+                      <span className="wb-label">{dimensions[key]}</span>
+                      <strong className={scoreClass(key, score)}>{pct(score)}</strong>
+                      <span className="wb-label" title="自动通过线">≥ {pct(FIDELITY_LIMITS[key][1])}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {shots.length > 0 && (
+                <details className="wb-quality-shots" key={report.checkedAt} open={flagged > 0} style={{ marginTop: 8 }}>
+                  <summary>
+                    分镜诊断 · {shots.length} 镜{flagged > 0 && ` · ${flagged} 镜需检查`}
+                    <span className="wb-label">单镜自动通过线 {pct(FIDELITY_LIMITS.shot[1])}</span>
+                  </summary>
+                  {shots.some(s => s.visual?.length) && (
+                    <p className="wb-label">本地视觉对比（参考 → 成片） · {shots.some(s => s.visual?.some(v => v.instance || v.regions))
+                      ? '局部替换按目标与保护区域验收，整体前景仅供参考' : `主体外观 ≥ ${pct(VISUAL_LIMITS.subject[1])}`} · 场景语义 ≥ {pct(VISUAL_LIMITS.semantic[1])} · 分数为抽帧相似度，人物身份和复杂情节请结合画面核实。</p>
+                  )}
+                  {shots.some(s => s.visual?.some(v => v.scopedScene)) && (
+                    <p className="wb-label">框选替换通过身份、轨迹和保护检查后，原片场景语义须 ≥ {pct(VISUAL_LIMITS.semantic[0])}，
+                      预期替换场景和目标外背景均须 ≥ {pct(VISUAL_LIMITS.semantic[1])}。背景至少可见 {pct(SCENE_LIMITS.minCoverage)}，
+                      目标外变化不超过 {pct(SCENE_LIMITS.maxOutside)}，平均色差不超过 {SCENE_LIMITS.maxError}/255。</p>
+                  )}
+                  <ol>
+                    {shots.map((shot) => <ShotDiagnosis key={shot.shot} shot={shot}
+                      issues={report.issues.filter((issue) => issue.shot === shot.shot)} onSeek={onSeek} />)}
+                  </ol>
+                </details>
+              )}
+            </details>
           )}
         </>
       )}

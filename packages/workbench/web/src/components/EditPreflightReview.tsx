@@ -7,6 +7,7 @@ interface Props {
   portrait: boolean;
   disabled: boolean;
   topNotices?: ReactNode;
+  onBusyChange?: (busy: boolean) => void;
   prepare: () => Promise<EditConfirmation | null>;
   submit: (confirmation: TicketedEdit) => void;
   cancel: () => void;
@@ -49,15 +50,21 @@ function Result({ result }: { result: EditPreflight }) {
   </div>;
 }
 
-export function EditPreflightReview({ jobId, portrait, disabled, topNotices, prepare, submit, cancel, children }: Props) {
+export function EditPreflightReview({ jobId, portrait, disabled, topNotices, onBusyChange, prepare, submit, cancel, children }: Props) {
   const [review, setReview] = useState<{ result: EditPreflight; confirmation: EditConfirmation } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const active = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
   const result = review?.result;
   const expires = result?.expiresAt ? Date.parse(result.expiresAt) : Infinity;
   const expired = '预检已过期，请刷新预检。';
+
+  useEffect(() => {
+    onBusyChangeRef.current?.(busy);
+  }, [busy]);
 
   useEffect(() => {
     active.current = true;
@@ -65,6 +72,7 @@ export function EditPreflightReview({ jobId, portrait, disabled, topNotices, pre
       active.current = false;
       abortRef.current?.abort();
       abortRef.current = null;
+      onBusyChangeRef.current?.(false);
     };
   }, []);
 

@@ -18,6 +18,8 @@ interface Props {
   uploading: string | null;
   progress: number;
   starting: boolean;
+  trimControls?: ReactNode;
+  trimPending?: boolean;
   onCancel: () => void;
   onUpload: (role: Role, file?: File) => void;
   onStart: (direction: Direction) => void;
@@ -25,7 +27,7 @@ interface Props {
   children?: ReactNode;
 }
 
-export function DirectorStart({ job, models, blocked, errors, uploading, progress, starting, onCancel,
+export function DirectorStart({ job, models, blocked, errors, uploading, progress, starting, trimControls, trimPending, onCancel,
   onUpload, onAdvanced, onStart, children }: Props) {
   const [video, setVideo] = useState('');
   const [vision, setVision] = useState('');
@@ -40,7 +42,7 @@ export function DirectorStart({ job, models, blocked, errors, uploading, progres
   const llms = visionModels(models, job.models.llm);
   const analyzer = llms.includes(vision) ? vision : llms[0];
   const scope = models.directorScope;
-  const ready = clip && image && !blocked && errors.length === 0;
+  const ready = Boolean(clip && image && !blocked && !trimPending && errors.length === 0);
   const upload = (role: Role, label: string, hint: string) => {
     const asset = role === 'ref_video' ? clip : image;
     const url = asset && withCacheBuster(asset.url, asset.id);
@@ -66,7 +68,13 @@ export function DirectorStart({ job, models, blocked, errors, uploading, progres
     </div>
     {uploading && <button className="wb-btn" onClick={onCancel}>取消上传</button>}
     {clip && <span className="wb-muted">选段 {job.trimStartSec}–{job.trimEndSec} 秒
-      {job.refVideoDurationSec && job.refVideoDurationSec > job.trimEndSec ? ' · 仅处理所选片段，可在专业模式调整' : ''}</span>}
+      {job.refVideoDurationSec && job.refVideoDurationSec > job.trimEndSec
+        ? trimControls ? ' · 仅处理所选片段，可在下方或专业模式调整' : ' · 仅处理所选片段，可在专业模式调整'
+        : ''}</span>}
+    {trimControls}
+    {trimPending && (
+      <span className="wb-muted">选段已调整，请先等待自动保存或点击「确认应用新区间」后再启动分析。</span>
+    )}
     {children}
     {clip && selected && <div className="dir-option">
       <label htmlFor="director-video">{video ? '生成模型' : '推荐生成模型'}</label>
@@ -78,9 +86,9 @@ export function DirectorStart({ job, models, blocked, errors, uploading, progres
     </div>}
     {clip && !selected && <div className="wb-alert-warn">暂无可推荐的生成模型。可先在本机分析，再到专业模式配置生成模型。</div>}
     {clip && analyzer && scope && <div className="dir-option">
-      <label className="wb-row"><input id="director-vision" type="checkbox" disabled={blocked}
-        checked={enabled} onChange={e => setEnabled(e.target.checked)} />用视觉大模型解读动作与情节</label>
-      {enabled && <>
+      <label className="wb-row"><input id="director-vision" type="checkbox" disabled={blocked || trimPending}
+        checked={enabled && !trimPending} onChange={e => setEnabled(e.target.checked)} />用视觉大模型解读动作与情节</label>
+      {enabled && !trimPending && <>
         <select aria-label="视觉导演模型" className="wb-select" value={analyzer} disabled={blocked}
           onChange={e => setVision(e.target.value)}>
           {llms.map(id => <option key={id}>{id}</option>)}
@@ -92,10 +100,10 @@ export function DirectorStart({ job, models, blocked, errors, uploading, progres
     <button className="wb-btn wb-btn-primary dir-start-btn" disabled={!ready} type="button"
       onClick={() => ready && onStart({
         video: selected && { video:selected.id, videoResolution:selected.size },
-        vision: enabled && analyzer && scope ? { model: analyzer, scope, asset:clip.id,
+        vision: clip && enabled && !trimPending && analyzer && scope ? { model: analyzer, scope, asset:clip.id,
           start:job.trimStartSec, end:job.trimEndSec } : undefined,
       })}>
-      {starting ? '正在启动…' : enabled && analyzer && scope ? '同意付费分析并生成复刻方案' : '本地生成复刻方案'}
+      {starting ? '正在启动…' : enabled && !trimPending && analyzer && scope ? '同意付费分析并生成复刻方案' : '本地生成复刻方案'}
     </button>
     <span className="wb-muted">先核对人物和预算，再决定是否生成视频。换商品、改文案或调整裁切请进入专业模式。</span>
   </section>;

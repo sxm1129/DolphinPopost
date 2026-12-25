@@ -9,6 +9,7 @@ interface Props {
   onSeek: (reference: number, output?: number) => void;
   comparison: ReactNode;
   download: ReactNode;
+  actions?: ReactNode;
   children: ReactNode;
 }
 
@@ -46,7 +47,7 @@ function reviewPoints(report: QualityReport) {
   return points.sort((a, b) => (a.output ?? a.at) - (b.output ?? b.at));
 }
 
-export function DirectorDelivery({ report, scenes, onSeek, comparison, download, children }: Props) {
+export function DirectorDelivery({ report, scenes, onSeek, comparison, download, actions, children }: Props) {
   const badge = qualityBadge(report);
   const points = report && report.status !== 'accepted' ? reviewPoints(report) : [];
   return <>
@@ -59,6 +60,11 @@ export function DirectorDelivery({ report, scenes, onSeek, comparison, download,
         {download}
       </div>
       {comparison}
+      {actions && (
+        <div className="wb-director-actions" role="group" aria-label="成片处理操作">
+          {actions}
+        </div>
+      )}
       {!report && <div className="wb-label">暂无质检报告。展开下方高级选项，重新进行本地质检。</div>}
       {report && report.status !== 'accepted' && !points.length && (
         <div className="wb-label">{report.reasons[0] || '请播放整片，核对画面和声音。'}</div>

@@ -769,14 +769,14 @@ export function App() {
         </div>
       </header>
 
-      <div className="wb-body">
+      <div className={`wb-body${!activeJob ? ' wb-body-no-right' : ''}`}>
         <SidebarJobs
           jobs={jobs}
           total={jobsTotal}
           loadingMore={loadingMoreJobs}
           activeJobId={activeJob?.id ?? null}
           onSelect={(id) => void handleSelectJob(id)}
-          onCreate={() => void handleCreateJob()}
+          onCreate={(entry) => void handleCreateJob(entry)}
           onDelete={handleDeleteJob}
           onLoadMore={() => void handleLoadMoreJobs()}
         />
@@ -976,7 +976,7 @@ export function App() {
           )}
         </main>
 
-        <RightPreviewPanel job={activeJob} events={events} trimming={step === 1} />
+        <RightPreviewPanel job={activeJob} events={events} trimming={step === 1} step={step} />
       </div>
 
       {settingsOpen && (
