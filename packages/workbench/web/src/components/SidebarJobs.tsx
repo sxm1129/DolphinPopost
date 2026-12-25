@@ -1,7 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { JobRecord, JobStatus } from '../../../shared/types.ts';
 import { qualityBadge } from './QualityReview.tsx';
-import { DEFAULT_JOB_TITLE } from '../api.ts';
 
 const STATUS_META: Record<JobStatus, { label: string; cls: string }> = {
   draft: { label: '草稿', cls: 'wb-badge-muted' },
@@ -63,15 +62,6 @@ export function SidebarJobs({
     }
   }, [jobs, confirmDeleteId]);
 
-  const labelCounts = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const job of jobs) {
-      const label = job.topic || job.title;
-      counts.set(label, (counts.get(label) ?? 0) + 1);
-    }
-    return counts;
-  }, [jobs]);
-
   const handleConfirmDelete = async (jobId: string) => {
     setDeletingId(jobId);
     try {
@@ -86,10 +76,10 @@ export function SidebarJobs({
   const hasMore = typeof total === 'number' && jobs.length < total && Boolean(onLoadMore);
 
   return (
-    <aside className="wb-sidebar">
+    <aside className="wb-sidebar" aria-label="历史复刻任务">
       <div className="wb-sidebar-head">
         <span style={{ fontWeight: 600 }}>
-          历史复刻任务 ({totalCount > jobs.length ? `${jobs.length}/${totalCount}` : totalCount})
+          历史任务 ({totalCount > jobs.length ? `${jobs.length}/${totalCount}` : totalCount})
         </span>
         <button type="button" className="wb-btn wb-btn-primary wb-btn-sm" onClick={onCreate}>
           + 新建
@@ -109,8 +99,13 @@ export function SidebarJobs({
           const isConfirming = confirmDeleteId === job.id;
           const isDeleting = deletingId === job.id;
           const label = job.topic || job.title;
-          const showShortTime = label === DEFAULT_JOB_TITLE || (labelCounts.get(label) ?? 0) > 1;
-          const shortTime = showShortTime ? formatShortTime(job.createdAt) : '';
+          const shortTime = formatShortTime(job.createdAt);
+          const modeTag =
+            job.anchorStrategy === 'source_edit'
+              ? job.editTarget === 'person'
+                ? '换人'
+                : '编辑'
+              : '复刻';
 
           return (
             <div
@@ -128,7 +123,10 @@ export function SidebarJobs({
                     {label}
                   </div>
                   <div className="wb-job-meta">
-                    <span className={`wb-badge ${st.cls}`}>{st.label}</span>
+                    <span className="wb-row" style={{ gap: 4 }}>
+                      <span className={`wb-badge ${st.cls}`}>{st.label}</span>
+                      <span className="wb-job-mode-tag">{modeTag}</span>
+                    </span>
                     {shortTime && <span className="wb-job-time">{shortTime}</span>}
                   </div>
                 </button>
@@ -136,7 +134,6 @@ export function SidebarJobs({
                   <button
                     type="button"
                     className="wb-btn wb-btn-sm wb-job-delete-btn"
-                    style={{ padding: '2px 6px', fontSize: 11 }}
                     aria-label={`删除任务 ${label}`}
                     disabled={isDeleting}
                     onClick={() => setConfirmDeleteId(job.id)}

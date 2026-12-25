@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { trackAt, type DirectorPlan, type EditTrack, type JobAsset } from '../../../shared/types.ts';
 import { withCacheBuster } from '../api.ts';
+import './Director.css';
 
 const reasons = { anchor:'主角', motion:'局部快动', recovery:'重新出现', coverage:'补帧' };
 
@@ -40,7 +41,7 @@ export function DirectorReview({ plan, clip, track }: { plan: DirectorPlan; clip
         </div>
       </article>;
     })}
-    {plan.scenes.length > 6 && <button className="wb-btn wb-btn-sm" onClick={() => setAll(!all)}>
+    {plan.scenes.length > 6 && <button type="button" className="wb-btn wb-btn-sm" onClick={() => setAll(!all)}>
       {all ? '收起更多镜头' : '展开其余 ' + (plan.scenes.length - 6) + ' 镜'}</button>}
   </section>;
 }

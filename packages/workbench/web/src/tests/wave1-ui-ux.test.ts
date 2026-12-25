@@ -1,0 +1,333 @@
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { GroupedModels, JobRecord, WorkbenchPublicConfig } from '../../../shared/types.ts';
+import { EMPTY_MODELS, FALLBACK_CONFIG } from '../api.ts';
+import { EditPreflightReview, formatQuoteAmount } from '../components/EditPreflightReview.tsx';
+import { SidebarJobs } from '../components/SidebarJobs.tsx';
+import { Step2ReviewPlan } from '../components/Step2ReviewPlan.tsx';
+import { Step3Progress } from '../components/Step3Progress.tsx';
+
+let container: HTMLElement;
+let root: Root;
+
+function makeJob(overrides: Partial<JobRecord> = {}): JobRecord {
+  return {
+    id: 'job-w1',
+    title: '一键换人任务',
+    status: 'draft',
+    stage: 'upload',
+    autoRun: false,
+    topic: '',
+    trimStartSec: 0,
+    trimEndSec: 8,
+    refVideoDurationSec: 12,
+    anchorStrategy: 'source_edit',
+    editTarget: 'person',
+    voiceMode: 'native_host',
+    refAudioText: '',
+    models: { llm: '', image: '', video: 'provider/vid-1', videoResolution: '480P', tts: '' },
+    plan: null,
+    estimate: null,
+    result: null,
+    errorMessage: null,
+    workDir: '/tmp/job-w1',
+    createdAt: '2026-12-25T10:30:00Z',
+    updatedAt: '2026-12-25T10:30:00Z',
+    assets: [],
+    ...overrides,
+  };
+}
+
+function makeConfig(): WorkbenchPublicConfig {
+  return {
+    ...FALLBACK_CONFIG,
+    baseUrl: 'https://maas.example.test',
+    hasApiKey: true,
+    maskedApiKey: 'sk-***',
+    defaults: { llm: '', image: '', video: '', videoResolution: '480P', tts: '' },
+  };
+}
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+});
+
+describe('Wave 1 UI/UE/UX regressions', () => {
+  it('formats trailing zeros in preflight quote amounts without losing sub-cent precision', () => {
+    expect(formatQuoteAmount('4.500000', 'CNY')).toBe('CNY 4.50');
+    expect(formatQuoteAmount('5.400000', 'CNY')).toBe('CNY 5.40');
+    expect(formatQuoteAmount('1.502', 'CNY')).toBe('CNY 1.502');
+    expect(formatQuoteAmount('0.004500', 'CNY')).toBe('CNY 0.0045');
+    expect(formatQuoteAmount('4', 'USD')).toBe('USD 4.00');
+    expect(formatQuoteAmount('~2.5', 'CNY')).toBe('CNY ~2.5');
+    expect(formatQuoteAmount('   ', 'CNY')).toBe('未提供');
+    expect(formatQuoteAmount('4.5', '')).toBe('4.50');
+    expect(formatQuoteAmount(undefined, 'CNY')).toBe('未提供');
+  });
+
+  it('always displays timestamp and mode tag on unique portrait jobs in SidebarJobs', () => {
+    const portrait = makeJob({ id: 'j-p', title: '一键换人任务', anchorStrategy: 'source_edit', editTarget: 'person' });
+    const objEdit = makeJob({ id: 'j-e', title: '物体替换', anchorStrategy: 'source_edit', editTarget: 'object' });
+    const remake = makeJob({ id: 'j-r', title: '咖啡机种草', anchorStrategy: 'faithful_bg', editTarget: undefined });
+
+    act(() =>
+      root.render(
+        createElement(SidebarJobs, {
+          jobs: [portrait, objEdit, remake],
+          activeJobId: 'j-p',
+          onSelect: vi.fn(),
+          onCreate: vi.fn(),
+          onDelete: vi.fn(),
+        }),
+      ),
+    );
+
+    const times = container.querySelectorAll('.wb-job-time');
+    expect(times).toHaveLength(3);
+    const modeTags = Array.from(container.querySelectorAll('.wb-job-mode-tag'), (el) => el.textContent);
+    expect(modeTags).toEqual(['换人', '编辑', '复刻']);
+  });
+
+  it('renders sticky modal body/footer slots in EditPreflightReview and formats live quote cleanly', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          preflight: {
+            mode: 'quoted',
+            ticket: 't-1',
+            currency: 'CNY',
+            estimated: '4.500000',
+            reserve: '5.400000',
+          },
+        }),
+      ),
+    );
+
+    act(() =>
+      root.render(
+        createElement(EditPreflightReview, {
+          jobId: 'job-w1',
+          portrait: true,
+          disabled: false,
+          prepare: async () => ({
+            confirmClips: true as const,
+            confirmSourceEdit: true as const,
+            planVersion: 'v1',
+            confirmedQuote: 'q1',
+            confirmedPlan: {
+              referenceDurationSec: 8,
+              shotCount: 1,
+              hasSplitScreen: false,
+              anchorPrompt: '',
+              beats: [],
+              shots: [{ id: 'source-edit', kind: 'host_talk' as const, seconds: 8, aspect: '9:16' as const, prompt: '换人' }],
+            },
+          }),
+          submit: vi.fn(),
+          cancel: vi.fn(),
+          children: createElement('div', null, 'summary'),
+        }),
+      ),
+    );
+
+    expect(container.querySelector('.wb-modal-body')).not.toBeNull();
+    expect(container.querySelector('.wb-modal-foot')).not.toBeNull();
+
+    const checkBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('同意上传并预检'))!;
+    await act(async () => {
+      checkBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('CNY 4.50');
+    expect(container.textContent).toContain('CNY 5.40');
+    expect(container.textContent).not.toContain('4.500000');
+  });
+
+  it('shows progress bar, wait hint, elapsed timer, and paid-stage cancel confirm in Step3Progress', async () => {
+    const confirmMock = vi.fn(() => false);
+    vi.stubGlobal('confirm', confirmMock);
+    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-25T12:00:00Z'));
+      const queuedJob = makeJob({
+        status: 'queued',
+        stage: 'video_gen',
+        updatedAt: '2026-12-25T11:55:00Z',
+      });
+      act(() =>
+        root.render(
+          createElement(Step3Progress, {
+            job: queuedJob,
+            onJobUpdated: vi.fn(),
+            onError: vi.fn(),
+          }),
+        ),
+      );
+      expect(container.textContent).toContain('排队已等待 05:00');
+      expect(container.querySelector('.wb-stage-row-active')).toBeNull();
+
+      // Transitioning from queued -> generating on the same stage resets the elapsed timer
+      const job = makeJob({
+        status: 'generating',
+        stage: 'video_gen',
+        updatedAt: new Date(Date.now() - 65_000).toISOString(),
+      });
+      act(() =>
+        root.render(
+          createElement(Step3Progress, {
+            job,
+            onJobUpdated: vi.fn(),
+            onError: vi.fn(),
+          }),
+        ),
+      );
+      const bar = container.querySelector('[role="progressbar"]')!;
+      expect(bar).not.toBeNull();
+      expect(bar.getAttribute('aria-valuenow')).toBe('43');
+      expect(container.textContent).toContain('云端模型生成中，通常需要 5–12 分钟');
+      expect(container.textContent).toContain('01:05');
+
+      act(() => {
+        vi.advanceTimersByTime(2000);
+      });
+      expect(container.textContent).toContain('01:07');
+
+      // Cancelling during paid generating stage requires confirmation
+      const cancelBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('取消当前任务'))!;
+      await act(async () => cancelBtn.click());
+      expect(confirmMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      act(() => root.unmount());
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps an enabled Step 2 nav button when clone_narration fails missing ref_audio', () => {
+    const job = makeJob({
+      anchorStrategy: 'faithful_bg',
+      editTarget: undefined,
+      voiceMode: 'clone_narration',
+      status: 'failed',
+      stage: 'video_gen',
+      assets: [],
+      plan: {
+        referenceDurationSec: 8,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: '测试',
+        beats: [],
+        shots: [{ id: 'host-01', kind: 'host_talk', seconds: 8, aspect: '9:16', prompt: '口播' }],
+      },
+    });
+    const onGoStep = vi.fn();
+    act(() =>
+      root.render(
+        createElement(Step3Progress, {
+          job,
+          onJobUpdated: vi.fn(),
+          onError: vi.fn(),
+          onGoStep,
+        }),
+      ),
+    );
+    const editBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('返回 ② 修改脚本'))!;
+    expect(editBtn).toBeDefined();
+    expect(editBtn.disabled).toBe(false);
+    act(() => editBtn.click());
+    expect(onGoStep).toHaveBeenCalledWith(2);
+  });
+
+  it('deduplicates onGoStep(2) retry buttons on failed Stage 2 source_edit jobs', () => {
+    const job = makeJob({
+      status: 'failed',
+      stage: 'video_gen',
+      plan: {
+        referenceDurationSec: 8,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: '',
+        beats: [],
+        shots: [{ id: 'source-edit', kind: 'host_talk', seconds: 8, aspect: '9:16', prompt: '换人' }],
+      },
+    });
+    const onGoStep = vi.fn();
+    act(() =>
+      root.render(
+        createElement(Step3Progress, {
+          job,
+          onJobUpdated: vi.fn(),
+          onError: vi.fn(),
+          onGoStep,
+        }),
+      ),
+    );
+    const goStep2Btns = [...container.querySelectorAll('button')].filter((b) =>
+      b.textContent?.includes('返回②') || b.textContent?.includes('返回步骤②'),
+    );
+    expect(goStep2Btns).toHaveLength(1);
+  });
+
+  it('allows clearing secondary shot start time input cleanly with Backspace in Step2ReviewPlan', () => {
+    const catalog: GroupedModels = { ...EMPTY_MODELS, video: ['provider/vid-1'], all: ['provider/vid-1'] };
+    const job = makeJob({
+      anchorStrategy: 'faithful_bg',
+      editTarget: undefined,
+      status: 'awaiting_confirm',
+      stage: 'plan',
+      plan: {
+        referenceDurationSec: 8,
+        shotCount: 2,
+        hasSplitScreen: true,
+        anchorPrompt: '测试定妆照',
+        beats: [{ index: 0, startSec: 0, endSec: 8, originalText: '原句', newText: '新句', maxChars: 20 }],
+        shots: [
+          { id: 'host-01', kind: 'host_talk', seconds: 8, aspect: '9:16', prompt: '主口播' },
+          { id: 'broll-01', kind: 'broll', mode: 'split_screen', seconds: 3.7, aspect: '9:16', prompt: '副镜', splitStartSec: 1.5, splitEndSec: 5.2 },
+        ],
+      },
+    });
+
+    act(() =>
+      root.render(
+        createElement(Step2ReviewPlan, {
+          job,
+          config: makeConfig(),
+          models: catalog,
+          onJobUpdated: vi.fn(),
+          onError: vi.fn(),
+        }),
+      ),
+    );
+
+    const startInput = container.querySelector<HTMLInputElement>('input[aria-label="broll-01 开始时间（秒）"]')!;
+    expect(startInput.value).toBe('1.5');
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(startInput, '');
+      startInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(startInput.value).toBe('');
+
+    // Blur without typing restores canonical saved value (React delegates onBlur via focusout)
+    act(() => {
+      startInput.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    });
+    expect(startInput.value).toBe('1.5');
+  });
+});

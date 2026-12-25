@@ -386,6 +386,7 @@ export function Step2ReviewPlan({
   const [showCostConfirm, setShowCostConfirm] = useState(false);
   const [gapsAccepted, setGapsAccepted] = useState(false);
   const [redoSelection, setRedoSelection] = useState<string[]>([]);
+  const [secondaryTimeDrafts, setSecondaryTimeDrafts] = useState<Record<string, string>>({});
   const costDialogRef = useRef<HTMLDivElement>(null);
   const costPrevFocusRef = useRef<HTMLElement | null>(null);
 
@@ -481,6 +482,7 @@ export function Step2ReviewPlan({
       setVoiceModeDirty(false);
       setShowCostConfirm(false);
       setRedoSelection([]);
+      setSecondaryTimeDrafts({});
     }
   }, [isLocked]);
 
@@ -507,6 +509,7 @@ export function Step2ReviewPlan({
       setRewriteWarningAcked(false);
       if (!ownSave) setShowCostConfirm(false);
       setRedoSelection([]);
+      setSecondaryTimeDrafts({});
     }
   }, [serverPlan]);
 
@@ -870,6 +873,7 @@ export function Step2ReviewPlan({
       setMetaDirty(false);
       setVoiceModeDirty(false);
       setRedoSelection([]);
+      setSecondaryTimeDrafts({});
       if (planChanged) {
         setRewriteWarningAcked(false);
         setShowCostConfirm(false);
@@ -1379,18 +1383,29 @@ export function Step2ReviewPlan({
                         step="0.1"
                         min={0}
                         max={MAX_TOTAL_DURATION_SEC}
-                        className="wb-input"
+                        aria-label={`${shot.id} 开始时间（秒）`}
+                        className="wb-input wb-price-num"
                         style={{ width: 76, marginLeft: 4 }}
-                        value={shot.splitStartSec ?? plan.splitStartSec ?? 1.5}
+                        value={secondaryTimeDrafts[`${shot.id}:start`] ?? String(shot.splitStartSec ?? plan.splitStartSec ?? 1.5)}
                         disabled={editDisabled}
                         onChange={(e) => {
-                          if (e.target.value === '') return;
-                          const v = Number(e.target.value);
+                          const raw = e.target.value;
+                          setSecondaryTimeDrafts((prev) => ({ ...prev, [`${shot.id}:start`]: raw }));
+                          if (raw.trim() === '') return;
+                          const v = Number(raw);
                           if (!Number.isFinite(v)) return;
                           const endVal = shot.splitEndSec ?? plan.splitEndSec ?? 5.2;
                           updateShotPatch(shot.id, {
                             splitStartSec: v,
                             seconds: computeSecondaryShotDuration(v, endVal, maxClipSec),
+                          });
+                        }}
+                        onBlur={() => {
+                          setSecondaryTimeDrafts((prev) => {
+                            if (!(`${shot.id}:start` in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[`${shot.id}:start`];
+                            return next;
                           });
                         }}
                       />
@@ -1402,18 +1417,29 @@ export function Step2ReviewPlan({
                         step="0.1"
                         min={0.1}
                         max={MAX_TOTAL_DURATION_SEC}
-                        className="wb-input"
+                        aria-label={`${shot.id} 结束时间（秒）`}
+                        className="wb-input wb-price-num"
                         style={{ width: 76, marginLeft: 4 }}
-                        value={shot.splitEndSec ?? plan.splitEndSec ?? 5.2}
+                        value={secondaryTimeDrafts[`${shot.id}:end`] ?? String(shot.splitEndSec ?? plan.splitEndSec ?? 5.2)}
                         disabled={editDisabled}
                         onChange={(e) => {
-                          if (e.target.value === '') return;
-                          const v = Number(e.target.value);
+                          const raw = e.target.value;
+                          setSecondaryTimeDrafts((prev) => ({ ...prev, [`${shot.id}:end`]: raw }));
+                          if (raw.trim() === '') return;
+                          const v = Number(raw);
                           if (!Number.isFinite(v)) return;
                           const startVal = shot.splitStartSec ?? plan.splitStartSec ?? 1.5;
                           updateShotPatch(shot.id, {
                             splitEndSec: v,
                             seconds: computeSecondaryShotDuration(startVal, v, maxClipSec),
+                          });
+                        }}
+                        onBlur={() => {
+                          setSecondaryTimeDrafts((prev) => {
+                            if (!(`${shot.id}:end` in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[`${shot.id}:end`];
+                            return next;
                           });
                         }}
                       />
@@ -1760,27 +1786,9 @@ export function Step2ReviewPlan({
         </div>
       </div>
 
-      {showCostConfirm && (
-        <div
-          className="wb-drawer-backdrop"
-          onClick={() => setShowCostConfirm(false)}
-        >
-          <div
-            ref={costDialogRef}
-            tabIndex={-1}
-            className="wb-drawer"
-            role="dialog"
-            aria-modal="true"
-            aria-label={sourceEdit ? '原视频编辑费用确认' : redoClipIds.length ? '指定重做费用确认' : '生成费用确认'}
-            style={{ maxWidth: 520, margin: 'auto', height: 'auto', maxHeight: '80vh', borderRadius: 12 }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="wb-card-title">
-              <span>{sourceEdit ? '原视频编辑费用确认' : redoClipIds.length ? '指定重做费用确认' : '生成费用确认'}</span>
-              <button type="button" className="wb-btn wb-btn-sm" onClick={() => setShowCostConfirm(false)}>
-                取消
-              </button>
-            </div>
+      {showCostConfirm && (() => {
+        const modalNotices = (
+          <>
             {(isDirty || metaDirty || voiceModeDirty) && (
               <div className="wb-alert-warn" role="status">
                 当前有未保存的修改，下方预估为保存前报价。若保存后报价变化，需要再次确认。
@@ -1792,43 +1800,72 @@ export function Step2ReviewPlan({
               我已检查未跟踪区间，接受这些位置保留原画面
             </label>}
             {portrait && <PortraitModel choice={portrait} />}
-            {sourceEdit ? (
-              <EditPreflightReview
-                key={JSON.stringify([job.id, editQuote, job.trimStartSec, job.trimEndSec, models.meta?.[editModel]])}
-                jobId={job.id}
-                portrait={Boolean(plan.portraitEdit)}
-                disabled={reviewDisabled}
-                cancel={() => setShowCostConfirm(false)}
-                prepare={async () => {
-                  onError('');
-                  const confirmation = await prepareConfirmation();
-                  return confirmation && { ...confirmation, confirmSourceEdit: true };
-                }}
-                submit={edit => void executeProduce(edit)}
-              >
-                <SourceEditCostReview job={job} plan={plan} model={editModel} />
-              </EditPreflightReview>
-            ) : (
-              <>
-                <ClipCostReview plan={plan} activeClips={activeClips} estimate={job.estimate} redoClipIds={redoClipIds} />
-                <div className="wb-row" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
-                  <button type="button" className="wb-btn" onClick={() => setShowCostConfirm(false)}>
-                    返回修改
-                  </button>
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-primary"
-                    disabled={reviewDisabled}
-                    onClick={() => void executeProduce()}
-                  >
-                    确认并开始付费生成
-                  </button>
-                </div>
-              </>
-            )}
+          </>
+        );
+        return (
+          <div
+            className="wb-modal-backdrop"
+            onClick={() => setShowCostConfirm(false)}
+          >
+            <div
+              ref={costDialogRef}
+              tabIndex={-1}
+              className="wb-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label={sourceEdit ? '原视频编辑费用确认' : redoClipIds.length ? '指定重做费用确认' : '生成费用确认'}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="wb-modal-head">
+                <span>{sourceEdit ? '原视频编辑费用确认' : redoClipIds.length ? '指定重做费用确认' : '生成费用确认'}</span>
+                <button type="button" className="wb-btn wb-btn-sm" onClick={() => setShowCostConfirm(false)}>
+                  取消
+                </button>
+              </div>
+              {sourceEdit ? (
+                <EditPreflightReview
+                  key={JSON.stringify([job.id, editQuote, job.trimStartSec, job.trimEndSec, models.meta?.[editModel]])}
+                  jobId={job.id}
+                  portrait={Boolean(plan.portraitEdit)}
+                  disabled={reviewDisabled}
+                  topNotices={modalNotices}
+                  cancel={() => setShowCostConfirm(false)}
+                  prepare={async () => {
+                    onError('');
+                    const confirmation = await prepareConfirmation();
+                    return confirmation && { ...confirmation, confirmSourceEdit: true };
+                  }}
+                  submit={edit => void executeProduce(edit)}
+                >
+                  <SourceEditCostReview job={job} plan={plan} model={editModel} />
+                </EditPreflightReview>
+              ) : (
+                <>
+                  <div className="wb-modal-body">
+                    {modalNotices}
+                    <ClipCostReview plan={plan} activeClips={activeClips} estimate={job.estimate} redoClipIds={redoClipIds} />
+                  </div>
+                  <div className="wb-modal-foot">
+                    <div className="wb-row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+                      <button type="button" className="wb-btn" onClick={() => setShowCostConfirm(false)}>
+                        返回修改
+                      </button>
+                      <button
+                        type="button"
+                        className="wb-btn wb-btn-primary"
+                        disabled={reviewDisabled}
+                        onClick={() => void executeProduce()}
+                      >
+                        确认并开始付费生成
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

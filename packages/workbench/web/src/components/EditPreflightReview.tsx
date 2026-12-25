@@ -6,10 +6,25 @@ interface Props {
   jobId: string;
   portrait: boolean;
   disabled: boolean;
+  topNotices?: ReactNode;
   prepare: () => Promise<EditConfirmation | null>;
   submit: (confirmation: TicketedEdit) => void;
   cancel: () => void;
   children: ReactNode;
+}
+
+export function formatQuoteAmount(raw: string | undefined, currency: string): string {
+  if (!raw) return '未提供';
+  const trimmed = raw.trim();
+  if (!trimmed) return '未提供';
+  const cur = currency.trim();
+  const m = /^(\d+)(?:\.(\d+))?$/.exec(trimmed);
+  if (!m) return [cur, trimmed].filter(Boolean).join(' ');
+  const intPart = m[1]!;
+  const fracRaw = m[2] ?? '';
+  const fracTrimmed = fracRaw.replace(/0+$/, '');
+  const frac = fracTrimmed.length >= 2 ? fracTrimmed : fracTrimmed.padEnd(2, '0');
+  return [cur, `${intPart}.${frac}`].filter(Boolean).join(' ');
 }
 
 function Result({ result }: { result: EditPreflight }) {
@@ -17,18 +32,24 @@ function Result({ result }: { result: EditPreflight }) {
   return <div className="wb-field" role="status" style={{ overflowWrap: 'anywhere' }}>
     {result.mode === 'quoted' ? <>
       <strong>MaaS 实时报价</strong>
-      <span>预估费用 · {result.estimated ? currency + ' ' + result.estimated : '未提供'}</span>
-      <span>预留金额 · {result.reserve ? currency + ' ' + result.reserve : '未提供'}</span>
+      <div className="wb-row wb-price-num" style={{ justifyContent: 'space-between' }}>
+        <span className="wb-label">预估费用</span>
+        <strong>{result.estimated ? formatQuoteAmount(result.estimated, currency) : '未提供'}</strong>
+      </div>
+      <div className="wb-row wb-price-num" style={{ justifyContent: 'space-between' }}>
+        <span className="wb-label">预留金额</span>
+        <strong>{result.reserve ? formatQuoteAmount(result.reserve, currency) : '未提供'}</strong>
+      </div>
       <span className="wb-alert-warn">输入视频也可能按秒计费。预估和预留金额都不是扣费上限，实际费用以平台结算为准。</span>
     </> : result.mode === 'cached'
       ? <strong>本地缓存或已有任务 · 不发起新的付费生成</strong>
       : <strong className="wb-alert-warn">兼容模式 · 无实时报价，实际费用以平台账单为准。</strong>}
-    {result.expiresAt && <span>有效期至 <time dateTime={result.expiresAt}>{new Date(result.expiresAt).toLocaleString()}</time></span>}
+    {result.expiresAt && <span className="wb-price-num wb-label">有效期至 <time dateTime={result.expiresAt}>{new Date(result.expiresAt).toLocaleString()}</time></span>}
     {result.warning && <span className="wb-alert-warn">{result.warning}</span>}
   </div>;
 }
 
-export function EditPreflightReview({ jobId, portrait, disabled, prepare, submit, cancel, children }: Props) {
+export function EditPreflightReview({ jobId, portrait, disabled, topNotices, prepare, submit, cancel, children }: Props) {
   const [review, setReview] = useState<{ result: EditPreflight; confirmation: EditConfirmation } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -85,41 +106,46 @@ export function EditPreflightReview({ jobId, portrait, disabled, prepare, submit
   };
 
   return <>
-    {result ? <>
-      <details><summary>查看提交素材、指令与本地估算</summary>{children}</details>
-      <Result result={result} />
-    </> : children}
-    <span className="wb-muted">
-      预检或刷新时会先保存修改。获取实时报价需要上传裁切原片（含原声）、目标图及编辑指令至 MaaS。预检不会启动付费生成。
-    </span>
-    {error && <div className="wb-alert-warn" role="alert">{error}</div>}
-    <div className="wb-row" style={{ justifyContent: 'flex-end' }}>
-      <button
-        type="button"
-        className="wb-btn"
-        onClick={() => {
-          abortRef.current?.abort();
-          abortRef.current = null;
-          cancel();
-        }}
-      >
-        返回修改
-      </button>
-      <button type="button" className="wb-btn" disabled={disabled || busy} onClick={() => void check()}>
-        {busy ? '预检中…' : result || error ? '刷新预检' : '同意上传并预检'}
-      </button>
-      <button type="button" className="wb-btn wb-btn-primary" disabled={disabled || busy || !review}
-        onClick={() => {
-          if (!review || disabled || busy) return;
-          if (Date.now() >= expires) {
-            setReview(null);
-            setError(expired);
-            return;
-          }
-          submit({ ...review.confirmation, editTicket: review.result.ticket });
-        }}>
-        {result?.mode === 'cached' ? '使用缓存继续' : portrait ? '确认费用并一键换人' : '确认并开始付费生成'}
-      </button>
+    <div className="wb-modal-body">
+      {topNotices}
+      {result ? <>
+        <details className="wb-modal-details"><summary>查看提交素材、指令与本地估算</summary>{children}</details>
+        <Result result={result} />
+      </> : children}
+    </div>
+    <div className="wb-modal-foot">
+      <span className="wb-muted" style={{ fontSize: 12 }}>
+        预检或刷新时会先保存修改。获取实时报价需要上传裁切原片（含原声）、目标图及编辑指令至 MaaS，预检不会启动付费生成。
+      </span>
+      {error && <div className="wb-alert-warn" role="alert">{error}</div>}
+      <div className="wb-row" style={{ justifyContent: 'flex-end' }}>
+        <button
+          type="button"
+          className="wb-btn"
+          onClick={() => {
+            abortRef.current?.abort();
+            abortRef.current = null;
+            cancel();
+          }}
+        >
+          返回修改
+        </button>
+        <button type="button" className="wb-btn" disabled={disabled || busy} onClick={() => void check()}>
+          {busy ? '预检中…' : result || error ? '刷新预检' : '同意上传并预检'}
+        </button>
+        <button type="button" className="wb-btn wb-btn-primary" disabled={disabled || busy || !review}
+          onClick={() => {
+            if (!review || disabled || busy) return;
+            if (Date.now() >= expires) {
+              setReview(null);
+              setError(expired);
+              return;
+            }
+            submit({ ...review.confirmation, editTicket: review.result.ticket });
+          }}>
+          {result?.mode === 'cached' ? '使用缓存继续' : portrait ? '确认费用并一键换人' : '确认并开始付费生成'}
+        </button>
+      </div>
     </div>
   </>;
 }

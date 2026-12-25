@@ -90,11 +90,16 @@ export function RightPreviewPanel({ job, events, trimming }: Props) {
   );
   const refVideoUrl = !trimming && refVideo ? withCacheBuster(refVideo.url, refVideo.createdAt) : undefined;
   const limitations = job.result?.limitations ?? [];
+  const foldZeroCaptions = Boolean(job.plan?.director) || job.anchorStrategy === 'source_edit';
+  const zeroCaptionNotes = foldZeroCaptions
+    ? limitations.filter((note) => /^The (fill|plan) has 0 caption lines;/.test(note))
+    : [];
+  const otherLimitations = limitations.filter((note) => !zeroCaptionNotes.includes(note));
   const showRefAndAnchorTabs = Boolean(refVideoUrl && (anchorUrl || outputUrl));
   const activeTab = showRefAndAnchorTabs ? (mediaTab === 'anchor' && !anchorUrl ? 'ref' : mediaTab) : 'anchor';
 
   return (
-    <aside className="wb-right">
+    <aside className="wb-right" aria-label="预览与执行日志">
       <div className="wb-preview-stage">
         <div className="wb-card-title">
           <span>{trimming ? '素材核对' : '预览与对照'}</span>
@@ -111,11 +116,17 @@ export function RightPreviewPanel({ job, events, trimming }: Props) {
               '多人同框时请只框选一个人，切镜和遮挡之后要再次核对。'}</span>}
           </div>
         )}
-        {limitations.length > 0 && (
+        {otherLimitations.length > 0 && (
           <div className="wb-alert-warn" role="status">
             <strong>质检说明：</strong>
-            {limitations.join('；')}
+            {otherLimitations.join('；')}
           </div>
+        )}
+        {zeroCaptionNotes.length > 0 && (
+          <details className="wb-modal-details">
+            <summary>未叠加新字幕（沿用原片画面）</summary>
+            <div className="wb-label">{zeroCaptionNotes.join(' ')}</div>
+          </details>
         )}
 
         {outputUrl && (

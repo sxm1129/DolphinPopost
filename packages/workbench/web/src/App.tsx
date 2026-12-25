@@ -735,7 +735,7 @@ export function App() {
     !!activeJob &&
     (!!activeJob.plan?.director ||
       (!activeJob.plan &&
-        (activeJob.status === 'draft' || activeJob.status === 'failed') &&
+        ['draft', 'queued', 'analyzing', 'failed', 'cancelled'].includes(activeJob.status) &&
         activeJob.anchorStrategy === 'source_edit' &&
         activeJob.editTarget === 'person'));
   const step2Done =

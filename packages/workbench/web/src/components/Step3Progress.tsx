@@ -60,11 +60,36 @@ export function getStep3ActionConfirmMessage(
   return getReanalyzeWarning(job);
 }
 
+const STAGE_WAIT_HINTS: Partial<Record<JobStage, string>> = {
+  describe: '本地 FFmpeg / OCR / ASR 拆解中，通常需要 20–60 秒（免费）',
+  video_gen: '云端模型生成中，通常需要 5–12 分钟，请勿关闭本机服务',
+  render: '本地高清合成与成片渲染中，通常需要 1–4 分钟',
+};
+
+function formatElapsed(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const mm = String(Math.floor(s / 60)).padStart(2, '0');
+  const ss = String(s % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
+}
+
 export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
   const [cancelling, setCancelling] = useState(false);
   const [cancelPending, setCancelPending] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [reanalyzing, setReanalyzing] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const isRunning = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
+  const runKey = isRunning ? `${job.id}:${job.status}:${job.stage}` : '';
+  const [runStart, setRunStart] = useState<{ key: string; startedAtMs: number } | null>(() => {
+    if (!isRunning) return null;
+    const parsed = Date.parse(job.updatedAt);
+    const now = Date.now();
+    return {
+      key: `${job.id}:${job.status}:${job.stage}`,
+      startedAtMs: Number.isFinite(parsed) && parsed <= now ? parsed : now,
+    };
+  });
   const jobIdRef = useRef(job.id);
   const mountedRef = useRef(true);
   const onJobUpdatedRef = useRef(onJobUpdated);
@@ -83,7 +108,6 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
   const sourceEdit = job.anchorStrategy === 'source_edit';
   const stages = sourceEdit ? EDIT_STAGES : STAGES;
   const activeIdx = stages.findIndex((s) => s.id === job.stage);
-  const isRunning = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
   const isFailed = job.status === 'failed';
   const isCancelled = job.status === 'cancelled';
   const canRetry = isFailed || isCancelled;
@@ -114,11 +138,43 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
   useEffect(() => {
     if (!isRunning) {
       setCancelPending(false);
+      setRunStart(null);
+      return;
     }
-  }, [isRunning]);
+    const now = Date.now();
+    setNowMs(now);
+    setRunStart((prev) => {
+      if (prev && prev.key === runKey) return prev;
+      const parsed = Date.parse(job.updatedAt);
+      return {
+        key: runKey,
+        startedAtMs: Number.isFinite(parsed) && parsed <= now ? parsed : now,
+      };
+    });
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [isRunning, runKey, job.updatedAt]);
+
+  const elapsedSec =
+    isRunning && runStart && runStart.key === runKey
+      ? Math.max(0, Math.floor((nowMs - runStart.startedAtMs) / 1000))
+      : 0;
+  const completedCount =
+    job.stage === 'done' && job.status === 'completed'
+      ? stages.length
+      : activeIdx >= 0
+        ? activeIdx
+        : 0;
+  const progressPct = Math.round((completedCount / Math.max(1, stages.length)) * 100);
 
   const handleCancel = async () => {
     if (actionBusy || cancelPending) return;
+    if (
+      (job.status === 'generating' || job.status === 'rendering') &&
+      !window.confirm('当前处于生成/渲染阶段，取消将尝试中止本机流程，但已提交到 MaaS 平台的远端任务仍可能继续计费。确定取消吗？')
+    ) {
+      return;
+    }
     const jobIdAtStart = job.id;
     setCancelling(true);
     setCancelPending(true);
@@ -231,7 +287,7 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
           )}
           {canRetry && (
             <>
-              {job.plan && onGoStep && (
+              {job.plan && onGoStep && (!reviewRetryCost || missingCloneAudio) && (
                 <button
                   type="button"
                   className="wb-btn wb-btn-sm"
@@ -328,6 +384,28 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
         </div>
       )}
 
+      <div className="wb-field" style={{ gap: 6 }}>
+        <div className="wb-row wb-price-num" style={{ justifyContent: 'space-between', fontSize: 12 }}>
+          <span className="wb-label">
+            总体进度 {completedCount} / {stages.length}
+            {isRunning && (job.status === 'queued'
+              ? ` · 排队已等待 ${formatElapsed(elapsedSec)}`
+              : ` · 当前阶段已耗时 ${formatElapsed(elapsedSec)}`)}
+          </span>
+          <span className="wb-muted">{progressPct}%</span>
+        </div>
+        <div
+          className="wb-progress-track"
+          role="progressbar"
+          aria-label="流水线总体进度"
+          aria-valuenow={progressPct}
+          aria-valuemin={0}
+          aria-valuemax={100}
+        >
+          <div className="wb-progress-fill" style={{ width: `${Math.max(isRunning ? 4 : 0, progressPct)}%` }} />
+        </div>
+      </div>
+
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         {stages.map((st, idx) => {
           const isCurrent = st.id === job.stage;
@@ -370,9 +448,9 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
             borderColor = 'var(--warn)';
             bgColor = 'var(--warn-soft)';
           } else if (isStageRunning) {
-            icon = job.status === 'queued' ? '◌' : '●';
+            icon = job.status === 'queued' ? '◌' : '';
             badgeCls = 'wb-badge-accent';
-            badgeText = job.status === 'queued' ? '排队中' : '执行中';
+            badgeText = job.status === 'queued' ? '排队中' : `执行中 · ${formatElapsed(elapsedSec)}`;
             borderColor = 'var(--accent)';
           } else if (isStageAwaiting) {
             icon = '◐';
@@ -385,23 +463,39 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
             st.id === 'speech_check' && job.voiceMode === 'clone_narration'
               ? '分屏合成 & 克隆配音质检'
               : st.label;
+          const waitHint =
+            isStageRunning && job.status !== 'queued'
+              ? st.id === 'plan'
+                ? sourceEdit
+                  ? '正在定位前景目标并生成整段编辑方案，请稍候'
+                  : '正在生成分镜方案与文案改写，请稍候'
+                : STAGE_WAIT_HINTS[st.id]
+              : undefined;
+          const isActivelyExecuting = isStageRunning && job.status !== 'queued';
 
           return (
             <div
               key={st.id}
-              className="wb-row"
-              style={{
-                justifyContent: 'space-between',
-                padding: '8px 10px',
-                borderRadius: 7,
-                background: bgColor,
-                border: `1px solid ${borderColor}`,
-              }}
+              className={`wb-stage-row${isActivelyExecuting ? ' wb-stage-row-active' : ''}`}
+              style={isActivelyExecuting ? undefined : { background: bgColor, borderColor }}
             >
-              <span>
-                {icon} {stageLabel}
+              <div style={{ minWidth: 0 }}>
+                <div className="wb-row" style={{ gap: 8 }}>
+                  {isStageRunning && job.status !== 'queued' ? (
+                    <span className="wb-stage-spinner" aria-hidden="true" />
+                  ) : (
+                    <span aria-hidden="true">{icon}</span>
+                  )}
+                  <span>{stageLabel}</span>
+                </div>
+                {waitHint && <div className="wb-stage-sub">{waitHint}</div>}
+              </div>
+              <span className={`wb-badge ${badgeCls}`}>
+                {isStageRunning && job.status !== 'queued' && (
+                  <span className="wb-stage-dot-pulse" style={{ marginRight: 5 }} aria-hidden="true" />
+                )}
+                {badgeText}
               </span>
-              <span className={`wb-badge ${badgeCls}`}>{badgeText}</span>
             </div>
           );
         })}

@@ -106,12 +106,17 @@ export function SourceEditCostReview({ job, plan, model }: { job: JobRecord; pla
       <strong>替换对象 · {EDIT_LABEL[job.editTarget ?? 'auto']}</strong>
       {plan.editTrack && <span className="wb-label">模型仍会收到整段裁切原片。本地合成仅采用{plan.portraitEdit ? '头部及轮廓过渡区' : plan.editTrack.segmentation ? '目标可见轮廓内' : '目标框内'}的生成画面，
         保护其他检测到的主体。跟踪丢失时保留原画面。</span>}
-      <span style={{ whiteSpace: 'pre-wrap' }}>{sourceEditPrompt(job.editTarget, plan.shots[0]?.prompt ?? '', plan.editTrack)}</span>
-      <strong>整段编辑 1 次 · {seconds(plan.shots[0]!.seconds)} · {job.models.videoResolution}</strong>
-      <span>{complete ? '单次预估' : '单次视频输出预估'} · {formatEstimatePrice(
-        complete ? estimate.totalCny : output ?? null, estimate?.currency, '暂无报价',
-      )}</span>
-      {estimate?.omittedCosts?.length ? <span>未计入项 · {estimate.omittedCosts.join('、')}</span> : null}
+      <details className="wb-modal-details">
+        <summary>查看发送给模型的完整指令与坐标</summary>
+        <div className="wb-prompt-pre">{sourceEditPrompt(job.editTarget, plan.shots[0]?.prompt ?? '', plan.editTrack)}</div>
+      </details>
+      <div className="wb-row wb-price-num" style={{ justifyContent: 'space-between' }}>
+        <strong>整段编辑 1 次 · {seconds(plan.shots[0]!.seconds)} · {job.models.videoResolution}</strong>
+        <span>{complete ? '单次预估' : '单次视频输出预估'} · <strong>{formatEstimatePrice(
+          complete ? estimate.totalCny : output ?? null, estimate?.currency, '暂无报价',
+        )}</strong></span>
+      </div>
+      {estimate?.omittedCosts?.length ? <span className="wb-label">未计入项 · {estimate.omittedCosts.join('、')}</span> : null}
       {!complete && <div className="wb-alert-warn" role="status">报价不完整，实际费用以平台账单为准。</div>}
     </div>
   );

@@ -512,7 +512,9 @@ export function Step4Deliver({
     );
   };
   const limitations = job.result?.limitations ?? [];
-  const captionNotes = director ? limitations.filter(note => /^The (fill|plan) has 0 caption lines;/.test(note)) : [];
+  const captionNotes = (director || job.anchorStrategy === 'source_edit')
+    ? limitations.filter(note => /^The (fill|plan) has 0 caption lines;/.test(note))
+    : [];
   const warnings = limitations.filter(note => !captionNotes.includes(note));
   const quality = hasOutput && (
     <QualityReview
@@ -672,7 +674,12 @@ export function Step4Deliver({
   );
   const tools = (
     <>
-      {captionNotes.length > 0 && <div className="wb-label">未叠加新字幕。{captionNotes.join(' ')}</div>}
+      {captionNotes.length > 0 && (
+        <details className="wb-modal-details">
+          <summary>未叠加新字幕（当前模式沿用原片画面）</summary>
+          <div className="wb-label">{captionNotes.join(' ')}</div>
+        </details>
+      )}
       {quality}
       <div className="wb-card">
         {director ? studioNotice : comparison}
