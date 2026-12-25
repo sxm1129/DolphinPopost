@@ -3,6 +3,7 @@ import { selectionContext, type JobRecord, type JobStage, type JobStatus } from 
 import { api } from '../api.ts';
 import { getReanalyzeWarning } from '../hooks/useJobDraft.ts';
 import { requiresMultiShotCostConfirm } from './Step2ReviewPlan.tsx';
+import { useConfirmDialog } from './ConfirmDialog.tsx';
 
 const STAGES: Array<{ id: JobStage; label: string }> = [
   { id: 'trim', label: '区间裁切' },
@@ -90,13 +91,26 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
       startedAtMs: Number.isFinite(parsed) && parsed <= now ? parsed : now,
     };
   });
+  const jobRef = useRef(job);
   const jobIdRef = useRef(job.id);
+  const statusRef = useRef(job.status);
+  const cancellingRef = useRef(false);
+  const cancelPendingRef = useRef(false);
+  const retryingRef = useRef(false);
+  const reanalyzingRef = useRef(false);
+  const confirmingActionRef = useRef(false);
+  const confirmSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const onJobUpdatedRef = useRef(onJobUpdated);
   const onErrorRef = useRef(onError);
+  const confirmDialog = useConfirmDialog();
+  jobRef.current = job;
   jobIdRef.current = job.id;
+  statusRef.current = job.status;
   onJobUpdatedRef.current = onJobUpdated;
   onErrorRef.current = onError;
+  const isBusyRef = () =>
+    cancellingRef.current || retryingRef.current || reanalyzingRef.current || confirmingActionRef.current;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -129,6 +143,12 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
     : STATUS_BADGE[job.status] ?? STATUS_BADGE.draft;
 
   useEffect(() => {
+    confirmSeqRef.current += 1;
+    cancellingRef.current = false;
+    cancelPendingRef.current = false;
+    retryingRef.current = false;
+    reanalyzingRef.current = false;
+    confirmingActionRef.current = false;
     setCancelPending(false);
     setCancelling(false);
     setRetrying(false);
@@ -137,6 +157,7 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
 
   useEffect(() => {
     if (!isRunning) {
+      cancelPendingRef.current = false;
       setCancelPending(false);
       setRunStart(null);
       return;
@@ -168,14 +189,41 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
   const progressPct = Math.round((completedCount / Math.max(1, stages.length)) * 100);
 
   const handleCancel = async () => {
-    if (actionBusy || cancelPending) return;
-    if (
-      (job.status === 'generating' || job.status === 'rendering') &&
-      !window.confirm('当前处于生成/渲染阶段，取消将尝试中止本机流程，但已提交到 MaaS 平台的远端任务仍可能继续计费。确定取消吗？')
-    ) {
-      return;
+    if (isBusyRef() || cancelPendingRef.current) return;
+    const jobIdAtStart = jobRef.current.id;
+    const confirmSeq = ++confirmSeqRef.current;
+    if (jobRef.current.status === 'generating' || jobRef.current.status === 'rendering') {
+      confirmingActionRef.current = true;
+      let ok = false;
+      try {
+        ok = await confirmDialog({
+          title: '确认取消当前任务？',
+          message: '当前处于生成/渲染阶段，取消将尝试中止本机流程，但已提交到 MaaS 平台的远端任务仍可能继续计费。确定取消吗？',
+          confirmLabel: '确认取消任务',
+          cancelLabel: '继续等待',
+          danger: true,
+        });
+      } finally {
+        if (confirmSeqRef.current === confirmSeq) {
+          confirmingActionRef.current = false;
+        }
+      }
+      if (
+        !ok ||
+        confirmSeqRef.current !== confirmSeq ||
+        !mountedRef.current ||
+        jobIdRef.current !== jobIdAtStart ||
+        cancellingRef.current ||
+        retryingRef.current ||
+        reanalyzingRef.current ||
+        cancelPendingRef.current ||
+        !['queued', 'analyzing', 'generating', 'rendering'].includes(statusRef.current)
+      ) {
+        return;
+      }
     }
-    const jobIdAtStart = job.id;
+    cancellingRef.current = true;
+    cancelPendingRef.current = true;
     setCancelling(true);
     setCancelPending(true);
     onError('');
@@ -186,22 +234,29 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
       if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
       onJobUpdatedRef.current(res.job);
       if (!['queued', 'analyzing', 'generating', 'rendering'].includes(res.job.status)) {
+        cancelPendingRef.current = false;
         setCancelPending(false);
       }
     } catch (e) {
+      if (jobIdRef.current === jobIdAtStart) {
+        cancelPendingRef.current = false;
+      }
       if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
         setCancelPending(false);
         onErrorRef.current(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
+      if (confirmSeqRef.current === confirmSeq) {
+        cancellingRef.current = false;
+      }
+      if (mountedRef.current && jobIdRef.current === jobIdAtStart && confirmSeqRef.current === confirmSeq) {
         setCancelling(false);
       }
     }
   };
 
   const handleRetry = async () => {
-    if (actionBusy) return;
+    if (isBusyRef()) return;
     if (chooseEditMode) {
       if (onGoStep) onGoStep(1);
       else onError('请返回步骤①选择换人或普通编辑后重试。');
@@ -212,16 +267,73 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
       else onError('请' + reviewRetryHint);
       return;
     }
+    const startJob = jobRef.current;
+    const jobIdAtStart = startJob.id;
+    const retryProduceAtStart = shouldRetryProduce;
+    const reviewCostAtStart = Boolean(reviewRetryCost);
+    const missingAudioAtStart = missingCloneAudio;
     const confirmMsg = getStep3ActionConfirmMessage(
-      shouldRetryProduce ? 'retry_produce' : 'retry_analyze',
-      job,
+      retryProduceAtStart ? 'retry_produce' : 'retry_analyze',
+      startJob,
     );
-    if (confirmMsg && !window.confirm(confirmMsg)) return;
-    const jobIdAtStart = job.id;
+    const confirmSeq = ++confirmSeqRef.current;
+    if (confirmMsg) {
+      confirmingActionRef.current = true;
+      let ok = false;
+      try {
+        ok = await confirmDialog({
+          title: '确认重试？',
+          message: confirmMsg,
+          confirmLabel: '确认重试',
+          cancelLabel: '取消',
+          danger: true,
+        });
+      } finally {
+        if (confirmSeqRef.current === confirmSeq) {
+          confirmingActionRef.current = false;
+        }
+      }
+      if (
+        !ok ||
+        confirmSeqRef.current !== confirmSeq ||
+        !mountedRef.current ||
+        jobIdRef.current !== jobIdAtStart ||
+        cancellingRef.current ||
+        retryingRef.current ||
+        reanalyzingRef.current ||
+        (statusRef.current !== 'failed' && statusRef.current !== 'cancelled')
+      ) {
+        return;
+      }
+      const latest = jobRef.current;
+      const latestShouldRetryProduce = STAGE2_STAGES.has(latest.stage) && Boolean(latest.plan);
+      const latestSourceEdit = latest.anchorStrategy === 'source_edit';
+      const latestChooseEditMode = latestSourceEdit && !latestShouldRetryProduce;
+      const latestReviewRetryCost = Boolean(
+        latestShouldRetryProduce && latest.plan && (latestSourceEdit || requiresMultiShotCostConfirm(latest.plan)),
+      );
+      const latestHasRefAudio = Boolean(latest.assets?.some((a) => a.role === 'ref_audio'));
+      const latestMissingCloneAudio = latest.voiceMode === 'clone_narration' && !latestHasRefAudio;
+      const latestConfirmMsg = getStep3ActionConfirmMessage(
+        latestShouldRetryProduce ? 'retry_produce' : 'retry_analyze',
+        latest,
+      );
+      if (
+        latestChooseEditMode ||
+        latestShouldRetryProduce !== retryProduceAtStart ||
+        latestReviewRetryCost !== reviewCostAtStart ||
+        (latestMissingCloneAudio && !missingAudioAtStart) ||
+        (latestConfirmMsg && latestConfirmMsg !== confirmMsg)
+      ) {
+        onErrorRef.current('任务状态已变更，请核对最新状态后重新重试。');
+        return;
+      }
+    }
+    retryingRef.current = true;
     setRetrying(true);
     onError('');
     try {
-      const res = shouldRetryProduce
+      const res = retryProduceAtStart
         ? await api.startProduce(jobIdAtStart)
         : await api.startAnalyze(jobIdAtStart);
       if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
@@ -231,25 +343,70 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
         onErrorRef.current(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
+      if (confirmSeqRef.current === confirmSeq) {
+        retryingRef.current = false;
+      }
+      if (mountedRef.current && jobIdRef.current === jobIdAtStart && confirmSeqRef.current === confirmSeq) {
         setRetrying(false);
       }
     }
   };
 
   const handleReanalyze = async () => {
-    if (actionBusy) return;
-    const confirmMsg = getStep3ActionConfirmMessage('reanalyze', job);
-    if (confirmMsg && !window.confirm(confirmMsg)) return;
-    const jobIdAtStart = job.id;
+    if (isBusyRef()) return;
+    const startJob = jobRef.current;
+    const jobIdAtStart = startJob.id;
+    const confirmMsg = getStep3ActionConfirmMessage('reanalyze', startJob);
+    const contextAtStart = startJob.plan?.director ? selectionContext(startJob) : undefined;
+    const confirmSeq = ++confirmSeqRef.current;
+    if (confirmMsg) {
+      confirmingActionRef.current = true;
+      let ok = false;
+      try {
+        ok = await confirmDialog({
+          title: '确认重新拆解？',
+          message: confirmMsg,
+          confirmLabel: '确认重新拆解',
+          cancelLabel: '取消',
+          danger: true,
+        });
+      } finally {
+        if (confirmSeqRef.current === confirmSeq) {
+          confirmingActionRef.current = false;
+        }
+      }
+      if (
+        !ok ||
+        confirmSeqRef.current !== confirmSeq ||
+        !mountedRef.current ||
+        jobIdRef.current !== jobIdAtStart ||
+        cancellingRef.current ||
+        retryingRef.current ||
+        reanalyzingRef.current ||
+        (statusRef.current !== 'failed' && statusRef.current !== 'cancelled')
+      ) {
+        return;
+      }
+      const latest = jobRef.current;
+      const latestConfirmMsg = getStep3ActionConfirmMessage('reanalyze', latest);
+      if (
+        (latestConfirmMsg && latestConfirmMsg !== confirmMsg) ||
+        (latest.plan?.director && contextAtStart !== undefined && selectionContext(latest) !== contextAtStart)
+      ) {
+        onErrorRef.current('任务状态已变更，请核对最新状态后重新发起拆解。');
+        return;
+      }
+    }
+    const latest = jobRef.current;
+    reanalyzingRef.current = true;
     setReanalyzing(true);
     onError('');
     try {
       const res = await api.startAnalyze(
         jobIdAtStart,
         undefined,
-        job.plan?.portraitEdit,
-        job.plan?.director ? { context: selectionContext(job) } : undefined,
+        latest.plan?.portraitEdit,
+        latest.plan?.director ? { context: selectionContext(latest) } : undefined,
       );
       if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
       if (res.job) onJobUpdatedRef.current(res.job);
@@ -258,7 +415,10 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
         onErrorRef.current(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
+      if (confirmSeqRef.current === confirmSeq) {
+        reanalyzingRef.current = false;
+      }
+      if (mountedRef.current && jobIdRef.current === jobIdAtStart && confirmSeqRef.current === confirmSeq) {
         setReanalyzing(false);
       }
     }

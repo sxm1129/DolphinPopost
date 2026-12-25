@@ -17,6 +17,7 @@ import {
 } from '../../../shared/types.ts';
 import { defaultVideoModel, pickSupportedVideoResolution, resolveVideoModel } from '../../../shared/portrait-model.ts';
 import { api, isAbortError, type PlanWithMeta, withCacheBuster } from '../api.ts';
+import { useConfirmDialog } from './ConfirmDialog.tsx';
 import {
   computeUploadPreflight,
   EDIT_RESET_WARNING,
@@ -150,6 +151,16 @@ export function Step1Inputs({
   const uploadingRef = useRef<string | null>(null);
   const cloningRef = useRef(false);
   const startingRef = useRef(false);
+  const switchingModeRef = useRef(false);
+  const confirmingAnalyzeRef = useRef(false);
+  const analyzeSeqRef = useRef(0);
+  const modeSeqRef = useRef(0);
+  const strategySelectSeqRef = useRef(0);
+  const trimDirtyRef = useRef(false);
+  const isLockedRef = useRef(false);
+  const isActionBusyRef = () =>
+    Boolean(uploadingRef.current || cloningRef.current || startingRef.current || switchingModeRef.current);
+  const confirmDialog = useConfirmDialog();
 
   const [uploading, setUploading] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number>(0);
@@ -176,8 +187,6 @@ export function Step1Inputs({
   refAudioIdRef.current = refAudioId;
   onJobUpdatedRef.current = onJobUpdated;
   onErrorRef.current = onError;
-  cloningRef.current = cloning;
-  startingRef.current = starting;
 
   const handleJobUpdatedSync = useCallback((nextJob: JobRecord) => {
     jobRef.current = nextJob;
@@ -185,6 +194,7 @@ export function Step1Inputs({
   }, []);
 
   const isLocked = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
+  isLockedRef.current = isLocked;
   const sourceEdit = job.anchorStrategy === 'source_edit';
   const hasExistingPlanOrResult = Boolean(job.plan || hasJobDeliverables(job));
 
@@ -215,6 +225,7 @@ export function Step1Inputs({
     onJobUpdated: handleJobUpdatedSync,
     onError,
   });
+  trimDirtyRef.current = trimDirty;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -229,20 +240,44 @@ export function Step1Inputs({
   useEffect(() => {
     if (!registerBeforeLeave) return;
     registerBeforeLeave(async () => {
-      if (uploadingRef.current || cloningRef.current || startingRef.current) {
+      if (isActionBusyRef()) {
         onErrorRef.current(
           uploadingRef.current
             ? '素材正在上传中，请等待上传完成或先点击「取消上传」后再离开当前步骤'
             : cloningRef.current
               ? '正在生成声音克隆试听，请稍后再离开当前步骤'
-              : '正在启动视频拆解任务，请稍后再离开当前步骤',
+              : switchingModeRef.current
+                ? '正在切换编辑模式或保存选区，请稍后再离开当前步骤'
+                : '正在启动视频拆解任务，请稍后再离开当前步骤',
         );
         return 'busy';
       }
       if (trimDirty && hasExistingPlanOrResult) {
-        const warning = getTrimInvalidationWarning(job, draft.trimStartSec, draft.trimEndSec);
+        const jobIdAtStart = jobRef.current.id;
+        const warning = getTrimInvalidationWarning(jobRef.current, draft.trimStartSec, draft.trimEndSec);
         if (warning) {
-          const confirmed = window.confirm(warning);
+          const confirmed = await confirmDialog({
+            title: '确认应用新裁切区间？',
+            message: warning,
+            confirmLabel: '应用新区间',
+            cancelLabel: '恢复原区间',
+            danger: true,
+          });
+          if (!mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current) {
+            return true;
+          }
+          if (isActionBusyRef()) {
+            onErrorRef.current(
+              uploadingRef.current
+                ? '素材正在上传中，请等待上传完成或先点击「取消上传」后再离开当前步骤'
+                : cloningRef.current
+                  ? '正在生成声音克隆试听，请稍后再离开当前步骤'
+                  : switchingModeRef.current
+                    ? '正在切换编辑模式或保存选区，请稍后再离开当前步骤'
+                    : '正在启动视频拆解任务，请稍后再离开当前步骤',
+            );
+            return 'busy';
+          }
           if (!confirmed) {
             resetTrimFromCurrentJob();
             return flushDraft(0, { includeTrim: false });
@@ -257,10 +292,10 @@ export function Step1Inputs({
     flushDraft,
     trimDirty,
     hasExistingPlanOrResult,
-    job,
     draft.trimStartSec,
     draft.trimEndSec,
     resetTrimFromCurrentJob,
+    confirmDialog,
   ]);
 
   useEffect(() => {
@@ -275,9 +310,21 @@ export function Step1Inputs({
 
   useEffect(() => {
     previewSeqRef.current += 1;
+    cloningRef.current = false;
     setCloning(false);
     setPreviewResultUrl(null);
   }, [job.id, refAudioId]);
+
+  useEffect(() => {
+    analyzeSeqRef.current += 1;
+    modeSeqRef.current += 1;
+    strategySelectSeqRef.current += 1;
+    confirmingAnalyzeRef.current = false;
+    startingRef.current = false;
+    switchingModeRef.current = false;
+    setStarting(false);
+    setSwitchingMode(false);
+  }, [job.id]);
 
   useEffect(() => {
     setPreviewResultUrl(null);
@@ -286,7 +333,7 @@ export function Step1Inputs({
   const effectiveClonedAudioUrl = previewResultUrl ?? serverClonedAudioUrl ?? null;
 
   const handleUpload = async (role: 'ref_video' | 'person_image' | 'ref_audio', file: File | undefined) => {
-    if (!file || isLocked || cloningRef.current || startingRef.current) return;
+    if (!file || isLocked || cloningRef.current || startingRef.current || switchingModeRef.current) return;
     if (uploadingRef.current) {
       if (uploadingRef.current !== role) {
         pendingUploadRef.current = { role, file };
@@ -300,9 +347,30 @@ export function Step1Inputs({
       return;
     }
 
-    const replaceWarning = buildAssetReplaceConfirmMessage(jobRef.current, role, trimDirty);
-    if (replaceWarning && !window.confirm(replaceWarning)) {
-      return;
+    const confirmJobId = jobRef.current.id;
+    const replaceWarning = buildAssetReplaceConfirmMessage(jobRef.current, role, trimDirtyRef.current);
+    if (replaceWarning) {
+      const ok = await confirmDialog({
+        title: '替换素材确认',
+        message: replaceWarning,
+        confirmLabel: '确认替换',
+        cancelLabel: '取消',
+        danger: true,
+      });
+      if (!ok || !mountedRef.current || jobIdRef.current !== confirmJobId || isLockedRef.current || cloningRef.current || startingRef.current || switchingModeRef.current) {
+        return;
+      }
+      if (uploadingRef.current) {
+        if (uploadingRef.current !== role) {
+          pendingUploadRef.current = { role, file };
+        }
+        return;
+      }
+      const latestReplaceWarning = buildAssetReplaceConfirmMessage(jobRef.current, role, trimDirtyRef.current);
+      if (latestReplaceWarning && latestReplaceWarning !== replaceWarning) {
+        onErrorRef.current('任务状态已变更，请重新确认素材替换。');
+        return;
+      }
     }
 
     const jobIdAtStart = jobRef.current.id;
@@ -387,14 +455,24 @@ export function Step1Inputs({
   };
 
   const handleConfirmApplyTrim = async () => {
-    if (controlsDisabled) return;
-    const warning = getTrimInvalidationWarning(job, draft.trimStartSec, draft.trimEndSec);
-    if (warning && !window.confirm(warning)) return;
+    if (controlsDisabled || isActionBusyRef()) return;
+    const jobIdAtStart = jobRef.current.id;
+    const warning = getTrimInvalidationWarning(jobRef.current, draft.trimStartSec, draft.trimEndSec);
+    if (warning) {
+      const ok = await confirmDialog({
+        title: '确认修改裁切区间？',
+        message: warning,
+        confirmLabel: '确认应用',
+        cancelLabel: '取消',
+        danger: true,
+      });
+      if (!ok || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || isActionBusyRef()) return;
+    }
     await flushDraft(0, { includeTrim: true });
   };
 
   const handleClonePreview = async () => {
-    if (isLocked || cloning || uploading || starting || !refAudioId) return;
+    if (isLocked || isActionBusyRef() || !refAudioId) return;
     const trimmedPreview = previewText.trim();
     if (!trimmedPreview) {
       onError('请输入自定义试听文本后再发起克隆试听。');
@@ -403,6 +481,7 @@ export function Step1Inputs({
     const seq = ++previewSeqRef.current;
     const audioIdAtStart = refAudioId;
     const jobIdAtStart = job.id;
+    cloningRef.current = true;
     setCloning(true);
     onError('');
     try {
@@ -425,6 +504,9 @@ export function Step1Inputs({
         onErrorRef.current(e instanceof Error ? e.message : String(e));
       }
     } finally {
+      if (seq === previewSeqRef.current) {
+        cloningRef.current = false;
+      }
       if (mountedRef.current && seq === previewSeqRef.current) {
         setCloning(false);
       }
@@ -432,10 +514,23 @@ export function Step1Inputs({
   };
 
   const switchEditMode = async (enable: boolean, extra?: { editTarget?: EditTarget }): Promise<boolean> => {
-    if (controlsDisabled) return false;
-    const anchorWarning = hasJobAnchorAsset(job) ? '现有定妆照也会永久删除。' : '';
-    if ((hasExistingPlanOrResult || anchorWarning) &&
-      !window.confirm('切换原视频编辑模式' + EDIT_RESET_WARNING + anchorWarning + '确定继续吗？')) return false;
+    if (controlsDisabled || isActionBusyRef()) return false;
+    const current = jobRef.current;
+    const jobIdAtStart = current.id;
+    const anchorWarning = hasJobAnchorAsset(current) ? '现有定妆照也会永久删除。' : '';
+    const hasPlanOrResult = Boolean(current.plan || hasJobDeliverables(current));
+    if (hasPlanOrResult || anchorWarning) {
+      const ok = await confirmDialog({
+        title: '切换编辑模式？',
+        message: '切换原视频编辑模式' + EDIT_RESET_WARNING + anchorWarning + '确定继续吗？',
+        confirmLabel: '确认切换',
+        cancelLabel: '取消',
+        danger: true,
+      });
+      if (!ok || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || isActionBusyRef()) return false;
+    }
+    const modeSeq = ++modeSeqRef.current;
+    switchingModeRef.current = true;
     setSwitchingMode(true);
     try {
       const updated = await commitImmediate(enable
@@ -443,12 +538,15 @@ export function Step1Inputs({
         : { anchorStrategy: 'faithful_bg' });
       return Boolean(updated);
     } finally {
-      if (mountedRef.current) setSwitchingMode(false);
+      if (modeSeqRef.current === modeSeq) {
+        switchingModeRef.current = false;
+      }
+      if (mountedRef.current && modeSeqRef.current === modeSeq) setSwitchingMode(false);
     }
   };
 
   const selectEntryMode = async (mode: 'remake' | 'portrait') => {
-    if (controlsDisabled || savingDraft) return;
+    if (controlsDisabled || isActionBusyRef() || savingDraft) return;
     if (mode === 'remake') {
       if (jobRef.current.anchorStrategy === 'source_edit') {
         const ok = await switchEditMode(false);
@@ -462,11 +560,22 @@ export function Step1Inputs({
     const current = jobRef.current;
     const alreadyPortrait = current.anchorStrategy === 'source_edit' && current.editTarget === 'person';
     if (alreadyPortrait) {
+      const jobIdAtStart = current.id;
       if (trimDirty && hasExistingPlanOrResult) {
         const warning = getTrimInvalidationWarning(current, draft.trimStartSec, draft.trimEndSec);
-        if (warning && !window.confirm(warning)) {
-          resetTrimFromCurrentJob();
-          return;
+        if (warning) {
+          const ok = await confirmDialog({
+            title: '确认修改裁切区间？',
+            message: warning,
+            confirmLabel: '确认修改',
+            cancelLabel: '恢复原区间',
+            danger: true,
+          });
+          if (!mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || isActionBusyRef()) return;
+          if (!ok) {
+            resetTrimFromCurrentJob();
+            return;
+          }
         }
       }
       if (isDirty || trimDirty) {
@@ -490,24 +599,61 @@ export function Step1Inputs({
   };
 
   const changeTarget = async (editTarget: EditTarget) => {
-    if (controlsDisabled || editTarget === (job.editTarget ?? 'auto')) return;
-    if (hasExistingPlanOrResult && !window.confirm('更改替换对象' + EDIT_RESET_WARNING + '确定继续吗？')) return;
+    if (controlsDisabled || isActionBusyRef() || editTarget === (jobRef.current.editTarget ?? 'auto')) return;
+    const current = jobRef.current;
+    const jobIdAtStart = current.id;
+    if (current.plan || hasJobDeliverables(current)) {
+      const ok = await confirmDialog({
+        title: '更改替换对象？',
+        message: '更改替换对象' + EDIT_RESET_WARNING + '确定继续吗？',
+        confirmLabel: '确认更改',
+        cancelLabel: '取消',
+        danger: true,
+      });
+      if (!ok || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || isActionBusyRef()) return;
+    }
+    const modeSeq = ++modeSeqRef.current;
+    switchingModeRef.current = true;
     setSwitchingMode(true);
     try {
       await commitImmediate({ editTarget });
     } finally {
-      if (mountedRef.current) setSwitchingMode(false);
+      if (modeSeqRef.current === modeSeq) {
+        switchingModeRef.current = false;
+      }
+      if (mountedRef.current && modeSeqRef.current === modeSeq) setSwitchingMode(false);
     }
   };
 
   const changeBox = async (editBox: EditBox | null) => {
-    if (controlsDisabled || savingDraft || trimDirty) return;
-    if (hasExistingPlanOrResult && !window.confirm((editBox ? '保存框选' : '清除框选') + EDIT_RESET_WARNING + '确定继续吗？')) return;
+    if (controlsDisabled || isActionBusyRef() || savingDraft || trimDirty) return;
+    const current = jobRef.current;
+    const jobIdAtStart = current.id;
+    const expectedContext = selectionContext(current);
+    if (current.plan || hasJobDeliverables(current)) {
+      const ok = await confirmDialog({
+        title: editBox ? '保存框选？' : '清除框选？',
+        message: (editBox ? '保存框选' : '清除框选') + EDIT_RESET_WARNING + '确定继续吗？',
+        confirmLabel: editBox ? '保存框选' : '清除框选',
+        cancelLabel: '取消',
+        danger: true,
+      });
+      if (!ok || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || isActionBusyRef()) return;
+      if (selectionContext(jobRef.current) !== expectedContext) {
+        onErrorRef.current('选段或编辑状态已变更，请重新框选后再保存。');
+        return false;
+      }
+    }
+    const modeSeq = ++modeSeqRef.current;
+    switchingModeRef.current = true;
     setSwitchingMode(true);
     try {
-      return Boolean(await commitImmediate({ editBox, selectionContext: selectionContext(job) }));
+      return Boolean(await commitImmediate({ editBox, selectionContext: expectedContext }));
     } finally {
-      if (mountedRef.current) setSwitchingMode(false);
+      if (modeSeqRef.current === modeSeq) {
+        switchingModeRef.current = false;
+      }
+      if (mountedRef.current && modeSeqRef.current === modeSeq) setSwitchingMode(false);
     }
   };
 
@@ -515,21 +661,50 @@ export function Step1Inputs({
   const rewriteKey = JSON.stringify([job.id, config?.baseUrl, rewriteModel]);
   const useRewrite = !sourceEdit && !!config?.hasApiKey && !!config.baseUrl && !!rewriteModel && rewriteApproval === rewriteKey;
   const handleStartAnalyze = async (portraitEdit = false, direction?: Direction) => {
-    if (controlsDisabled || editError) return;
-    const jobIdAtStart = job.id;
+    if (controlsDisabled || isActionBusyRef() || confirmingAnalyzeRef.current || editError) return;
+    const current = jobRef.current;
+    const jobIdAtStart = current.id;
     if (direction?.vision && (
-      trimDirty ||
-      direction.vision.start !== job.trimStartSec ||
-      direction.vision.end !== job.trimEndSec
+      trimDirtyRef.current ||
+      direction.vision.start !== current.trimStartSec ||
+      direction.vision.end !== current.trimEndSec
     )) {
       onError('选段已变化，请先确认新选段并重新勾选付费视觉分析后再启动。');
       return;
     }
-    const trimWarning = trimDirty ? getTrimInvalidationWarning(job, draft.trimStartSec, draft.trimEndSec) : null;
-    const changingTarget = portraitEdit && job.editTarget !== 'person' && hasExistingPlanOrResult;
+    const hasPlanOrResult = Boolean(current.plan || hasJobDeliverables(current));
+    const trimWarning = trimDirtyRef.current ? getTrimInvalidationWarning(current, draft.trimStartSec, draft.trimEndSec) : null;
+    const changingTarget = portraitEdit && current.editTarget !== 'person' && hasPlanOrResult;
     const warning = changingTarget ? '一键换人会更改替换对象，' + EDIT_RESET_WARNING + '确定继续吗？'
-      : trimWarning ?? getReanalyzeWarning(job);
-    if (warning && !window.confirm(warning)) return;
+      : trimWarning ?? getReanalyzeWarning(current);
+    const analyzeSeq = ++analyzeSeqRef.current;
+    if (warning) {
+      confirmingAnalyzeRef.current = true;
+      let ok = false;
+      try {
+        ok = await confirmDialog({
+          title: '确认重新分析？',
+          message: warning,
+          confirmLabel: '确认继续',
+          cancelLabel: '取消',
+          danger: true,
+        });
+      } finally {
+        if (analyzeSeqRef.current === analyzeSeq) {
+          confirmingAnalyzeRef.current = false;
+        }
+      }
+      if (!ok || analyzeSeqRef.current !== analyzeSeq || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || isActionBusyRef()) return;
+      if (direction?.vision && (
+        trimDirtyRef.current ||
+        direction.vision.start !== jobRef.current.trimStartSec ||
+        direction.vision.end !== jobRef.current.trimEndSec
+      )) {
+        onErrorRef.current('选段已变化，请先确认新选段并重新勾选付费视觉分析后再启动。');
+        return;
+      }
+    }
+    startingRef.current = true;
     setStarting(true);
     onError('');
     try {
@@ -586,7 +761,10 @@ export function Step1Inputs({
         onErrorRef.current(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
+      if (analyzeSeqRef.current === analyzeSeq) {
+        startingRef.current = false;
+      }
+      if (mountedRef.current && jobIdRef.current === jobIdAtStart && analyzeSeqRef.current === analyzeSeq) {
         setStarting(false);
       }
     }
@@ -1304,15 +1482,28 @@ export function Step1Inputs({
               disabled={controlsDisabled}
               onChange={(e) => {
                 const nextStrategy = e.target.value as AnchorStrategy;
+                const jobIdAtStart = jobRef.current.id;
+                const seq = ++strategySelectSeqRef.current;
                 const warning = getAnchorStrategyBoundaryConfirmMessage(
-                  job.anchorStrategy,
+                  jobRef.current.anchorStrategy,
                   nextStrategy,
-                  job,
+                  jobRef.current,
                 );
-                if (warning && !window.confirm(warning)) {
-                  return;
-                }
-                void commitImmediate({ anchorStrategy: nextStrategy });
+                void (async () => {
+                  if (warning) {
+                    const ok = await confirmDialog({
+                      title: '切换定妆照保真策略？',
+                      message: warning,
+                      confirmLabel: '确认切换',
+                      cancelLabel: '取消',
+                      danger: true,
+                    });
+                    if (!ok || seq !== strategySelectSeqRef.current || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || isActionBusyRef() || jobRef.current.anchorStrategy === 'source_edit') return;
+                  } else if (seq !== strategySelectSeqRef.current || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || isActionBusyRef() || jobRef.current.anchorStrategy === 'source_edit') {
+                    return;
+                  }
+                  await commitImmediate({ anchorStrategy: nextStrategy });
+                })();
               }}
             >
               <option value="faithful_bg">保留人物特征，更换背景</option>

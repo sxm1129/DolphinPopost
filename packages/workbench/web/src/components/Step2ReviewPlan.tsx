@@ -26,6 +26,7 @@ import { ModelPicker } from './SettingsDrawer.tsx';
 import { ClipCostReview, ClipReference, SourceEditCostReview, isActiveClip } from './ClipReview.tsx';
 import { DirectorReview } from './DirectorPlan.tsx';
 import { EditPreflightReview } from './EditPreflightReview.tsx';
+import { useConfirmDialog } from './ConfirmDialog.tsx';
 import { TrackReview } from './EditSelection.tsx';
 
 export const MAX_ANCHOR_PROMPT_LEN = 2000;
@@ -390,6 +391,7 @@ export function Step2ReviewPlan({
   const [secondaryTimeDrafts, setSecondaryTimeDrafts] = useState<Record<string, string>>({});
   const costDialogRef = useRef<HTMLDialogElement>(null);
   const costPrevFocusRef = useRef<HTMLElement | null>(null);
+  const confirmDialog = useConfirmDialog();
 
   const isLocked = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
   const editDisabled = isLocked || producing || showCostConfirm || (sourceEdit && saving);
@@ -425,6 +427,9 @@ export function Step2ReviewPlan({
   const isLockedRef = useRef(isLocked);
   const prevIsLockedRef = useRef(isLocked);
   const regenLoadingRef = useRef(regenLoading);
+  const regenConfirmingRef = useRef(false);
+  const regenConfirmSeqRef = useRef(0);
+  const strategySelectSeqRef = useRef(0);
   const producingRef = useRef(producing);
   const jobRef = useRef(job);
   const jobIdRef = useRef(job.id);
@@ -442,12 +447,17 @@ export function Step2ReviewPlan({
   recommendedVideoRef.current = recommendedVideo;
   modelsMetaRef.current = models.meta;
   isLockedRef.current = isLocked;
-  regenLoadingRef.current = regenLoading;
   producingRef.current = producing;
   jobRef.current = job;
   jobIdRef.current = job.id;
   onJobUpdatedRef.current = onJobUpdated;
   onErrorRef.current = onError;
+
+  useEffect(() => {
+    regenConfirmSeqRef.current += 1;
+    strategySelectSeqRef.current += 1;
+    regenConfirmingRef.current = false;
+  }, [job.id]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -624,6 +634,7 @@ export function Step2ReviewPlan({
       pass = 0,
       opts?: { allowDuringProduce?: boolean; confirmedQuote?: string | null },
     ): Promise<boolean> => {
+      const outerJobIdAtStart = jobIdRef.current;
       const next = inFlightRef.current
         .catch(() => true)
         .then(async (): Promise<boolean> => {
@@ -662,11 +673,26 @@ export function Step2ReviewPlan({
               serverJob,
             );
             if (warning && confirmedAnchorStrategyCrossRef.current !== submittedStrategy) {
-              if (!window.confirm(warning)) {
+              const ok = await confirmDialog({
+                title: '切换定妆策略？',
+                message: warning,
+                confirmLabel: '确认切换',
+                cancelLabel: '取消',
+                danger: true,
+              });
+              if (!mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current) {
+                return opts?.allowDuringProduce ? false : true;
+              }
+              if (regenLoadingRef.current || (!opts?.allowDuringProduce && producingRef.current)) {
+                onErrorRef.current('正在重抽定妆照或提交生成，请稍后再保存');
+                return false;
+              }
+              if (!ok) {
+                const latestServerJob = jobRef.current;
                 anchorStrategyDirtyRef.current = false;
                 confirmedAnchorStrategyCrossRef.current = null;
-                anchorStrategyRef.current = serverJob.anchorStrategy;
-                setAnchorStrategy(serverJob.anchorStrategy);
+                anchorStrategyRef.current = latestServerJob.anchorStrategy;
+                setAnchorStrategy(latestServerJob.anchorStrategy);
                 syncMetaDirty();
                 sendAnchorStrategy = false;
                 strategyCrossCancelled = true;
@@ -817,11 +843,14 @@ export function Step2ReviewPlan({
         return savePlanInternal(undefined, pass + 1, opts);
       }
       if (overrideVoiceMode === undefined) {
+        if (!opts?.allowDuringProduce && (!mountedRef.current || jobIdRef.current !== outerJobIdAtStart)) {
+          return true;
+        }
         return ok && (isLockedRef.current || !stillDirty);
       }
       return ok;
     },
-    [config, syncMetaDirty],
+    [config, syncMetaDirty, confirmDialog],
   );
 
   // Auto-save dirty plan/meta edits before switching steps or jobs so edits are never silently discarded
@@ -953,14 +982,26 @@ export function Step2ReviewPlan({
   };
 
   const handleRegenAnchor = async () => {
-    if (!hasPersonImage || regenLoadingRef.current || producingRef.current || saving || isLocked) return;
+    if (
+      !hasPersonImage ||
+      regenLoadingRef.current ||
+      regenConfirmingRef.current ||
+      producingRef.current ||
+      pendingSaveCountRef.current > 0 ||
+      saving ||
+      isLockedRef.current
+    ) {
+      return;
+    }
     const currentPlan = planRef.current;
     if (!currentPlan) return;
     if (currentPlan.anchorPrompt.length > MAX_ANCHOR_PROMPT_LEN) {
       onError(`定妆照提示词超过 ${MAX_ANCHOR_PROMPT_LEN} 字符上限，请精简后再重新生成。`);
       return;
     }
-    const jobIdAtStart = job.id;
+    const jobIdAtStart = jobRef.current.id;
+    const personAssetIdAtStart = jobRef.current.assets?.find((a) => a.role === 'person_image')?.id ?? null;
+    const planVersionAtStart = currentPlan.planVersion;
     const submittedStrategy = anchorStrategy;
     const submittedImageModel = imageModel.trim() || config?.defaults.image || '';
     const confirmImage = submittedStrategy !== 'raw_original';
@@ -969,11 +1010,42 @@ export function Step2ReviewPlan({
         onError('请先选择生图模型，或切换为原图直出。');
         return;
       }
-      const item = job.estimate?.items.find(i => i.label === '人物定妆照' && i.model === submittedImageModel);
+      const item = jobRef.current.estimate?.items.find(i => i.label === '人物定妆照' && i.model === submittedImageModel);
       const cost = item?.estimatedCny != null
-        ? '预估 ' + formatEstimatePrice(item.estimatedCny, job.estimate?.currency) : '单价未知，按服务商实际用量计费';
-      if (!window.confirm('将人物图与提示词发送给 ' + submittedImageModel + '，生成 1 张定妆照。' +
-        cost + '。每次重新生成都可能收费，本次不生成视频。确认继续？')) return;
+        ? '预估 ' + formatEstimatePrice(item.estimatedCny, jobRef.current.estimate?.currency) : '单价未知，按服务商实际用量计费';
+      const confirmSeq = ++regenConfirmSeqRef.current;
+      regenConfirmingRef.current = true;
+      let ok = false;
+      try {
+        ok = await confirmDialog({
+          title: '确认生成人物定妆照？',
+          message: '将人物图与提示词发送给 ' + submittedImageModel + '，生成 1 张定妆照。' +
+            cost + '。每次重新生成都可能收费，本次不生成视频。确认继续？',
+          confirmLabel: '确认生成',
+          cancelLabel: '取消',
+        });
+      } finally {
+        if (regenConfirmSeqRef.current === confirmSeq) {
+          regenConfirmingRef.current = false;
+        }
+      }
+      if (
+        !ok ||
+        regenConfirmSeqRef.current !== confirmSeq ||
+        !mountedRef.current ||
+        jobIdRef.current !== jobIdAtStart ||
+        isLockedRef.current ||
+        regenLoadingRef.current ||
+        producingRef.current ||
+        pendingSaveCountRef.current > 0
+      ) {
+        return;
+      }
+      const latestPersonAssetId = jobRef.current.assets?.find((a) => a.role === 'person_image')?.id ?? null;
+      if (latestPersonAssetId !== personAssetIdAtStart || planRef.current?.planVersion !== planVersionAtStart) {
+        onErrorRef.current('人物图或规划方案已变更，请核对后重新生成定妆照。');
+        return;
+      }
     }
     regenLoadingRef.current = true;
     setRegenLoading(true);
@@ -1115,10 +1187,17 @@ export function Step2ReviewPlan({
   const handleConfirmProduce = async () => {
     if (confirmBlocked || isLocked || saving || regenLoadingRef.current || producingRef.current) return;
     if (gate.requiresStudioOverwriteConfirm) {
-      const ok = window.confirm(
-        '检测到该任务已在 Popost Video Studio 中手动修改过，重新生成成片将覆盖 Studio 的手动修改。确定继续吗？',
-      );
-      if (!ok) return;
+      const jobIdAtStart = jobRef.current.id;
+      const ok = await confirmDialog({
+        title: '覆盖 Studio 修改？',
+        message: '检测到该任务已在 Popost Video Studio 中手动修改过，重新生成成片将覆盖 Studio 的手动修改。确定继续吗？',
+        confirmLabel: '继续生成',
+        cancelLabel: '取消',
+        danger: true,
+      });
+      if (!ok || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || regenLoadingRef.current || producingRef.current) {
+        return;
+      }
     }
     if (needsCostConfirmModal) {
       setGapsAccepted(false);
@@ -1513,24 +1592,38 @@ export function Step2ReviewPlan({
               onChange={(e) => {
                 if (isLockedRef.current || producingRef.current) return;
                 const nextStrategy = e.target.value as AnchorStrategy;
+                const jobIdAtStart = jobRef.current.id;
+                const seq = ++strategySelectSeqRef.current;
                 const serverJob = jobRef.current;
                 const warning = getAnchorStrategyBoundaryConfirmMessage(
                   serverJob.anchorStrategy,
                   nextStrategy,
                   serverJob,
                 );
-                if (warning) {
-                  if (!window.confirm(warning)) {
-                    return;
+                void (async () => {
+                  if (warning) {
+                    const ok = await confirmDialog({
+                      title: '切换定妆策略？',
+                      message: warning,
+                      confirmLabel: '确认切换',
+                      cancelLabel: '取消',
+                      danger: true,
+                    });
+                    if (!ok || seq !== strategySelectSeqRef.current || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || producingRef.current) {
+                      return;
+                    }
+                    confirmedAnchorStrategyCrossRef.current = nextStrategy;
+                  } else {
+                    if (seq !== strategySelectSeqRef.current || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || producingRef.current) {
+                      return;
+                    }
+                    confirmedAnchorStrategyCrossRef.current = null;
                   }
-                  confirmedAnchorStrategyCrossRef.current = nextStrategy;
-                } else {
-                  confirmedAnchorStrategyCrossRef.current = null;
-                }
-                anchorStrategyDirtyRef.current = true;
-                anchorStrategyRef.current = nextStrategy;
-                setAnchorStrategy(nextStrategy);
-                syncMetaDirty();
+                  anchorStrategyDirtyRef.current = true;
+                  anchorStrategyRef.current = nextStrategy;
+                  setAnchorStrategy(nextStrategy);
+                  syncMetaDirty();
+                })();
               }}
             >
               <option value="faithful_bg">高保真换背景（锁定人物五官与服饰）</option>

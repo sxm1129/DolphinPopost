@@ -3,6 +3,7 @@ import type { JobRecord, StudioSessionInfo, VoiceMode } from '../../../shared/ty
 import { api, deliveryPreviewUrls, isSafeHttpUrl, withCacheBuster } from '../api.ts';
 import { DirectorDelivery } from './DirectorDelivery.tsx';
 import { QualityReview } from './QualityReview.tsx';
+import { useConfirmDialog } from './ConfirmDialog.tsx';
 
 interface Props {
   job: JobRecord;
@@ -131,6 +132,16 @@ export function Step4Deliver({
   const [failedMedia, setFailedMedia] = useState<Record<string, true>>({});
   const mountedRef = useRef(true);
   const jobIdRef = useRef(job.id);
+  const latestJobRef = useRef(job);
+  const isLockedRef = useRef(false);
+  const studioRef = useRef<StudioSessionInfo | null>(null);
+  const openingStudioRef = useRef(false);
+  const syncingStudioRef = useRef(false);
+  const checkingRef = useRef<'recheck' | 'approve' | null>(null);
+  const closingStudioRef = useRef(false);
+  const approveConfirmOpenRef = useRef(false);
+  const closeStudioSeqRef = useRef(0);
+  const approveSeqRef = useRef(0);
   const openSeqRef = useRef(0);
   const externalTabOpenedRef = useRef(false);
   const studioSessionActiveRef = useRef(Boolean(studioSessionActive));
@@ -138,7 +149,10 @@ export function Step4Deliver({
   const onStudioSessionChangeRef = useRef(onStudioSessionChange);
   const onJobUpdatedRef = useRef(onJobUpdated);
   const onErrorRef = useRef(onError);
+  const confirmDialog = useConfirmDialog();
   jobIdRef.current = job.id;
+  latestJobRef.current = job;
+  studioRef.current = studio;
   studioSessionActiveRef.current = Boolean(studioSessionActive);
   onStudioSessionChangeRef.current = onStudioSessionChange;
   onJobUpdatedRef.current = onJobUpdated;
@@ -146,6 +160,7 @@ export function Step4Deliver({
 
   const isLocked =
     propIsLocked ?? ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
+  isLockedRef.current = isLocked;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -161,6 +176,13 @@ export function Step4Deliver({
   // Clear stale Studio embed/session state when job switches or becomes locked (re-run started)
   useEffect(() => {
     openSeqRef.current += 1;
+    closeStudioSeqRef.current += 1;
+    approveSeqRef.current += 1;
+    openingStudioRef.current = false;
+    syncingStudioRef.current = false;
+    checkingRef.current = null;
+    closingStudioRef.current = false;
+    approveConfirmOpenRef.current = false;
     externalTabOpenedRef.current = false;
     setStudio(null);
     setEmbedStudio(false);
@@ -442,8 +464,9 @@ export function Step4Deliver({
   const safeBlockedStudioUrl = blockedStudioUrl && isSafeHttpUrl(blockedStudioUrl) ? blockedStudioUrl : null;
 
   const handleOpenStudio = async (inline: boolean) => {
-    if (!hasOutput || isLocked || openingStudio || syncingStudio || checking) return;
+    if (!hasOutput || isLockedRef.current || openingStudioRef.current || syncingStudioRef.current || checkingRef.current || approveConfirmOpenRef.current) return;
     const seq = ++openSeqRef.current;
+    openingStudioRef.current = true;
     setOpeningStudio(true);
     setBlockedStudioUrl(null);
     onError('');
@@ -488,19 +511,49 @@ export function Step4Deliver({
         onError(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (mountedRef.current && jobIdRef.current === targetJobId) {
+      if (seq === openSeqRef.current) {
+        openingStudioRef.current = false;
+      }
+      if (mountedRef.current && jobIdRef.current === targetJobId && seq === openSeqRef.current) {
         setOpeningStudio(false);
       }
     }
   };
 
-  const handleCloseStudioSession = () => {
-    if (!window.confirm(getCloseStudioConfirmMessage(externalTabOpenedRef.current))) {
+  const handleCloseStudioSession = async () => {
+    if (closingStudioRef.current || isLockedRef.current || (!studioRef.current && !studioSessionActiveRef.current)) {
       return;
     }
-    const targetJobId = job.id;
+    const targetJobId = jobIdRef.current;
+    const closeSeq = ++closeStudioSeqRef.current;
+    closingStudioRef.current = true;
+    let ok = false;
+    try {
+      ok = await confirmDialog({
+        title: '关闭 Studio 会话？',
+        message: getCloseStudioConfirmMessage(externalTabOpenedRef.current),
+        confirmLabel: '确认关闭',
+        cancelLabel: '继续使用',
+        danger: true,
+      });
+    } finally {
+      if (closeStudioSeqRef.current === closeSeq) {
+        closingStudioRef.current = false;
+      }
+    }
+    if (
+      !ok ||
+      closeStudioSeqRef.current !== closeSeq ||
+      !mountedRef.current ||
+      jobIdRef.current !== targetJobId ||
+      isLockedRef.current ||
+      (!studioRef.current && !studioSessionActiveRef.current)
+    ) {
+      return;
+    }
     openSeqRef.current += 1;
     externalTabOpenedRef.current = false;
+    studioRef.current = null;
     setEmbedStudio(false);
     setStudio(null);
     setBlockedStudioUrl(null);
@@ -513,8 +566,9 @@ export function Step4Deliver({
   };
 
   const handleSyncStudioExport = async () => {
-    if (!hasOutput || isLocked || syncingStudio || checking) return;
+    if (!hasOutput || isLockedRef.current || syncingStudioRef.current || checkingRef.current || approveConfirmOpenRef.current) return;
     const targetJobId = job.id;
+    syncingStudioRef.current = true;
     setSyncingStudio(true);
     setSyncNotice('');
     onError('');
@@ -530,6 +584,9 @@ export function Step4Deliver({
         onErrorRef.current(e instanceof Error ? e.message : String(e));
       }
     } finally {
+      if (jobIdRef.current === targetJobId) {
+        syncingStudioRef.current = false;
+      }
       if (mountedRef.current && jobIdRef.current === targetJobId) {
         setSyncingStudio(false);
       }
@@ -537,14 +594,62 @@ export function Step4Deliver({
   };
 
   const handleQuality = async (action: 'recheck' | 'approve') => {
-    if (isLocked || syncingStudio || openingStudio || checking || !hasOutput) return;
-    const report = job.result?.quality;
-    const target = job.id;
+    if (
+      isLockedRef.current ||
+      syncingStudioRef.current ||
+      openingStudioRef.current ||
+      checkingRef.current ||
+      approveConfirmOpenRef.current ||
+      !hasOutput
+    ) {
+      return;
+    }
+    const report = latestJobRef.current.result?.quality;
+    const target = jobIdRef.current;
     const isCurrent = () => mountedRef.current && jobIdRef.current === target;
-    if (action === 'approve' && !window.confirm(
-      '我已对照参考片检查当前成片的镜头、字幕和声音，并确认接受报告中的差异。将记录为人工验收通过，是否继续？',
-    )) return;
+    const approveSeq = action === 'approve' ? ++approveSeqRef.current : approveSeqRef.current;
+    if (action === 'approve') {
+      if (!report?.canApprove || !report.artifactHash || report.status !== 'needs_review') {
+        return;
+      }
+      approveConfirmOpenRef.current = true;
+      let ok = false;
+      try {
+        ok = await confirmDialog({
+          title: '确认人工验收通过？',
+          message: '我已对照参考片检查当前成片的镜头、字幕和声音，并确认接受报告中的差异。将记录为人工验收通过，是否继续？',
+          confirmLabel: '确认验收通过',
+          cancelLabel: '再看看',
+        });
+      } finally {
+        if (approveSeqRef.current === approveSeq) {
+          approveConfirmOpenRef.current = false;
+        }
+      }
+      if (!ok || approveSeqRef.current !== approveSeq || !isCurrent()) return;
+      if (
+        isLockedRef.current ||
+        syncingStudioRef.current ||
+        openingStudioRef.current ||
+        checkingRef.current ||
+        !latestJobRef.current.result?.outputMp4Url
+      ) {
+        return;
+      }
+      const latestReport = latestJobRef.current.result?.quality;
+      if (
+        !latestReport?.canApprove ||
+        !latestReport.artifactHash ||
+        latestReport.status !== 'needs_review' ||
+        latestReport.artifactHash !== report.artifactHash ||
+        latestReport.checkedAt !== report.checkedAt
+      ) {
+        onErrorRef.current('质检结果已变更，请核对最新报告后重新验收。');
+        return;
+      }
+    }
     onError('');
+    checkingRef.current = action;
     setChecking(action);
     try {
       let result;
@@ -558,6 +663,9 @@ export function Step4Deliver({
     } catch (e) {
       if (isCurrent()) onErrorRef.current(e instanceof Error ? e.message : String(e));
     } finally {
+      if (jobIdRef.current === target) {
+        checkingRef.current = null;
+      }
       if (isCurrent()) setChecking(null);
     }
   };
