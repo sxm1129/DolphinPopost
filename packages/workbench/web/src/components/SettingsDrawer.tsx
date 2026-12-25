@@ -243,6 +243,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   const [saving, setSaving] = useState(false);
   const [clearingKey, setClearingKey] = useState(false);
   const [confirmClearKey, setConfirmClearKey] = useState(false);
+  const [confirmDiscardClose, setConfirmDiscardClose] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [dirtyDefaultsCount, setDirtyDefaultsCount] = useState(0);
@@ -263,8 +264,8 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   const requestClose = useCallback(() => {
     if (closeLocked) return;
     if (isDirty) {
-      const ok = window.confirm('当前有未保存的设置修改，确定放弃并关闭吗？');
-      if (!ok) return;
+      setConfirmDiscardClose(true);
+      return;
     }
     onClose();
   }, [closeLocked, isDirty, onClose]);
@@ -293,12 +294,20 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !closeLocked) {
+        if (confirmDiscardClose) {
+          setConfirmDiscardClose(false);
+          return;
+        }
         requestClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [closeLocked, requestClose]);
+  }, [closeLocked, confirmDiscardClose, requestClose]);
+
+  useEffect(() => {
+    if (!isDirty) setConfirmDiscardClose(false);
+  }, [isDirty]);
 
   useEffect(() => {
     setCatalog(models);
@@ -340,6 +349,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
       if (seq !== actionSeqRef.current) return;
       videoExplicitlyClearedRef.current = false;
       setConfirmClearKey(false);
+      setConfirmDiscardClose(false);
       setApiKey('');
       setCatalog(EMPTY_MODELS);
       onSaved(updated, EMPTY_MODELS, 'unconfigured', '');
@@ -382,6 +392,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
       dirtyDefaultsRef.current.clear();
       setDirtyDefaultsCount(0);
       setConfirmClearKey(false);
+      setConfirmDiscardClose(false);
       setShowApiKey(false);
       setBaseUrl(updated.baseUrl);
       setDefaults(updated.defaults);
@@ -835,20 +846,48 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
           </div>
 
           <div className="wb-drawer-foot">
-            <span className="wb-muted" style={{ fontSize: 11 }}>
-              {isDirty ? '有未保存修改' : '未修改（点击可重新校验连接）'}
-            </span>
-            <button
-              type="submit"
-              className={`wb-btn${isDirty ? ' wb-btn-primary' : ''}`}
-              disabled={busy}
-              onClick={(e) => {
-                e.preventDefault();
-                void handleSave();
-              }}
-            >
-              {saving ? '保存并校验中...' : '保存配置'}
-            </button>
+            {confirmDiscardClose ? (
+              <div className="wb-row" role="alert" style={{ width: '100%', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <span className="wb-confirm-text">有未保存修改，确定放弃并关闭？</span>
+                <div className="wb-row" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-sm"
+                    disabled={closeLocked}
+                    onClick={() => setConfirmDiscardClose(false)}
+                  >
+                    继续编辑
+                  </button>
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-danger wb-btn-sm"
+                    disabled={closeLocked}
+                    onClick={() => {
+                      if (!closeLocked) onClose();
+                    }}
+                  >
+                    放弃并关闭
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <span className="wb-muted" style={{ fontSize: 11 }}>
+                  {isDirty ? '有未保存修改' : '未修改（点击可重新校验连接）'}
+                </span>
+                <button
+                  type="submit"
+                  className={`wb-btn${isDirty ? ' wb-btn-primary' : ''}`}
+                  disabled={busy}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    void handleSave();
+                  }}
+                >
+                  {saving ? '保存并校验中...' : '保存配置'}
+                </button>
+              </>
+            )}
           </div>
         </form>
       </div>

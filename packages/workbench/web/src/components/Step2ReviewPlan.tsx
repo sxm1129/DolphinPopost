@@ -388,7 +388,7 @@ export function Step2ReviewPlan({
   const [gapsAccepted, setGapsAccepted] = useState(false);
   const [redoSelection, setRedoSelection] = useState<string[]>([]);
   const [secondaryTimeDrafts, setSecondaryTimeDrafts] = useState<Record<string, string>>({});
-  const costDialogRef = useRef<HTMLDivElement>(null);
+  const costDialogRef = useRef<HTMLDialogElement>(null);
   const costPrevFocusRef = useRef<HTMLElement | null>(null);
 
   const isLocked = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
@@ -518,9 +518,17 @@ export function Step2ReviewPlan({
     setShowCostConfirm(false);
   }, [editQuote]);
 
-  // Modal a11y: focus-in, Escape dismiss, Tab trap, and focus restore
+  // Modal a11y: native dialog top-layer, focus-in, Escape dismiss, Tab trap, and focus restore
   useEffect(() => {
     if (!showCostConfirm) return;
+    const dialogEl = costDialogRef.current;
+    if (dialogEl) {
+      if (typeof dialogEl.showModal === 'function') {
+        if (!dialogEl.open) dialogEl.showModal();
+      } else {
+        dialogEl.setAttribute('open', '');
+      }
+    }
     costPrevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const focusTimer = window.setTimeout(() => costDialogRef.current?.focus(), 0);
     const onKeyDown = (e: KeyboardEvent) => {
@@ -554,6 +562,10 @@ export function Step2ReviewPlan({
     return () => {
       window.clearTimeout(focusTimer);
       window.removeEventListener('keydown', onKeyDown);
+      if (dialogEl) {
+        if (typeof dialogEl.close === 'function' && dialogEl.open) dialogEl.close();
+        else dialogEl.removeAttribute('open');
+      }
       costPrevFocusRef.current?.focus?.();
     };
   }, [showCostConfirm]);
@@ -1521,7 +1533,7 @@ export function Step2ReviewPlan({
                 syncMetaDirty();
               }}
             >
-              <option value="faithful_bg">高保真换背景（锁五官/墨镜）</option>
+              <option value="faithful_bg">高保真换背景（锁定人物五官与服饰）</option>
               <option value="creative">创意重绘</option>
               <option value="raw_original">直接用原图当首帧</option>
             </select>
@@ -1821,19 +1833,21 @@ export function Step2ReviewPlan({
           </>
         );
         return (
-          <div
-            className="wb-modal-backdrop"
-            onClick={() => setShowCostConfirm(false)}
+          <dialog
+            ref={costDialogRef}
+            tabIndex={-1}
+            className="wb-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={sourceEdit ? '原视频编辑费用确认' : redoClipIds.length ? '指定重做费用确认' : '生成费用确认'}
+            onCancel={(e) => {
+              e.preventDefault();
+              setShowCostConfirm(false);
+            }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setShowCostConfirm(false);
+            }}
           >
-            <div
-              ref={costDialogRef}
-              tabIndex={-1}
-              className="wb-modal"
-              role="dialog"
-              aria-modal="true"
-              aria-label={sourceEdit ? '原视频编辑费用确认' : redoClipIds.length ? '指定重做费用确认' : '生成费用确认'}
-              onClick={(e) => e.stopPropagation()}
-            >
               <div className="wb-modal-head">
                 <span>{sourceEdit ? '原视频编辑费用确认' : redoClipIds.length ? '指定重做费用确认' : '生成费用确认'}</span>
                 <button type="button" className="wb-btn wb-btn-sm" onClick={() => setShowCostConfirm(false)}>
@@ -1881,8 +1895,7 @@ export function Step2ReviewPlan({
                   </div>
                 </>
               )}
-            </div>
-          </div>
+          </dialog>
         );
       })()}
     </div>

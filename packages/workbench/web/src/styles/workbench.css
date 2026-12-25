@@ -124,34 +124,16 @@ textarea:focus-visible,
   box-shadow: 0 0 10px rgba(108, 140, 255, 0.6);
 }
 
-.wb-tabs {
-  display: flex;
-  gap: 6px;
-  background: var(--bg-0);
-  padding: 3px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-}
-
-.wb-tab {
-  padding: 4px 12px;
-  border-radius: 6px;
-  border: none;
-  background: transparent;
-  color: var(--text-1);
-  cursor: pointer;
-  font-size: 12px;
-}
-
-.wb-tab.active {
-  background: var(--bg-3);
+.wb-hero-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
   color: var(--text-0);
-  font-weight: 500;
 }
 
-.wb-tab:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
+.wb-upload-box.wb-upload-dragover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .wb-topbar-actions {
@@ -1220,6 +1202,27 @@ textarea:focus-visible,
   min-width: 0;
 }
 
+dialog.wb-modal {
+  padding: 0;
+  color: var(--text-0);
+  margin: auto;
+}
+
+dialog.wb-modal::backdrop {
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.wb-confirm-dialog {
+  width: min(440px, calc(100vw - 32px));
+}
+
+.wb-confirm-dialog-msg {
+  margin: 0;
+  line-height: 1.6;
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+}
+
 .wb-modal-head {
   padding: 16px 20px 12px;
   border-bottom: 1px solid var(--border);
@@ -1394,6 +1397,78 @@ textarea:focus-visible,
   .wb-modal-body {
     overflow-y: visible;
   }
+  dialog.wb-modal {
+    max-height: calc(100dvh - 20px);
+    overflow: auto;
+  }
+  dialog.wb-modal > .wb-modal-body {
+    flex: 0 0 auto;
+    min-height: auto;
+    overflow-y: visible;
+  }
+}
+
+.wb-input.wb-trim-num {
+  width: 72px;
+  padding: 2px 6px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-row.wb-edit-coords {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.wb-edit-coord-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-1);
+}
+
+.wb-edit-coord-field .wb-input.wb-trim-num {
+  width: 66px;
+}
+
+.wb-edit-surface:focus-visible {
+  outline: 2px solid var(--accent-hover);
+  outline-offset: -2px;
+}
+
+.wb-ab-audio {
+  display: inline-flex;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+}
+
+.wb-ab-audio .wb-btn {
+  border: none;
+  border-radius: 0;
+  min-height: 24px;
+}
+
+.wb-ab-audio .wb-btn:first-child {
+  border-top-left-radius: 6px;
+  border-bottom-left-radius: 6px;
+}
+
+.wb-ab-audio .wb-btn:last-child {
+  border-top-right-radius: 6px;
+  border-bottom-right-radius: 6px;
+  border-left: 1px solid var(--border-strong);
+}
+
+.wb-ab-audio .wb-btn:focus-visible {
+  position: relative;
+  z-index: 1;
+}
+
+.wb-ab-audio .wb-ab-active,
+.wb-ab-audio .wb-ab-active:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .wb-studio-iframe {

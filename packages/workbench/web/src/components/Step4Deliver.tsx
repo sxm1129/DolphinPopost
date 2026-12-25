@@ -304,6 +304,68 @@ export function Step4Deliver({
     }
   };
 
+  const syncPlayFromCurrent = () => {
+    const a = refVideoEl.current;
+    const b = outVideoEl.current;
+    if (!a && !b) return;
+    const isAtEnd = (el: HTMLVideoElement | null) =>
+      !el || el.ended || (Number.isFinite(el.duration) && el.duration > 0 && el.currentTime >= el.duration - 0.05);
+    if (isAtEnd(a) && isAtEnd(b)) {
+      syncPlay();
+      return;
+    }
+    if (a && b && !isAtEnd(a)) {
+      const target = boundedTime(b, a.currentTime + seekOffset.current);
+      if (b.readyState >= 1 && Math.abs(b.currentTime - target) > 0.08) {
+        b.currentTime = target;
+      }
+    }
+    lockSync(null, 'play', 220);
+    if (a && !isAtEnd(a)) void a.play().catch(() => undefined);
+    if (b && !isAtEnd(b)) void b.play().catch(() => undefined);
+  };
+
+  const [audioSource, setAudioSource] = useState<'out' | 'ref'>('out');
+  const [isPlayingPair, setIsPlayingPair] = useState(false);
+  const rafSeekPendingRef = useRef(false);
+
+  useEffect(() => {
+    if (!isPlayingPair) {
+      rafSeekPendingRef.current = false;
+      return;
+    }
+    let raf = 0;
+    let clearTimer: number | null = null;
+    const tick = () => {
+      const a = refVideoEl.current;
+      const b = outVideoEl.current;
+      if (!a || !b || a.paused || b.paused) {
+        rafSeekPendingRef.current = false;
+        setIsPlayingPair(false);
+        return;
+      }
+      if (!syncingRef.current && !rafSeekPendingRef.current && !a.seeking && !b.seeking && a.readyState >= 2 && b.readyState >= 2) {
+        const expectedOut = boundedTime(b, a.currentTime + seekOffset.current);
+        if (Math.abs(b.currentTime - expectedOut) > 0.18) {
+          rafSeekPendingRef.current = true;
+          lockSync(a, 'seek', 250);
+          b.currentTime = expectedOut;
+          if (clearTimer !== null) window.clearTimeout(clearTimer);
+          clearTimer = window.setTimeout(() => {
+            rafSeekPendingRef.current = false;
+          }, 1000);
+        }
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(raf);
+      if (clearTimer !== null) window.clearTimeout(clearTimer);
+      rafSeekPendingRef.current = false;
+    };
+  }, [isPlayingPair]);
+
   const syncPause = () => {
     const a = refVideoEl.current;
     const b = outVideoEl.current;
@@ -504,13 +566,49 @@ export function Step4Deliver({
   const frames = job.result?.quality?.basis?.portraitFrames;
   const fps = frames?.fps ?? (frames && durationSec ? frames.total / durationSec : 0);
   const stepFrame = (direction: number) => {
-    if (!frames) return;
-    const refRate = job.plan?.editTrack?.fps || fps;
-    seekBoth(
-      adjacentFrame(refVideoEl.current, refRate, Math.round(frames.total * refRate / fps), direction),
-      adjacentFrame(outVideoEl.current, fps, frames.total, direction),
-    );
+    if (frames && fps >= 1 && fps <= 120) {
+      const refRate = job.plan?.editTrack?.fps || fps;
+      seekBoth(
+        adjacentFrame(refVideoEl.current, refRate, Math.round(frames.total * refRate / fps), direction),
+        adjacentFrame(outVideoEl.current, fps, frames.total, direction),
+      );
+      return;
+    }
+    const delta = direction * 0.04;
+    const refNext = boundedTime(refVideoEl.current, (refVideoEl.current?.currentTime ?? 0) + delta);
+    const outNext = boundedTime(outVideoEl.current, (outVideoEl.current?.currentTime ?? 0) + delta);
+    seekBoth(refNext, outNext);
   };
+
+  const stepFrameRef = useRef(stepFrame);
+  stepFrameRef.current = stepFrame;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (!refVideoEl.current && !outVideoEl.current) return;
+      if (e.key === ',' || e.key === '[') {
+        e.preventDefault();
+        stepFrameRef.current(-1);
+      } else if (e.key === '.' || e.key === ']') {
+        e.preventDefault();
+        stepFrameRef.current(1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
   const limitations = job.result?.limitations ?? [];
   const captionNotes = (director || job.anchorStrategy === 'source_edit')
     ? limitations.filter(note => /^The (fill|plan) has 0 caption lines;/.test(note))
@@ -582,13 +680,39 @@ export function Step4Deliver({
             type="button"
             className="wb-btn wb-btn-sm"
             disabled={!hasAnyVideo}
+            onClick={syncPlayFromCurrent}
+          >
+            ▶ 从当前位置播放
+          </button>
+          <button
+            type="button"
+            className="wb-btn wb-btn-sm"
+            disabled={!hasAnyVideo}
             onClick={syncPause}
           >
             ⏸ 暂停
           </button>
-          {director && frames && frames.total > 1 && fps >= 1 && fps <= 120 && <>
-            <button type="button" className="wb-btn wb-btn-sm" onClick={() => stepFrame(-1)}>上一帧</button>
-            <button type="button" className="wb-btn wb-btn-sm" onClick={() => stepFrame(1)}>下一帧</button>
+          <div className="wb-ab-audio" role="group" aria-label="监听音轨切换">
+            <button
+              type="button"
+              className={`wb-btn wb-btn-sm${audioSource === 'ref' ? ' wb-ab-active' : ''}`}
+              aria-pressed={audioSource === 'ref'}
+              onClick={() => setAudioSource('ref')}
+            >
+              原片声
+            </button>
+            <button
+              type="button"
+              className={`wb-btn wb-btn-sm${audioSource === 'out' ? ' wb-ab-active' : ''}`}
+              aria-pressed={audioSource === 'out'}
+              onClick={() => setAudioSource('out')}
+            >
+              成片声
+            </button>
+          </div>
+          {((director && frames && frames.total > 1 && fps >= 1 && fps <= 120) || hasAnyVideo) && <>
+            <button type="button" className="wb-btn wb-btn-sm" title="快捷键 , 或 [" onClick={() => stepFrame(-1)}>上一帧</button>
+            <button type="button" className="wb-btn wb-btn-sm" title="快捷键 . 或 ]" onClick={() => stepFrame(1)}>下一帧</button>
           </>}
         </div>
       </div>
@@ -633,9 +757,15 @@ export function Step4Deliver({
                 ref={refVideoEl}
                 controls
                 src={refClipSrc}
-                muted
-                onPlay={() => mirror(refVideoEl.current, outVideoEl.current, 'play')}
-                onPause={() => mirror(refVideoEl.current, outVideoEl.current, 'pause')}
+                muted={audioSource !== 'ref'}
+                onPlay={() => {
+                  setIsPlayingPair(true);
+                  mirror(refVideoEl.current, outVideoEl.current, 'play');
+                }}
+                onPause={() => {
+                  setIsPlayingPair(false);
+                  mirror(refVideoEl.current, outVideoEl.current, 'pause');
+                }}
                 onSeeked={() => mirror(refVideoEl.current, outVideoEl.current, 'seek')}
                 onError={() => markMediaFailed(refClipSrc)}
               />
@@ -659,9 +789,22 @@ export function Step4Deliver({
                 ref={outVideoEl}
                 controls
                 src={outputSrc}
-                onPlay={() => mirror(outVideoEl.current, refVideoEl.current, 'play')}
-                onPause={() => mirror(outVideoEl.current, refVideoEl.current, 'pause')}
-                onSeeked={() => mirror(outVideoEl.current, refVideoEl.current, 'seek')}
+                muted={audioSource !== 'out'}
+                onPlay={() => {
+                  setIsPlayingPair(true);
+                  mirror(outVideoEl.current, refVideoEl.current, 'play');
+                }}
+                onPause={() => {
+                  setIsPlayingPair(false);
+                  mirror(outVideoEl.current, refVideoEl.current, 'pause');
+                }}
+                onSeeked={() => {
+                  if (rafSeekPendingRef.current) {
+                    rafSeekPendingRef.current = false;
+                    return;
+                  }
+                  mirror(outVideoEl.current, refVideoEl.current, 'seek');
+                }}
                 onError={() => markMediaFailed(outputSrc)}
               />
             )
@@ -734,7 +877,7 @@ export function Step4Deliver({
               type="button"
               className="wb-btn"
               onClick={() => void handleOpenStudio(true)}
-              disabled={isLocked || Boolean(checking) || openingStudio || !hasOutput}
+              disabled={isLocked || syncingStudio || Boolean(checking) || openingStudio || !hasOutput}
               title={
                 isLocked
                   ? '任务正在运行中，暂不可打开 Studio'
@@ -764,7 +907,7 @@ export function Step4Deliver({
               type="button"
               className="wb-btn wb-btn-primary"
               onClick={() => void handleOpenStudio(false)}
-              disabled={isLocked || Boolean(checking) || openingStudio || !hasOutput}
+              disabled={isLocked || syncingStudio || Boolean(checking) || openingStudio || !hasOutput}
               title={
                 isLocked
                   ? '任务正在运行中，暂不可打开 Studio'

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { defaultVideoModel, pickSupportedVideoResolution } from '../../shared/portrait-model.ts';
 import type { GroupedModels, JobEvent, JobRecord, WorkbenchPublicConfig } from '../../shared/types.ts';
 import { api, DEFAULT_JOB_TITLE, EMPTY_MODELS, FALLBACK_CONFIG, type MaaSConnectionState } from './api.ts';
+import { ConfirmDialogProvider, useConfirmDialog } from './components/ConfirmDialog.tsx';
 import { RightPreviewPanel } from './components/RightPreviewPanel.tsx';
 import { SettingsDrawer } from './components/SettingsDrawer.tsx';
 import { SidebarJobs } from './components/SidebarJobs.tsx';
@@ -119,6 +120,15 @@ function safeParseJson<T>(raw: string): T | null {
 }
 
 export function App() {
+  return (
+    <ConfirmDialogProvider>
+      <AppContent />
+    </ConfirmDialogProvider>
+  );
+}
+
+function AppContent() {
+  const confirmDialog = useConfirmDialog();
   const [config, setConfig] = useState<WorkbenchPublicConfig | null>(null);
   const [configLoadFailed, setConfigLoadFailed] = useState(false);
   const [maasState, setMaasState] = useState<MaaSConnectionState>('unconfigured');
@@ -505,6 +515,25 @@ export function App() {
     };
   }, [step, activeJobId, applyServerJob]);
 
+  useEffect(() => {
+    const preventNav = (e: DragEvent) => {
+      const types = Array.from(e.dataTransfer?.types ?? []);
+      const target = e.target as HTMLElement | null;
+      const isEditable = Boolean(
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable),
+      );
+      if (types.includes('Files') || (!isEditable && types.includes('text/uri-list'))) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('dragover', preventNav);
+    window.addEventListener('drop', preventNav);
+    return () => {
+      window.removeEventListener('dragover', preventNav);
+      window.removeEventListener('drop', preventNav);
+    };
+  }, []);
+
   const confirmLeaveCurrentStep = async (): Promise<boolean> => {
     if (leavingPromiseRef.current) return leavingPromiseRef.current;
     const leaveFn = beforeLeaveStepRef.current;
@@ -513,7 +542,13 @@ export function App() {
       const ok = await leaveFn().catch(() => false as const);
       if (ok === true) return true;
       if (ok === 'busy') return false;
-      const discard = window.confirm('当前有未保存修改且保存失败，是否放弃修改并离开？');
+      const discard = await confirmDialog({
+        title: '放弃未保存修改？',
+        message: '当前有未保存修改且保存失败，是否放弃修改并离开？',
+        confirmLabel: '放弃并离开',
+        cancelLabel: '留在当前页',
+        danger: true,
+      });
       if (discard) {
         beforeLeaveDiscardRef.current?.();
         setErrorMsg('');
@@ -842,7 +877,7 @@ export function App() {
           {!activeJob ? (
             <div className="wb-card wb-empty-hero">
               <div className="wb-empty-hero-head">
-                <h2 style={{ margin: 0 }}>选择爆款视频复刻入口</h2>
+                <h1 className="wb-hero-title">选择爆款视频复刻入口</h1>
                 <p className="wb-muted" style={{ margin: 0 }}>
                   先在本机免费拆解镜头与字幕，确认方案与费用后再调用 MaaS 生成视频。
                 </p>

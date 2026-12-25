@@ -153,6 +153,10 @@ export function Step1Inputs({
 
   const [uploading, setUploading] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number>(0);
+  const [dragOverRole, setDragOverRole] = useState<'ref_video' | 'person_image' | 'ref_audio' | null>(null);
+  const [trimNumDrafts, setTrimNumDrafts] = useState<{ start?: string; end?: string }>({});
+  const pendingUploadRef = useRef<{ role: 'ref_video' | 'person_image' | 'ref_audio'; file: File } | null>(null);
+  const handleUploadLatestRef = useRef<(role: 'ref_video' | 'person_image' | 'ref_audio', file: File | undefined) => Promise<void>>(async () => undefined);
   const [cloning, setCloning] = useState(false);
   const [starting, setStarting] = useState(false);
   const [rewriteApproval, setRewriteApproval] = useState('');
@@ -172,7 +176,6 @@ export function Step1Inputs({
   refAudioIdRef.current = refAudioId;
   onJobUpdatedRef.current = onJobUpdated;
   onErrorRef.current = onError;
-  uploadingRef.current = uploading;
   cloningRef.current = cloning;
   startingRef.current = starting;
 
@@ -283,7 +286,13 @@ export function Step1Inputs({
   const effectiveClonedAudioUrl = previewResultUrl ?? serverClonedAudioUrl ?? null;
 
   const handleUpload = async (role: 'ref_video' | 'person_image' | 'ref_audio', file: File | undefined) => {
-    if (!file || isLocked || uploading || cloning || starting) return;
+    if (!file || isLocked || cloningRef.current || startingRef.current) return;
+    if (uploadingRef.current) {
+      if (uploadingRef.current !== role) {
+        pendingUploadRef.current = { role, file };
+      }
+      return;
+    }
 
     const preflight = computeUploadPreflight(role, file);
     if (!preflight.ok) {
@@ -291,14 +300,15 @@ export function Step1Inputs({
       return;
     }
 
-    const replaceWarning = buildAssetReplaceConfirmMessage(job, role, trimDirty);
+    const replaceWarning = buildAssetReplaceConfirmMessage(jobRef.current, role, trimDirty);
     if (replaceWarning && !window.confirm(replaceWarning)) {
       return;
     }
 
-    const jobIdAtStart = job.id;
+    const jobIdAtStart = jobRef.current.id;
     const controller = new AbortController();
     uploadAbortRef.current = controller;
+    uploadingRef.current = role;
     setUploading(role);
     setUploadProgress(0);
     onError('');
@@ -353,11 +363,24 @@ export function Step1Inputs({
         uploadAbortRef.current = null;
       }
       if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
+        uploadingRef.current = null;
         setUploading(null);
         setUploadProgress(0);
+        if (controller.signal.aborted) {
+          pendingUploadRef.current = null;
+        }
       }
     }
   };
+  handleUploadLatestRef.current = handleUpload;
+
+  useEffect(() => {
+    if (uploading !== null || isLocked || cloning || starting) return;
+    const queued = pendingUploadRef.current;
+    if (!queued) return;
+    pendingUploadRef.current = null;
+    void handleUploadLatestRef.current(queued.role, queued.file);
+  }, [uploading, isLocked, cloning, starting]);
 
   const handleCancelUpload = () => {
     uploadAbortRef.current?.abort();
@@ -612,6 +635,38 @@ export function Step1Inputs({
   const audioUploadDisabled = controlsDisabled;
   const personThumbSrc = personImage ? withCacheBuster(personImage.url, personImage.createdAt) : undefined;
   const refAudioSrc = refAudio ? withCacheBuster(refAudio.url, refAudio.createdAt) : undefined;
+  const uploadDropHandlers = (role: 'ref_video' | 'person_image' | 'ref_audio', disabled: boolean) => ({
+    onDragOver: (e: React.DragEvent<HTMLButtonElement>) => {
+      if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return;
+      e.preventDefault();
+      if (!disabled && dragOverRole !== role) setDragOverRole(role);
+    },
+    onDragLeave: (e: React.DragEvent<HTMLButtonElement>) => {
+      if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+      if (dragOverRole === role) setDragOverRole(null);
+    },
+    onDrop: (e: React.DragEvent<HTMLButtonElement>) => {
+      if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return;
+      e.preventDefault();
+      setDragOverRole(null);
+      if (disabled) return;
+      const file = e.dataTransfer?.files?.[0];
+      if (file) void handleUpload(role, file);
+    },
+  });
+  const setStartFromPlayer = () => {
+    const t = trimPlayer.current?.currentTime;
+    if (typeof t !== 'number' || !Number.isFinite(t)) return;
+    const start = Math.max(0, Math.min(Number(t.toFixed(1)), startMax));
+    const end = Math.min(maxDur, Math.max(Number((start + minGap).toFixed(1)), clampedEnd));
+    setTrimRange(start, end);
+  };
+  const setEndFromPlayer = () => {
+    const t = trimPlayer.current?.currentTime;
+    if (typeof t !== 'number' || !Number.isFinite(t)) return;
+    const end = Math.max(endMin, Math.min(Number(t.toFixed(1)), maxDur));
+    setTrimRange(clampedStart, end);
+  };
   const seekTrim = (time: number) => {
     const player = trimPlayer.current;
     if (!player) return;
@@ -869,8 +924,9 @@ export function Step1Inputs({
         />
         <button
           type="button"
-          className={`wb-upload-box ${videoUploadDisabled ? 'disabled' : ''}`}
+          className={`wb-upload-box${videoUploadDisabled ? ' disabled' : ''}${dragOverRole === 'ref_video' ? ' wb-upload-dragover' : ''}`}
           disabled={videoUploadDisabled}
+          {...uploadDropHandlers('ref_video', videoUploadDisabled)}
           onClick={() => videoRef.current?.click()}
         >
           <strong>
@@ -921,6 +977,12 @@ export function Step1Inputs({
                 seekTrim(clampedStart);
                 void trimPlayer.current?.play().catch(() => onError('浏览器无法播放该片段，请使用兼容的 MP4 文件。'));
               }}>预览选段</button>
+              <button type="button" className="wb-btn wb-btn-sm" disabled={controlsDisabled} onClick={setStartFromPlayer}>
+                设为起点
+              </button>
+              <button type="button" className="wb-btn wb-btn-sm" disabled={controlsDisabled} onClick={setEndFromPlayer}>
+                设为终点
+              </button>
               {!!job.refVideoDurationSec && maxDur <= maxTotalSec && (
                 <button type="button" className="wb-btn wb-btn-sm" disabled={controlsDisabled}
                   onClick={() => { setTrimRange(0, maxDur); seekTrim(0); }}>选择整段</button>
@@ -929,14 +991,50 @@ export function Step1Inputs({
           </div>
         <div className="wb-grid-2">
           <div className="wb-field">
-            <label className="wb-label" htmlFor="step1-trim-start">
-              起始时间（秒）：{clampedStart.toFixed(1)}s
-            </label>
+            <div className="wb-row" style={{ justifyContent: 'space-between' }}>
+              <label className="wb-label" htmlFor="step1-trim-start">
+                起始时间（秒）
+              </label>
+              <input
+                type="number"
+                className="wb-input wb-trim-num"
+                aria-label="起始时间数值"
+                min={0}
+                max={startMax}
+                step={0.1}
+                value={trimNumDrafts.start ?? String(Number(clampedStart.toFixed(1)))}
+                disabled={controlsDisabled}
+                onFocus={() => onFieldFocus('trimStartSec')}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setTrimNumDrafts((prev) => ({ ...prev, start: raw }));
+                }}
+                onBlur={(e) => {
+                  const raw = e.target.value;
+                  setTrimNumDrafts((prev) => ({ ...prev, start: undefined }));
+                  if (raw.trim() !== '') {
+                    const val = Number(raw);
+                    if (Number.isFinite(val)) {
+                      const start = Math.max(0, Math.min(val, startMax));
+                      const end = Math.min(maxDur, Math.max(Number((start + minGap).toFixed(1)), clampedEnd));
+                      setTrimRange(start, end);
+                    }
+                  }
+                  onFieldBlur('trimStartSec');
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
+            </div>
             <input
               id="step1-trim-start"
               type="range"
               min={0}
-              max={startMax}
+              max={maxDur}
               step={0.1}
               value={clampedStart}
               disabled={controlsDisabled}
@@ -960,13 +1058,48 @@ export function Step1Inputs({
             />
           </div>
           <div className="wb-field">
-            <label className="wb-label" htmlFor="step1-trim-end">
-              结束时间（秒）：{clampedEnd.toFixed(1)}s（片段长 {clipSec.toFixed(1)}s）
-            </label>
+            <div className="wb-row" style={{ justifyContent: 'space-between' }}>
+              <label className="wb-label" htmlFor="step1-trim-end">
+                结束时间（秒 · 片段 {clipSec.toFixed(1)}s）
+              </label>
+              <input
+                type="number"
+                className="wb-input wb-trim-num"
+                aria-label="结束时间数值"
+                min={endMin}
+                max={maxDur}
+                step={0.1}
+                value={trimNumDrafts.end ?? String(Number(clampedEnd.toFixed(1)))}
+                disabled={controlsDisabled}
+                onFocus={() => onFieldFocus('trimEndSec')}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setTrimNumDrafts((prev) => ({ ...prev, end: raw }));
+                }}
+                onBlur={(e) => {
+                  const raw = e.target.value;
+                  setTrimNumDrafts((prev) => ({ ...prev, end: undefined }));
+                  if (raw.trim() !== '') {
+                    const val = Number(raw);
+                    if (Number.isFinite(val)) {
+                      const end = Math.max(endMin, Math.min(val, maxDur));
+                      setTrimRange(clampedStart, end);
+                    }
+                  }
+                  onFieldBlur('trimEndSec');
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
+            </div>
             <input
               id="step1-trim-end"
               type="range"
-              min={endMin}
+              min={0}
               max={maxDur}
               step={0.1}
               value={clampedEnd}
@@ -1137,8 +1270,9 @@ export function Step1Inputs({
             />
             <button
               type="button"
-              className={`wb-upload-box ${personUploadDisabled ? 'disabled' : ''}`}
+              className={`wb-upload-box${personUploadDisabled ? ' disabled' : ''}${dragOverRole === 'person_image' ? ' wb-upload-dragover' : ''}`}
               disabled={personUploadDisabled}
+              {...uploadDropHandlers('person_image', personUploadDisabled)}
               onClick={() => personRef.current?.click()}
             >
               <strong>
@@ -1210,8 +1344,9 @@ export function Step1Inputs({
             />
             <button
               type="button"
-              className={`wb-upload-box ${audioUploadDisabled ? 'disabled' : ''}`}
+              className={`wb-upload-box${audioUploadDisabled ? ' disabled' : ''}${dragOverRole === 'ref_audio' ? ' wb-upload-dragover' : ''}`}
               disabled={audioUploadDisabled}
+              {...uploadDropHandlers('ref_audio', audioUploadDisabled)}
               onClick={() => audioRef.current?.click()}
             >
               <strong>

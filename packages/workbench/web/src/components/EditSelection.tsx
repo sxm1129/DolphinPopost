@@ -25,8 +25,15 @@ export function EditSelection(props: SelectionProps) {
   useEffect(() => {
     const el = dialog.current;
     if (!open || !el) return;
-    el.showModal();
-    return () => el.close();
+    if (typeof el.showModal === 'function') {
+      if (!el.open) el.showModal();
+    } else {
+      el.setAttribute('open', '');
+    }
+    return () => {
+      if (typeof el.close === 'function' && el.open) el.close();
+      else el.removeAttribute('open');
+    };
   }, [open]);
 
   return <div className="wb-field wb-edit-selection">
@@ -128,6 +135,7 @@ function EditVideo({ asset, start, end, editor, track }: VideoProps) {
   const [marks, setMarks] = useState(() => editMarks(editor?.saved));
   const [selection, setSelection] = useState<EditMark>();
   const [drawing, setDrawing] = useState(false);
+  const [coordDrafts, setCoordDrafts] = useState<Partial<Record<'x' | 'y' | 'w' | 'h', string>>>({});
   const frameTime = displayedTime(track, time);
   const point = track && ready ? trackAt(track, frameTime) : undefined;
   const paused = ready && !playing && !editor?.disabled;
@@ -150,6 +158,7 @@ function EditVideo({ asset, start, end, editor, track }: VideoProps) {
     drag.current = null;
     setDrawing(false);
     setSelection(undefined);
+    setCoordDrafts({});
   }
 
   function seek(t: number) {
@@ -207,6 +216,53 @@ function EditVideo({ asset, start, end, editor, track }: VideoProps) {
     }
   }
 
+  function clampMarkRect(nextX: number, nextY: number, nextW: number, nextH: number) {
+    const w = Number(Math.min(1, Math.max(0.03, nextW)).toFixed(4));
+    const h = Number(Math.min(1, Math.max(0.03, nextH)).toFixed(4));
+    const x = Number(Math.min(1 - w, Math.max(0, nextX)).toFixed(4));
+    const y = Number(Math.min(1 - h, Math.max(0, nextY)).toFixed(4));
+    setSelection({ assetId: asset.id, atSec: time, x, y, w, h });
+  }
+
+  function placeDefaultBox() {
+    if (!currentFrame()) return;
+    clampMarkRect(0.25, 0.15, 0.5, 0.7);
+  }
+
+  function handleSurfaceKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (e.altKey || e.ctrlKey || e.metaKey || !currentFrame()) return;
+    const base = box;
+    if (!base) {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        placeDefaultBox();
+      }
+      return;
+    }
+    const step = e.shiftKey ? 0.05 : 0.01;
+    let dx = 0;
+    let dy = 0;
+    let dw = 0;
+    let dh = 0;
+    if (e.key === 'ArrowLeft') {
+      if (e.shiftKey) dw = -step;
+      else dx = -step;
+    } else if (e.key === 'ArrowRight') {
+      if (e.shiftKey) dw = step;
+      else dx = step;
+    } else if (e.key === 'ArrowUp') {
+      if (e.shiftKey) dh = -step;
+      else dy = -step;
+    } else if (e.key === 'ArrowDown') {
+      if (e.shiftKey) dh = step;
+      else dy = step;
+    } else {
+      return;
+    }
+    e.preventDefault();
+    clampMarkRect(base.x + dx, base.y + dy, base.w + dw, base.h + dh);
+  }
+
   async function save() {
     if (!editor || !canSave || !currentFrame()) return;
     setError('');
@@ -229,7 +285,8 @@ function EditVideo({ asset, start, end, editor, track }: VideoProps) {
           onPlay={() => { reset(); setPlaying(true); }}
           onPause={() => { setPlaying(false); sync(); }}
           onError={() => { setReady(false); setError('无法预览视频，请检查文件格式或重新上传。'); }} />
-        {editor && paused && <div className="wb-edit-surface" role="group" aria-label="在原视频上框选目标"
+        {editor && paused && <div className="wb-edit-surface" role="group" tabIndex={0} aria-label="在原视频上框选目标"
+          onKeyDown={handleSurfaceKeyDown}
           onPointerDown={e => {
             if (e.button !== 0 || drag.current || !currentFrame()) return;
             e.currentTarget.setPointerCapture(e.pointerId);
@@ -271,6 +328,69 @@ function EditVideo({ asset, start, end, editor, track }: VideoProps) {
     {track && <span className="wb-label">{!ready ? '正在读取画面…' : point?.box ? '当前目标已定位。'
       : <strong style={{ color: 'var(--warn)' }}>当前未跟踪到目标，保留原画面。</strong>}</span>}
     {editor && <>
+      <div className="wb-row">
+        <button type="button" className="wb-btn wb-btn-sm" disabled={!paused || drawing || (!recorded && full)} onClick={placeDefaultBox}>
+          放置默认框
+        </button>
+        {box && paused && (
+          <div className="wb-row wb-edit-coords" role="group" aria-label="选框坐标百分比">
+            {([
+              ['x', 'X%', box.x],
+              ['y', 'Y%', box.y],
+              ['w', 'W%', box.w],
+              ['h', 'H%', box.h],
+            ] as const).map(([field, label, val]) => {
+              const draftVal = coordDrafts[field];
+              const commitCoord = (raw: string) => {
+                setCoordDrafts((prev) => {
+                  if (!(field in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[field];
+                  return next;
+                });
+                if (raw.trim() === '' || !currentFrame()) return;
+                const num = Number(raw);
+                if (!Number.isFinite(num)) return;
+                const ratioVal = num / 100;
+                clampMarkRect(
+                  field === 'x' ? ratioVal : box.x,
+                  field === 'y' ? ratioVal : box.y,
+                  field === 'w' ? ratioVal : box.w,
+                  field === 'h' ? ratioVal : box.h,
+                );
+              };
+              return (
+                <label key={field} className="wb-edit-coord-field">
+                  <span>{label}</span>
+                  <input
+                    type="number"
+                    className="wb-input wb-trim-num"
+                    aria-label={`选框 ${label}`}
+                    min={field === 'w' || field === 'h' ? 3 : 0}
+                    max={100}
+                    step={1}
+                    value={draftVal ?? String(Math.round(val * 100))}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setCoordDrafts((prev) => ({ ...prev, [field]: raw }));
+                    }}
+                    onBlur={(e) => commitCoord(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitCoord(e.currentTarget.value);
+                      }
+                    }}
+                  />
+                </label>
+              );
+            })}
+          </div>
+        )}
+        <span className="wb-muted" style={{ fontSize: 11 }}>
+          键盘：聚焦画面后方向键移动 1%，Shift+方向键缩放 5%
+        </span>
+      </div>
       <span role="status" className="wb-label">{small ? '选框过小，请重新框选，宽高至少各占画面的 3%。'
         : playing ? '请暂停后框选。' : full ? '已达到上限，可点时间修改或移除已有框。'
           : draft ? '当前框还没记下，切换画面前请先记下，或直接保存所有框。'
