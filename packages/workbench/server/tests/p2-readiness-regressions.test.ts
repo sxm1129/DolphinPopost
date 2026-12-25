@@ -406,6 +406,29 @@ rendered_upper = [(float(i), frame) for i in range(10)]
 other_times_upper = [1.0, 9.0, 3.0, 5.0, 7.0]
 out_upper = reg.inspect({"target": "person", "category": "any"}, original, rendered_upper, np.zeros((10, 2)), np.zeros((10, 2)), times, other_times_upper, 5)
 assert out_upper is None
+
+# Case 3 (E2E OpenCV 4.14 SIGSEGV regression): Detector.__init__ must pass a 1-D uint8 ndarray (not raw bytes)
+import cv2 as cv
+from pathlib import Path
+import tempfile
+seen_args = []
+orig_read_net = cv.dnn.readNetFromONNX
+orig_model = edit_regions.MODEL
+try:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir) / "fake.onnx"
+        tmp.write_bytes(b"fake-onnx-payload")
+        edit_regions.MODEL = tmp
+        cv.dnn.readNetFromONNX = lambda buf: (seen_args.append(buf), object())[1]
+        edit_regions.Detector()
+finally:
+    cv.dnn.readNetFromONNX = orig_read_net
+    edit_regions.MODEL = orig_model
+assert len(seen_args) == 1
+assert isinstance(seen_args[0], np.ndarray) and seen_args[0].dtype == np.uint8 and seen_args[0].ndim == 1
+if edit_regions.MODEL.is_file():
+    det = edit_regions.Detector()
+    assert det.net is not None
 print("PY_P2_9_OK")
 `;
     const out = execFileSync(visionPy, ['-I', '-c', pyScript], {

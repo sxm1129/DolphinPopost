@@ -13,7 +13,7 @@ class Detector:
         raw = MODEL.read_bytes()
         if not raw:
             raise OSError("empty onnx model")
-        self.net = cv.dnn.readNetFromONNX(raw)
+        self.net = cv.dnn.readNetFromONNX(np.frombuffer(raw, dtype=np.uint8))
         grids = [np.indices((640//s, 640//s))[::-1].reshape(2, -1).T for s in (8, 16, 32)]
         self.grid = np.vstack(grids)
         self.strides = np.vstack([np.full((len(g), 1), s) for g, s in zip(grids, (8, 16, 32))])
