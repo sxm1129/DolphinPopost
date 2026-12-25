@@ -11,10 +11,62 @@ import { sha256File } from './file-hash.ts';
 type RecordValue = Record<string, unknown>;
 type Edit = ReturnType<typeof sourceEditRequest>;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const SHA256_HEX = /^[0-9a-f]{64}$/;
 const fieldMap = (value: unknown): RecordValue => value && typeof value === 'object' && !Array.isArray(value)
   ? value as RecordValue : {};
 const money = (value: unknown) => typeof value === 'string' || typeof value === 'number'
   ? (/^\d{1,15}(\.\d{1,12})?$/.test(String(value)) ? String(value) : undefined) : undefined;
+
+function fingerprintLocalMedia(file: string): string {
+  const trimmed = file.trim();
+  if (!trimmed) return '';
+  if (!existsSync(trimmed)) return `missing:${trimmed}`;
+  return `file:${extname(trimmed).toLowerCase()}:${sha256File(trimmed)}`;
+}
+
+export function editGeneratorReqHash(model: string, resolution: string, edit: Edit, config: Config): string {
+  const env = process.env;
+  const duration = Number.isFinite(edit.seconds) && edit.seconds > 0 ? Math.max(1, Math.round(edit.seconds)) : 5;
+  const ratio = edit.aspect && edit.aspect !== 'adaptive' ? edit.aspect : null;
+  return hash({
+    baseUrl: normalizeMaasBaseUrl(config.baseUrl),
+    model: model.trim(),
+    prompt: edit.prompt,
+    duration,
+    resolution: resolution.trim() || '720P',
+    generateAudio: edit.audio === false ? false : true,
+    ratio,
+    refImagesField: (env.MAAS_VIDEO_REF_IMAGES_FIELD || 'reference_images').trim(),
+    refVideosField: (env.MAAS_VIDEO_REF_VIDEOS_FIELD || 'reference_videos').trim(),
+    refAudiosField: (env.MAAS_VIDEO_REF_AUDIOS_FIELD || 'reference_audios').trim(),
+    firstFrame: null,
+    lastFrame: null,
+    images: edit.images.length > 0 ? edit.images.map(fingerprintLocalMedia) : null,
+    videos: edit.videos.length > 0 ? edit.videos.map(fingerprintLocalMedia) : null,
+    audios: null,
+  }).slice(0, 16);
+}
+
+export type SidecarState = 'missing' | 'matching' | 'mismatched' | 'corrupt';
+
+export function inspectEditSidecar(sidecarPath: string, reqHash: string): SidecarState {
+  if (!existsSync(sidecarPath)) return 'missing';
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(sidecarPath, 'utf8'));
+  } catch {
+    return 'corrupt';
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'corrupt';
+  const saved = parsed as RecordValue;
+  const savedJobId = typeof saved.jobId === 'string' ? saved.jobId.trim() : '';
+  const savedReqHash = typeof saved.reqHash === 'string' ? saved.reqHash : '';
+  if (!savedJobId || !savedReqHash) return 'corrupt';
+  if (saved.quoteHash !== undefined && (typeof saved.quoteHash !== 'string' || !SHA256_HEX.test(saved.quoteHash))) {
+    return 'corrupt';
+  }
+  return savedReqHash === reqHash ? 'matching' : 'mismatched';
+}
 
 export function editFingerprint(job: JobRecord, plan: JobPlan, edit: Edit, config: Config) {
   return hash({
@@ -140,12 +192,29 @@ export class EditTickets {
     };
     const output = join(job.workDir,'project/assets/source-edit.mp4');
     const fp = editFingerprint(job,plan,edit,config);
+    const reqHash = editGeneratorReqHash(model,resolution,edit,config);
     const marker = output + '.workbench-req.sha256';
-    if (existsSync(output+'.redo-'+fp+'.mp4.maas-job.json') || existsSync(output+'.maas-job.json') ||
-        (!redo.length && statSync(output,{throwIfNoEntry:false})?.size && existsSync(marker) &&
-        readFileSync(marker,'utf8').trim() === fp)) {
+    const stagingSidecar = output + '.redo-' + fp + '.mp4.maas-job.json';
+    const mainSidecar = output + '.maas-job.json';
+    const stagingState = inspectEditSidecar(stagingSidecar,reqHash);
+    const mainState = inspectEditSidecar(mainSidecar,reqHash);
+    if (stagingState === 'matching' || mainState === 'matching') {
       return issue({ mode:'cached', warning:'仅复用已有视频或续取已有任务，不发起新生成。' });
     }
+    if (stagingState === 'corrupt' || stagingState === 'mismatched') {
+      throw new Error('当前请求的未完结任务回执损坏或状态不明，已阻止重复扣费。请先核对平台账单或清理损坏回执后重试。');
+    }
+    if (!redo.length && stagingState === 'missing' && statSync(output,{throwIfNoEntry:false})?.size &&
+        existsSync(marker) && readFileSync(marker,'utf8').trim() === fp) {
+      return issue({ mode:'cached', warning:'仅复用已有视频或续取已有任务，不发起新生成。' });
+    }
+    if (mainState === 'corrupt') {
+      throw new Error('原视频编辑回执损坏或状态不明，已阻止重复扣费。请先核对平台账单或清理损坏回执后重试。');
+    }
+    const staleNotice = mainState === 'mismatched'
+      ? '检测到此前不同参数的未完结编辑回执，继续将按当前参数单独提交生成并保留旧回执，请留意平台账单。'
+      : undefined;
+    const withStaleNotice = (base?: string) => [base, staleNotice].filter(Boolean).join(' ') || undefined;
     const catalog = await listGroupedModels(config.baseUrl, config.apiKey, send, signal).catch(error => {
       if (error instanceof Error && /^GET \/v1\/models failed with HTTP (404|405)\b/.test(error.message)) return undefined;
       throw error;
@@ -157,10 +226,10 @@ export class EditTickets {
     const profile = await request(config,'integration-profile',{model},signal,send);
     if (!profile) {
       if (assessment.direct) throw new Error('直传需要服务商预检，此接口未开放。');
-      return issue({ mode:'legacy', warning:'该服务未提供能力契约，无法取得实时预检报价。继续将按旧接口计费。' });
+      return issue({ mode:'legacy', warning: withStaleNotice('该服务未提供能力契约，无法取得实时预检报价。继续将按旧接口计费。') });
     }
     const body = editWireBody(model,resolution,sourceEditRequest(job,plan));
-    const warning = checkEditProfile(profile,body,statSync(edit.images[0]!).size);
+    const warning = withStaleNotice(checkEditProfile(profile,body,statSync(edit.images[0]!).size));
     const q = await request(config,'generations/preflight',body,signal,send);
     const reserve = money(q?.reserve_amount);
     const estimated = money(q?.estimated_cost_amount);

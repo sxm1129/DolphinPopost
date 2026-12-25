@@ -411,5 +411,14 @@ def run(detect, segmenter):
     print(json.dumps(stats))
 
 
+def _load_detector():
+    if not MODEL.is_file():
+        return None
+    try:
+        return Detector()
+    except (OSError, cv.error):
+        return None
+
+
 if __name__ == "__main__":
-    run(Detector() if MODEL.is_file() else None, Segmenter())
+    run(_load_detector(), Segmenter())

@@ -42,10 +42,18 @@ class PortraitCheck:
         if not detector.is_file() or not recognizer.is_file():
             return
         try:
-            self.detector = cv.FaceDetectorYN.create(str(detector), "", (320,320), .65, .35, 2500)
-            self.net = cv.FaceRecognizerSF.create(str(recognizer), "")
+            det_bytes = detector.read_bytes()
+            rec_bytes = recognizer.read_bytes()
+            if not det_bytes or not rec_bytes:
+                return
+            try:
+                self.detector = cv.FaceDetectorYN.create("onnx", det_bytes, b"", (320,320), .65, .35, 2500)
+                self.net = cv.FaceRecognizerSF.create("onnx", rec_bytes, b"")
+            except TypeError:
+                self.detector = cv.FaceDetectorYN.create(str(detector), "", (320,320), .65, .35, 2500)
+                self.net = cv.FaceRecognizerSF.create(str(recognizer), "")
             self.target = self.feature(image)
-        except (AttributeError, cv.error):
+        except (AttributeError, OSError, cv.error):
             pass
 
     def feature(self, image, point=None):

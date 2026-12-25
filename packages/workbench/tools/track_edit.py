@@ -184,8 +184,9 @@ def track(request, detect=None):
                 or min(a, b) < .03 or u+a > 1.000001 or v+b > 1.000001):
             return {"error": "invalid"}
         marks.append(mark)
-    path = Path.cwd() / "inputs/ref-clip.mp4"
-    if path.resolve() != path or not path.is_file():
+    cwd = Path.cwd().resolve()
+    path = cwd / "inputs/ref-clip.mp4"
+    if path.is_symlink() or path.resolve() != path or not path.is_file():
         return {"error": "unavailable"}
     local = detect is None
     # -I excludes the script directory. Only import our bundled modules.

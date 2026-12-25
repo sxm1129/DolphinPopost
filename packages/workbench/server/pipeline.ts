@@ -1,5 +1,5 @@
 import { nearestAspectRatio } from '../shared/director-models.ts';
-import { editFingerprint, type EditApproval } from './edit-contract.ts';
+import { editFingerprint, editGeneratorReqHash, inspectEditSidecar, type EditApproval } from './edit-contract.ts';
 import { directPortrait } from './director.ts';
 import { rememberEdit } from './edit-history.ts';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
@@ -135,6 +135,18 @@ function safeFpsFromProbe(fps: number | null | undefined): number {
   if (typeof fps !== 'number' || !Number.isFinite(fps) || fps < 1 || fps > 120) return 30;
   const rounded = Math.round(fps);
   return Math.abs(fps - rounded) < 0.01 ? rounded : Number(fps.toFixed(3));
+}
+
+const STANDARD_EDIT_FPS = [24, 25, 30, 50, 60] as const;
+
+/** Mirror Popost template save's projectFps clock so source_edit trim, track, and template share one integer rate. */
+export function sourceEditFps(fps: number | null | undefined): number {
+  const probed = safeFpsFromProbe(fps);
+  const rate = probed > 40 ? probed / 2 : probed;
+  const near = STANDARD_EDIT_FPS.find(
+    (s) => Math.abs(rate - s) <= s * 0.08 && STANDARD_EDIT_FPS.every((o) => Math.abs(rate - s) <= Math.abs(rate - o)),
+  );
+  return near ?? Math.max(1, Math.round(rate));
 }
 
 function cleanupVoiceArtifactsForNativeHost(workDir: string): number {
@@ -1208,7 +1220,31 @@ function validateTemplateForPlan(plan: JobPlan, workDir: string): RawTemplateJso
   checkReferenceTiming(plan, template);
   if (plan.editTrack) {
     const fps = safeFpsFromProbe(template?.canvas?.fps);
-    if (!hasEditablePixels(plan.editTrack, fps, template?.frames ?? Math.round(plan.referenceDurationSec * fps))) {
+    const totalFrames = template?.frames ?? Math.round(plan.referenceDurationSec * fps);
+    if (
+      typeof plan.editTrack.fps === 'number' &&
+      Number.isFinite(plan.editTrack.fps) &&
+      plan.editTrack.fps > 0 &&
+      typeof template?.canvas?.fps === 'number' &&
+      Number.isFinite(template.canvas.fps) &&
+      template.canvas.fps > 0 &&
+      plan.editTrack.fps > template.canvas.fps + 1e-3
+    ) {
+      throw new Error(
+        `原片轨迹帧率 (${plan.editTrack.fps} fps) 高于模板帧率 (${template.canvas.fps} fps)，已中止付费生成。请返回第 1 步重新拆解。`,
+      );
+    }
+    const mappedFrames = new Set<number>();
+    for (const pt of plan.editTrack.points) {
+      const idx = Math.round(pt.t * fps);
+      if (idx < 0 || idx >= totalFrames || mappedFrames.has(idx)) {
+        throw new Error(
+          `原片轨迹采样点与模板帧率 (${fps} fps) 存在帧索引冲突或越界，已中止付费生成。请返回第 1 步重新拆解。`,
+        );
+      }
+      mappedFrames.add(idx);
+    }
+    if (!hasEditablePixels(plan.editTrack, fps, totalFrames)) {
       throw new Error('成片没有可编辑区域，目标可能被其他主体完全遮挡。请重新框选。');
     }
   }
@@ -1651,7 +1687,8 @@ export class ReplicationPipeline {
   }
 
   async runAnalyzeStage(jobId: string, signal: AbortSignal, confirmedRewriteModel = '', portraitEdit = false,
-    director?: { model?: string; verifyConsent?: (actual: ResolvedWorkbenchConfig) => boolean }): Promise<void> {
+    director?: { model?: string; verifyConsent?: (actual: ResolvedWorkbenchConfig) => boolean },
+    verifyRewriteConsent?: (actual: ResolvedWorkbenchConfig) => boolean): Promise<void> {
     const job = this.db.getJob(jobId);
     if (!job) return;
 
@@ -1735,19 +1772,20 @@ export class ReplicationPipeline {
 
       const refVideoSha256 = sha256File(refVideoAbs);
       const editTrim = job.anchorStrategy === 'source_edit';
-      const trimSpec = editTrim ? 'source-edit-cfr-v1' : 'v2';
+      const trimSpec = editTrim ? 'source-edit-cfr-v2' : 'v2';
       const trimKey = sha256Json({ refVideoSha256, startSec, spanSec, trimSpec });
       const trimKeyFile = join(job.workDir, 'inputs/ref-clip.key');
 
       const reuseTrim =
         existsSync(clipAbs) && existsSync(trimKeyFile) && readFileSync(trimKeyFile, 'utf8').trim() === trimKey;
+      let editFps: number | undefined;
       if (!reuseTrim) {
         this.log(jobId, 'info', 'trim', `正在裁切参考片段 ${startSec.toFixed(1)}s - ${(startSec + spanSec).toFixed(1)}s...`);
         mkdirSync(join(job.workDir, 'inputs'), { recursive: true });
         rmSync(clipTmpAbs, { force: true });
         const refInfo = await probeMediaInfo(refVideoAbs, this.runner, ffmpegBin, resolved.apiKey);
         assertNotAborted(signal);
-        const editFps = Math.round(safeFpsFromProbe(refInfo.fps));
+        editFps = sourceEditFps(refInfo.fps);
         const clock = editTrim
           ? `,fps=${editFps},tpad=stop_mode=clone:stop=1,trim=end_frame=${Math.round(spanSec * editFps)}`
           : '';
@@ -1926,9 +1964,25 @@ export class ReplicationPipeline {
           throw new Error(`确认语音类型失败: ${kindRes.stderr || kindRes.stdout.slice(-300)}`);
         }
 
+        if (editTrim && editFps === undefined) {
+          const clipInfo = await probeMediaInfo(clipAbs, this.runner, ffmpegBin, resolved.apiKey);
+          assertNotAborted(signal);
+          editFps = Math.round(safeFpsFromProbe(clipInfo.fps));
+        }
         const tplRes = await this.runner(
           process.execPath,
-          [resolved.tools.cliPath, 'video', 'template', 'save', 'ref', '--out', 'template', '--name', 'remake'],
+          [
+            resolved.tools.cliPath,
+            'video',
+            'template',
+            'save',
+            'ref',
+            '--out',
+            'template',
+            '--name',
+            'remake',
+            ...(editTrim && editFps ? ['--fps', String(editFps)] : []),
+          ],
           { cwd: job.workDir, env: localCliEnv, signal, redact: resolved.apiKey },
         );
         assertNotAborted(signal);
@@ -2000,10 +2054,14 @@ export class ReplicationPipeline {
         structured.beats,
         readTranscriptLanguage(job.workDir),
       );
+      const rewriteConsentOk = !verifyRewriteConsent || verifyRewriteConsent(resolved);
+      if (confirmedRewriteModel && !rewriteConsentOk) {
+        this.log(jobId, 'warn', 'plan', '排队或分析期间 MaaS 供应商配置已变化，已跳过付费文案改写并回退本地模板；如需改写请重新确认。');
+      }
       const rewritten = await rewriteScriptWithLlm(
         resolved.baseUrl,
         resolved.apiKey,
-        confirmedRewriteModel === effectiveModels.llm ? confirmedRewriteModel : '',
+        rewriteConsentOk && confirmedRewriteModel === effectiveModels.llm ? confirmedRewriteModel : '',
         {
           topic: job.topic,
           beats: structured.beats,
@@ -2371,7 +2429,7 @@ export class ReplicationPipeline {
           const startSec = Math.max(0, job.trimStartSec);
           const spanSec = Math.max(3, job.trimEndSec - startSec);
           currentTrimKey = sha256Json({ refVideoSha256: sha256File(refVideoAbs), startSec, spanSec,
-            trimSpec: editing ? 'source-edit-cfr-v1' : 'v2' });
+            trimSpec: editing ? 'source-edit-cfr-v2' : 'v2' });
         }
       }
       const expectedSpeechKind = job.voiceMode === 'clone_narration' ? 'narration' : 'on-camera';
@@ -2398,9 +2456,30 @@ export class ReplicationPipeline {
           throw new Error(`同步刷新语音类型失败: ${kindRes.stderr || kindRes.stdout.slice(-300)}`);
         }
 
+        let produceEditFps: number | undefined;
+        if (editing) {
+          produceEditFps = plan.editTrack?.fps;
+          const editClipPath = join(job.workDir, 'inputs/ref-clip.mp4');
+          if (!produceEditFps && existsSync(editClipPath)) {
+            const clipInfo = await probeMediaInfo(editClipPath, this.runner, ffmpegBin, resolved.apiKey);
+            assertNotAborted(signal);
+            produceEditFps = Math.round(safeFpsFromProbe(clipInfo.fps));
+          }
+        }
         const tplRes = await this.runner(
           process.execPath,
-          [resolved.tools.cliPath, 'video', 'template', 'save', 'ref', '--out', 'template', '--name', 'remake'],
+          [
+            resolved.tools.cliPath,
+            'video',
+            'template',
+            'save',
+            'ref',
+            '--out',
+            'template',
+            '--name',
+            'remake',
+            ...(editing && produceEditFps ? ['--fps', String(produceEditFps)] : []),
+          ],
           { cwd: job.workDir, env: localCliEnv, signal, redact: resolved.apiKey },
         );
         assertNotAborted(signal);
@@ -2717,8 +2796,33 @@ export class ReplicationPipeline {
           this.log(jobId, 'info', 'video_gen', task.logMsg);
           // The adapter resumes by output path plus request hash. Keep the original until download succeeds.
           const staging = `${task.outPath}.redo-${task.fp}.mp4`;
-          const dest = existsSync(`${staging}.maas-job.json`) ||
-            (redo.size && !existsSync(`${task.outPath}.maas-job.json`)) ? staging : task.outPath;
+          let dest: string;
+          if (edit) {
+            const editReqHash = editGeneratorReqHash(effectiveModels.video, effectiveModels.videoResolution, edit, resolved);
+            const stagingState = inspectEditSidecar(`${staging}.maas-job.json`, editReqHash);
+            const mainState = inspectEditSidecar(`${task.outPath}.maas-job.json`, editReqHash);
+            if (
+              stagingState === 'corrupt' ||
+              stagingState === 'mismatched' ||
+              (mainState === 'corrupt' && stagingState !== 'matching')
+            ) {
+              throw new Error('原视频编辑回执损坏或状态不明，已阻止重复扣费。请先核对平台账单或清理损坏回执后重试。');
+            }
+            if (approval?.mode === 'cached') {
+              dest = stagingState === 'matching' ? staging : task.outPath;
+            } else {
+              dest =
+                stagingState === 'matching' || redo.size > 0 || mainState === 'mismatched'
+                  ? staging
+                  : task.outPath;
+            }
+          } else {
+            dest =
+              existsSync(`${staging}.maas-job.json`) ||
+              (redo.size && !existsSync(`${task.outPath}.maas-job.json`))
+                ? staging
+                : task.outPath;
+          }
           try {
             const r = await this.runner(process.execPath, [resolved.tools.genAdapterPath, 'video', task.reqPath, dest], {
               cwd: job.workDir,

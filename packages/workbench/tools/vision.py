@@ -304,9 +304,11 @@ def inspect(request):
     anchor = regions = portrait = None
     if request.get("anchor"):
         path = Path(request["anchor"]).resolve(strict=True)
-        if not path.is_relative_to(Path.cwd()):
+        if not path.is_relative_to(Path.cwd().resolve()):
             raise ValueError("invalid anchor")
-        image = cv2.imread(str(path))
+        image = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError("invalid anchor image")
         anchor = encode([foreground(image)])
         if any(window.get("edit") for window in windows):
             # Isolated Python excludes the script directory. Only import the
@@ -316,8 +318,11 @@ def inspect(request):
             from edit_regions import MODEL, Regions
             from instance_check import inspect_track
             if MODEL.is_file():
-                regions = Regions(image, encode)
-                if any(window.get("portrait") for window in windows):
+                try:
+                    regions = Regions(image, encode)
+                except (OSError, cv2.error):
+                    regions = None
+                if regions is not None and any(window.get("portrait") for window in windows):
                     from portrait_check import PortraitCheck
                     portrait = PortraitCheck(image)
     reference = video_windows("inputs/ref-clip.mp4", windows, "reference", request.get("track"), ref_probes, clock, portrait)

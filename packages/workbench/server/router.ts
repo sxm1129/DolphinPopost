@@ -2636,6 +2636,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             if (rewriteModel) await assertRenderReady(resolved.tools, op.signal, currentJob.workDir);
             await deps.studioPool.closeJobAndWait(jobId);
             requireLiveEditableJob(jobId, op);
+            if (rewriteModel && !sameProvider()) {
+              throw new HttpError(409, 'MaaS 供应商配置已变化，请返回素材页重新确认改写模型。');
+            }
             deps.db.updateJob(jobId, { status: 'queued', stage: 'trim', errorMessage: null });
             const queued = deps.queue.enqueue({
               jobId,
@@ -2643,7 +2646,16 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                 ? deps.pipeline.runAnalyzeStage(jobId, signal, '', true, model ? {
                     model, verifyConsent: actual => directorScope(actual) === directorScope(resolved) && sameProvider(),
                   } : {})
-                : deps.pipeline.runAnalyzeStage(jobId, signal, rewriteModel, body.portraitEdit === true),
+                : rewriteModel
+                  ? deps.pipeline.runAnalyzeStage(
+                      jobId,
+                      signal,
+                      rewriteModel,
+                      body.portraitEdit === true,
+                      undefined,
+                      (actual) => directorScope(actual) === directorScope(resolved) && sameProvider(),
+                    )
+                  : deps.pipeline.runAnalyzeStage(jobId, signal, rewriteModel, body.portraitEdit === true),
             });
             const latest = deps.db.getJob(jobId);
             const enrichedLatest = latest ? enrichJobWithStudioState(latest, deps.db, () => deps.configStore.getResolved().defaults.image) : null;

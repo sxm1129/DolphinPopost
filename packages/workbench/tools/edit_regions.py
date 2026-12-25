@@ -10,7 +10,10 @@ MODEL = Path.home() / ".cache/popost/object_detection_yolox_2022nov.onnx"
 
 class Detector:
     def __init__(self):
-        self.net = cv.dnn.readNetFromONNX(str(MODEL))
+        raw = MODEL.read_bytes()
+        if not raw:
+            raise OSError("empty onnx model")
+        self.net = cv.dnn.readNetFromONNX(raw)
         grids = [np.indices((640//s, 640//s))[::-1].reshape(2, -1).T for s in (8, 16, 32)]
         self.grid = np.vstack(grids)
         self.strides = np.vstack([np.full((len(g), 1), s) for g, s in zip(grids, (8, 16, 32))])
