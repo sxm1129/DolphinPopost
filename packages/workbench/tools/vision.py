@@ -47,7 +47,7 @@ def local_model():
             CLIPProcessor.from_pretrained(folder, local_files_only=True))
 
 
-def video_windows(file, windows, key, track=None, probes=None, clock=None):
+def video_windows(file, windows, key, track=None, probes=None, clock=None, portrait=None):
     capture = cv2.VideoCapture(file)
     if not capture.isOpened():
         raise ValueError("cannot decode video")
@@ -79,7 +79,7 @@ def video_windows(file, windows, key, track=None, probes=None, clock=None):
             step = max(1 / 12, (end - start) / 90)
             # Decode the exact CFR tracking frames as well as the regular
             # motion samples. Extra probes must not change trajectory timing.
-            requested = set()
+            requested = {}
             if track and window.get("edit") and probes is not None:
                 # Consume paired generators in lockstep. Both streams and
                 # inspect_track must use the decoder's half-open cut bounds.
@@ -89,7 +89,7 @@ def video_windows(file, windows, key, track=None, probes=None, clock=None):
                 for p in track["points"]:
                     if ref["from"] - 1e-6 <= p["t"] < ref["to"] - 1e-6:
                         phase = (p["t"] - ref["from"]) / (ref["to"] - ref["from"])
-                        requested.add(round(rate * (start + phase * (end - start))))
+                        requested[round(rate * (start + phase * (end - start)))] = p
             while capture.grab():
                 t = capture.get(cv2.CAP_PROP_POS_MSEC) / 1000
                 if t >= end - 1e-6:
@@ -108,6 +108,8 @@ def video_windows(file, windows, key, track=None, probes=None, clock=None):
                     frames.append(sample)
                 if probe:
                     probes.append(sample)
+                    if portrait is not None and window.get("portrait"):
+                        portrait.sample(key, t, frame, requested[round(t*rate)])
             if not frames or end - frames[-1][0] > max(1/rate + step, 2 * step) + .005001:
                 yield None
                 continue
@@ -290,9 +292,7 @@ def inspect(request):
     windows = request["windows"]
     paired = "other" in windows[0]
     ref_probes, out_probes, clock = [], [], {}
-    reference = video_windows("inputs/ref-clip.mp4", windows, "reference", request.get("track"), ref_probes, clock)
-    output = video_windows("project/out/final.mp4", windows, "other", request.get("track"), out_probes, clock) if paired else None
-    anchor = regions = None
+    anchor = regions = portrait = None
     if request.get("anchor"):
         path = Path(request["anchor"]).resolve(strict=True)
         if not path.is_relative_to(Path.cwd()):
@@ -308,6 +308,11 @@ def inspect(request):
             from instance_check import inspect_track
             if MODEL.is_file():
                 regions = Regions(image, encode)
+                if any(window.get("portrait") for window in windows):
+                    from portrait_check import PortraitCheck
+                    portrait = PortraitCheck(image)
+    reference = video_windows("inputs/ref-clip.mp4", windows, "reference", request.get("track"), ref_probes, clock, portrait)
+    output = video_windows("project/out/final.mp4", windows, "other", request.get("track"), out_probes, clock, portrait) if paired else None
     results, recurring = [], []
     for index, sample in enumerate(reference):
         other_sample = next(output) if paired else None
@@ -344,7 +349,8 @@ def inspect(request):
                     detail = ProtectionDetail(("inputs/ref-clip.mp4","project/out/final.mp4"),
                                               request["track"], window, temporal == "aligned")
                     row["instance"] = inspect_track(regions, request["track"], window, ref_probes,
-                                                    out_probes, scoped_motion, detail=detail)
+                                                    out_probes, scoped_motion, detail=detail,
+                                                    portrait=portrait if window.get("portrait") else None)
                     context = measure_scene(regions, request["track"], window,
                                             row["instance"], ref, other, times, other_times, scenes, encode,
                                             aligned=temporal == "aligned", detail=detail)

@@ -27,6 +27,19 @@ export function validInstance(value: unknown): value is InstanceEvidence {
       r.recovered < 0 || r.recovered > r.total)) return false;
   if (r.sceneStretched !== undefined && (r.sceneStretched !== true ||
       r.identity?.status !== 'matched' || r.identity.matched !== r.samples || r.tracked !== r.total || r.interrupted)) return false;
+  if (r.portrait !== undefined) {
+    if (!r.portrait || !r.segmentation) return false;
+    const { available, before, after, comparable, matched, conflicts } = r.portrait;
+    if (r.portrait.firstConflictSec !== undefined &&
+        (!conflicts || !Number.isFinite(r.portrait.firstConflictSec) || r.portrait.firstConflictSec < 0)) return false;
+    if (r.portrait.firstConflictRefSec !== undefined && (r.portrait.firstConflictSec === undefined ||
+        !Number.isFinite(r.portrait.firstConflictRefSec) || r.portrait.firstConflictRefSec < 0)) return false;
+    if (typeof available !== 'boolean' || (!available && comparable) ||
+        ![before, after].every(n => Number.isFinite(n) && Math.abs(n) <= 1) ||
+        ![comparable, matched, conflicts].every(n => Number.isInteger(n) && n >= 0) ||
+        comparable > r.tracked || matched + conflicts > comparable ||
+        (!comparable && (before !== 0 || after !== 0))) return false;
+  }
   if (r.identity !== undefined) {
     const identity = r.identity;
     if (!r.segmentation || !r.targetFound || !identity) return false;
@@ -57,7 +70,7 @@ export function checkInstance(r: InstanceEvidence, failures: string[], review: s
   if (r.identity?.stretched || r.sceneStretched)
     review.push('主体比例变化时目标纹理多帧保持固定，请检查贴图拉伸或动作失真');
   if (r.identity?.status === 'mismatch') failures.push('多次采样的替换纹理与目标图明显不符，请检查目标身份');
-  if (r.identity?.status === 'uncertain' || (r.segmentation && !r.identity))
+  if (!r.portrait && (r.identity?.status === 'uncertain' || (r.segmentation && !r.identity)))
     review.push('目标图的局部纹理证据不足或不一致，请核对主体身份');
   if (r.recovered) review.push('遮挡或长时间失跟后重新关联了目标，请核对是否为同一主体');
   if (r.segmentation === 'grabcut') review.push('当前使用传统前景分割，请核对遮挡与主体轮廓');
@@ -72,6 +85,27 @@ export function checkInstance(r: InstanceEvidence, failures: string[], review: s
   else if ((r.collateral ?? 0) > .08 || (r.outside ?? 0) > .025) review.push('请核对框选边缘和其他主体的变化');
   if (r.tracked < r.total || r.interrupted) review.push('框选目标跟踪或替换中断，请检查遮挡和切镜位置');
   if (!r.targetFound || r.samples < 3) review.push('目标图或框内可见区域证据不足，请核对目标');
+  if (r.portrait) {
+    // A portrait edit preserves clothing. A whole-body embedding alone cannot
+    // demonstrate (or rule out) the facial replacement in this mode.
+    const p = r.portrait;
+    if (r.samples >= 3 && r.changed <= .02) failures.push('头部区域未检测到明显替换');
+    // Return the face finding separately so the caller can place it at the
+    // detector's conflict frame without moving unrelated scene findings.
+    const face = (list: string[], message: string) => {
+      list.push(message);
+      return message;
+    };
+    if (!p.available) return face(review, '缺少可用的单人头像或本地人脸模型，请核对人物身份');
+    if (p.comparable < 3) return face(review, '背身、侧脸或遮挡导致可比人脸不足 3 帧，请复核人物身份');
+    else if (p.conflicts >= Math.ceil(.7 * p.comparable) && !p.matched)
+      return face(failures, '多帧人脸与目标图明显不符或相对原片没有改善');
+    else if (p.comparable < r.tracked * .5 || p.matched < p.comparable * .7 ||
+        p.conflicts || p.after < .38 || p.after - p.before < .08 ||
+        r.identity?.conflicts || r.identity?.aliased || gain < -.04 || r.after < .55)
+      return face(review, '可比人脸覆盖不足或匹配不稳定，请核对转头和遮挡前后的人物身份');
+  }
+  else if (!r.targetFound || r.samples < 3) return;
   else if (r.changed <= .02 || gain <= .01 || r.after < .55) failures.push('框选区域未验证到指定替换');
   else if (r.after < .65 || gain < .04 || r.improved < .6) review.push('框选区域的目标匹配提升不稳定');
 }

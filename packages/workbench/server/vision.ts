@@ -14,6 +14,7 @@ export type WindowPair = {
   reference: Span; other?: Span; useAnchor?: boolean; mixed?: boolean;
   exactStart?: boolean; exactEnd?: boolean; sourceEdit?: boolean;
   edit?: EditIntent;
+  portrait?: boolean;
   track?: JobPlan['editTrack'] | null;
 };
 export const CUT_ROUNDING_SEC = .005001;
@@ -51,6 +52,7 @@ export function visualStamp(job: JobRecord) {
     stamp('inputs/ref-clip.mp4'), anchor && [anchor.id, stamp(anchor.relPath)],
     layoutStamp(job.plan),
     ...(job.anchorStrategy === 'source_edit' ? ['edit-regions-v3', job.editTarget ?? 'auto', editIntent(job)] : []),
+    ...(job.plan?.portraitEdit ? ['portrait-v1'] : []),
     ...(job.editBox ? ['identity-v5', job.editBox, job.plan?.editTrack] : []),
   ])).digest('hex');
 }
@@ -145,6 +147,10 @@ function evidence(row: Record<string, unknown>, window: WindowPair, anchor?: str
   if (boxed && (!window.track || !validInstance(row.instance))) return;
   const instance = boxed && validInstance(row.instance) ? row.instance : undefined;
   if (window.track?.segmentation !== instance?.segmentation) return;
+  if (!!window.portrait !== !!instance?.portrait ||
+      (window.portrait && (window.edit?.target !== 'person' || window.track?.label !== 0))) return;
+  const firstConflict = instance?.portrait?.firstConflictSec;
+  if (firstConflict !== undefined && !within(firstConflict, window.other)) return;
   let scopedScene: Evidence['scopedScene'] = row.scopedScene === undefined ? undefined : null;
   if (window.track?.segmentation) {
     // Match the decoder's half-open CFR window after CLI cut rounding.
@@ -162,6 +168,18 @@ function evidence(row: Record<string, unknown>, window: WindowPair, anchor?: str
         Math.abs(end - boundary(window.other.to, window.exactEnd)) > 1e-6)) return;
     const points = window.track.points.filter(p =>
       p.t >= start - 1e-6 && p.t < end - 1e-6);
+    const sourceConflict = instance?.portrait?.firstConflictRefSec;
+    if (sourceConflict !== undefined) {
+      if (firstConflict === undefined || !window.other || end <= start ||
+          !within(sourceConflict, window.reference) ||
+          !points.some(p => p.box && Math.abs(p.t - sourceConflict) <= 1e-5)) return;
+      // Enforce the same temporal tolerance as inspect_track after decoding
+      // the requested target on the output's own frame grid.
+      const left = boundary(window.other.from, window.exactStart);
+      const right = boundary(window.other.to, window.exactEnd);
+      const expected = left + (sourceConflict - start) * (right - left) / (end - start);
+      if (Math.abs(firstConflict - expected) > .025001) return;
+    }
     if (local && local.checked === local.cleared) {
       if (!fps || !local.proofs) return;
       for (const { at, cells } of local.proofs) {

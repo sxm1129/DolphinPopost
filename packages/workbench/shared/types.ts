@@ -145,6 +145,7 @@ export const MAX_PLANNED_CLIPS = 50;
 export interface JobPlan {
   /** Server-bound fingerprint of the trimmed source and target image for one video edit. */
   editInputKey?: string;
+  portraitEdit?: true;
   editTrack?: EditTrack;
   referenceShots?: ReferenceShot[];
   measuredSingleShot?: boolean;
@@ -254,6 +255,7 @@ export interface EditRegions {
 }
 
 export interface InstanceEvidence {
+  portrait?: { before: number; after: number; comparable: number; matched: number; conflicts: number; available: boolean; firstConflictSec?: number; firstConflictRefSec?: number };
   segmentation?: EditTrack['segmentation'];
   sceneStretched?: true;
   reidentified?: number;
@@ -370,6 +372,7 @@ export interface QualityReport {
   dimensions?: Partial<Record<'structure' | 'transitions' | 'camera' | 'motion' | 'rhythm' | 'colour' | 'picture', number>>;
   cuts?: { matched: number; reference: number; actual: number };
   issues: Array<{
+    provenance?: 'rim' | 'occlusion' | 'face' | 'sample';
     shot: number; fromSec: number; toSec: number; atSec?: number; outputAtSec?: number;
     reason: string; score?: number; repairs?: Record<string, string>;
   }>;

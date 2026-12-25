@@ -10,6 +10,19 @@ type Shot = FidelityComparison['shots'][number];
 type Findings = { failures: string[]; missing: string[]; review: string[] };
 const time = (span: Shot['reference'], phase: number) => span.from + phase * (span.to - span.from);
 
+// The CLI reports cuts to centiseconds. Recover the actual frame boundary
+// only if it is consistent with that rounding and the span stays positive.
+export function portraitSpan(span: Shot['reference'], fps?: number, exactStart = false, exactEnd = false) {
+  if (!fps || fps < 1 || fps > 120) return span;
+  const boundary = (t: number) => {
+    const frame = Math.round(t * fps) / fps;
+    return Math.abs(t - frame) <= CUT_ROUNDING_SEC ? frame : t;
+  };
+  const from = exactStart ? span.from : boundary(span.from);
+  const to = exactEnd ? span.to : boundary(span.to);
+  return to > from ? { from, to } : span;
+}
+
 // Split on the same clip boundaries used for generation. The mapped reference
 // and the CLI's measured window may differ by a fraction of a template frame.
 function intervals(s: Shot, plan: JobRecord['plan']) {
@@ -49,9 +62,10 @@ function intervals(s: Shot, plan: JobRecord['plan']) {
 export function visualVerdict(row: Evidence, anchored: boolean, sourceEdit = false, protect = false) {
   const failures: string[] = [], review: string[] = [], hints: string[] = [];
   const target = sourceEdit && anchored ? row.editTarget : undefined;
+  let faceReason: string | undefined;
   const scoped = !!target && (target === 'unknown' || protect || row.occluded || !!row.regions || !!row.instance);
   if (target === 'unknown') review.push('替换指令不明确，请指定仅替换人物或物品');
-  else if (target && row.instance) checkInstance(row.instance, failures, review);
+  else if (target && row.instance) faceReason = checkInstance(row.instance, failures, review);
   else if (target && row.occluded) review.push('人物遮挡过多，可对比的物品区域不足 15%，请核对替换和保留效果');
   else if (target && row.regions) checkEdit(target, row.regions, failures, review, hints);
   else if (scoped) review.push('无法分别定位人物和物品，请检查遮挡和本地模型 ~/.cache/popost/object_detection_yolox_2022nov.onnx');
@@ -119,7 +133,9 @@ export function visualVerdict(row: Evidence, anchored: boolean, sourceEdit = fal
     hints.push(`镜头围绕${row.action}展开，保持动作对象和因果顺序`);
   }
   const status = failures.length ? 'needs_iteration' : review.length ? 'needs_review' : 'accepted';
-  return { status, reason: [...failures, ...review].join('，'), hints, joint } as const;
+  const reasons = [...failures, ...review];
+  return { status, reason: reasons.join('，'), hints, joint, faceReason,
+    sampleReason: reasons.filter(message => message !== faceReason).join('，') } as const;
 }
 
 export async function measureVisual(job: JobRecord, comparison: FidelityComparison,
@@ -132,6 +148,7 @@ export async function measureVisual(job: JobRecord, comparison: FidelityComparis
   const requests = pairs.map(({ reference, other, host, mixed, exactStart, exactEnd }) =>
     ({ reference, other, mixed, exactStart, exactEnd, useAnchor: !!anchor && host, sourceEdit: editing && host,
       ...(edit && host ? { edit } : {}),
+      ...(edit?.target === 'person' && host && job.editBox && job.plan?.portraitEdit ? { portrait: true } : {}),
       ...(edit && host && job.editBox ? { track: job.plan?.editTrack ?? null } : {}) }));
   const rows = reader && pairs.length && (!editing || anchor) ? await readEvidence(reader, requests, signal,
     pairs.some(p => p.host) ? anchor?.relPath : undefined) : undefined;
@@ -187,13 +204,28 @@ export function inspectVisual(job: JobRecord, report: QualityReport, findings: F
       if (status === 'accepted') continue;
       if (status === 'needs_iteration') failed++;
       else pending++;
+      const range = { shot: shot.shot, fromSec: span.reference.from, toSec: span.reference.to };
+      // Preserve the actual pair. Inverting output time after decoder frame
+      // rounding is lossy, so only estimate it for legacy evidence.
+      const conflict = row.instance?.portrait?.firstConflictSec;
+      const fps = job.plan?.editTrack?.fps;
+      const other = portraitSpan(span.other, fps, span.exactStart, span.exactEnd);
+      const reference = portraitSpan(span.reference, fps, span.exactStart, span.exactEnd);
+      const face = !span.mixed && verdict.faceReason && conflict !== undefined &&
+        conflict >= other.from - 1e-6 && conflict < other.to ? {
+          atSec: row.instance?.portrait?.firstConflictRefSec ??
+            time(reference, Math.max(0, conflict - other.from) / (other.to - other.from)),
+          outputAtSec: conflict, reason: verdict.faceReason,
+        } : undefined;
+      if (face) report.issues.push({ ...range, ...face, provenance: 'face' });
       if (shot.status === 'accepted' || (status === 'needs_iteration' && shot.status === 'needs_review')) {
-        Object.assign(shot, { status, atSec, outputAtSec });
+        Object.assign(shot, { status, atSec: face?.atSec ?? atSec, outputAtSec: face?.outputAtSec ?? outputAtSec });
       }
+      const sampleReason = face ? verdict.sampleReason : reason;
+      if (!sampleReason) continue;
       const scope = editing ? `第${shot.shot}镜（${span.reference.from}–${span.reference.to} 秒）` : '';
       const repairs = span.clipId && hints.length ? { [span.clipId]: scope + '本次修正：' + hints.join('。') + '。' } : undefined;
-      report.issues.push({ shot: shot.shot, fromSec: span.reference.from, toSec: span.reference.to,
-        reason, atSec, outputAtSec, repairs });
+      report.issues.push({ ...range, reason: sampleReason, atSec, outputAtSec, repairs, provenance: 'sample' });
     }
     if (!checks.length || checks.length !== group.length) {
       missing++;

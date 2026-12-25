@@ -97,7 +97,7 @@ def part_residual(target, point, roi, pixels, original, edited):
     return (after > 32).mean()
 
 
-def inspect_track(regions, track, window, reference, output, motion=None, *, detail=None):
+def inspect_track(regions, track, window, reference, output, motion=None, *, detail=None, portrait=None):
     start, end = (window["reference"][k] for k in ("from", "to"))
     a, b = (window["other"][k] for k in ("from", "to"))
     points = [p for p in track["points"] if start - 1e-6 <= p["t"] < end - 1e-6]
@@ -107,7 +107,7 @@ def inspect_track(regions, track, window, reference, output, motion=None, *, det
     collateral = enclosed = outside = None
     others = tracked = attributed = 0
     pairs, changes, identity_pairs = [], [], []
-    samples = []
+    samples, times = [], []
     for point in points:
         if not point["box"] or not reference or not output:
             continue
@@ -233,7 +233,12 @@ def inspect_track(regions, track, window, reference, output, motion=None, *, det
             for crop in views:
                 crop[~visible] = (104, 117, 123)
             pairs.append(views)
-            changes.append(delta[roi][visible].mean())
+            if portrait is not None:
+                # Unchanged clothing should not dilute evidence of a face edit.
+                times.append((t, out_time))
+                visible = visible.copy()
+                visible[round(.4*len(visible)):] = False
+            changes.append(delta[roi][visible].mean() if visible.sum() >= 12 else 0.)
             if motion is not None:
                 samples.append((point["box"], edited))
         if exterior.any():
@@ -246,7 +251,7 @@ def inspect_track(regions, track, window, reference, output, motion=None, *, det
             motion.extend(directions)
     n = min(len(pairs), 10)
     before = after = improved = 0.
-    detail = {}
+    detail = {"portrait": portrait.report(times)} if portrait is not None else {}
     if target is not None and n:
         indices = np.linspace(0, len(pairs)-1, n, dtype=int)
         if segmented:

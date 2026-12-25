@@ -9,6 +9,11 @@ import numpy as np
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from edit_regions import Detector, MODEL
+from portrait_backdrop import PortraitBackdrop
+from portrait_risk import PortraitRisks
+from portrait_detail import detail_alpha, finish_rim, refine_strands
+from portrait_motion import PortraitMotion, retain_foreground
+from portrait_matte import anchors, clean_rim, matte
 from subject_masks import WIDTH, HEIGHT, decode, region, Segmenter
 from subject_motion import contact, recover_visible, trajectory, translate
 from subject_plate import Plate, blend_rim, neighbours, recover, synthesize
@@ -249,6 +254,16 @@ def run(detect, segmenter):
                                           offsets, i, plates[i].image)
     finally:
         capture.release()
+    portrait = data.get("portraitEdit") is True
+    fine = portrait and data.get("detailAlpha") is True
+    if portrait:
+        risks = PortraitRisks(data["fps"])
+        crossing = PortraitMotion()
+        last_view = -2
+        stats["protectedFrames"] = 0
+        aspect = data["width"]*HEIGHT/(data["height"]*WIDTH)
+        heads = anchors(pts, aspect, data["fps"])
+        backdrop = PortraitBackdrop(plates, pts, heads, data["fps"], aspect)
     shifts = trajectory(pts, offsets, data["fps"])
     from neural_plate import NeuralPlate
     net = NeuralPlate()
@@ -266,12 +281,21 @@ def run(detect, segmenter):
                 original = np.frombuffer(masks.read(WIDTH*HEIGHT), np.uint8).reshape(HEIGHT,WIDTH)
                 if i in pts and (pts[i].get("cut") or not pts[i]["box"]):
                     net.reset()
+                    if portrait:
+                        crossing.reset()
+                        risks.reset()
                 net.advance(i, data["fps"])
-                pixels = original
+                pixels = np.zeros_like(original) if portrait else original
                 patch = np.zeros((HEIGHT, WIDTH, 4), np.uint8)
                 lo = max((k for k in samples if k <= i), default=None)
                 hi = min((k for k in samples if k >= i), default=None)
                 missing = not original.any()
+                high = None
+                if portrait and missing:
+                    # No invented contours over a cut, explicit loss or occlusion.
+                    out.write(bytes(WIDTH*HEIGHT*4) if fine else pixels)
+                    repair.write(patch)
+                    continue
                 left, right = samples.get(lo), samples.get(hi)
                 # A moving occluder can erase the whole interpolated mask.
                 # Re-observe that instant, but never treat a lost sample or
@@ -303,7 +327,7 @@ def run(detect, segmenter):
                             source, veto = source_layers(cv.cvtColor(ref,cv.COLOR_BGR2GRAY),
                                                          source_view(plates[lo], pts[lo]),
                                                          source_view(plates[hi], pts[hi]), flow, source)
-                            if not missing:
+                            if not missing and not portrait:
                                 pixels = source.astype(np.uint8)*255
                     certain = None
                     if lo == hi:
@@ -312,7 +336,36 @@ def run(detect, segmenter):
                         target, blocked, certain = transport(edit, left, right, flow)
                     shift = np.zeros(2, int)
                     common = (source & target & ~blocked).sum()
-                    if not source.any():
+                    if portrait:
+                        # No whole-body fallback when the return fails pairing.
+                        if lo in heads and hi in heads:
+                            view = heads[lo]+(heads[hi]-heads[lo])*(i-lo)/max(1,hi-lo)
+                            if np.mean(cv.absdiff(ref, edit).mean(2) < 24) > .56:
+                                if last_view != i-1:
+                                    crossing.reset()
+                                    risks.reset()
+                                last_view = i
+                                moving = crossing.protect(ref, edit, source, target, veto, view, aspect, data["fps"])
+                                pixels = matte(source, target, blocked | veto, view, aspect)
+                                if pixels[moving].any():
+                                    stats["protectedFrames"] += 1
+                                retain_foreground(pixels, moving)
+                                exclusion = blocked | veto
+                                veto = veto | moving
+                                stats["repaired"] += clean_rim(ref, edit, pixels, patch, source, target, blocked, veto)
+                                stats["repaired"] += refine_strands(ref, edit, pixels, patch, source, target, veto, view, aspect)
+                                stats["repaired"] += backdrop.recover(i, lo, hi, frame, edit, source, target,
+                                                                      veto, blocked, moving, view, pixels, patch)
+                                stats["repaired"] += finish_rim(ref, edit, pixels, patch, source, target, blocked, veto)
+                                risks.observe(i, ref, edit, source, target, exclusion, moving, view, aspect, pixels, patch, frame)
+                                if fine:
+                                    high = detail_alpha(pixels, frame[:, frame.shape[1]//2:], exclusion)
+                        if pixels.any():
+                            stats["adapted"] += 1
+                            stats["expanded"] += int(((pixels != 0) & ~source).sum())
+                        else:
+                            stats["vetoed"] += 1
+                    elif not source.any():
                         # Both projections can find a complete occlusion that
                         # was absent in the linearly interpolated source mask.
                         stats["vetoed"] += 1
@@ -341,10 +394,15 @@ def run(detect, segmenter):
                         pixels = (source & ~blocked).astype(np.uint8)*255
                         if not np.array_equal(pixels, original):
                             stats["vetoed"] += 1
-                out.write(pixels)
+                if fine:
+                    out.write(high if high is not None else bytes(WIDTH*HEIGHT*4))
+                else:
+                    out.write(pixels)
                 repair.write(patch)
     finally:
         capture.release()
+    if portrait:
+        stats["risks"] = risks.peaks()
     if net.calls:
         stats.update(neural=net.calls, generated=net.accepted, reused=net.reused)
     if any(x or y for x,y in motion):
