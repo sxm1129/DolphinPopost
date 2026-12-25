@@ -19,10 +19,12 @@ export function visionModels(models: GroupedModels, preferred?: string): string[
 
 function chooseSize(meta: ModelCapabilityMeta, saved?: Size): Size | undefined {
   // A pricing tier is only a hint when the provider has no explicit size list.
-  const sizes = meta.supportedResolutions?.length ? meta.supportedResolutions : meta.resolutions;
+  const hasExplicit = Boolean(meta.supportedResolutions?.length);
+  const sizes = hasExplicit ? meta.supportedResolutions! : meta.resolutions;
   if (!sizes?.length) return saved ?? '720P';
   if (saved && sizes.some(s => s.toUpperCase() === saved)) return saved;
-  return (['720P', '1080P', '480P'] as const).find(size => sizes.some(s => s.toUpperCase() === size));
+  const matched = (['720P', '1080P', '480P'] as const).find(size => sizes.some(s => s.toUpperCase() === size));
+  return matched ?? (hasExplicit ? undefined : (saved ?? '720P'));
 }
 
 export function directorChoices(models: GroupedModels, seconds: number, aspect?: string,

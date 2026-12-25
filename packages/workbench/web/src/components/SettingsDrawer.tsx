@@ -210,6 +210,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   const actionSeqRef = useRef(0);
   const baseUrlDirtyRef = useRef(false);
   const dirtyDefaultsRef = useRef<Set<keyof JobModels>>(new Set());
+  const videoExplicitlyClearedRef = useRef(false);
   const drawerRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
@@ -295,6 +296,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
     try {
       const updated = await api.updateConfig({ clearApiKey: true });
       if (seq !== actionSeqRef.current) return;
+      videoExplicitlyClearedRef.current = false;
       setApiKey('');
       setCatalog(EMPTY_MODELS);
       onSaved(updated, EMPTY_MODELS, 'unconfigured', '');
@@ -350,7 +352,12 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
             setErr('配置已保存，但服务端提示 MaaS 尚未完成配置，请核对 Base URL 与 API Key。');
             return;
           }
-          const videoExplicitlyCleared = dirtyDefaults.video === '';
+          if (originChanged) {
+            videoExplicitlyClearedRef.current = false;
+          }
+          const videoExplicitlyCleared =
+            videoExplicitlyClearedRef.current ||
+            (dirtyDefaults.video !== undefined && !dirtyDefaults.video.trim());
           let effectiveUpdated = updated;
           let autoSelectedVideo = '';
           if (!videoExplicitlyCleared && !updated.defaults.video.trim()) {
@@ -458,14 +465,20 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
       }
       setCatalog(next);
       onSaved(effectiveCfg, next, 'connected', '');
-      if (!defaults.video.trim() && !dirtyDefaultsRef.current.has('video')) {
+      const currentVideo = dirtyDefaultsRef.current.has('video')
+        ? defaults.video
+        : (effectiveCfg?.defaults.video ?? defaults.video);
+      const currentRes = dirtyDefaultsRef.current.has('videoResolution')
+        ? defaults.videoResolution
+        : (effectiveCfg?.defaults.videoResolution ?? defaults.videoResolution);
+      if (!currentVideo.trim() && !dirtyDefaultsRef.current.has('video') && !videoExplicitlyClearedRef.current) {
         const preferred = defaultVideoModel(next);
         if (preferred) {
           const nextRes = dirtyDefaultsRef.current.has('videoResolution')
-            ? defaults.videoResolution
-            : pickSupportedVideoResolution(next.meta?.[preferred], defaults.videoResolution);
+            ? currentRes
+            : pickSupportedVideoResolution(next.meta?.[preferred], currentRes);
           dirtyDefaultsRef.current.add('video');
-          if (nextRes !== defaults.videoResolution) {
+          if (nextRes !== currentRes) {
             dirtyDefaultsRef.current.add('videoResolution');
           }
           setDirtyDefaultsCount(dirtyDefaultsRef.current.size);
@@ -485,6 +498,9 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   };
 
   const updateDefaultField = (key: keyof Omit<JobModels, 'videoResolution'>, value: string) => {
+    if (key === 'video') {
+      videoExplicitlyClearedRef.current = !value.trim();
+    }
     dirtyDefaultsRef.current.add(key);
     setDirtyDefaultsCount(dirtyDefaultsRef.current.size);
     setDefaults((prev) => ({ ...prev, [key]: value }));

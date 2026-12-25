@@ -680,26 +680,39 @@ export function Step2ReviewPlan({
           setSaving(true);
           if (mountedRef.current && jobIdRef.current === jobIdAtStart) onErrorRef.current('');
           let metaCommitted = false;
+          const metaLabels: string[] = [];
           try {
             // Persist anchorStrategy / model edits via updateJob so they are never silently dropped
             if (sendAnchorStrategy || sendImageModel || sendVideoModel || sendVideoResolution || autoBindVideo) {
               const metaPatch: Parameters<typeof api.updateJob>[1] = {};
-              if (sendAnchorStrategy) metaPatch.anchorStrategy = submittedStrategy;
+              if (sendAnchorStrategy) {
+                metaPatch.anchorStrategy = submittedStrategy;
+                metaLabels.push('定妆策略');
+              }
               const modelsPatch: Partial<JobModels> = {};
-              if (sendImageModel) modelsPatch.image = submittedImageModel;
-              if (sendVideoModel) {
-                modelsPatch.video = submittedVideoModel;
-              } else if (autoBindVideo) {
+              if (sendImageModel) {
+                modelsPatch.image = submittedImageModel;
+                metaLabels.push('生图模型');
+              }
+              if (autoBindVideo) {
                 modelsPatch.video = fallbackVideo;
+                metaLabels.push('视频模型');
+              } else if (sendVideoModel) {
+                modelsPatch.video = submittedVideoModel;
+                metaLabels.push('视频模型');
               }
               if (sendVideoResolution) {
                 modelsPatch.videoResolution = submittedVideoResolution;
+                metaLabels.push('视频分辨率');
               } else if (autoBindVideo) {
                 const autoRes = pickSupportedVideoResolution(
                   modelsMetaRef.current?.[fallbackVideo],
                   submittedVideoResolution,
                 );
-                if (autoRes !== submittedVideoResolution) modelsPatch.videoResolution = autoRes;
+                if (autoRes !== submittedVideoResolution) {
+                  modelsPatch.videoResolution = autoRes;
+                  metaLabels.push('视频分辨率');
+                }
               }
               if (Object.keys(modelsPatch).length > 0) metaPatch.models = modelsPatch;
               const metaRes = await api.updateJob(jobIdAtStart, metaPatch);
@@ -712,11 +725,22 @@ export function Step2ReviewPlan({
               if (sendImageModel && imageModelRef.current === submittedImageModel) {
                 imageModelDirtyRef.current = false;
               }
-              if (sendVideoModel && videoModelRef.current === submittedVideoModel) {
+              if ((sendVideoModel || autoBindVideo) && videoModelRef.current === submittedVideoModel) {
                 videoModelDirtyRef.current = false;
+                if (autoBindVideo && modelsPatch.video) {
+                  videoModelRef.current = modelsPatch.video;
+                  setVideoModel(modelsPatch.video);
+                }
               }
               if (sendVideoResolution && videoResolutionRef.current === submittedVideoResolution) {
                 videoResolutionDirtyRef.current = false;
+              } else if (
+                autoBindVideo &&
+                modelsPatch.videoResolution &&
+                videoResolutionRef.current === submittedVideoResolution
+              ) {
+                videoResolutionRef.current = modelsPatch.videoResolution;
+                setVideoResolution(modelsPatch.videoResolution);
               }
               syncMetaDirty();
               if (metaRes.job) onJobUpdatedRef.current(metaRes.job);
@@ -748,8 +772,10 @@ export function Step2ReviewPlan({
           } catch (e) {
             if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
               const rawMsg = e instanceof Error ? e.message : String(e);
+              const savedSummary = metaLabels.length > 0 ? metaLabels.join('/') : '任务模型配置';
+              const targetLabel = jobRef.current.anchorStrategy === 'source_edit' ? '编辑指令' : '脚本';
               onErrorRef.current(
-                metaCommitted ? `定妆策略/生图模型已保存，但脚本保存失败：${rawMsg}` : rawMsg,
+                metaCommitted ? `${savedSummary}已保存，但${targetLabel}保存失败：${rawMsg}` : rawMsg,
               );
             }
             return false;
@@ -1550,9 +1576,8 @@ export function Step2ReviewPlan({
             <ModelPicker
               id="step2-model-video"
               value={videoModel}
-              primaryOptions={portrait ? portrait.candidates.map((row) => row.id) : models.video}
-              primaryLabel={portrait ? '换人候选' : undefined}
-              allOptions={portrait ? [...models.video, ...models.all] : models.all}
+              primaryOptions={models.video}
+              allOptions={models.all}
               meta={models.meta}
               capabilityKind="video"
               placeholder={

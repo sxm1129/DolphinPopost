@@ -2,7 +2,7 @@ import { EditTickets, type EditApproval } from './edit-contract.ts';
 import { editHistory } from './edit-history.ts';
 import { execFile } from 'node:child_process';
 import { visionModels } from '../shared/director-models.ts';
-import { defaultVideoModel } from '../shared/portrait-model.ts';
+import { defaultVideoModel, pickSupportedVideoResolution } from '../shared/portrait-model.ts';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import {
   copyFileSync,
@@ -37,6 +37,7 @@ import {
   type JobPlan,
   type JobRecord,
   type JobResult,
+  type ModelCapabilityMeta,
   type PlannedShot,
   type ScriptBeat,
   type VoiceMode,
@@ -1591,11 +1592,7 @@ interface EstimateGuardState {
 async function recomputeJobEstimate(
   deps: RouterDeps,
   job: JobRecord,
-  options: {
-    useTrimSpan?: boolean;
-    guard?: EstimateGuardState;
-    getFallbackVideoModel?: (config: ResolvedWorkbenchConfig) => string;
-  } = {},
+  options: { useTrimSpan?: boolean; guard?: EstimateGuardState } = {},
 ): Promise<JobRecord | null> {
   if (!job.plan) return job;
   const resolved = deps.configStore.getResolved();
@@ -1603,7 +1600,7 @@ async function recomputeJobEstimate(
   const effectiveModels: JobModels = {
     llm: job.models.llm || resolved.defaults.llm,
     image: job.models.image || resolved.defaults.image,
-    video: job.models.video || resolved.defaults.video || options.getFallbackVideoModel?.(resolved) || '',
+    video: job.models.video || resolved.defaults.video,
     videoResolution: job.models.videoResolution || resolved.defaults.videoResolution,
     tts: job.models.tts || resolved.defaults.tts,
   };
@@ -1631,11 +1628,7 @@ async function recomputeJobEstimate(
     const currentEffectiveModels: JobModels = {
       llm: latest.models.llm || currentResolved.defaults.llm,
       image: latest.models.image || currentResolved.defaults.image,
-      video:
-        latest.models.video ||
-        currentResolved.defaults.video ||
-        options.getFallbackVideoModel?.(currentResolved) ||
-        '',
+      video: latest.models.video || currentResolved.defaults.video,
       videoResolution: latest.models.videoResolution || currentResolved.defaults.videoResolution,
       tts: latest.models.tts || currentResolved.defaults.tts,
     };
@@ -1840,17 +1833,22 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
   const directorScope = (config: ResolvedWorkbenchConfig) =>
     createHmac('sha256', salt).update(JSON.stringify([config.baseUrl, config.apiKey])).digest('hex');
   const DEFAULT_VIDEO_CACHE_TTL_MS = 5 * 60_000;
-  const cachedDefaultVideo = new Map<string, { model: string; expiresAt: number }>();
-  const getCachedDefaultVideo = (config: ResolvedWorkbenchConfig): string => {
-    if (!config.baseUrl || !config.apiKey) return '';
+  const cachedDefaultVideo = new Map<
+    string,
+    { model: string; meta?: ModelCapabilityMeta; expiresAt: number }
+  >();
+  const getCachedDefaultVideo = (
+    config: ResolvedWorkbenchConfig,
+  ): { model: string; meta?: ModelCapabilityMeta } | null => {
+    if (!config.baseUrl || !config.apiKey) return null;
     const scope = directorScope(config);
     const entry = cachedDefaultVideo.get(scope);
-    if (!entry) return '';
+    if (!entry) return null;
     if (entry.expiresAt <= Date.now()) {
       cachedDefaultVideo.delete(scope);
-      return '';
+      return null;
     }
-    return entry.model;
+    return { model: entry.model, meta: entry.meta };
   };
   const activeOps = new Map<string, AbortController>();
   const activeOpPromises = new Map<string, Promise<void>>();
@@ -1982,11 +1980,19 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
         const preferredVideo = defaultVideoModel(grouped) ?? '';
         const scope = directorScope(resolved);
         if (preferredVideo) {
-          if (cachedDefaultVideo.size >= 32) {
+          const now = Date.now();
+          for (const [k, v] of cachedDefaultVideo) {
+            if (v.expiresAt <= now) cachedDefaultVideo.delete(k);
+          }
+          if (!cachedDefaultVideo.has(scope) && cachedDefaultVideo.size >= 32) {
             const oldestKey = cachedDefaultVideo.keys().next().value;
             if (oldestKey !== undefined) cachedDefaultVideo.delete(oldestKey);
           }
-          cachedDefaultVideo.set(scope, { model: preferredVideo, expiresAt: Date.now() + DEFAULT_VIDEO_CACHE_TTL_MS });
+          cachedDefaultVideo.set(scope, {
+            model: preferredVideo,
+            meta: grouped.meta?.[preferredVideo],
+            expiresAt: now + DEFAULT_VIDEO_CACHE_TTL_MS,
+          });
         } else {
           cachedDefaultVideo.delete(scope);
         }
@@ -2045,8 +2051,17 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
         const autoRun = anchorStrategy !== 'source_edit' && body.autoRun === true;
 
         const resolved = deps.configStore.getResolved();
-        const fallbackVideo = resolved.defaults.video || getCachedDefaultVideo(resolved);
-        let mergedModels: JobModels = { ...resolved.defaults, video: fallbackVideo };
+        const cachedVideo = getCachedDefaultVideo(resolved);
+        const fallbackVideo = resolved.defaults.video || cachedVideo?.model || '';
+        const defaultVideoResolution =
+          !resolved.defaults.video && cachedVideo?.meta
+            ? pickSupportedVideoResolution(cachedVideo.meta, resolved.defaults.videoResolution)
+            : resolved.defaults.videoResolution;
+        let mergedModels: JobModels = {
+          ...resolved.defaults,
+          video: fallbackVideo,
+          videoResolution: defaultVideoResolution,
+        };
         if (body.models !== undefined) {
           if (!isPlainObject(body.models)) {
             throw new HttpError(400, 'models must be an object');
@@ -2064,11 +2079,17 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           const image = validateOptionalBoundedString(m.image, 'models.image', MAX_MODEL_NAME_LEN);
           const video = validateOptionalBoundedString(m.video, 'models.video', MAX_MODEL_NAME_LEN);
           const tts = validateOptionalBoundedString(m.tts, 'models.tts', MAX_MODEL_NAME_LEN);
+          const resolvedVideo = video?.trim() ?? fallbackVideo;
+          const resolvedVideoResolution =
+            m.videoResolution ??
+            (resolvedVideo && cachedVideo?.model === resolvedVideo && cachedVideo.meta
+              ? pickSupportedVideoResolution(cachedVideo.meta, resolved.defaults.videoResolution)
+              : defaultVideoResolution);
           mergedModels = {
             llm: llm?.trim() ?? resolved.defaults.llm,
             image: image?.trim() ?? resolved.defaults.image,
-            video: video?.trim() ?? fallbackVideo,
-            videoResolution: m.videoResolution ?? resolved.defaults.videoResolution,
+            video: resolvedVideo,
+            videoResolution: resolvedVideoResolution,
             tts: tts?.trim() ?? resolved.defaults.tts,
           };
         }
@@ -2292,7 +2313,6 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             if (affectsEstimate && updated.plan) {
               updated = await recomputeJobEstimate(deps, updated, {
                 guard: { deletingJobs, signal: op.signal },
-                getFallbackVideoModel: getCachedDefaultVideo,
               });
               if (!updated) {
                 sendJson(res, 404, { error: 'Job not found' });
@@ -2664,7 +2684,6 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             if (updated.plan) {
               updated = await recomputeJobEstimate(deps, updated, {
                 guard: { deletingJobs, signal: op.signal },
-                getFallbackVideoModel: getCachedDefaultVideo,
               });
               if (!updated) {
                 sendJson(res, 404, { error: 'Job not found' });
@@ -2733,7 +2752,6 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             ) {
               latest = await recomputeJobEstimate(deps, latest, {
                 guard: { deletingJobs, signal: op.signal },
-                getFallbackVideoModel: getCachedDefaultVideo,
               });
               if (!latest || deletingJobs.has(jobId)) {
                 sendJson(res, 404, { error: 'Job not found' });

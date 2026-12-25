@@ -60,7 +60,7 @@ import { assessQuality, CUT_ANALYSIS_PREFIX } from './quality.ts';
 import { sha256File } from './file-hash.ts';
 import { checkEditInputs, reusablePortrait, sourceEditPlan, sourceEditRequest } from './source-edit.ts';
 import { prepareReference } from './edit-reference.ts';
-import { assessPortraitModel, defaultVideoModel } from '../shared/portrait-model.ts';
+import { assessPortraitModel, defaultVideoModel, pickSupportedVideoResolution } from '../shared/portrait-model.ts';
 import { trackSelection } from './instance-track.ts';
 import { hasEditablePixels, muxEdit } from './instance-guard.ts';
 import { expireVisual, layoutStamp, localVision, stageSubjects, visualStamp } from './vision.ts';
@@ -1676,7 +1676,16 @@ export class ReplicationPipeline {
         const preferred = catalog ? defaultVideoModel(catalog) : undefined;
         if (preferred) {
           effectiveModels.video = preferred;
-          this.log(jobId, 'info', 'plan', `未指定视频模型，已默认选用普通版 HappyWan (${preferred})。`);
+          effectiveModels.videoResolution = pickSupportedVideoResolution(
+            catalog?.meta?.[preferred],
+            effectiveModels.videoResolution,
+          );
+          this.log(
+            jobId,
+            'info',
+            'plan',
+            `未指定视频模型，已默认选用普通版 HappyWan (${preferred} · ${effectiveModels.videoResolution})。`,
+          );
         }
       }
       const env = buildToolEnv(resolved, effectiveModels, null, undefined, job.workDir);

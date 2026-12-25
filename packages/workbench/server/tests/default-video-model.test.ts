@@ -44,6 +44,21 @@ describe('happywan classification, resolution helpers & director fallback', () =
     expect(defaultVideoModel(grouped)).toBe('happywan');
   });
 
+  it('excludes compound utility output_modality strings before splitting tokens', () => {
+    const grouped = classifyModels([
+      { id: 'vendor/model-a', output_modality: 'speech to text' },
+      { id: 'vendor/model-b', output_modality: 'audio/transcriptions' },
+      { id: 'vendor/model-c', output_modality: 'video upscale' },
+      { id: 'vendor/model-d', output_modality: 'text embedding' },
+      { id: 'vendor/model-e', output_modality: 'video+image' },
+    ]);
+    expect(grouped.video).toEqual(['vendor/model-e']);
+    expect(grouped.image).toEqual(['vendor/model-e']);
+    expect(grouped.tts).toEqual([]);
+    expect(grouped.llm).toEqual([]);
+    expect(grouped.meta?.['vendor/model-c']?.outputModality).toBeUndefined();
+  });
+
   it('resolves video model priority and picks supported resolution tiers', () => {
     const grouped = classifyModels([{ id: 'provider/happywan', supported_resolutions: ['720p', '1080p'] }]);
     expect(resolveVideoModel('custom-v', 'cfg-v', grouped)).toBe('custom-v');
@@ -73,6 +88,14 @@ describe('happywan classification, resolution helpers & director fallback', () =
       videoResolution: '480P',
     });
     expect(withSaved[0]).toMatchObject({ id: 'provider/seedance-2.0', size: '480P' });
+
+    // Non-standard pricing_tiers keys without supported_resolutions must not disqualify the model
+    const customTiers = classifyModels([
+      { id: 'provider/happywan', pricing_tiers: { '768P': { cny_per_sec: 0.2 }, standard: { cny_per_sec: 0.1 } } },
+    ]);
+    expect(directorFallbackChoices(customTiers, 6)).toMatchObject([
+      { id: 'provider/happywan', size: '720P' },
+    ]);
   });
 
   it('fallback script rewrite prompt adapts to topic instead of hardcoding study room', async () => {
@@ -98,7 +121,7 @@ describe('router & pipeline default happywan inheritance', () => {
     }
   });
 
-  it('caches happywan from /api/maas/models for POST /api/jobs and PUT /api/jobs/:id/plan estimates', async () => {
+  it('caches happywan + compatible resolution from /api/maas/models for POST /api/jobs without split-brain estimate pricing', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'wb-default-video-'));
     const configStore = new ConfigStore({
       workbenchHome: dir,
@@ -118,9 +141,24 @@ describe('router & pipeline default happywan inheritance', () => {
         return new Response(
           JSON.stringify({
             data: [
-              { id: 'provider/happywan', pricing_tiers: { '480p': { unit_price: 0.2 } } },
+              {
+                id: 'provider/happywan',
+                supported_resolutions: ['720p', '1080p'],
+                pricing_tiers: { '720p': { cny_per_sec: 0.2 } },
+              },
               { id: 'provider/other-video', type: 'video' },
             ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/v1/models/')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              id: 'provider/happywan',
+              pricing_tiers: { '720p': { cny_per_sec: 0.2 } },
+            },
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
         );
@@ -149,45 +187,64 @@ describe('router & pipeline default happywan inheritance', () => {
       rmSync(dir, { recursive: true, force: true });
     });
 
-    // Fetch /api/maas/models first so the router caches ordinary happywan
+    // Fetch /api/maas/models first so the router caches ordinary happywan + resolution metadata
     const modelsRes = await fetch(`${baseUrl}/api/maas/models`);
     expect(modelsRes.status).toBe(200);
 
-    // Create a job without specifying models.video -> inherits cached happywan
+    // Create a job without specifying models.video -> inherits cached happywan and upgrades 480P -> 720P
     const createRes = await fetch(`${baseUrl}/api/jobs`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ title: '自动默认测试' }),
     });
     expect(createRes.status).toBe(201);
-    const { job } = (await createRes.json()) as { job: { id: string; models: { video: string } } };
+    const { job } = (await createRes.json()) as {
+      job: { id: string; models: { video: string; videoResolution: string } };
+    };
     expect(job.models.video).toBe('provider/happywan');
+    expect(job.models.videoResolution).toBe('720P');
 
-    // Even if a job's video model is cleared, PATCH /plan estimate uses the cached happywan fallback
+    // Persisted model matches PATCH /plan estimate cleanly
+    const planPayload = {
+      plan: {
+        referenceDurationSec: 6,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: '测试提示词',
+        beats: [{ index: 0, startSec: 0, endSec: 6, originalText: '原句', newText: '新句', maxChars: 20 }],
+        shots: [{ id: 'host-01', kind: 'host_talk', seconds: 6, aspect: '9:16', prompt: '画面描述' }],
+      },
+    };
+    const planRes = await fetch(`${baseUrl}/api/jobs/${job.id}/plan`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(planPayload),
+    });
+    expect(planRes.status).toBe(200);
+    const saved = (await planRes.json()) as {
+      job: { estimate: { items: Array<{ model: string; estimatedCny: number | null }> } | null };
+    };
+    expect(saved.job.estimate?.items.some((i) => i.model === 'provider/happywan' && i.estimatedCny === 1.2)).toBe(
+      true,
+    );
+
+    // If a job's video model is explicitly cleared while defaults.video is empty,
+    // recomputeJobEstimate must NOT price an unpersisted model (matches productionQuoteKey / /produce).
     await fetch(`${baseUrl}/api/jobs/${job.id}`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ models: { video: '' } }),
     });
-    const planRes = await fetch(`${baseUrl}/api/jobs/${job.id}/plan`, {
+    const clearedPlanRes = await fetch(`${baseUrl}/api/jobs/${job.id}/plan`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        plan: {
-          referenceDurationSec: 6,
-          shotCount: 1,
-          hasSplitScreen: false,
-          anchorPrompt: '测试提示词',
-          beats: [{ index: 0, startSec: 0, endSec: 6, originalText: '原句', newText: '新句', maxChars: 20 }],
-          shots: [{ id: 'host-01', kind: 'host_talk', seconds: 6, aspect: '9:16', prompt: '画面描述' }],
-        },
-      }),
+      body: JSON.stringify(planPayload),
     });
-    expect(planRes.status).toBe(200);
-    const saved = (await planRes.json()) as {
+    expect(clearedPlanRes.status).toBe(200);
+    const cleared = (await clearedPlanRes.json()) as {
       job: { estimate: { items: Array<{ model: string }> } | null };
     };
-    expect(saved.job.estimate?.items.some((i) => i.model === 'provider/happywan')).toBe(true);
+    expect(cleared.job.estimate?.items.some((i) => i.model === 'provider/happywan')).toBe(false);
   });
 
   it('auto-binds happywan in runAnalyzeStage when job and config default video models are empty', async () => {
@@ -262,7 +319,24 @@ describe('router & pipeline default happywan inheritance', () => {
       if (url.endsWith('/v1/models')) {
         return new Response(
           JSON.stringify({
-            data: [{ id: 'provider/happywan', pricing_tiers: { '480p': { unit_price: 0.1 } } }],
+            data: [
+              {
+                id: 'provider/happywan',
+                supported_resolutions: ['720p', '1080p'],
+                pricing_tiers: { '720p': { cny_per_sec: 0.1 } },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/v1/models/')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              id: 'provider/happywan',
+              pricing_tiers: { '720p': { cny_per_sec: 0.1 } },
+            },
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
         );
@@ -276,6 +350,7 @@ describe('router & pipeline default happywan inheritance', () => {
     const updated = db.getJob(job.id);
     expect(updated?.status).toBe('awaiting_confirm');
     expect(updated?.models.video).toBe('provider/happywan');
-    expect(updated?.estimate?.items.some((i) => i.model === 'provider/happywan')).toBe(true);
+    expect(updated?.models.videoResolution).toBe('720P');
+    expect(updated?.estimate?.items.some((i) => i.model === 'provider/happywan' && i.estimatedCny === 0.6)).toBe(true);
   });
 });

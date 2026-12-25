@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { defaultVideoModel } from '../../shared/portrait-model.ts';
+import { defaultVideoModel, pickSupportedVideoResolution } from '../../shared/portrait-model.ts';
 import type { GroupedModels, JobEvent, JobRecord, WorkbenchPublicConfig } from '../../shared/types.ts';
 import { api, DEFAULT_JOB_TITLE, EMPTY_MODELS, FALLBACK_CONFIG, type MaaSConnectionState } from './api.ts';
 import { RightPreviewPanel } from './components/RightPreviewPanel.tsx';
@@ -581,6 +581,11 @@ export function App() {
       const catalog = pending ? await pending.catch(() => models) : models;
       if (seq !== selectSeqRef.current || (generation && generation !== maasFetchSeqRef.current)) return;
       const video = defaultVideoModel(catalog);
+      const currentRes = config?.defaults.videoResolution ?? '480P';
+      const nextRes = video ? pickSupportedVideoResolution(catalog.meta?.[video], currentRes) : currentRes;
+      const modelPatch = video
+        ? { video, ...(nextRes !== currentRes ? { videoResolution: nextRes } : {}) }
+        : undefined;
       const payload =
         mode === 'portrait'
           ? {
@@ -588,9 +593,9 @@ export function App() {
               anchorStrategy: 'source_edit' as const,
               editTarget: 'person' as const,
               voiceMode: 'native_host' as const,
-              ...(video && { models: { video } }),
+              ...(modelPatch && { models: modelPatch }),
             }
-          : { title: DEFAULT_JOB_TITLE, ...(video && { models: { video } }) };
+          : { title: DEFAULT_JOB_TITLE, ...(modelPatch && { models: modelPatch }) };
       const { job } = await api.createJob(payload);
       let refreshErr = '';
       try {

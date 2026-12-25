@@ -608,7 +608,7 @@ function extractOutputModalitiesFromArrow(raw: string): string[] {
   const rhs = raw.slice(idx + 2).trim().toLowerCase();
   if (!rhs) return [];
   return rhs
-    .split(/[+,/|\s]+/)
+    .split(/[,;+]+/)
     .map((s) => s.trim())
     .filter(Boolean);
 }
@@ -619,7 +619,7 @@ const EXCLUDED_META_TOKEN_RE =
 const UTILITY_MODEL_ID_RE =
   /(?:^|[^a-z])(?:mineru|flashvsr|latentsync|vsr|upscal(?:e|ed|er|ing)?|lip[-_ ]?sync|ocr|asr|stt|rerank(?:er)?|embedding(?:s)?)(?:$|[^a-z])/;
 
-function explicitModalities(meta: Record<string, unknown>, side: 'input' | 'output'): string[] {
+function explicitRawModalities(meta: Record<string, unknown>, side: 'input' | 'output'): string[] {
   const result: string[] = [];
   const read = (obj: Record<string, unknown>) => {
     collectTokens(obj[side + '_modality'], result);
@@ -642,8 +642,16 @@ function explicitModalities(meta: Record<string, unknown>, side: 'input' | 'outp
     read(nested);
     collectTokens(nested[side], result);
   }
-  return result.flatMap(t => t.split(/[+|/\s]+/)).filter(Boolean)
-    .map(t => t.replace(/^(video|image)s$/, '$1'));
+  return result;
+}
+
+function explicitModalities(meta: Record<string, unknown>, side: 'input' | 'output'): string[] {
+  const raw = explicitRawModalities(meta, side);
+  const entries = side === 'output' ? raw.filter((t) => !EXCLUDED_META_TOKEN_RE.test(t)) : raw;
+  return entries
+    .flatMap((t) => t.split(/[+|/\s]+/))
+    .filter((t) => Boolean(t) && (side !== 'output' || !EXCLUDED_META_TOKEN_RE.test(t)))
+    .map((t) => t.replace(/^(video|image)s$/, '$1'));
 }
 
 function extractModelCapabilityMeta(meta: Record<string, unknown>): ModelCapabilityMeta | undefined {
@@ -708,8 +716,9 @@ function matchGroupsFromMetadata(
   let hasMetadataSignal = false;
 
   // 1. Explicit output modalities (singular or plural; never treat input_modalities as generation outputs)
-  const outputModalities = explicitModalities(meta, 'output');
-  if (outputModalities.length > 0) {
+  const rawOutputModalities = explicitRawModalities(meta, 'output');
+  if (rawOutputModalities.length > 0) {
+    hasMetadataSignal = true;
     const lowerId = id.toLowerCase();
     if (UTILITY_MODEL_ID_RE.test(lowerId) || EXCLUDED_ID_RE.test(lowerId)) {
       return { groups: new Set(), hasMetadataSignal: true };
@@ -722,13 +731,15 @@ function matchGroupsFromMetadata(
         return { groups: new Set(), hasMetadataSignal: true };
       }
     }
-    for (const mod of outputModalities) {
-      hasMetadataSignal = true;
-      if (EXCLUDED_META_TOKEN_RE.test(mod)) continue;
-      if (mod === 'video' || /video/.test(mod)) groups.add('video');
-      if (mod === 'image' || mod === 'images' || /image/.test(mod)) groups.add('image');
-      if (mod === 'audio' || mod === 'speech' || mod === 'tts' || mod === 'voice') groups.add('tts');
-      if (mod === 'text' || mod === 'chat' || mod === 'llm') groups.add('llm');
+    for (const rawEntry of rawOutputModalities) {
+      if (EXCLUDED_META_TOKEN_RE.test(rawEntry)) continue;
+      for (const mod of rawEntry.split(/[+|/\s]+/).filter(Boolean)) {
+        if (EXCLUDED_META_TOKEN_RE.test(mod)) continue;
+        if (mod === 'video' || /video/.test(mod)) groups.add('video');
+        if (mod === 'image' || mod === 'images' || /image/.test(mod)) groups.add('image');
+        if (mod === 'audio' || mod === 'speech' || mod === 'tts' || mod === 'voice') groups.add('tts');
+        if (mod === 'text' || mod === 'chat' || mod === 'llm') groups.add('llm');
+      }
     }
     return { groups, hasMetadataSignal };
   }
@@ -747,7 +758,7 @@ function matchGroupsFromMetadata(
     }
   }
   if (
-    outputModalities.length === 0 &&
+    rawOutputModalities.length === 0 &&
     meta.modalities !== undefined &&
     (Array.isArray(meta.modalities) || typeof meta.modalities === 'string')
   ) {

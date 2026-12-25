@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   type AnchorStrategy,
   type EditBox,
@@ -140,6 +140,7 @@ export function Step1Inputs({
   const personRef = useRef<HTMLInputElement>(null);
   const audioRef = useRef<HTMLInputElement>(null);
   const previewSeqRef = useRef(0);
+  const jobRef = useRef(job);
   const jobIdRef = useRef(job.id);
   const refAudioIdRef = useRef<string | null>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
@@ -166,6 +167,7 @@ export function Step1Inputs({
   const clonedPreviewAsset = job.assets?.find((a) => a.role === 'cloned_preview');
   const refAudioId = refAudio?.id ?? null;
 
+  jobRef.current = job;
   jobIdRef.current = job.id;
   refAudioIdRef.current = refAudioId;
   onJobUpdatedRef.current = onJobUpdated;
@@ -173,6 +175,11 @@ export function Step1Inputs({
   uploadingRef.current = uploading;
   cloningRef.current = cloning;
   startingRef.current = starting;
+
+  const handleJobUpdatedSync = useCallback((nextJob: JobRecord) => {
+    jobRef.current = nextJob;
+    onJobUpdatedRef.current(nextJob);
+  }, []);
 
   const isLocked = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
   const sourceEdit = job.anchorStrategy === 'source_edit';
@@ -202,7 +209,7 @@ export function Step1Inputs({
     job,
     isLocked,
     deferTrimCommit: hasExistingPlanOrResult,
-    onJobUpdated,
+    onJobUpdated: handleJobUpdatedSync,
     onError,
   });
 
@@ -305,9 +312,15 @@ export function Step1Inputs({
         setPreviewResultUrl(null);
       }
 
-      let revision = simple ? job.updatedAt : undefined;
-      if (simple && !sourceEdit) {
-        const updated = await commitImmediate({ anchorStrategy:'source_edit', editTarget:'person', voiceMode:'native_host', selectionContext:selectionContext(job) });
+      const latestJob = jobRef.current;
+      let revision = simple ? latestJob.updatedAt : undefined;
+      if (simple && (latestJob.anchorStrategy !== 'source_edit' || latestJob.editTarget !== 'person')) {
+        const updated = await commitImmediate({
+          anchorStrategy: 'source_edit',
+          editTarget: 'person',
+          voiceMode: 'native_host',
+          selectionContext: selectionContext(latestJob),
+        });
         if (!updated || !mountedRef.current || controller.signal.aborted || jobIdRef.current !== jobIdAtStart) return;
         revision = updated.updatedAt;
       }
@@ -325,7 +338,7 @@ export function Step1Inputs({
         if (role === 'ref_video') {
           resetTrimFromJob(res.job);
         }
-        onJobUpdatedRef.current(res.job);
+        handleJobUpdatedSync(res.job);
       }
     } catch (e) {
       if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
@@ -414,7 +427,7 @@ export function Step1Inputs({
   const selectEntryMode = async (mode: 'remake' | 'portrait') => {
     if (controlsDisabled || savingDraft) return;
     if (mode === 'remake') {
-      if (sourceEdit) {
+      if (jobRef.current.anchorStrategy === 'source_edit') {
         const ok = await switchEditMode(false);
         if (ok) setSimple(false);
         return;
@@ -423,14 +436,32 @@ export function Step1Inputs({
       return;
     }
     if (simple) return;
-    if (hasExistingPlanOrResult || hasJobAnchorAsset(job)) {
-      const ok = await switchEditMode(true, { editTarget: 'person' });
-      if (ok) setSimple(true);
+    const current = jobRef.current;
+    const alreadyPortrait = current.anchorStrategy === 'source_edit' && current.editTarget === 'person';
+    if (alreadyPortrait) {
+      if (trimDirty && hasExistingPlanOrResult) {
+        const warning = getTrimInvalidationWarning(current, draft.trimStartSec, draft.trimEndSec);
+        if (warning && !window.confirm(warning)) {
+          resetTrimFromCurrentJob();
+          return;
+        }
+      }
+      if (isDirty || trimDirty) {
+        const flushed = await flushDraft(0, { includeTrim: true });
+        if (!flushed || !mountedRef.current) return;
+      }
+      setSimple(true);
       return;
     }
-    if (isDirty || trimDirty) {
-      const flushed = await flushDraft(0, { includeTrim: true });
+    if (isDirty || (!hasExistingPlanOrResult && trimDirty)) {
+      const flushed = await flushDraft(0, { includeTrim: !hasExistingPlanOrResult });
       if (!flushed || !mountedRef.current) return;
+    }
+    const ok = await switchEditMode(true, { editTarget: 'person' });
+    if (!ok || !mountedRef.current) return;
+    if (trimDirty) {
+      const flushedTrim = await flushDraft(0, { includeTrim: true });
+      if (!flushedTrim || !mountedRef.current) return;
     }
     setSimple(true);
   };
@@ -474,25 +505,32 @@ export function Step1Inputs({
       const flushed = await flushDraft(0, { includeTrim: true });
       if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
       if (!flushed) return;
+      const latestJob = jobRef.current;
       if (direction) {
-        const saved = await commitImmediate({ anchorStrategy:'source_edit', voiceMode:'native_host',
-          selectionContext:selectionContext(job), editTarget:'person', ...(direction.video && { models:direction.video }) });
+        const saved = await commitImmediate({
+          anchorStrategy: 'source_edit',
+          voiceMode: 'native_host',
+          selectionContext: selectionContext(latestJob),
+          editTarget: 'person',
+          ...(direction.video && { models: direction.video }),
+        });
         if (!saved || !mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
         const result = await api.startAnalyze(jobIdAtStart, undefined, true, {
-          context:selectionContext(saved), confirmVision: direction.vision && { ...direction.vision, updatedAt: saved.updatedAt },
+          context: selectionContext(saved),
+          confirmVision: direction.vision && { ...direction.vision, updatedAt: saved.updatedAt },
         });
-        if (mountedRef.current && jobIdRef.current === jobIdAtStart) onJobUpdatedRef.current(result.job);
+        if (mountedRef.current && jobIdRef.current === jobIdAtStart) handleJobUpdatedSync(result.job);
         return;
       }
       const recommendedVideo = defaultVideoModel(models);
       const needsDefaultVideo =
         !draft.models.video.trim() && !config?.defaults.video.trim() && Boolean(recommendedVideo);
-      if (needsDefaultVideo || (portraitEdit && job.editTarget !== 'person')) {
+      if (needsDefaultVideo || (portraitEdit && latestJob.editTarget !== 'person')) {
         const nextRes = recommendedVideo
           ? pickSupportedVideoResolution(models.meta?.[recommendedVideo], draft.models.videoResolution)
           : draft.models.videoResolution;
         const updated = await commitImmediate({
-          ...(portraitEdit && job.editTarget !== 'person' ? { editTarget: 'person' as const } : {}),
+          ...(portraitEdit && latestJob.editTarget !== 'person' ? { editTarget: 'person' as const } : {}),
           ...(needsDefaultVideo && recommendedVideo
             ? {
                 models: {
@@ -507,7 +545,7 @@ export function Step1Inputs({
       const res = await api.startAnalyze(jobIdAtStart, useRewrite ? rewriteModel : undefined, portraitEdit || undefined);
       setRewriteApproval('');
       if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
-      if (res.job) onJobUpdatedRef.current(res.job);
+      if (res.job) handleJobUpdatedSync(res.job);
     } catch (e) {
       if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
         onErrorRef.current(e instanceof Error ? e.message : String(e));
@@ -615,7 +653,9 @@ export function Step1Inputs({
           uploading={uploading} progress={uploadProgress} starting={starting} onCancel={handleCancelUpload}
           onUpload={handleUpload} onAdvanced={() => setSimple(false)} onStart={direction => void handleStartAnalyze(true, direction)}>
           {refVideo && sourceEdit && job.editTarget === 'person' &&
-            <EditSelection asset={refVideo} target="person" start={job.trimStartSec} end={job.trimEndSec}
+            <EditSelection
+              key={JSON.stringify([job.id, refVideo.id, job.editTarget, job.trimStartSec, job.trimEndSec, job.editBox, isLocked])}
+              asset={refVideo} target="person" start={job.trimStartSec} end={job.trimEndSec}
               saved={job.editBox} disabled={controlsDisabled || savingDraft} trimDirty={trimDirty}
               rangeInvalid={editRangeInvalid} onSave={changeBox} />}
         </DirectorStart>
