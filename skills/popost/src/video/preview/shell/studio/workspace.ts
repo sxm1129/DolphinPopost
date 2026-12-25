@@ -139,12 +139,28 @@ export const mountTimelineTools = mountStudioTimeline;
 export const resizeHandle = (target: HTMLElement, axis: 'left' | 'right' | 'timeline'): HTMLElement => {
  const horizontal = axis === 'timeline'; const el = h('div', { class: 'studio-handle ' + (horizontal ? 'horizontal' : 'vertical') + (axis === 'right' ? ' inspector-resize' : ''), attrs: { role: 'separator', tabindex: '0', 'aria-orientation': horizontal ? 'horizontal' : 'vertical' } });
  if (!horizontal) el.style.left = axis === 'left' ? 'calc(64px + var(--left-width) - 2px)' : 'calc(100% - var(--right-width) - 2px)';
+ const variable = horizontal ? '--timeline-height' : axis === 'left' ? '--left-width' : '--right-width';
+ const clamp = (value: number): number => Math.min(horizontal ? innerHeight * .65 : innerWidth * .4, Math.max(horizontal ? 150 : 210, value));
+ const persist = (): void => localStorage.setItem('popost-studio-layout', document.documentElement.style.cssText);
  el.addEventListener('pointerdown', e => {
   el.setPointerCapture(e.pointerId); const start = horizontal ? e.clientY : e.clientX;
-  const variable = horizontal ? '--timeline-height' : axis === 'left' ? '--left-width' : '--right-width';
   const size = parseFloat(getComputedStyle(document.documentElement).getPropertyValue(variable));
-  const move = (m: PointerEvent): void => { const delta = (horizontal ? m.clientY : m.clientX) - start; const next = Math.min(horizontal ? innerHeight * .65 : innerWidth * .4, Math.max(horizontal ? 150 : 210, size + (axis === 'left' ? delta : -delta))); document.documentElement.style.setProperty(variable, next + 'px'); };
-  const done = (): void => { el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', done); localStorage.setItem('popost-studio-layout', document.documentElement.style.cssText); };
-  el.addEventListener('pointermove', move); el.addEventListener('pointerup', done);
- }); target.append(el); return el;
+  const move = (m: PointerEvent): void => { const delta = (horizontal ? m.clientY : m.clientX) - start; document.documentElement.style.setProperty(variable, clamp(size + (axis === 'left' ? delta : -delta)) + 'px'); };
+  const done = (): void => { el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', done); el.removeEventListener('pointercancel', done); persist(); };
+  el.addEventListener('pointermove', move); el.addEventListener('pointerup', done); el.addEventListener('pointercancel', done);
+ });
+ el.addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const step = e.shiftKey ? 48 : 16;
+  const delta = horizontal
+   ? (e.key === 'ArrowUp' ? step : e.key === 'ArrowDown' ? -step : 0)
+   : (e.key === 'ArrowRight' ? (axis === 'left' ? step : -step) : e.key === 'ArrowLeft' ? (axis === 'left' ? -step : step) : 0);
+  if (!delta) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const size = parseFloat(getComputedStyle(document.documentElement).getPropertyValue(variable)) || (horizontal ? 240 : 280);
+  document.documentElement.style.setProperty(variable, clamp(size + delta) + 'px');
+  persist();
+ });
+ target.append(el); return el;
 };

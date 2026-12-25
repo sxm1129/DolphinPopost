@@ -32,6 +32,7 @@ export function DirectorStart({ job, models, blocked, errors, uploading, progres
   const [video, setVideo] = useState('');
   const [vision, setVision] = useState('');
   const [enabled, setEnabled] = useState(false);
+  const [dragOverRole, setDragOverRole] = useState<Role | null>(null);
   const clip = job.assets?.find(a => a.role === 'ref_video');
   const image = job.assets?.find(a => a.role === 'person_image');
   const duration = Number(Math.max(0, job.trimEndSec - job.trimStartSec).toFixed(6));
@@ -43,10 +44,36 @@ export function DirectorStart({ job, models, blocked, errors, uploading, progres
   const analyzer = llms.includes(vision) ? vision : llms[0];
   const scope = models.directorScope;
   const ready = Boolean(clip && image && !blocked && !trimPending && errors.length === 0);
+  const disabledReason = !clip
+    ? '请先上传原视频'
+    : !image
+      ? '请先上传新人物头像'
+      : trimPending
+        ? '选段已调整，请先保存或确认应用新区间'
+        : errors[0] || (blocked ? '当前操作进行中，请稍候' : undefined);
   const upload = (role: Role, label: string, hint: string) => {
     const asset = role === 'ref_video' ? clip : image;
     const url = asset && withCacheBuster(asset.url, asset.id);
-    return <label className={'dir-file' + (asset ? ' dir-loaded' : '')}>
+    return <label
+      className={'dir-file' + (asset ? ' dir-loaded' : '') + (dragOverRole === role ? ' wb-upload-dragover' : '')}
+      onDragOver={(e) => {
+        if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return;
+        e.preventDefault();
+        if (!blocked && dragOverRole !== role) setDragOverRole(role);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+        if (dragOverRole === role) setDragOverRole(null);
+      }}
+      onDrop={(e) => {
+        if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return;
+        e.preventDefault();
+        setDragOverRole(null);
+        if (blocked) return;
+        const file = e.dataTransfer?.files?.[0];
+        if (file) onUpload(role, file);
+      }}
+    >
       {url ? role === 'ref_video' ? <video muted playsInline preload="metadata" src={url}
         onLoadedMetadata={({currentTarget:v}) => { if (v.videoWidth && v.videoHeight) setAspect(nearestAspectRatio(v.videoWidth,v.videoHeight)); }} />
         : <img alt="目标头像" src={url} /> : <span className="dir-add" aria-hidden>＋</span>}
@@ -66,7 +93,7 @@ export function DirectorStart({ job, models, blocked, errors, uploading, progres
       {upload('ref_video', '原视频', '建议 4–15 秒')}
       {upload('person_image', '新人物头像', '清晰的单人正脸')}
     </div>
-    {uploading && <button className="wb-btn" onClick={onCancel}>取消上传</button>}
+    {uploading && <button type="button" className="wb-btn" onClick={onCancel}>取消上传</button>}
     {clip && <span className="wb-muted">选段 {job.trimStartSec}–{job.trimEndSec} 秒
       {job.refVideoDurationSec && job.refVideoDurationSec > job.trimEndSec
         ? trimControls ? ' · 仅处理所选片段，可在下方或专业模式调整' : ' · 仅处理所选片段，可在专业模式调整'
@@ -97,7 +124,7 @@ export function DirectorStart({ job, models, blocked, errors, uploading, progres
       </>}
     </div>}
     {errors.map(error => <div key={error} className="wb-alert-err">{error}</div>)}
-    <button className="wb-btn wb-btn-primary dir-start-btn" disabled={!ready} type="button"
+    <button className="wb-btn wb-btn-primary dir-start-btn" disabled={!ready} title={!ready ? disabledReason : undefined} type="button"
       onClick={() => ready && onStart({
         video: selected && { video:selected.id, videoResolution:selected.size },
         vision: clip && enabled && !trimPending && analyzer && scope ? { model: analyzer, scope, asset:clip.id,

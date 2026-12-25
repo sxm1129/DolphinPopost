@@ -790,7 +790,7 @@ const clearNativeItems = (
     const segEnd = stretched.map(starts[p.k + 1] ?? total);
     const segLen = Math.max(1, segEnd - segStart);
     const [, defaultTo] = itemSpan(segLen, p.span);
-    const from = Math.min(segLen - 1, p.fromOffset);
+    const from = Math.min(segLen - 1, Math.max(0, stretched.map((starts[p.k] ?? 0) + p.fromOffset) - segStart));
     let to = defaultTo;
     if (p.beforeBeat !== undefined) {
       const limit = stretched.map(beatStarts[p.beforeBeat] ?? 0) - segStart;

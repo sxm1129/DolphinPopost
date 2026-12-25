@@ -98,7 +98,7 @@ export const createVideoCloud = (base: Runtime, dir: string, state: ()=>Promise<
  const scope=():string=>{const current=rt.refreshAccount?{...rt,...rt.refreshAccount()}:rt;return sha256(new PopostClient(current).baseUrl+'|'+(current.credentialScope??current.env.POPOST_API_KEY??'browser-or-device'));};
  const read=async():Promise<Saved>=>{try{return JSON.parse(await rt.fs.readText(path)) as Saved;}catch{return {projectId:rt.randomUUID()};}};
  const write=async(value:Saved):Promise<void>=>{const temp=path+'.tmp';await rt.fs.writeFile(temp,JSON.stringify(value,null,2));await rt.fs.rename(temp,path);};
- const saved=async():Promise<Saved>=>{let value:Saved|undefined;queue=queue.then(async()=>{value=await read();if(!await rt.fs.stat(path))await write(value);});await queue;return value!;};
+ const saved=async():Promise<Saved>=>{let value:Saved|undefined;const run=queue.then(async()=>{value=await read();if(!await rt.fs.stat(path))await write(value);});queue=run.catch(()=>{});await run;return value!;};
  const snapshot=async()=>{const s=await state();if(!s.source||!s.resolved)throw new Error('Fix the project before saving it to the cloud.');const own=await projectFiles(rt,dir,s.source),film=await filmFile(rt,dir).catch(()=>undefined);const files=film&&!own.some(f=>f.path===FILM_PATH)?[...own,film]:own;return {state:s,files,fingerprint:sha256(JSON.stringify([s.source,files.map(f=>[f.path,f.hash])]))};};
  const push=async(client:PopostClient,force:boolean,lang:'zh'|'en'):Promise<void>=>{
   const local=await saved(),snap=await snapshot();const uploads=local.scope===scope()?{...local.uploads}:{};

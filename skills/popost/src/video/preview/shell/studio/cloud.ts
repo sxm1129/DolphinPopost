@@ -20,6 +20,7 @@ export const mountCloud = (root: HTMLElement, store: Store, saveLocal: () => Pro
   LOGIN_REQUIRED:text('请先连接账号，再保存到云端。','Connect your account to save to cloud.'),
   CONNECT_DENIED:text('连接已被拒绝。','The connection was declined.'),
   CONNECT_EXPIRED:text('验证码在批准前已过期，请重试。','The code expired before it was approved. Try again.'),
+  CONNECT_UNAVAILABLE:text('这里无法连接账号。请使用 popost auth login，或宿主的密钥设置。','An account cannot be connected from here. Use popost auth login or the key settings of your host.'),
   REFUSED:failure?.message||text('上传失败，请重试。','Upload failed. Try again.'),
   STORAGE_FULL:text('云端存储空间已满。','Your cloud storage is full.'),
   STORAGE_QUOTA_EXCEEDED:text('云端存储空间已满。','Your cloud storage is full.'),
@@ -27,15 +28,15 @@ export const mountCloud = (root: HTMLElement, store: Store, saveLocal: () => Pro
   DECK_INVALID:text('云端无法接收这个作品。','The cloud could not accept this project.'),
   NETWORK:text('无法连接 popost.ai。','Could not reach popost.ai.'),
   LOCAL_SAVE_FAILED:text('本地改动保存失败。请先保存作品，再上传到云端。','Could not save local edits. Save the project before uploading.'),
- }[code??'']??text('上传失败，请重试。','Upload failed. Try again.'));
+ }[code??'']??(failure?.message||text('上传失败，请重试。','Upload failed. Try again.')));
  const status=(label:string,error=false,hover?:string):HTMLElement=>h('span',{class:'studio-cloud-state'+(error?' bad':''),text:label,attrs:{role:'status'},title:hover??failure?.message??current?.error?.message??label});
  const open=():HTMLElement[]=>current?.webUrl?[h('a',{class:'studio-btn studio-icon-btn',attrs:{href:current.webUrl,target:'_blank',rel:'noopener noreferrer',title:text('在 popost 打开','Open in popost'),'aria-label':text('在 popost 打开','Open in popost')}},[icon('external')])]:[];
  // A TypeError is fetch's own failure (the local service is gone); anything else is what the service answered, in words.
- const fail=(error:unknown):void=>{failure={code:error instanceof TypeError?'NETWORK':'REFUSED',message:error instanceof Error?error.message:String(error)};};
+ const fail=(error:unknown):void=>{const code=typeof (error as {code?:unknown}|null)?.code==='string'?(error as {code:string}).code:error instanceof TypeError?'NETWORK':'REFUSED';failure={code,message:error instanceof Error?error.message:String(error)};};
+ const schedule=():void=>{clearTimeout(timer);timer=undefined;if(!alive||current?.mode==='off'||document.hidden)return;timer=setTimeout(()=>void refresh(),busy||current?.state==='waiting'||current?.state==='uploading'?2000:5000);};
  const refresh=async():Promise<void>=>{
   try{current=await request<CloudStatus>('/api/cloud/status');}catch{/* Actions report failures; status polling can recover. */}
-  if(!alive)return;draw();clearTimeout(timer);
-  timer=setTimeout(()=>void refresh(),busy||current?.state==='waiting'||current?.state==='uploading'?2000:5000);
+  if(!alive)return;draw();schedule();
  };
  const start=async():Promise<void>=>{
   if(busy)return;
@@ -94,6 +95,7 @@ export const mountCloud = (root: HTMLElement, store: Store, saveLocal: () => Pro
  };
  store.subscribe((v,previous)=>{if(v.state?.source!==previous.state?.source)void refresh();});
  // Back from popost.ai (the approval page, or the switch): what the user did there shows without waiting for a poll.
- window.addEventListener('focus',()=>void refresh());
+ window.addEventListener('focus',()=>{if(current?.mode!=='off')void refresh();});
+ document.addEventListener('visibilitychange',()=>{if(document.hidden){clearTimeout(timer);timer=undefined;}else if(current?.mode!=='off')void refresh();});
  window.addEventListener('pagehide',()=>{alive=false;clearTimeout(timer);});draw();void refresh();
 };

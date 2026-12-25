@@ -15,7 +15,13 @@ export function parseImageOrigin(raw: string): string | null {
   if (port !== undefined && (Number(port) < 1 || Number(port) > 65535)) return null;
   try {
     const url = new URL(raw.trim());
-    return url.protocol === 'https:' ? url.origin : null;
+    if (url.protocol !== 'https:') return null;
+    const host = url.hostname.toLowerCase();
+    // WHATWG URL normalizes decimal/hex/octal IPv4 literals to dotted quads.
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(host) || host === 'localhost' || host.endsWith('.localhost')) {
+      return null;
+    }
+    return url.origin;
   } catch {
     return null;
   }

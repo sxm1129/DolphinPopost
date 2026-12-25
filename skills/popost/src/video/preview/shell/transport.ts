@@ -110,11 +110,15 @@ const update = (c: Controls, v: View, prev: View | undefined): void => {
   c.jump.title = t(v.lang, 'jumpHint');
 };
 
-/** Keys act everywhere except while typing in a text box or choosing in a list, and when edit mode took the key. */
+/** Keys act everywhere except while typing, inside modal dialogs, or on interactive controls that own Space/Arrows. */
 const keyboard = (e: KeyboardEvent, actions: Actions): void => {
   const target = e.target as HTMLElement | null;
-  if (e.defaultPrevented || target?.tagName === 'SELECT' || target?.tagName === 'TEXTAREA' || (target instanceof HTMLInputElement && (target.type === 'text' || target.type === 'number'))) return;
-  if (e.altKey || e.ctrlKey || e.metaKey) return;
+  if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+  if (document.querySelector('[role="dialog"], dialog[open]')) return;
+  if (target?.isContentEditable || target?.tagName === 'SELECT' || target?.tagName === 'TEXTAREA') return;
+  if (target instanceof HTMLInputElement && (target.type === 'text' || target.type === 'number' || target.type === 'search' || target.type === 'email' || target.type === 'url' || target.type === 'password')) return;
+  if (e.key === ' ' && target && (target.tagName === 'BUTTON' || target.tagName === 'A' || target.tagName === 'SUMMARY' || target instanceof HTMLInputElement)) return;
+  if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') && target instanceof HTMLInputElement) return;
   const act: Readonly<Record<string, () => void>> = {
     ' ': () => actions.togglePlay(),
     ArrowLeft: () => { actions.pause(); actions.step(e.shiftKey ? -10 : -1); },

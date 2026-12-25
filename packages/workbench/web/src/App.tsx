@@ -147,9 +147,11 @@ function AppContent() {
   const [sseNonce, setSseNonce] = useState(0);
   const [dismissedStatusKey, setDismissedStatusKey] = useState('');
   const [activeStudioJobIds, setActiveStudioJobIds] = useState<string[]>([]);
+  const [rightPanelPref, setRightPanelPref] = useState<'auto' | 'open' | 'collapsed'>('auto');
 
   const selectSeqRef = useRef(0);
   const refreshSeqRef = useRef(0);
+  const lastJobListRefreshAtRef = useRef(0);
   const deletedJobIdsRef = useRef<Set<string>>(new Set());
   const maasFetchSeqRef = useRef(0);
   const initialCatalog = useRef<Promise<GroupedModels> | null>(null);
@@ -170,7 +172,7 @@ function AppContent() {
   const jobsRef = useRef<JobRecord[]>([]);
   const beforeLeaveStepRef = useRef<(() => Promise<boolean | 'busy'>) | null>(null);
   const beforeLeaveDiscardRef = useRef<(() => void) | null>(null);
-  const leavingPromiseRef = useRef<Promise<boolean> | null>(null);
+  const leavingPromiseRef = useRef<{ jobId: string | null; promise: Promise<boolean> } | null>(null);
 
   activeJobRef.current = activeJob;
   activeJobIdRef.current = activeJob?.id ?? null;
@@ -202,6 +204,7 @@ function AppContent() {
       });
     });
     setJobsTotal(Math.max(0, page.total - removedCount));
+    lastJobListRefreshAtRef.current = Date.now();
     return filtered;
   }, []);
 
@@ -382,7 +385,15 @@ function AppContent() {
       setSseDisconnected(false);
       applyServerJob(payload.job);
       setEvents((prev) => mergeEvents(prev, Array.isArray(payload.events) ? payload.events : []));
-      void refreshJobList().catch(() => undefined);
+      const listed = jobsRef.current.find((j) => j.id === payload.job.id);
+      const recentlyRefreshed = Date.now() - lastJobListRefreshAtRef.current < 1000;
+      const alreadySynced =
+        listed &&
+        listed.status === payload.job.status &&
+        listed.updatedAt === payload.job.updatedAt;
+      if (!recentlyRefreshed || !alreadySynced) {
+        void refreshJobList().catch(() => undefined);
+      }
     });
 
     es.addEventListener('job', (e) => {
@@ -535,11 +546,23 @@ function AppContent() {
   }, []);
 
   const confirmLeaveCurrentStep = async (): Promise<boolean> => {
-    if (leavingPromiseRef.current) return leavingPromiseRef.current;
+    const jobIdAtStart = activeJobIdRef.current;
+    if (leavingPromiseRef.current && leavingPromiseRef.current.jobId === jobIdAtStart) {
+      return leavingPromiseRef.current.promise;
+    }
     const leaveFn = beforeLeaveStepRef.current;
+    const discardFn = beforeLeaveDiscardRef.current;
     if (!leaveFn) return true;
+    const isStale = () =>
+      activeJobIdRef.current !== jobIdAtStart ||
+      (jobIdAtStart !== null && deletedJobIdsRef.current.has(jobIdAtStart));
+    const entry: { jobId: string | null; promise: Promise<boolean> } = {
+      jobId: jobIdAtStart,
+      promise: Promise.resolve(false),
+    };
     const promise = (async () => {
       const ok = await leaveFn().catch(() => false as const);
+      if (isStale()) return false;
       if (ok === true) return true;
       if (ok === 'busy') return false;
       const discard = await confirmDialog({
@@ -549,17 +572,19 @@ function AppContent() {
         cancelLabel: '留在当前页',
         danger: true,
       });
+      if (isStale()) return false;
       if (discard) {
-        beforeLeaveDiscardRef.current?.();
+        discardFn?.();
         setErrorMsg('');
       }
       return discard;
     })();
-    leavingPromiseRef.current = promise;
+    entry.promise = promise;
+    leavingPromiseRef.current = entry;
     try {
       return await promise;
     } finally {
-      if (leavingPromiseRef.current === promise) {
+      if (leavingPromiseRef.current === entry) {
         leavingPromiseRef.current = null;
       }
     }
@@ -604,7 +629,7 @@ function AppContent() {
     }
   };
 
-  const handleCreateJob = async (mode: 'remake' | 'portrait' = 'remake') => {
+  const handleCreateJob = async (mode: 'remake' | 'portrait' | 'source_edit' = 'remake') => {
     const seq = ++selectSeqRef.current;
     const canLeave = await confirmLeaveCurrentStep();
     if (!canLeave || seq !== selectSeqRef.current) return;
@@ -633,7 +658,15 @@ function AppContent() {
               voiceMode: 'native_host' as const,
               ...(modelPatch && { models: modelPatch }),
             }
-          : { title: DEFAULT_JOB_TITLE, ...(modelPatch && { models: modelPatch }) };
+          : mode === 'source_edit'
+            ? {
+                title: '原视频编辑任务',
+                anchorStrategy: 'source_edit' as const,
+                editTarget: 'auto' as const,
+                voiceMode: 'native_host' as const,
+                ...(modelPatch && { models: modelPatch }),
+              }
+            : { title: DEFAULT_JOB_TITLE, ...(modelPatch && { models: modelPatch }) };
       const { job } = await api.createJob(payload);
       let refreshErr = '';
       try {
@@ -686,6 +719,9 @@ function AppContent() {
       if (wasActive) {
         selectSeqRef.current += 1;
         deleteSelectSeq = selectSeqRef.current;
+        if (leavingPromiseRef.current?.jobId === jobId) {
+          leavingPromiseRef.current = null;
+        }
         beforeLeaveStepRef.current = null;
         beforeLeaveDiscardRef.current = null;
         setSseReconnecting(false);
@@ -733,31 +769,105 @@ function AppContent() {
   };
 
   const renderMaasBadge = () => {
+    const settingsDisabled = config === null && !configLoadFailed;
+    const openSettings = () => {
+      if (!settingsDisabled) setSettingsOpen(true);
+    };
     if (configLoadFailed) {
       return (
-        <span className="wb-badge wb-badge-err" title={maasError}>
+        <button
+          type="button"
+          className="wb-badge wb-badge-err wb-badge-btn"
+          title={maasError || '点击打开模型与密钥设置'}
+          onClick={openSettings}
+        >
           配置读取失败
-        </span>
+        </button>
       );
     }
     if (!config || !config.baseUrl || !config.hasApiKey || maasState === 'unconfigured') {
-      return <span className="wb-badge wb-badge-muted">未连接 MaaS</span>;
+      return (
+        <button
+          type="button"
+          className="wb-badge wb-badge-muted wb-badge-btn"
+          disabled={settingsDisabled}
+          title="点击配置 MaaS 地址与 API Key"
+          onClick={openSettings}
+        >
+          未连接 MaaS
+        </button>
+      );
     }
     if (maasState === 'checking') {
-      return <span className="wb-badge wb-badge-muted">检测 MaaS 中...</span>;
+      return (
+        <button
+          type="button"
+          className="wb-badge wb-badge-muted wb-badge-btn"
+          disabled={settingsDisabled}
+          title="点击查看模型与密钥设置"
+          onClick={openSettings}
+        >
+          检测 MaaS 中...
+        </button>
+      );
     }
     if (maasState === 'error') {
       return (
-        <span className="wb-badge wb-badge-warn" title={maasError}>
+        <button
+          type="button"
+          className="wb-badge wb-badge-warn wb-badge-btn"
+          disabled={settingsDisabled}
+          title={maasError || '点击检查模型与密钥设置'}
+          onClick={openSettings}
+        >
           已保存配置 (模型拉取失败)
-        </span>
+        </button>
       );
     }
     if (models.all.length > 0) {
-      return <span className="wb-badge wb-badge-ok">已连通 ({models.all.length} 模型)</span>;
+      return (
+        <button
+          type="button"
+          className="wb-badge wb-badge-ok wb-badge-btn"
+          disabled={settingsDisabled}
+          title="点击管理默认模型与密钥"
+          onClick={openSettings}
+        >
+          已连通 ({models.all.length} 模型)
+        </button>
+      );
     }
-    return <span className="wb-badge wb-badge-warn">已保存配置 (0 模型)</span>;
+    return (
+      <button
+        type="button"
+        className="wb-badge wb-badge-warn wb-badge-btn"
+        disabled={settingsDisabled}
+        title="点击刷新模型列表"
+        onClick={openSettings}
+      >
+        已保存配置 (0 模型)
+      </button>
+    );
   };
+
+  useEffect(() => {
+    setRightPanelPref('auto');
+  }, [activeJob?.id]);
+
+  const rightPanelHasContent = Boolean(
+    activeJob &&
+      ((activeJob.assets?.length ?? 0) > 0 ||
+        events.length > 0 ||
+        Boolean(activeJob.result?.outputMp4Url) ||
+        Boolean(activeJob.result?.anchorImageUrl) ||
+        Boolean(activeJob.result?.limitations?.length) ||
+        RUNNING_STATUSES.has(activeJob.status)),
+  );
+  const rightPanelCollapsed = Boolean(
+    activeJob &&
+      (rightPanelPref === 'collapsed' ||
+        (rightPanelPref === 'auto' && step === 1 && !rightPanelHasContent)),
+  );
 
   const activeIsLocked = activeJob ? RUNNING_STATUSES.has(activeJob.status) : false;
   const activeStatusKey = activeJob ? `${activeJob.id}:${activeJob.status}:${activeJob.updatedAt}` : '';
@@ -804,7 +914,7 @@ function AppContent() {
         </div>
       </header>
 
-      <div className={`wb-body${!activeJob ? ' wb-body-no-right' : ''}`}>
+      <div className={`wb-body${!activeJob ? ' wb-body-no-right' : rightPanelCollapsed ? ' wb-body-right-collapsed' : ''}`}>
         <SidebarJobs
           jobs={jobs}
           total={jobsTotal}
@@ -889,7 +999,7 @@ function AppContent() {
                     <span className="wb-badge wb-badge-accent">默认主流程</span>
                   </div>
                   <p className="wb-muted">
-                    自动拆解原片镜头、OCR/ASR 字幕与节奏，支持改编新主题、声音克隆旁白、定妆首帧、B-roll 分屏与 Studio 精修。
+                    自动拆解原片镜头、画面文字与语音字幕及节奏，支持改编新主题、声音克隆旁白、定妆首帧、B-roll 分屏与 Studio 精修。
                   </p>
                   <button
                     type="button"
@@ -982,6 +1092,7 @@ function AppContent() {
                   models={models}
                   onJobUpdated={handleJobUpdated}
                   onError={setErrorMsg}
+                  onGoStep={(target) => void handleStepChange(target)}
                   registerBeforeLeave={registerBeforeLeave}
                   registerDiscardChanges={registerDiscardChanges}
                 />
@@ -1011,7 +1122,16 @@ function AppContent() {
           )}
         </main>
 
-        <RightPreviewPanel job={activeJob} events={events} trimming={step === 1} step={step} />
+        <RightPreviewPanel
+          job={activeJob}
+          events={events}
+          trimming={step === 1}
+          step={step}
+          collapsed={rightPanelCollapsed}
+          onToggleCollapse={() =>
+            setRightPanelPref(rightPanelCollapsed ? 'open' : 'collapsed')
+          }
+        />
       </div>
 
       {settingsOpen && (

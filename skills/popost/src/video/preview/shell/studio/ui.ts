@@ -8,15 +8,21 @@ export const title = (text: string, sub?: string): HTMLElement => h('div', { cla
 export const note = (text: string, cls = ''): HTMLElement => h('p', { class: 'studio-note ' + cls, text });
 export const fileUrl = (file: string): string => '/project/' + file.replace(/^\.\//, '').split('/').map(encodeURIComponent).join('/');
 export const download = (text: string, name: string): void => { const url = URL.createObjectURL(new Blob([text], { type: 'application/json' })); const a = h('a', { attrs: { href: url, download: name } }); a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); };
-export const notify = (store: Store, message: string): void => { const root = document.getElementById('studio-message'); if (root) { root.textContent = message; root.classList.add('visible'); setTimeout(() => root.classList.remove('visible'), 6000); } else store.set({ pageError: message }); };
+let notifyTimer: ReturnType<typeof setTimeout> | undefined;
+export const notify = (store: Store, message: string): void => { const root = document.getElementById('studio-message'); if (root) { root.textContent = message; root.classList.add('visible'); if (notifyTimer) clearTimeout(notifyTimer); notifyTimer = setTimeout(() => { root.classList.remove('visible'); notifyTimer = undefined; }, 6000); } else store.set({ pageError: message }); };
 export const request = async <T>(url: string, body?: unknown): Promise<T> => {
  const r = await fetch(url, { ...(body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }), cache: 'no-store' });
- const result = await r.json() as T & { ok?: boolean; problems?: { message: string }[] };
- if (!r.ok || result.ok === false) throw new Error(result.problems?.[0]?.message ?? 'Request failed: ' + r.status);
+ const result = await r.json() as T & { ok?: boolean; code?: string; error?: string | { code?: string; message?: string }; problems?: { message: string }[] };
+ if (!r.ok || result.ok === false) {
+  const code = typeof result.code === 'string' && result.code ? result.code : typeof result.error === 'object' && typeof result.error?.code === 'string' && result.error.code ? result.error.code : undefined;
+  const errMsg = typeof result.error === 'string' ? result.error : typeof result.error === 'object' && typeof result.error?.message === 'string' ? result.error.message : undefined;
+  const err = new Error(result.problems?.[0]?.message ?? errMsg ?? 'Request failed: ' + r.status);
+  throw code ? Object.assign(err, { code }) : err;
+ }
  return result;
 };
 export const mutate = async (store: Store, path: string, body: unknown): Promise<void> => {
- try { const r = await request<{ state: PreviewState }>(path, body); store.set({ state: r.state }); }
+ try { const r = await request<{ state?: PreviewState }>(path, body); if (r.state) store.set({ state: r.state }); }
  catch (e) { notify(store, e instanceof Error ? e.message : copy(store, 'error')); }
 };
 export const object = (v: unknown): Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};

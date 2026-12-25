@@ -18,9 +18,9 @@ const LOCKED: readonly Format[] = ['svg', 'psd', 'pdf'];
 
 type SelectMenu = { kind: 'format' | 'scale'; anchor: HTMLButtonElement; focusOptions: boolean };
 
-export function ExportPanel({ controller, snap, customName, onNameChange, onClose, local }: {
+export function ExportPanel({ controller, snap, customName, onNameChange, onClose, local, onBusyChange }: {
   controller: EditorController; snap: EditorSnapshot; customName: string | null;
-  onNameChange(name: string): void; onClose(): void; local: boolean;
+  onNameChange(name: string): void; onClose(): void; local: boolean; onBusyChange?(busy: boolean): void;
 }) {
   const t = useT();
   const lang = useLang();
@@ -68,6 +68,10 @@ export function ExportPanel({ controller, snap, customName, onNameChange, onClos
     };
   }, []);
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    onBusyChange?.(busy);
+    return () => onBusyChange?.(false);
+  }, [busy, onBusyChange]);
   const [progress, setProgress] = useState({ completed: 0, total: 0, fraction: 0 });
   const pages = snap.pages.filter((page) => !excluded.includes(page.id));
   const representative = pages[0];

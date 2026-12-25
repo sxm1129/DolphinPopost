@@ -15,6 +15,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -270,7 +271,8 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
     if (proc.stdin) {
       // A child that exits early can close the pipe during cancellation.
       proc.stdin.on('error', err => {
-        if ((err as NodeJS.ErrnoException).code !== 'EPIPE') reject(err);
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'EPIPE' && code !== 'ECONNRESET' && code !== 'EOF') reject(err);
       });
       proc.stdin.end(opts.stdinText);
     }
@@ -925,9 +927,13 @@ export async function probeMediaInfo(
   runner: ChildRunner = defaultChildRunner,
   ffmpegBin = 'ffmpeg',
   secret?: string,
+  signal?: AbortSignal,
 ): Promise<ProbedMediaInfo> {
+  const probeTimeout = AbortSignal.timeout(30_000);
+  const probeSignal = signal ? AbortSignal.any([signal, probeTimeout]) : probeTimeout;
   const res = await runner(ffmpegBin, ['-i', filePath], {
     env: stripApiSecrets(process.env, { includePopostHome: true }),
+    signal: probeSignal,
     ...(secret ? { redact: secret } : {}),
   }).catch(() => null);
   if (!res) return { durationSec: null, width: null, height: null, fps: null, tbr: null, isVfr: false, hasAudio: false };
@@ -937,7 +943,8 @@ export async function probeMediaInfo(
     ? Number((Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3])).toFixed(2))
     : null;
 
-  const videoLine = /Stream\s+#\d+:\d+[^\n]*Video:[^\n]+/.exec(res.stderr)?.[0] ?? '';
+  const videoLines = res.stderr.match(/Stream\s+#\d+:\d+[^\n]*Video:[^\n]+/g) ?? [];
+  const videoLine = videoLines.find((line) => !/\(attached pic\)/i.test(line)) ?? videoLines[0] ?? '';
   const dimMatch = /\b(\d{2,5})x(\d{2,5})\b/.exec(videoLine);
   const width = dimMatch ? Number(dimMatch[1]) : null;
   const height = dimMatch ? Number(dimMatch[2]) : null;
@@ -956,8 +963,9 @@ export async function probeMediaDuration(
   runner: ChildRunner = defaultChildRunner,
   ffmpegBin = 'ffmpeg',
   secret?: string,
+  signal?: AbortSignal,
 ): Promise<number | null> {
-  const info = await probeMediaInfo(filePath, runner, ffmpegBin, secret);
+  const info = await probeMediaInfo(filePath, runner, ffmpegBin, secret, signal);
   return info.durationSec;
 }
 
@@ -1317,6 +1325,49 @@ function validateTemplateForPlan(plan: JobPlan, workDir: string): RawTemplateJso
   return template;
 }
 
+function detectImageFormat(filePath: string): 'png' | 'jpeg' | 'webp' | 'unknown' {
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.alloc(12);
+    const n = readSync(fd, buf, 0, 12, 0);
+    if (
+      n >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    ) {
+      return 'png';
+    }
+    if (n >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+      return 'jpeg';
+    }
+    if (
+      n >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    ) {
+      return 'webp';
+    }
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
 export class ReplicationPipeline {
   private readonly db: WorkbenchDb;
   private readonly configStore: ConfigStore;
@@ -1579,9 +1630,21 @@ export class ReplicationPipeline {
     mkdirSync(join(job.workDir, 'project/assets'), { recursive: true });
     mkdirSync(join(job.workDir, 'inputs'), { recursive: true });
 
+    const personSha256 = sha256File(personAbs);
+    const anchorKey = sha256Json({
+      baseUrl: resolved.baseUrl,
+      personSha256,
+      strategy,
+      anchorPrompt: effectivePrompt,
+      imageModel,
+      aspect,
+    });
     const token = randomUUID();
     const reqPath = join(job.workDir, `inputs/anchor-req-${token}.json`);
-    const tmpAnchor = `${anchorAbs}.${token}.tmp`;
+    // Deterministic staging filename keyed by anchorKey so gen.mjs preserves/resumes
+    // `${tmpAnchor}.job.json` across timeout/cancel/restart retries without duplicate billing.
+    const tmpAnchor = `${anchorAbs}.gen-${anchorKey.slice(0, 16)}.tmp`;
+    const tmpAnchorPng = `${tmpAnchor}.${token}.png`;
 
     try {
       if (strategy === 'raw_original') {
@@ -1615,6 +1678,33 @@ export class ReplicationPipeline {
         }
       }
 
+      const detectedFmt = detectImageFormat(tmpAnchor);
+      if (detectedFmt === 'jpeg' || detectedFmt === 'webp') {
+        if (!this.db.getJob(jobId)) {
+          throw new Error('Job not found');
+        }
+        // For paid strategies (`strategy !== 'raw_original'`), gen.mjs has already exited 0 and
+        // removed its .job.json sidecar; do NOT cancel the local PNG transcode on a late abort
+        // so the paid image is always committed before assertNotAborted(opts.signal) propagates.
+        const transcodeSignal =
+          strategy === 'raw_original' ? opts.signal : AbortSignal.timeout(30_000);
+        const transcodeRes = await this.runner(
+          resolved.tools.ffmpegBin,
+          ['-y', '-i', tmpAnchor, '-frames:v', '1', '-update', '1', '-f', 'image2', '-vcodec', 'png', tmpAnchorPng],
+          {
+            cwd: job.workDir,
+            env: stripApiSecrets(process.env),
+            signal: transcodeSignal,
+            redact: resolved.apiKey,
+          },
+        );
+        if (transcodeRes.code !== 0 || !existsSync(tmpAnchorPng)) {
+          if (strategy === 'raw_original') assertNotAborted(opts.signal);
+          throw new Error(`定妆照转码 PNG 失败: ${transcodeRes.stderr.trim() || transcodeRes.stdout.trim()}`);
+        }
+        renameSync(tmpAnchorPng, tmpAnchor);
+      }
+
       const sizeBytes = statSync(tmpAnchor).size;
       if (sizeBytes <= 0) {
         throw new Error('定妆照输出文件为空');
@@ -1623,17 +1713,9 @@ export class ReplicationPipeline {
       if (!this.db.getJob(jobId)) {
         throw new Error('Job not found');
       }
-      const personSha256 = sha256File(personAbs);
-      const anchorKey = sha256Json({
-        baseUrl: resolved.baseUrl,
-        personSha256,
-        strategy,
-        anchorPrompt: effectivePrompt,
-        imageModel,
-        aspect,
-      });
       const anchorPromptFile = join(job.workDir, 'inputs/host-anchor-prompt.txt');
       renameSync(tmpAnchor, anchorAbs);
+      rmSync(`${tmpAnchor}.job.json`, { force: true });
       if (strategy === 'raw_original') {
         rmSync(anchorPromptFile, { force: true });
       } else {
@@ -1683,6 +1765,7 @@ export class ReplicationPipeline {
     } finally {
       rmSync(reqPath, { force: true });
       rmSync(tmpAnchor, { force: true });
+      rmSync(tmpAnchorPng, { force: true });
     }
   }
 
@@ -1783,7 +1866,7 @@ export class ReplicationPipeline {
         this.log(jobId, 'info', 'trim', `正在裁切参考片段 ${startSec.toFixed(1)}s - ${(startSec + spanSec).toFixed(1)}s...`);
         mkdirSync(join(job.workDir, 'inputs'), { recursive: true });
         rmSync(clipTmpAbs, { force: true });
-        const refInfo = await probeMediaInfo(refVideoAbs, this.runner, ffmpegBin, resolved.apiKey);
+        const refInfo = await probeMediaInfo(refVideoAbs, this.runner, ffmpegBin, resolved.apiKey, signal);
         assertNotAborted(signal);
         editFps = sourceEditFps(refInfo.fps);
         const clock = editTrim
@@ -1800,7 +1883,7 @@ export class ReplicationPipeline {
           '-i',
           refVideoAbs,
           '-map',
-          '0:v:0',
+          '0:V:0',
           '-map',
           '0:a:0?',
           '-sn',
@@ -1965,7 +2048,7 @@ export class ReplicationPipeline {
         }
 
         if (editTrim && editFps === undefined) {
-          const clipInfo = await probeMediaInfo(clipAbs, this.runner, ffmpegBin, resolved.apiKey);
+          const clipInfo = await probeMediaInfo(clipAbs, this.runner, ffmpegBin, resolved.apiKey, signal);
           assertNotAborted(signal);
           editFps = Math.round(safeFpsFromProbe(clipInfo.fps));
         }
@@ -2002,7 +2085,7 @@ export class ReplicationPipeline {
       let canvasWidth = structured.canvasWidth;
       let canvasHeight = structured.canvasHeight;
       if (!canvasWidth || !canvasHeight) {
-        const probed = await probeMediaInfo(clipAbs, this.runner, ffmpegBin, resolved.apiKey);
+        const probed = await probeMediaInfo(clipAbs, this.runner, ffmpegBin, resolved.apiKey, signal);
         assertNotAborted(signal);
         canvasWidth = canvasWidth ?? probed.width ?? 1080;
         canvasHeight = canvasHeight ?? probed.height ?? 1920;
@@ -2326,7 +2409,7 @@ export class ReplicationPipeline {
     env.POPOST_FFMPEG = tools.ffmpegBin;
     env.POPOST_ASR_CMD = tools.asrCmd || '';
     env.POPOST_OCR_CMD = tools.ocrCmd || '';
-    const { durationSec, hasAudio } = await probeMediaInfo(file, this.runner, tools.ffmpegBin);
+    const { durationSec, hasAudio } = await probeMediaInfo(file, this.runner, tools.ffmpegBin, undefined, signal);
     assertNotAborted(signal);
     rmSync(join(job.workDir, reviewDir), { recursive: true, force: true });
     const { quality, lookStdout } = await assessQuality({
@@ -2461,7 +2544,7 @@ export class ReplicationPipeline {
           produceEditFps = plan.editTrack?.fps;
           const editClipPath = join(job.workDir, 'inputs/ref-clip.mp4');
           if (!produceEditFps && existsSync(editClipPath)) {
-            const clipInfo = await probeMediaInfo(editClipPath, this.runner, ffmpegBin, resolved.apiKey);
+            const clipInfo = await probeMediaInfo(editClipPath, this.runner, ffmpegBin, resolved.apiKey, signal);
             assertNotAborted(signal);
             produceEditFps = Math.round(safeFpsFromProbe(clipInfo.fps));
           }
@@ -2903,7 +2986,8 @@ export class ReplicationPipeline {
           if (needed <= frames) {
             const ref = plan.referenceShots?.[i];
             if (ref && measure && measure.signature && item.shot.seconds - frames / template.canvas.fps >= 0.25) {
-              const info = await probeMediaInfo(item.path, this.runner, ffmpegBin);
+              const info = await probeMediaInfo(item.path, this.runner, ffmpegBin, resolved.apiKey, signal);
+              assertNotAborted(signal);
               const start = await selectSourceFrame({
                 measure, ref, info, frames, fps: template.canvas.fps,
                 path: item.path, workDir: job.workDir, runner: this.runner, ffmpegBin, ffmpegEnv, signal,
@@ -2915,7 +2999,8 @@ export class ReplicationPipeline {
           }
           // A dissolve consumes the outgoing shot past its cut. Use real surplus frames first,
           // padding only its own tail when the paid clip ends exactly at the cut.
-          const info = await probeMediaInfo(item.path, this.runner, ffmpegBin, resolved.apiKey);
+          const info = await probeMediaInfo(item.path, this.runner, ffmpegBin, resolved.apiKey, signal);
+          assertNotAborted(signal);
           const destPath = join(assetsDir, `host-transition-${i + 1}.mp4`);
           await normalizeClip({
             workDir: job.workDir, ffmpegBin, ffmpegEnv, runner: this.runner, srcPath: item.path, destPath,
@@ -2942,7 +3027,7 @@ export class ReplicationPipeline {
         let compFps = 30;
         for (let i = 0; i < hostOutPaths.length; i++) {
           const item = hostOutPaths[i]!;
-          const info = await probeMediaInfo(item.path, this.runner, ffmpegBin, resolved.apiKey);
+          const info = await probeMediaInfo(item.path, this.runner, ffmpegBin, resolved.apiKey, signal);
           assertNotAborted(signal);
           if (i === 0) compFps = plan.referenceShots && template?.canvas?.fps ? template.canvas.fps : safeFpsFromProbe(info.fps);
           const rawTimelineSpan =
@@ -3030,7 +3115,7 @@ export class ReplicationPipeline {
             );
           }
 
-          const probedClip = await probeMediaInfo(activeClipAbs, this.runner, ffmpegBin, resolved.apiKey);
+          const probedClip = await probeMediaInfo(activeClipAbs, this.runner, ffmpegBin, resolved.apiKey, signal);
           assertNotAborted(signal);
           const dur = probedClip.durationSec ?? (hostShots.reduce((sum, s) => sum + s.seconds, 0) || 10);
           const clipFps = safeFpsFromProbe(probedClip.fps);

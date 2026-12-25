@@ -88,6 +88,7 @@ const typing = (target: EventTarget | null): boolean =>
 export const editKeys = (store: Store, edit: EditActions, nudge: (dx: number, dy: number) => boolean): void => {
   document.addEventListener('keydown', (e) => {
     if(document.querySelector('[role="dialog"]'))return;
+    if ((e.target as HTMLElement | null)?.closest?.('[role="separator"]')) return;
     if (typing(e.target)) {
       if ((e.target as HTMLElement).id === 'stage-text-editor') return;
       if (e.key === 'Escape') (e.target as HTMLElement).blur();

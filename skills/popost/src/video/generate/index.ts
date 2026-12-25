@@ -346,6 +346,46 @@ export const groupingAdvice = (requests: unknown): Problem[] => {
     'When they are consecutive shots of one look, ask for them in one clip up to the model\'s longest: one prompt that lists the shots in order with their lengths and "hard cuts" and asks for one continuous soundtrack; then popost video shots finds the cuts. Keep a clip on its own only for lip-synced speech, an exact first frame, or other reference pictures (video-tools.md, "How many calls").')];
 };
 
+const isRelInside = (rt: Runtime, root: string, target: string): boolean => {
+  const rel = rt.path.relative(root, target);
+  return rel !== '' && rel !== '..' && !rel.startsWith('..' + rt.path.sep) && !rel.startsWith('../') && !rt.path.isAbsolute(rel);
+};
+
+/** True when `p` is a lexical relative path strictly inside `dir` (no absolute path, no `..`, no drive escape). */
+const isInsideProject = (rt: Runtime, dir: string, p: string): boolean => {
+  if (!p || rt.path.isAbsolute(p)) return false;
+  const root = rt.path.resolve(dir);
+  return isRelInside(rt, root, rt.path.resolve(root, p));
+};
+
+/**
+ * True when `p` stays strictly inside `dir` even after resolving symlinks on `p` (or its deepest existing ancestor
+ * when `p` does not exist yet).
+ */
+const isSafeProjectPath = async (rt: Runtime, dir: string, p: string): Promise<boolean> => {
+  if (!isInsideProject(rt, dir, p)) return false;
+  if (!rt.fs.realpath) return true;
+  const root = rt.path.resolve(dir);
+  const full = rt.path.resolve(root, p);
+  let realRoot: string;
+  try {
+    realRoot = await rt.fs.realpath(root);
+  } catch {
+    return true;
+  }
+  let probe = full;
+  for (;;) {
+    try {
+      const realProbe = await rt.fs.realpath(probe);
+      return realProbe === realRoot ? probe === root : isRelInside(rt, realRoot, realProbe);
+    } catch {
+      const parent = rt.path.dirname(probe);
+      if (parent === probe) return false;
+      probe = parent;
+    }
+  }
+};
+
 /** What is wrong with a list of requests, before anything is paid for. */
 export const checkRequests = async (rt: Runtime, requests: unknown, dir: string, policy: RequestPolicy = {}): Promise<Problem[]> => {
   if (!Array.isArray(requests)) return [error('(root)', 'The requests are a JSON list: one entry per material to make.', 'Write [{ "file": "assets/desk.mp4", "prompt": "...", "seconds": 5 }].')];
@@ -356,12 +396,17 @@ export const checkRequests = async (rt: Runtime, requests: unknown, dir: string,
     return Array.isArray(list) ? list : [];
   };
   const named = requests.flatMap((r: Partial<MaterialRequest> | null) => (r && typeof r === 'object' ? [...LISTS.flatMap((k) => listed(r, k)), r.firstFrame, r.lastFrame, r.continues,speechAudio(r.speech), ...sittingPaths(r)].filter((p): p is string => typeof p === 'string') : []));
-  const clips = new Map(requests.flatMap((r: Partial<MaterialRequest> | null) => (r && typeof r === 'object' && typeof r.file === 'string' && kindOf(r.file) === 'video' ? [[r.file, r] as const] : [])));
+  const requestFiles = requests.flatMap((r: Partial<MaterialRequest> | null) => (r && typeof r === 'object' && typeof r.file === 'string' && r.file.trim() ? [r.file] : []));
+  const unsafePaths = new Set<string>();
+  for (const p of new Set([...named, ...requestFiles])) {
+    if (!(await isSafeProjectPath(rt, dir, p))) unsafePaths.add(p);
+  }
+  const clips = new Map(requests.flatMap((r: Partial<MaterialRequest> | null) => (r && typeof r === 'object' && typeof r.file === 'string' && !unsafePaths.has(r.file) && kindOf(r.file) === 'video' ? [[r.file, r] as const] : [])));
   const found = new Set<string>();
-  for (const p of named) if ((await rt.fs.stat(rt.path.resolve(dir, p))) !== null) found.add(p);
+  for (const p of named) if (!unsafePaths.has(p) && (await rt.fs.stat(rt.path.resolve(dir, p))) !== null) found.add(p);
   // The files of the list that are there already: a role whose files are all made is not asked about its sittings again.
   const made = new Set<string>();
-  for (const r of requests as Partial<MaterialRequest>[]) if (r && typeof r.file === 'string' && (await rt.fs.stat(rt.path.resolve(dir, r.file))) !== null) made.add(r.file);
+  for (const r of requests as Partial<MaterialRequest>[]) if (r && typeof r.file === 'string' && !unsafePaths.has(r.file) && (await rt.fs.stat(rt.path.resolve(dir, r.file))) !== null) made.add(r.file);
   const durations=new Map<string,number>();
   for(const r of requests as Partial<MaterialRequest>[]){
     const audio=isVisibleSpeech(r?.speech)&&r.speech.mode==='lip-sync'?speechAudio(r.speech):undefined;
@@ -382,8 +427,7 @@ export const checkRequests = async (rt: Runtime, requests: unknown, dir: string,
     const file = r.file;
     if (typeof file !== 'string' || !file.trim()) out.push(error(at + '.file', 'A request names the file it makes, inside the project.', 'Write "file": "assets/desk.mp4" (a clip) or "assets/desk.png" (a picture).'));
     else {
-      const inside = rt.path.relative(rt.path.resolve(dir), rt.path.resolve(dir, file));
-      if (rt.path.isAbsolute(file) || inside.startsWith('..')) out.push(error(at + '.file', '"' + file + '" lies outside the project directory.', 'Write a path under assets/.'));
+      if (unsafePaths.has(file)) out.push(error(at + '.file', '"' + file + '" lies outside the project directory.', 'Write a path under assets/.'));
       else if (!kindOf(file)) out.push(error(at + '.file', '"' + file + '" is neither a clip nor a picture by its extension.', 'End it with .mp4 for a clip, or .png, .webp or .jpg for a picture.', [...VIDEOS, ...PICTURES]));
       if (seen.has(file)) out.push(error(at + '.file', '"' + file + '" is asked for twice.', 'Give every request its own file.'));
       seen.add(file);
@@ -411,7 +455,22 @@ export const checkRequests = async (rt: Runtime, requests: unknown, dir: string,
     out.push(...modeProblems(r, at, policy.clipMusic ?? [], kindOf(String(r.file)) !== 'image'));
     for (const k of LISTS) {
       for (const [j, p] of listed(r, k).entries()) {
-        if (typeof p !== 'string' || !found.has(p)) out.push(error(at + '.' + k + '[' + j + ']', 'The reference ' + REFERENCES[k] + ' ' + JSON.stringify(p) + ' does not exist in ' + dir + '.', 'Put the file there, or remove it from "' + k + '".'));
+        if (typeof p === 'string' && unsafePaths.has(p)) out.push(error(at + '.' + k + '[' + j + ']', 'The reference ' + REFERENCES[k] + ' ' + JSON.stringify(p) + ' lies outside the project directory.', 'Copy the file into the project (e.g. under assets/) and write a relative path.'));
+        else if (typeof p !== 'string' || !found.has(p)) out.push(error(at + '.' + k + '[' + j + ']', 'The reference ' + REFERENCES[k] + ' ' + JSON.stringify(p) + ' does not exist in ' + dir + '.', 'Put the file there, or remove it from "' + k + '".'));
+      }
+    }
+    for (const k of ['firstFrame', 'lastFrame', 'continues'] as const) {
+      const p = r[k];
+      if (typeof p === 'string' && unsafePaths.has(p)) {
+        out.push(error(at + '.' + k, '"' + p + '" lies outside the project directory.', 'Write a relative path inside the project directory.'));
+      }
+    }
+    if (audio && unsafePaths.has(audio)) {
+      out.push(error(at + '.speech.audio', '"' + audio + '" lies outside the project directory.', 'Write a relative path inside the project directory.'));
+    }
+    for (const p of sittingPaths(r)) {
+      if (unsafePaths.has(p)) {
+        out.push(error(at + '.sitting', '"' + p + '" lies outside the project directory.', 'Write a relative path inside the project directory.'));
       }
     }
     return out;
@@ -435,7 +494,7 @@ const lengthBudget = async (rt: Runtime, requests: readonly unknown[], dir: stri
 export const lengthAdvice = async (rt: Runtime, requests: unknown, dir: string, times?: BeatTimes): Promise<Problem[]> => {
   if (!Array.isArray(requests)) return [];
   const made = new Set<string>();
-  for (const r of requests as Partial<MaterialRequest>[]) if (r && typeof r.file === 'string' && (await rt.fs.stat(rt.path.resolve(dir, r.file))) !== null) made.add(r.file);
+  for (const r of requests as Partial<MaterialRequest>[]) if (r && typeof r.file === 'string' && (await isSafeProjectPath(rt, dir, r.file)) && (await rt.fs.stat(rt.path.resolve(dir, r.file))) !== null) made.add(r.file);
   const paces = await measuredPaces(rt, dir);
   const long = requests.flatMap((r: Partial<MaterialRequest> | null, i) => (r && typeof r.file === 'string' && made.has(r.file) ? speechBudgetProblems(r, { at: '[' + i + ']', measured: paces, made: true, ...(times ? { times } : {}) }).filter((p) => p.level === 'warning') : []));
   return [...long, ...(await lengthBudget(rt, requests, dir, times, made)).problems.filter((p) => p.level === 'warning')];
@@ -728,6 +787,7 @@ const makeMaterialsIn = async (rt: Runtime, o: { requests: MaterialRequest[]; di
       const priceOnly = priced !== undefined;
       await rt.fs.mkdir(rt.path.dirname(target));
       const partial = target + '.partial' + rt.path.extname(target);
+      let receiptAbs: string | undefined;
       try {
         const r0 = sat ? await inSitting(sat, original.file, priceOnly) : asked;
         // The anchor is the last in the order of reference pictures (product, cast, the request's own, anchor): it is left out when the model has no room for it.
@@ -758,11 +818,13 @@ const makeMaterialsIn = async (rt: Runtime, o: { requests: MaterialRequest[]; di
           sha256: await sha256File(rt, partial), requestHash: requestHash(rt, original),
           ...(asked.continues ? { continues: asked.continues, ...(asked.continueAt !== undefined ? { continueAt: asked.continueAt } : {}) } : {}),
         } : undefined;
-        await rt.fs.rename(partial, target);
         if (receipt && provenance) {
-          await writeJson(rt, rt.path.resolve(o.dir, receipt), provenance);
-          entry = { ...entry, receipt };
+          receiptAbs = rt.path.resolve(o.dir, receipt);
+          await writeJson(rt, receiptAbs, provenance);
         }
+        await rt.fs.rename(partial, target);
+        receiptAbs = undefined;
+        if (receipt && provenance) entry = { ...entry, receipt };
         if (made.task) entry = { ...entry, task: made.task };
         if (made.fitted) entry = { ...entry, fitted: inProject(rt, o.dir, made.fitted) };
         if (mode) await writeModeReceipt(rt, target, { sound: mode, ...(basis ? { clipMusic: basis } : {}), ...(stripped ? { stripped: true as const } : {}) });
@@ -774,6 +836,10 @@ const makeMaterialsIn = async (rt: Runtime, o: { requests: MaterialRequest[]; di
         if (leads.has(asked.file)) fresh.add(asked.file);
       } catch (e) {
         await rt.fs.rm(partial);
+        if (receiptAbs) {
+          await rt.fs.rm(receiptAbs);
+          await rt.fs.rm(receiptAbs + '.tmp');
+        }
         for(const ext of ['.speech.wav','.speech.json'])await rt.fs.rm(partial+ext);
         if (e instanceof StillMaking) {
           absent.set(asked.file, 'pending');

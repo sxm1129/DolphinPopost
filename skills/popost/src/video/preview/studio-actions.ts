@@ -34,11 +34,17 @@ export const studioAction = async (rt: Runtime, dir: string, editor: Editor, sta
     if (!bytes.length || bytes.length > 12 * 1024 * 1024) throw new Error('Import a file up to 12 MB. Larger files can be placed in the project assets folder and linked through JSON.');
     const id = 'asset-' + rt.randomUUID(); const file = 'assets/studio/' + id + ext;
     await rt.fs.writeFile(rt.path.join(dir, file), bytes);
-    const source = JSON.parse(await editor.snapshot()) as { materials: unknown[] };
-    const material = { id, kind, file, note: String(body.name).slice(0, 160) };
-    const result = await editor.replace({ ...source, materials: [...source.materials, material] }, source);
-    if (!result.ok) { await rt.fs.rm(rt.path.join(dir, file)); throw new Error(result.problems[0]?.message); }
-    return material;
+    try {
+      const source = JSON.parse(await editor.snapshot()) as { materials?: unknown[] };
+      const existing = Array.isArray(source.materials) ? source.materials : [];
+      const material = { id, kind, file, note: String(body.name).slice(0, 160) };
+      const result = await editor.replace({ ...source, materials: [...existing, material] }, source);
+      if (!result.ok) throw new Error(result.problems[0]?.message);
+      return material;
+    } catch (err) {
+      await rt.fs.rm(rt.path.join(dir, file)).catch(() => undefined);
+      throw err;
+    }
   }
   throw new Error('Unknown Studio operation.');
 };

@@ -143,8 +143,18 @@ async function request(config: Config, path: string, input: unknown, signal: Abo
     headers: { Authorization: 'Bearer ' + config.apiKey, 'Content-Type':'application/json' },
     body: JSON.stringify(input),
   });
-  if (path === 'integration-profile' && [404,405].includes(res.status)) return null;
-  const data = fieldMap(JSON.parse(await readResponseTextLimited(res)));
+  if (path === 'integration-profile' && [404,405].includes(res.status)) {
+    await res.body?.cancel().catch(() => {});
+    return null;
+  }
+  const raw = await readResponseTextLimited(res);
+  let parsed: unknown = null;
+  try {
+    parsed = raw ? JSON.parse(raw) : null;
+  } catch {
+    if (res.ok) throw new Error('MaaS 预检返回了无效 JSON，请稍后重试。未提交生成。');
+  }
+  const data = fieldMap(parsed);
   if (!res.ok) {
     const code = fieldMap(data.error).code;
     const label = typeof code === 'string' && /^[A-Z_0-9]{2,50}$/.test(code) ? code : res.status;

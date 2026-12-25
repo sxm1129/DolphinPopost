@@ -305,6 +305,7 @@ interface Props {
   models: GroupedModels;
   onJobUpdated: (job: JobRecord) => void;
   onError: (msg: string) => void;
+  onGoStep?: (step: 1 | 2 | 3 | 4) => void;
   registerBeforeLeave?: (fn: (() => Promise<boolean | 'busy'>) | null) => void;
   registerDiscardChanges?: (fn: (() => void) | null) => void;
 }
@@ -363,6 +364,7 @@ export function Step2ReviewPlan({
   models,
   onJobUpdated,
   onError,
+  onGoStep,
   registerBeforeLeave,
   registerDiscardChanges,
 }: Props) {
@@ -688,7 +690,17 @@ export function Step2ReviewPlan({
                 return false;
               }
               if (planRef.current !== currentPlan) {
-                onErrorRef.current('规划方案已更新，请核对后重新保存');
+                if (!ok) {
+                  const latestServerJob = jobRef.current;
+                  anchorStrategyDirtyRef.current = false;
+                  confirmedAnchorStrategyCrossRef.current = null;
+                  anchorStrategyRef.current = latestServerJob.anchorStrategy;
+                  setAnchorStrategy(latestServerJob.anchorStrategy);
+                  syncMetaDirty();
+                  onErrorRef.current('已取消策略切换；规划方案已更新，请核对后重新保存');
+                } else {
+                  onErrorRef.current('规划方案已更新，请核对后重新保存');
+                }
                 return false;
               }
               if (!ok) {
@@ -808,6 +820,10 @@ export function Step2ReviewPlan({
               setVoiceModeDirty(false);
             }
             if (res.job) onJobUpdatedRef.current(res.job);
+            if (opts?.allowDuringProduce && res.job?.result?.anchorPromptStale) {
+              onErrorRef.current('定妆策略、生图模型或定妆提示词已变更，请先点击「重新生成定妆照」后再提交生成。');
+              return false;
+            }
             if (opts?.confirmedQuote !== undefined && res.job && opts.confirmedQuote !== productionQuoteKey(res.job, config)) {
               onErrorRef.current(res.job.anchorStrategy === 'source_edit'
                 ? '素材、模型或费用预估已更新，请重新确认。尚未提交视频生成。'
@@ -930,8 +946,45 @@ export function Step2ReviewPlan({
 
   if (!plan) {
     return (
-      <div className="wb-card">
-        <div className="wb-muted">{sourceEdit ? '请先回到步骤①分析原视频。' : '请先在「① 素材与克隆试听」中完成视频拆解与脚本生成。'}</div>
+      <div className="wb-card wb-empty-state">
+        <strong className="wb-empty-title">
+          {sourceEdit ? '尚未完成原视频分析' : '尚未生成复刻拆解方案'}
+        </strong>
+        <p className="wb-muted" style={{ margin: 0 }}>
+          {sourceEdit
+            ? '请先在步骤 ① 上传原视频与目标图并运行分析，随后回到此处核对编辑指令与预估费用。'
+            : '请先在「① 素材与克隆试听」上传参考视频并完成本地拆解，随后在此调整台词、分镜与定妆首帧。'}
+        </p>
+        {onGoStep && (
+          <div className="wb-row" style={{ marginTop: 4 }}>
+            {isLocked ? (
+              <>
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-primary"
+                  onClick={() => onGoStep(3)}
+                >
+                  查看当前制作进度 →
+                </button>
+                <button
+                  type="button"
+                  className="wb-btn"
+                  onClick={() => onGoStep(1)}
+                >
+                  返回步骤 ①
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="wb-btn wb-btn-primary"
+                onClick={() => onGoStep(1)}
+              >
+                ← 返回步骤 ① 上传素材
+              </button>
+            )}
+          </div>
+        )}
       </div>
     );
   }
@@ -1091,13 +1144,17 @@ export function Step2ReviewPlan({
   const redoClipIds = canRedo ? activeClips.filter((s) => redoSelection.includes(s.id)).map((s) => s.id) : [];
   const needsCostConfirmModal = sourceEdit || requiresMultiShotCostConfirm(plan) || redoClipIds.length > 0;
   const hasAnchorAsset = Boolean(anchorAsset);
+  const effectiveImageModel = imageModel.trim() || config?.defaults.image?.trim() || '';
+  const savedEffectiveImageModel = job.models.image.trim() || config?.defaults.image?.trim() || '';
   const anchorPromptStale =
     hasPersonImage &&
     hasAnchorAsset &&
     anchorStrategy !== 'raw_original' &&
     job.anchorStrategy !== 'raw_original' &&
     (Boolean(job.result?.anchorPromptStale) ||
-      plan.anchorPrompt.trim() !== (serverPlan?.anchorPrompt?.trim() ?? ''));
+      plan.anchorPrompt.trim() !== (serverPlan?.anchorPrompt?.trim() ?? '') ||
+      anchorStrategy !== job.anchorStrategy ||
+      effectiveImageModel !== savedEffectiveImageModel);
   const gate = computeConfirmBlockers({
     hasPersonImage,
     hasRefClip: Boolean(job.assets?.some((a) => a.role === 'ref_clip')),
@@ -1967,7 +2024,7 @@ export function Step2ReviewPlan({
                   }}
                   submit={edit => void executeProduce(edit)}
                 >
-                  <SourceEditCostReview job={job} plan={plan} model={editModel} />
+                  <SourceEditCostReview job={job} plan={plan} model={editModel} resolution={videoResolution} />
                 </EditPreflightReview>
               ) : (
                 <>

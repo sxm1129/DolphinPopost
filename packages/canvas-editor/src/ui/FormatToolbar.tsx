@@ -83,9 +83,12 @@ export function FormatToolbar({ controller, actions, onOpenBlock, crop }: Props)
   const spacingBtn = useRef<HTMLButtonElement | null>(null);
   const opacityBtn = useRef<HTMLButtonElement | null>(null);
   const imageBtn = useRef<HTMLButtonElement | null>(null);
-  // A popover belongs to the current selection.
+  // A popover and any uncommitted size draft belong to the current selection.
   const targetKey = targets.join(',');
-  useEffect(() => setPop(null), [targetKey]);
+  useEffect(() => {
+    setPop(null);
+    setDraft(null);
+  }, [targetKey]);
 
   /* ---- fonts ---- */
   const [roles, setRoles] = useState<PaletteRole[] | null>(null);
@@ -118,6 +121,8 @@ export function FormatToolbar({ controller, actions, onOpenBlock, crop }: Props)
   };
   const applySize = (n: number): void => {
     if (!Number.isFinite(n)) return;
+    skipBlurCommitRef.current = false;
+    setDraft(null);
     controller.format({ command: 'fontSize', value: `${Math.max(MIN_SIZE, Math.min(MAX_SIZE, Math.round(n)))}px` });
   };
   const setAlign = (a: Align): void => {
@@ -129,7 +134,14 @@ export function FormatToolbar({ controller, actions, onOpenBlock, crop }: Props)
   // `#tb-font` is disabled while a font is being fetched and embedded (external tests wait for it to re-enable).
   const [fontBusy, setFontBusy] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
+  const skipBlurCommitRef = useRef(false);
   const sizeShown = draft ?? (size > 0 ? String(Math.round(size * 10) / 10) : '');
+  const commitSizeDraft = (): void => {
+    if (draft !== null && draft.trim() !== '') {
+      applySize(Number(draft));
+    }
+    setDraft(null);
+  };
 
   const tool = (id: string, label: string, content: ReactNode, opts: { on?: boolean; disabled?: boolean; onClick(): void; ref?: RefObject<HTMLButtonElement | null> }) => (
     <button ref={opts.ref} type="button" id={id} className={`tb-btn small fmt${opts.on ? ' on' : ''}`} title={label} aria-label={label} aria-pressed={opts.on === undefined ? undefined : opts.on} disabled={opts.disabled ?? !hasTarget} onClick={opts.onClick}>
@@ -188,13 +200,30 @@ export function FormatToolbar({ controller, actions, onOpenBlock, crop }: Props)
           aria-label={t('toolbar.size')}
           disabled={!textual}
           value={sizeShown}
-          onChange={(e) => setDraft(e.target.value)}
-          onBlur={() => setDraft(null)}
+          onFocus={() => { skipBlurCommitRef.current = false; }}
+          onChange={(e) => {
+            skipBlurCommitRef.current = false;
+            setDraft(e.target.value);
+          }}
+          onBlur={() => {
+            if (skipBlurCommitRef.current) {
+              skipBlurCommitRef.current = false;
+              setDraft(null);
+              return;
+            }
+            commitSizeDraft();
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
-              applySize(Number(draft ?? sizeShown));
+              commitSizeDraft();
+              skipBlurCommitRef.current = true;
+              e.currentTarget.blur();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              skipBlurCommitRef.current = true;
               setDraft(null);
+              e.currentTarget.blur();
             }
           }}
         />

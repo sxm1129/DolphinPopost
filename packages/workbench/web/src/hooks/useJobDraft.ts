@@ -517,17 +517,32 @@ export function useJobDraft({
     setTrimDirty(false);
   }, [clearDebounce, detachDragListeners]);
 
-  const prepareForVideoReplace = useCallback(async (): Promise<boolean> => {
+  const prepareForVideoReplace = useCallback(async (opts?: { includeTrim?: boolean }): Promise<boolean> => {
     clearDebounce();
     draggingTrimRef.current = false;
     detachDragListeners();
     await inFlightRef.current.catch(() => undefined);
     if (!mountedRef.current || isLockedRef.current) return false;
+    const includeTrim = opts?.includeTrim ?? false;
     if (dirtyFieldsRef.current.size > 0) {
-      return flushDraft(0, { includeTrim: false });
+      return flushDraft(0, { includeTrim });
     }
     return true;
   }, [clearDebounce, detachDragListeners, flushDraft]);
+
+  const prevDeferTrimRef = useRef(deferTrimCommit);
+  useEffect(() => {
+    const wasDeferred = prevDeferTrimRef.current;
+    prevDeferTrimRef.current = deferTrimCommit;
+    if (
+      wasDeferred &&
+      !deferTrimCommit &&
+      !draggingTrimRef.current &&
+      (dirtyFieldsRef.current.has('trimStartSec') || dirtyFieldsRef.current.has('trimEndSec'))
+    ) {
+      scheduleCommit(300, { includeTrim: true });
+    }
+  }, [deferTrimCommit, scheduleCommit]);
 
   const resetTrimFromCurrentJob = useCallback(() => {
     const current = jobRef.current;

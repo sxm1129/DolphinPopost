@@ -2,6 +2,16 @@
 import numpy as np
 
 
+def clip_load_errors():
+    errors = [ImportError, OSError, ValueError, RuntimeError, KeyError, TypeError]
+    try:
+        from safetensors import SafetensorError
+        errors.append(SafetensorError)
+    except Exception:
+        pass
+    return tuple(errors)
+
+
 def candidate_run(frames, similarities):
     # Confirm a unique, visually similar candidate over several consecutive
     # observations. There is deliberately no position prior across the cut.
@@ -59,7 +69,7 @@ def recover(frames, cuts, chosen, times, encoder=None, *, max_rivals=64, support
         budget -= len(batch)
         try:
             vectors = (encoder or features)(batch)
-        except (ImportError, OSError):
+        except clip_load_errors():
             continue
         affinity = vectors[-len(pool):] @ vectors[:-len(pool)].T
         scores, eligible = {}, set()
@@ -220,7 +230,7 @@ def reconnect(frames, cuts, seed, anchor, chosen, times, match, encoder=features
             scores = marked_scores(frames, marks, candidates, encoder, evidence)
         else:
             scores = reference_scores(seed, anchor, chosen, times, rivals, candidates, encoder, evidence)
-    except (ImportError, OSError):
+    except clip_load_errors():
         return {}
     if not scores:
         return {}

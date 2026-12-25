@@ -81,7 +81,7 @@ export function ClipReference({ plan, clip, quality, disabled, maxLength, onEdit
   );
 }
 
-export function SourceEditCostReview({ job, plan, model }: { job: JobRecord; plan: JobPlan; model: string }) {
+export function SourceEditCostReview({ job, plan, model, resolution }: { job: JobRecord; plan: JobPlan; model: string; resolution?: JobRecord['models']['videoResolution'] }) {
   const source = job.assets?.find(a => a.role === 'ref_clip');
   const target = job.assets?.find(a => a.role === 'person_image');
   const { estimate } = job;
@@ -111,7 +111,7 @@ export function SourceEditCostReview({ job, plan, model }: { job: JobRecord; pla
         <div className="wb-prompt-pre">{sourceEditPrompt(job.editTarget, plan.shots[0]?.prompt ?? '', plan.editTrack)}</div>
       </details>
       <div className="wb-row wb-price-num" style={{ justifyContent: 'space-between' }}>
-        <strong>整段编辑 1 次 · {seconds(plan.shots[0]!.seconds)} · {job.models.videoResolution}</strong>
+        <strong>整段编辑 1 次 · {seconds(plan.shots[0]!.seconds)} · {resolution ?? job.models.videoResolution}</strong>
         <span>{complete ? '单次预估' : '单次视频输出预估'} · <strong>{formatEstimatePrice(
           complete ? estimate.totalCny : output ?? null, estimate?.currency, '暂无报价',
         )}</strong></span>

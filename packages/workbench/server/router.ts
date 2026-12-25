@@ -282,7 +282,7 @@ function sendJson(
   extraHeaders?: Record<string, string>,
   onFinished?: () => void,
 ): void {
-  if (res.writableEnded || res.destroyed) return;
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
@@ -752,6 +752,18 @@ function invalidateAnchorArtifacts(job: JobRecord, db: WorkbenchDb): void {
     'project/assets/host-anchor.key',
   ]) {
     safeRmPath(resolveInside(job.workDir, rel));
+  }
+  const assetsDirAbs = resolveInside(job.workDir, 'project/assets');
+  if (assetsDirAbs && existsSync(assetsDirAbs)) {
+    try {
+      for (const name of readdirSync(assetsDirAbs)) {
+        if (/^host-anchor\.png\.[^/\\]+\.tmp(?:\.job\.json(?:\.lock)?)?$/i.test(name)) {
+          safeRmPath(resolveInside(job.workDir, `project/assets/${name}`));
+        }
+      }
+    } catch {
+      // ignore cleanup errors
+    }
   }
   db.deleteAssetsByRoles(job.id, ['anchor_image']);
 }
@@ -3206,6 +3218,10 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
 
       sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
     } catch (err) {
+      if (res.headersSent) {
+        if (!res.destroyed) res.destroy();
+        return;
+      }
       if (err instanceof HttpError && err.status === 413) {
         sendPayloadTooLarge(req, res, err.message);
         return;

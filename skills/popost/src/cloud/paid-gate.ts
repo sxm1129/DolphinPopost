@@ -99,6 +99,7 @@ export class PaidGate<Id> {
   private timer: unknown;
   private pollUntil = 0;
   private loading: Promise<void> | null = null;
+  private loadingFresh = false;
   private disposed = false;
   private current: PaidSnapshot<Id> = { access: null, prompt: null };
   private readonly listeners = new Set<() => void>();
@@ -186,7 +187,12 @@ export class PaidGate<Id> {
 
   /** Read the access. A failure keeps the last answer. Applies the remembered option when the account is paid. */
   load(fresh = false): Promise<void> {
-    if (this.loading) return this.loading;
+    if (this.disposed) return Promise.resolve();
+    if (this.loading) {
+      if (fresh && !this.loadingFresh) return this.loading.then(() => (this.disposed ? undefined : this.load(true)));
+      return this.loading;
+    }
+    this.loadingFresh = fresh;
     const loading = (async () => {
       try {
         this.access = await this.api.access(fresh);
@@ -200,6 +206,7 @@ export class PaidGate<Id> {
       this.unlock();
     })().finally(() => {
       this.loading = null;
+      this.loadingFresh = false;
       this.emit();
     });
     this.loading = loading;
@@ -207,6 +214,7 @@ export class PaidGate<Id> {
   }
 
   private unlock(): void {
+    if (this.disposed) return;
     const pending = this.pending;
     if (!pending || this.access?.state !== 'paid') return;
     this.pending = null;
@@ -300,6 +308,7 @@ export class PaidGate<Id> {
 
   dispose(): void {
     this.disposed = true;
+    this.pending = null;
     this.clearTimer(this.timer);
     this.listeners.clear();
   }

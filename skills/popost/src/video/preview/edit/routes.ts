@@ -101,7 +101,7 @@ export const handlePost = async (ctx: EditContext, pathname: string, req: Incomi
     return refuse(res, 403, refusal, 'Open the preview by the URL it printed and edit there.');
   }
   if (pathname === '/api/edit') return editRoute(ctx, req, res);
-  const body = await readBody(req, pathname === '/api/studio/import' ? 16 * 1024 * 1024 : MAX_BODY);
+  const body = await readBody(req, pathname === '/api/studio/import' ? 17 * 1024 * 1024 : MAX_BODY);
   if (body === 'too-large') return refuse(res, 413, 'The request is too large.', 'Use a smaller file or project.');
   if (pathname === '/api/undo') return answer(ctx, res, await ctx.editor.undo());
   if (pathname === '/api/redo') return answer(ctx, res, await ctx.editor.redo());
@@ -114,8 +114,20 @@ export const handlePost = async (ctx: EditContext, pathname: string, req: Incomi
   if (pathname === '/api/open-pricing' && ctx.openPricing) return json(res, 200, { ok: true, ...(await ctx.openPricing(value.lang)) });
   if (pathname === '/api/source') return answer(ctx, res, await ctx.editor.replace(value.source, value.base));
   if (pathname.startsWith('/api/studio/') && ctx.studio) {
-    try { const result = await ctx.studio(pathname, value); return json(res, 200, { ok: true, result, state: await ctx.reloaded() }); }
-    catch (e) { return refuse(res, 422, e instanceof Error ? e.message : String(e), 'Review the selected draft and try again.'); }
+    try {
+      const result = await ctx.studio(pathname, value);
+      const mutatesProject = pathname === '/api/studio/restore' || pathname === '/api/studio/import';
+      return json(res, 200, mutatesProject ? { ok: true, result, state: await ctx.reloaded() } : { ok: true, result });
+    } catch (e) {
+      const code = e && typeof e === 'object' && 'code' in e && typeof (e as { code: unknown }).code === 'string'
+        ? (e as { code: string }).code
+        : undefined;
+      return json(res, 422, {
+        ok: false,
+        ...(code ? { code } : {}),
+        problems: [{ level: 'error', at: '(request)', message: e instanceof Error ? e.message : String(e), fix: 'Review the selected draft and try again.' }],
+      });
+    }
   }
   if (pathname === '/api/render') {
     let snapshot: string | undefined;

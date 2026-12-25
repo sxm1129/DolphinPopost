@@ -401,35 +401,67 @@ export class StudioProcessPool {
   touch(jobId: string): boolean {
     if (this.closing.has(jobId)) return false;
     const entry = this.sessions.get(jobId);
-    if (!entry || !isProcessAlive(entry.proc) || entry.proc.killed) {
+    if (entry && isProcessAlive(entry.proc) && !entry.proc.killed) {
+      entry.lastUsedAt = Date.now();
+      return true;
+    }
+    const opening = this.openingProcs.get(jobId);
+    if (opening && !opening.cancelled) {
+      return true;
+    }
+    return false;
+  }
+
+  private hasRecentPartialMp4(dirPath: string, now: number, maxDepth: number): boolean {
+    let dirStat;
+    try {
+      dirStat = lstatSync(dirPath);
+    } catch {
       return false;
     }
-    entry.lastUsedAt = Date.now();
-    return true;
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
+    let names: string[];
+    try {
+      names = readdirSync(dirPath);
+    } catch {
+      return false;
+    }
+    for (const name of names) {
+      const full = join(dirPath, name);
+      try {
+        const st = lstatSync(full);
+        if (st.isSymbolicLink()) continue;
+        if (st.isFile() && name.toLowerCase().endsWith('.partial.mp4')) {
+          if (now - st.mtimeMs <= this.exportActiveStaleMs) return true;
+        } else if (st.isDirectory() && maxDepth > 0) {
+          if (this.hasRecentPartialMp4(full, now, maxDepth - 1)) return true;
+        }
+      } catch {
+        continue;
+      }
+    }
+    return false;
   }
 
   private isExporting(session: ManagedStudio): boolean {
     if (!session.workDir) return false;
-    const exportsDir = join(session.workDir, 'project/.studio/exports');
+    const now = Date.now();
+    const outPartial = join(session.workDir, 'project/out.mp4.partial.mp4');
     try {
-      const dirStat = lstatSync(exportsDir);
-      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
-      const now = Date.now();
-      for (const name of readdirSync(exportsDir)) {
-        if (!name.toLowerCase().endsWith('.partial.mp4')) continue;
-        try {
-          const st = lstatSync(join(exportsDir, name));
-          if (!st.isSymbolicLink() && st.isFile() && now - st.mtimeMs <= this.exportActiveStaleMs) {
-            return true;
-          }
-        } catch {
-          continue;
-        }
+      const outStat = lstatSync(outPartial);
+      if (!outStat.isSymbolicLink() && outStat.isFile() && now - outStat.mtimeMs <= this.exportActiveStaleMs) {
+        return true;
       }
-      return false;
     } catch {
-      return false;
+      // no top-level quick-render partial
     }
+    // Check both direct exports (*.partial.mp4), uncached chunk dirs (*.partial.mp4.chunks/*.partial.mp4),
+    // and cached chunk renders (project/.cache/render-chunks/<settings>/<chunk>.mp4.partial.mp4).
+    return (
+      this.hasRecentPartialMp4(join(session.workDir, 'project/.studio/exports'), now, 1) ||
+      this.hasRecentPartialMp4(join(session.workDir, 'project/out.mp4.partial.mp4.chunks'), now, 0) ||
+      this.hasRecentPartialMp4(join(session.workDir, 'project/.cache/render-chunks'), now, 1)
+    );
   }
 
   private countActiveSlots(excludingJobId?: string): number {

@@ -382,7 +382,10 @@ export function Step1Inputs({
     onError('');
 
     try {
-      const flushed = await prepareForVideoReplace();
+      const hadPlanOrDeliverables = Boolean(jobRef.current.plan || hasJobDeliverables(jobRef.current));
+      const flushed = await prepareForVideoReplace({
+        includeTrim: role !== 'ref_video' && !hadPlanOrDeliverables,
+      });
       if (!mountedRef.current || controller.signal.aborted || jobIdRef.current !== jobIdAtStart) return;
       if (!flushed) return;
       if (role === 'ref_audio') {
@@ -413,7 +416,7 @@ export function Step1Inputs({
       });
       if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
       if (res.job) {
-        if (role === 'ref_video') {
+        if (role === 'ref_video' || (role === 'person_image' && hadPlanOrDeliverables && jobRef.current.anchorStrategy === 'source_edit')) {
           resetTrimFromJob(res.job);
         }
         handleJobUpdatedSync(res.job);
@@ -513,7 +516,10 @@ export function Step1Inputs({
     }
   };
 
-  const switchEditMode = async (enable: boolean, extra?: { editTarget?: EditTarget }): Promise<boolean> => {
+  const switchEditMode = async (
+    enable: boolean,
+    extra?: { editTarget?: EditTarget; preserveTrim?: boolean },
+  ): Promise<boolean> => {
     if (controlsDisabled || isActionBusyRef()) return false;
     const current = jobRef.current;
     const jobIdAtStart = current.id;
@@ -536,6 +542,9 @@ export function Step1Inputs({
       const updated = await commitImmediate(enable
         ? { anchorStrategy: 'source_edit', voiceMode: 'native_host', ...(extra?.editTarget ? { editTarget: extra.editTarget } : {}) }
         : { anchorStrategy: 'faithful_bg' });
+      if (updated && hasPlanOrResult && !extra?.preserveTrim) {
+        resetTrimFromJob(updated);
+      }
       return Boolean(updated);
     } finally {
       if (modeSeqRef.current === modeSeq) {
@@ -589,9 +598,9 @@ export function Step1Inputs({
       const flushed = await flushDraft(0, { includeTrim: !hasExistingPlanOrResult });
       if (!flushed || !mountedRef.current) return;
     }
-    const ok = await switchEditMode(true, { editTarget: 'person' });
+    const ok = await switchEditMode(true, { editTarget: 'person', preserveTrim: true });
     if (!ok || !mountedRef.current) return;
-    if (trimDirty) {
+    if (trimDirtyRef.current) {
       const flushedTrim = await flushDraft(0, { includeTrim: true });
       if (!flushedTrim || !mountedRef.current) return;
     }
@@ -602,7 +611,8 @@ export function Step1Inputs({
     if (controlsDisabled || isActionBusyRef() || editTarget === (jobRef.current.editTarget ?? 'auto')) return;
     const current = jobRef.current;
     const jobIdAtStart = current.id;
-    if (current.plan || hasJobDeliverables(current)) {
+    const hasPlanOrResult = Boolean(current.plan || hasJobDeliverables(current));
+    if (hasPlanOrResult) {
       const ok = await confirmDialog({
         title: '更改替换对象？',
         message: '更改替换对象' + EDIT_RESET_WARNING + '确定继续吗？',
@@ -616,7 +626,10 @@ export function Step1Inputs({
     switchingModeRef.current = true;
     setSwitchingMode(true);
     try {
-      await commitImmediate({ editTarget });
+      const updated = await commitImmediate({ editTarget });
+      if (updated && hasPlanOrResult) {
+        resetTrimFromJob(updated);
+      }
     } finally {
       if (modeSeqRef.current === modeSeq) {
         switchingModeRef.current = false;
@@ -806,8 +819,39 @@ export function Step1Inputs({
   const recommendedVideo = defaultVideoModel(models);
   const effectiveVideo = resolveVideoModel(draft.models.video, config?.defaults.video, models);
   const canPortrait = sourceEdit && job.editTarget !== 'object';
-  const portrait = canPortrait ? portraitChoice(models, effectiveVideo,
+  const portrait = canPortrait && Boolean(refVideo) ? portraitChoice(models, effectiveVideo,
     draft.models.videoResolution, Math.ceil(clipSec), job.plan?.aspect) : null;
+  const videoMeta = models.meta?.[effectiveVideo];
+  const videoTiers = videoMeta?.supportedResolutions?.length
+    ? videoMeta.supportedResolutions
+    : videoMeta?.resolutions;
+  const resolutionMismatch = Boolean(
+    videoTiers &&
+      videoTiers.length > 0 &&
+      !videoTiers.some((t) => t.toUpperCase() === draft.models.videoResolution.toUpperCase()),
+  );
+  const customOverrideCount = [
+    draft.models.video,
+    ...(!sourceEdit ? [draft.models.llm, draft.models.image, draft.models.tts] : []),
+  ].filter((v) => v.trim().length > 0).length;
+  const portraitAttention = Boolean(
+    portrait && (portrait.current.status === 'blocked' || portrait.current.status === 'unknown'),
+  );
+  const [modelsOpen, setModelsOpen] = useState(
+    () => customOverrideCount > 0 || resolutionMismatch || !effectiveVideo || portraitAttention,
+  );
+  const prevModelAttentionKeyRef = useRef(
+    `${resolutionMismatch}:${!effectiveVideo}:${portraitAttention}`,
+  );
+  useEffect(() => {
+    const nextKey = `${resolutionMismatch}:${!effectiveVideo}:${portraitAttention}`;
+    if (nextKey !== prevModelAttentionKeyRef.current) {
+      prevModelAttentionKeyRef.current = nextKey;
+      if (resolutionMismatch || !effectiveVideo || portraitAttention) {
+        setModelsOpen(true);
+      }
+    }
+  }, [resolutionMismatch, effectiveVideo, portraitAttention]);
   const videoUploadDisabled = controlsDisabled;
   const personUploadDisabled = controlsDisabled;
   const audioUploadDisabled = controlsDisabled;
@@ -950,7 +994,7 @@ export function Step1Inputs({
     if (config?.tools.vision === false) errors.push('自动定位需要本地视觉环境，请在模型与密钥设置中检查，或切换「按镜头爆款复刻」继续。');
     if (refVideo && (clipSec < 4 || clipSec > 15)) errors.push('一键换人需要 4–15 秒，请在下方直接拖动选段至 4–15 秒。');
     const showDirectorTrim = Boolean(
-      refVideo && (clipSec < 4 || clipSec > 15 || (job.refVideoDurationSec && job.refVideoDurationSec > 15)),
+      refVideo && (trimDirty || clipSec < 4 || clipSec > 15 || (job.refVideoDurationSec && job.refVideoDurationSec > 15)),
     );
     const directorTrimControls = showDirectorTrim ? (
       <div className="wb-dir-trim">
@@ -1112,12 +1156,16 @@ export function Step1Inputs({
               ? `正在上传参考视频 (${uploadProgress}%)...`
               : refVideo
                 ? `点击替换：${refVideo.filename}`
-                : '点击选择本地爆款参考视频 (MP4/MOV/WebM/MKV/M4V，≤ 500 MB)'}
+                : sourceEdit
+                  ? '点击或拖拽选择要编辑的原视频 (MP4/MOV/WebM/MKV/M4V，≤ 500 MB)'
+                  : '点击或拖拽选择本地爆款参考视频 (MP4/MOV/WebM/MKV/M4V，≤ 500 MB)'}
           </strong>
           <span className="wb-muted">
             {job.refVideoDurationSec
               ? `视频总长 ${job.refVideoDurationSec.toFixed(1)} 秒，单段 ≤ ${maxClipSec} 秒，成片上限 ${maxTotalSec} 秒`
-              : '支持本地 MP4/MOV/WebM/MKV/M4V（单文件上限 500 MB），拆解与 OCR/ASR 全在本地免费完成'}
+              : sourceEdit
+                ? '支持 4–15 秒原视频整段直编，保留原声与背景，本地预分析免费'
+                : '支持本地拆解与字幕/口播识别，全在本地免费完成，确认方案与费用后再生成'}
           </span>
         </button>
 
@@ -1188,14 +1236,17 @@ export function Step1Inputs({
                   setTrimNumDrafts((prev) => ({ ...prev, start: raw }));
                 }}
                 onBlur={(e) => {
+                  const hadDraft = trimNumDrafts.start !== undefined;
                   const raw = e.target.value;
                   setTrimNumDrafts((prev) => ({ ...prev, start: undefined }));
-                  if (raw.trim() !== '') {
+                  if (hadDraft && raw.trim() !== '') {
                     const val = Number(raw);
                     if (Number.isFinite(val)) {
                       const start = Math.max(0, Math.min(val, startMax));
                       const end = Math.min(maxDur, Math.max(Number((start + minGap).toFixed(1)), clampedEnd));
-                      setTrimRange(start, end);
+                      if (Math.abs(start - clampedStart) > 0.001 || Math.abs(end - clampedEnd) > 0.001) {
+                        setTrimRange(start, end);
+                      }
                     }
                   }
                   onFieldBlur('trimStartSec');
@@ -1255,13 +1306,16 @@ export function Step1Inputs({
                   setTrimNumDrafts((prev) => ({ ...prev, end: raw }));
                 }}
                 onBlur={(e) => {
+                  const hadDraft = trimNumDrafts.end !== undefined;
                   const raw = e.target.value;
                   setTrimNumDrafts((prev) => ({ ...prev, end: undefined }));
-                  if (raw.trim() !== '') {
+                  if (hadDraft && raw.trim() !== '') {
                     const val = Number(raw);
                     if (Number.isFinite(val)) {
                       const end = Math.max(endMin, Math.min(val, maxDur));
-                      setTrimRange(clampedStart, end);
+                      if (Math.abs(end - clampedEnd) > 0.001) {
+                        setTrimRange(clampedStart, end);
+                      }
                     }
                   }
                   onFieldBlur('trimEndSec');
@@ -1393,9 +1447,10 @@ export function Step1Inputs({
                 {draft.topic.length} / {MAX_TOPIC_LEN}
               </span>
             </div>
-            <input
+            <textarea
               id="step1-topic"
-              className={`wb-input ${draft.topic.length > MAX_TOPIC_LEN ? 'wb-input-err' : ''}`}
+              className={`wb-textarea wb-textarea-auto ${draft.topic.length > MAX_TOPIC_LEN ? 'wb-input-err' : ''}`}
+              rows={2}
               maxLength={MAX_TOPIC_LEN}
               value={draft.topic}
               disabled={controlsDisabled}
@@ -1657,187 +1712,231 @@ export function Step1Inputs({
         )}
       </div>}
 
-      <div className="wb-card">
-        <div className="wb-card-title">
-          <span>{sourceEdit ? '3. 选择支持参考视频和图片的 MaaS 视频模型' : '4. 单任务模型与启动模式'}</span>
-        </div>
-        <div className="wb-grid-2">
-          <div className="wb-field">
-            <label className="wb-label" htmlFor="step1-model-video">
-              视频生成模型
-            </label>
-            <ModelPicker
-              id="step1-model-video"
-              value={draft.models.video}
-              primaryOptions={portrait ? portrait.candidates.map(row => row.id) : models.video}
-              primaryLabel={portrait ? '换人候选' : undefined}
-              allOptions={portrait ? [...models.video, ...models.all] : models.all}
-              meta={models.meta}
-              capabilityKind="video"
-              placeholder={
-                config?.defaults.video.trim()
-                  ? `沿用默认 (${config.defaults.video.trim()})`
-                  : recommendedVideo
-                    ? `平台默认 (${recommendedVideo})`
-                    : '-- 请选择模型 --'
-              }
-              disabled={controlsDisabled}
-              onFocus={() => onFieldFocus('models.video')}
-              onBlur={() => onFieldBlur('models.video')}
-              onChange={(nextValue) => setModelField('video', nextValue)}
-            />
-            {!draft.models.video.trim() && !config?.defaults.video.trim() && recommendedVideo && (
-              <span className="wb-muted" style={{ fontSize: 11 }}>
-                未单独指定时，启动后默认使用平台声明的默认视频模型（{recommendedVideo}）。
+      {(() => {
+        const summaryLabel = [
+          draft.models.videoResolution,
+          effectiveVideo ? effectiveVideo : '未指定视频模型',
+          customOverrideCount > 0 ? `自定义 ${customOverrideCount} 项` : '沿用全局默认',
+        ].join(' · ');
+        return (
+          <details
+            className="wb-card wb-advanced-details"
+            open={modelsOpen}
+            onToggle={(e) => setModelsOpen(e.currentTarget.open)}
+          >
+            <summary className="wb-advanced-summary">
+              <span className="wb-advanced-title">
+                {sourceEdit ? '3. 视频模型与分辨率（可选覆盖）' : '4. 单任务模型与分辨率（可选覆盖）'}
               </span>
-            )}
-          </div>
-          <div className="wb-field">
-            <label className="wb-label" htmlFor="step1-video-resolution">
-              视频分辨率
-            </label>
-            <select
-              id="step1-video-resolution"
-              className="wb-select"
-              value={draft.models.videoResolution}
-              disabled={controlsDisabled}
-              onChange={(e) =>
-                setVideoResolution(e.target.value as JobRecord['models']['videoResolution'])
-              }
-            >
-              <option value="480P">480P（快速低成本）</option>
-              <option value="720P">720P（标准高清）</option>
-              <option value="1080P">1080P（超清）</option>
-            </select>
-            {(() => {
-              const meta = models.meta?.[effectiveVideo];
-              const tiers = meta?.supportedResolutions?.length ? meta.supportedResolutions : meta?.resolutions;
-              if (!tiers || tiers.length === 0) return null;
-              const matched = tiers.some((t) => t.toUpperCase() === draft.models.videoResolution.toUpperCase());
-              if (matched) return null;
-              const suggested = pickSupportedVideoResolution(meta, draft.models.videoResolution);
-              return (
-                <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
-                  <span className="wb-muted" style={{ fontSize: 11, color: 'var(--warn)' }}>
-                    当前视频模型仅声明支持：{tiers.join(' / ')}，所选 {draft.models.videoResolution} 可能不被接受。
+              <span className={`wb-badge ${resolutionMismatch || !effectiveVideo ? 'wb-badge-warn' : 'wb-badge-muted'}`}>
+                {summaryLabel}
+              </span>
+            </summary>
+            <div className="wb-grid-2 wb-advanced-body">
+              <div className="wb-field">
+                <label className="wb-label" htmlFor="step1-model-video">
+                  视频生成模型
+                </label>
+                <ModelPicker
+                  id="step1-model-video"
+                  value={draft.models.video}
+                  primaryOptions={portrait ? portrait.candidates.map(row => row.id) : models.video}
+                  primaryLabel={portrait ? '换人候选' : undefined}
+                  allOptions={portrait ? [...models.video, ...models.all] : models.all}
+                  meta={models.meta}
+                  capabilityKind="video"
+                  placeholder={
+                    config?.defaults.video.trim()
+                      ? `沿用默认 (${config.defaults.video.trim()})`
+                      : recommendedVideo
+                        ? `平台默认 (${recommendedVideo})`
+                        : '-- 请选择模型 --'
+                  }
+                  disabled={controlsDisabled}
+                  onFocus={() => onFieldFocus('models.video')}
+                  onBlur={() => onFieldBlur('models.video')}
+                  onChange={(nextValue) => setModelField('video', nextValue)}
+                />
+                {!draft.models.video.trim() && !config?.defaults.video.trim() && recommendedVideo && (
+                  <span className="wb-muted" style={{ fontSize: 11 }}>
+                    未单独指定时，启动后默认使用平台声明的默认视频模型（{recommendedVideo}）。
                   </span>
-                  {suggested !== draft.models.videoResolution && (
-                    <button
-                      type="button"
-                      className="wb-btn wb-btn-sm"
-                      disabled={controlsDisabled}
-                      onClick={() => setVideoResolution(suggested)}
-                    >
-                      切换为 {suggested}
-                    </button>
-                  )}
-                </div>
-              );
-            })()}
-          </div>
-          {!sourceEdit && <>
-          <div className="wb-field">
-            <label className="wb-label" htmlFor="step1-model-llm">
-              剧本改编 LLM / VLM 模型
-            </label>
-            <ModelPicker
-              id="step1-model-llm"
-              value={draft.models.llm}
-              primaryOptions={models.llm}
-              allOptions={models.all}
-              meta={models.meta}
-              capabilityKind="llm"
-              disabled={controlsDisabled}
-              onFocus={() => onFieldFocus('models.llm')}
-              onBlur={() => onFieldBlur('models.llm')}
-              onChange={(nextValue) => setModelField('llm', nextValue)}
-            />
-          </div>
-          <div className="wb-field">
-            <label className="wb-label" htmlFor="step1-model-image">
-              定妆照生图模型
-            </label>
-            <ModelPicker
-              id="step1-model-image"
-              value={draft.models.image}
-              primaryOptions={models.image}
-              allOptions={models.all}
-              meta={models.meta}
-              capabilityKind="image"
-              disabled={controlsDisabled}
-              onFocus={() => onFieldFocus('models.image')}
-              onBlur={() => onFieldBlur('models.image')}
-              onChange={(nextValue) => setModelField('image', nextValue)}
-            />
-          </div>
-          <div className="wb-field">
-            <label className="wb-label" htmlFor="step1-model-tts">
-              声音克隆 / TTS 模型
-            </label>
-            <ModelPicker
-              id="step1-model-tts"
-              value={draft.models.tts}
-              primaryOptions={models.tts}
-              allOptions={models.all}
-              meta={models.meta}
-              capabilityKind="tts"
-              disabled={controlsDisabled}
-              onFocus={() => onFieldFocus('models.tts')}
-              onBlur={() => onFieldBlur('models.tts')}
-              onChange={(nextValue) => setModelField('tts', nextValue)}
-            />
-          </div>
-          </>}
-        </div>
+                )}
+              </div>
+              <div className="wb-field">
+                <label className="wb-label" htmlFor="step1-video-resolution">
+                  视频分辨率
+                </label>
+                <select
+                  id="step1-video-resolution"
+                  className="wb-select"
+                  value={draft.models.videoResolution}
+                  disabled={controlsDisabled}
+                  onChange={(e) =>
+                    setVideoResolution(e.target.value as JobRecord['models']['videoResolution'])
+                  }
+                >
+                  <option value="480P">480P（快速低成本）</option>
+                  <option value="720P">720P（标准高清）</option>
+                  <option value="1080P">1080P（超清）</option>
+                </select>
+                {(() => {
+                  if (!videoTiers || videoTiers.length === 0 || !resolutionMismatch) return null;
+                  const suggested = pickSupportedVideoResolution(videoMeta, draft.models.videoResolution);
+                  return (
+                    <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                      <span className="wb-muted" style={{ fontSize: 11, color: 'var(--warn)' }}>
+                        当前视频模型仅声明支持：{videoTiers.join(' / ')}，所选 {draft.models.videoResolution} 可能不被接受。
+                      </span>
+                      {suggested !== draft.models.videoResolution && (
+                        <button
+                          type="button"
+                          className="wb-btn wb-btn-sm"
+                          disabled={controlsDisabled}
+                          onClick={() => setVideoResolution(suggested)}
+                        >
+                          切换为 {suggested}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
+              {!sourceEdit && <>
+              <div className="wb-field">
+                <label className="wb-label" htmlFor="step1-model-llm">
+                  剧本改编 LLM / VLM 模型
+                </label>
+                <ModelPicker
+                  id="step1-model-llm"
+                  value={draft.models.llm}
+                  primaryOptions={models.llm}
+                  allOptions={models.all}
+                  meta={models.meta}
+                  capabilityKind="llm"
+                  disabled={controlsDisabled}
+                  onFocus={() => onFieldFocus('models.llm')}
+                  onBlur={() => onFieldBlur('models.llm')}
+                  onChange={(nextValue) => setModelField('llm', nextValue)}
+                />
+              </div>
+              <div className="wb-field">
+                <label className="wb-label" htmlFor="step1-model-image">
+                  定妆照生图模型
+                </label>
+                <ModelPicker
+                  id="step1-model-image"
+                  value={draft.models.image}
+                  primaryOptions={models.image}
+                  allOptions={models.all}
+                  meta={models.meta}
+                  capabilityKind="image"
+                  disabled={controlsDisabled}
+                  onFocus={() => onFieldFocus('models.image')}
+                  onBlur={() => onFieldBlur('models.image')}
+                  onChange={(nextValue) => setModelField('image', nextValue)}
+                />
+              </div>
+              <div className="wb-field">
+                <label className="wb-label" htmlFor="step1-model-tts">
+                  声音克隆 / TTS 模型
+                </label>
+                <ModelPicker
+                  id="step1-model-tts"
+                  value={draft.models.tts}
+                  primaryOptions={models.tts}
+                  allOptions={models.all}
+                  meta={models.meta}
+                  capabilityKind="tts"
+                  disabled={controlsDisabled}
+                  onFocus={() => onFieldFocus('models.tts')}
+                  onBlur={() => onFieldBlur('models.tts')}
+                  onChange={(nextValue) => setModelField('tts', nextValue)}
+                />
+              </div>
+              </>}
+            </div>
+          </details>
+        );
+      })()}
 
-        <div className="wb-row" style={{ justifyContent: 'space-between', marginTop: 4 }}>
-          {portrait && <PortraitModel choice={portrait} disabled={controlsDisabled || savingDraft}
+      {portrait && (
+        <div className="wb-card">
+          <PortraitModel choice={portrait} disabled={controlsDisabled || savingDraft}
             onApply={(id, size) => {
               setModelField('video', id);
               setVideoResolution(size);
-            }} />}
-          {sourceEdit ? (
-            <span className="wb-muted">步骤②征得同意后，预检会按需向 MaaS 上传裁切原片（含原声）、目标图和编辑指令。确认费用后才会启动付费生成。</span>
-          ) : <div className="wb-field">
-            <span className="wb-muted">本地拆解不会生成定妆照或视频。下一步可编辑脚本并确认费用。</span>
-            {config?.hasApiKey && config.baseUrl && rewriteModel && (
-              <label className="wb-row">
-                <input type="checkbox" disabled={controlsDisabled} checked={useRewrite}
-                  onChange={e => setRewriteApproval(e.target.checked ? rewriteKey : '')} />
-                同意将主题和识别文案交给 {rewriteModel} 改写，按服务商规则计费
-              </label>
-            )}
-          </div>}
+            }} />
+        </div>
+      )}
 
-          {canPortrait && <div className="wb-field">
-            <span className="wb-muted">{job.editBox ? '沿用已选人物' : '自动定位前景主角，多人难分时请先框选'}。只换脸、发型和眼镜，保留原服装。自动适配分辨率、修边并逐镜质检。</span>
-            <button type="button" className="wb-btn wb-btn-primary"
-              disabled={analyzeBlocked || savingDraft || portrait?.current.status === 'blocked'} onClick={() => void handleStartAnalyze(true)}>
-              {starting ? '准备中…' : '一键换人 · 先核对人物'}
+      <div className="wb-step-sticky-bar">
+        <div className="wb-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+          {sourceEdit ? (
+            <span className="wb-muted" style={{ flex: 1, minWidth: 220 }}>
+              步骤②征得同意后，预检会按需向 MaaS 上传裁切原片（含原声）、目标图和编辑指令。确认费用后才会启动付费生成。
+            </span>
+          ) : (
+            <div className="wb-field" style={{ flex: 1, minWidth: 220 }}>
+              <span className="wb-muted">本地拆解不会生成定妆照或视频。下一步可编辑脚本并确认费用。</span>
+              {config?.hasApiKey && config.baseUrl && rewriteModel && (
+                <label className="wb-row">
+                  <input type="checkbox" disabled={controlsDisabled} checked={useRewrite}
+                    onChange={e => setRewriteApproval(e.target.checked ? rewriteKey : '')} />
+                  同意将主题和识别文案交给 {rewriteModel} 改写，按服务商规则计费
+                </label>
+              )}
+            </div>
+          )}
+
+          <div className="wb-row" style={{ marginLeft: 'auto', maxWidth: '100%' }}>
+            {canPortrait && (
+              <div className="wb-field">
+                <span className="wb-muted" style={{ maxWidth: 280 }}>
+                  {job.editBox ? '沿用已选人物' : '自动定位前景主角，多人难分时请先框选'}。只换脸、发型和眼镜，保留原服装。
+                </span>
+                <button type="button" className="wb-btn wb-btn-primary"
+                  disabled={analyzeBlocked || savingDraft || portrait?.current.status === 'blocked'}
+                  title={
+                    !refVideo
+                      ? '请先上传原视频'
+                      : editError ? editError
+                      : portrait?.current.status === 'blocked'
+                        ? portrait.current.reason
+                        : uploadBusy
+                          ? '请等待素材上传完成后再启动'
+                          : savingDraft
+                            ? '正在保存草稿，请稍候'
+                            : preflightErrors[0] || undefined
+                  }
+                  onClick={() => void handleStartAnalyze(true)}>
+                  {starting ? '准备中…' : '一键换人 · 先核对人物'}
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              className={canPortrait ? 'wb-btn' : 'wb-btn wb-btn-primary'}
+              disabled={analyzeBlocked}
+              title={
+                !refVideo
+                  ? '请先上传参考视频'
+                  : editError ? editError
+                  : uploadBusy
+                    ? '请等待素材上传完成后再启动'
+                    : cloning
+                      ? '请等待声音克隆试听完成后再启动'
+                      : missingCloneAudio
+                        ? '克隆旁白模式需要先上传参考人声文件'
+                        : exceedsMaxClip
+                          ? `成片时长上限为 ${maxTotalSec}s，请缩短区间`
+                          : undefined
+              }
+              onClick={() => void handleStartAnalyze()}
+            >
+              {starting ? '启动中...' : sourceEdit ? '分析原视频' : useRewrite ? '拆解并调用模型改写' : '开始本地拆解'}
             </button>
-          </div>}
-          <button
-            type="button"
-            className={canPortrait ? 'wb-btn' : 'wb-btn wb-btn-primary'}
-            disabled={analyzeBlocked}
-            title={
-              !refVideo
-                ? '请先上传参考视频'
-                : editError ? editError
-                : uploadBusy
-                  ? '请等待素材上传完成后再启动'
-                  : cloning
-                    ? '请等待声音克隆试听完成后再启动'
-                    : missingCloneAudio
-                      ? '克隆旁白模式需要先上传参考人声文件'
-                      : exceedsMaxClip
-                        ? `成片时长上限为 ${maxTotalSec}s，请缩短区间`
-                        : undefined
-            }
-            onClick={() => void handleStartAnalyze()}
-          >
-            {starting ? '启动中...' : sourceEdit ? '分析原视频' : useRewrite ? '拆解并调用模型改写' : '开始本地拆解'}
-          </button>
+          </div>
         </div>
       </div>
     </div>

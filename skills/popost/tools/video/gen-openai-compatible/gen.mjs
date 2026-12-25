@@ -1276,6 +1276,10 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
     }
 
     const deadline = nowImpl() + pollTimeoutMs;
+    if (freshSubmit && initialState) {
+      const outcome = await handleState(initialState, deadline);
+      if (outcome.done) return outcome.result;
+    }
     const allowOuterOutageRetry = retryMaxAttempts > 1;
     let outageStreak = 0;
     while (nowImpl() <= deadline) {

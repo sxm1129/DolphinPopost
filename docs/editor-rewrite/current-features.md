@@ -6,7 +6,7 @@ Scope: what users actually see and can do today, to define parity for the clean-
 Observed on branch `chore/oss-cleanup`, built `dist/` served by `vite preview` (product mode) and the skill CLI `serve` (local skill mode).
 Source root for all citations: `public/vendor/html-deck/` (abbreviated `hd/`). Behaviour only, no source pasted.
 
-Screenshots (all under `/tmp/claude-501/-Users-bytedance-Documents-sora-openpost/1107010e-eea4-46a1-b03e-76361b648d0b/scratchpad/e1b/`):
+Captured reference screenshots (local historical archive omitted from repository):
 home composer `home.png`; canvas opened `canvas0.png`; text selected `sel-h1.png`; inline edit `edit-h1.png`, `inline.png`; image selected + replace popover `pop-img.png`; crop mode `crop.png`; panels `panel-text.png`, `panel-box-h1.png`, `panel-code.png`, layers in `canvas0.png`; slide context menu `slide-menu.png`; more menu `pill-more.png`, `pill-more-img.png`; multi-select `multi.png`; export menu `export-menu.png`; PDF attempt `pdf.png`; dark theme `dark.png`; standalone route `canvas-route.png`; local skill mode `local0.png`, `local-sel.png`, `local-export.png`, `local-menu.png`.
 
 ## 0. How the editor is hosted (context for parity)

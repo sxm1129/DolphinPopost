@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MASK_HEIGHT as H, MASK_WIDTH as W } from '../shared/subject-mask.ts';
 import type { EditBox, EditTrack, JobRecord } from '../shared/types.ts';
+import { parseLastJsonObject } from './child-output.ts';
 import { detectTools } from './config.ts';
 import { sha256File } from './file-hash.ts';
 import { muxEdit } from './instance-guard.ts';
@@ -29,7 +30,8 @@ async function verifyClock(req: Request, path: string) {
   const result = await runner(probe, ['-v','error','-select_streams','v:0','-show_frames','-show_entries',
     'frame=width,height,best_effort_timestamp_time','-of','json',path], options);
   options.signal?.throwIfAborted();
-  const rows = result.code === 0 ? JSON.parse(result.stdout)?.frames : undefined;
+  const parsed = result.code === 0 ? parseLastJsonObject(result.stdout) : undefined;
+  const rows = parsed && typeof parsed === 'object' ? (parsed as { frames?: unknown }).frames : undefined;
   if (!Array.isArray(rows) || rows.length !== frames || !rows.every((f, i) =>
     f.width === width && f.height === height && Math.abs(Number(f.best_effort_timestamp_time) - i/fps) <= .001))
     throw new Error('视频尺寸、帧数或时间轴与原片不符，请使用同一段固定帧率的裁切原片。');

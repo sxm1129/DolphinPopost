@@ -5,6 +5,8 @@ import type { ChildRunner } from './pipeline.ts';
 import { hasEditablePixels } from './instance-guard.ts';
 import { validPlanes } from '../shared/subject-mask.ts';
 
+import { parseLastJsonObject } from './child-output.ts';
+
 function validRect(r: unknown): r is EditRect {
   return Array.isArray(r) && r.length === 4 && r.every(Number.isFinite) &&
     r[0] >= 0 && r[1] >= 0 && r[2] > 0 && r[3] > 0 && r[0]+r[2] <= 1.000001 && r[1]+r[3] <= 1.000001;
@@ -126,7 +128,9 @@ export async function trackSelection(job: JobRecord, tools: ResolvedToolPaths, r
   }
   signal.throwIfAborted();
   if (response.code !== 0 || timeout.aborted) throw new Error(unavailable);
-  const result = JSON.parse(response.stdout);
+  const rawResult = parseLastJsonObject(response.stdout);
+  if (!rawResult || typeof rawResult !== 'object' || Array.isArray(rawResult)) throw new Error(unavailable);
+  const result = rawResult as EditTrack & { error?: string; atSec?: number };
   if (result?.error === 'no_head') throw new Error('无法提取清晰的头部轮廓，请换用能看到头肩的片段或改用普通编辑。');
   if (result?.error === 'unavailable') throw new Error(unavailable);
   if (result?.error === 'identity_unavailable') throw new Error(automatic
@@ -134,7 +138,8 @@ export async function trackSelection(job: JobRecord, tools: ResolvedToolPaths, r
     : '多次框选需要本地 CLIP 外观模型，请检查模型缓存后重新分析。');
   if (automatic) {
     const failed = '未能在各镜头唯一定位同一位前景人物。请在清晰画面框选目标，必要时跨镜头补框。';
-    if (result?.error || !Array.isArray(result?.points) || !Number.isFinite(result.fps)) throw new Error(failed);
+    if (result?.error || !Array.isArray(result?.points) || typeof result.fps !== 'number' || !Number.isFinite(result.fps)) throw new Error(failed);
+    const fps = result.fps;
     const track: EditTrack = result;
     const assetId = job.assets?.find(a => a.role === 'ref_video')?.id;
     const marks: EditMark[] = [];
@@ -142,7 +147,7 @@ export async function trackSelection(job: JobRecord, tools: ResolvedToolPaths, r
       if (!point?.automatic) continue;
       if (!assetId || !validRect(point.box)) throw new Error(failed);
       const [x, y, w, h] = point.box;
-      marks.push({ assetId, atSec: job.trimStartSec + Math.round(point.t * result.fps) / result.fps, x, y, w, h });
+      marks.push({ assetId, atSec: job.trimStartSec + Math.round(point.t * fps) / fps, x, y, w, h });
     }
     const selection = selectedBox(packMarks(marks), job);
     if (!selection || !validTrack(track, { ...job, editBox: selection })) throw new Error(failed);
@@ -151,7 +156,7 @@ export async function trackSelection(job: JobRecord, tools: ResolvedToolPaths, r
   }
   if (result?.error === 'duplicate') throw new Error('有两个框位于同一帧，请移除重复框或换一帧补框。');
   if (result?.error === 'conflict') throw new Error('多个框的主体不一致或与旁人混淆。请只框选同一主体，避开重叠和遮挡后重新分析。');
-  if (result?.error && Number.isFinite(result.atSec))
+  if (result?.error && typeof result.atSec === 'number' && Number.isFinite(result.atSec))
     throw new Error('原片 ' + (result.atSec + job.trimStartSec).toFixed(2) + ' 秒无法唯一定位，请在清晰的一帧重新框选。');
   if (!validTrack(result, job)) throw new Error('无法唯一跟踪目标或可编辑区域已被其他主体完全遮挡。请选择遮挡较少的一帧，紧贴一个完整主体重新框选。');
   return result;

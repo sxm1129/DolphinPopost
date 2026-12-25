@@ -5,7 +5,12 @@ import { frameElement } from './frame-dom';
 import { useT } from './i18n';
 import { useDismissable } from './dismiss';
 
-async function preservedBackground(node: HTMLElement | null, size: { width: number; height: number }, offset: { x: number; y: number }): Promise<Record<string, string>> {
+export async function preservedBackground(
+  node: HTMLElement | null,
+  size: { width: number; height: number },
+  target: { width: number; height: number },
+  offset: { x: number; y: number },
+): Promise<Record<string, string>> {
   const style = node?.ownerDocument.defaultView?.getComputedStyle(node);
   const match = /^url\(["']?(.*?)["']?\)$/.exec(style?.backgroundImage ?? '');
   if (!style || !match?.[1]) return {};
@@ -18,13 +23,22 @@ async function preservedBackground(node: HTMLElement | null, size: { width: numb
   try { await image.decode(); } catch { return {}; }
   const { naturalWidth, naturalHeight } = image;
   if (!naturalWidth || !naturalHeight) return {};
-  const ratio = (style.backgroundSize === 'cover' ? Math.max : Math.min)(size.width / naturalWidth, size.height / naturalHeight);
+  const isCover = style.backgroundSize === 'cover';
+  const ratio = isCover
+    ? Math.max(size.width / naturalWidth, size.height / naturalHeight, target.width / naturalWidth, target.height / naturalHeight)
+    : Math.min(size.width / naturalWidth, size.height / naturalHeight);
   const width = naturalWidth * ratio;
   const height = naturalHeight * ratio;
   const position = (value: string, space: number) => value.endsWith('%') ? space * parseFloat(value) / 100 : parseFloat(value) || 0;
+  const spaceW = (isCover ? Math.max(size.width, target.width) : size.width) - width;
+  const spaceH = (isCover ? Math.max(size.height, target.height) : size.height) - height;
+  const rawX = position(style.backgroundPositionX, spaceW) - offset.x;
+  const rawY = position(style.backgroundPositionY, spaceH) - offset.y;
+  const posX = isCover ? Math.min(0, Math.max(target.width - width, rawX)) : rawX;
+  const posY = isCover ? Math.min(0, Math.max(target.height - height, rawY)) : rawY;
   return {
     'background-size': `${width}px ${height}px`,
-    'background-position': `${position(style.backgroundPositionX, size.width - width) - offset.x}px ${position(style.backgroundPositionY, size.height - height) - offset.y}px`,
+    'background-position': `${posX}px ${posY}px`,
   };
 }
 
@@ -59,7 +73,7 @@ export function PageResize({ request, controller, scale, onClose }: {
       const transform = css.transform === 'none' ? '' : ` ${css.transform}`;
       return [{ kind: 'setStyle' as const, id, props: { transform: `translate(${-offset.x}px, ${-offset.y}px)${transform}` } }];
     });
-    const background = await preservedBackground(frameElement(pageId), current, offset);
+    const background = await preservedBackground(frameElement(pageId), current, { width, height }, offset);
     if (controller.getSnapshot().currentPageId !== pageId) { onClose(); return; }
     controller.applyBatch([
       { kind: 'setAttr', id: pageId, name: 'data-popost-width', value: String(width) },

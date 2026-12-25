@@ -136,6 +136,8 @@ export function ModelPicker({
       {showSearch && (
         <div className="wb-model-search-row">
           <input
+            id={`${id}-search`}
+            name={`${id}-search`}
             type="search"
             className="wb-input wb-model-search-input"
             aria-label={`${id} 搜索模型`}
@@ -199,6 +201,8 @@ export function ModelPicker({
       {showCustomInput && (
         <input
           ref={customInputRef}
+          id={`${id}-custom`}
+          name={`${id}-custom`}
           type="text"
           className="wb-input"
           aria-label={`${id} 自定义模型 ID`}
@@ -251,6 +255,8 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   const [notice, setNotice] = useState('');
 
   const actionSeqRef = useRef(0);
+  const baselineBaseUrlRef = useRef(config.baseUrl);
+  const baselineDefaultsRef = useRef<JobModels>({ ...config.defaults });
   const baseUrlDirtyRef = useRef(false);
   const dirtyDefaultsRef = useRef<Set<keyof JobModels>>(new Set());
   const videoExplicitlyClearedRef = useRef(false);
@@ -259,7 +265,10 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
 
   const busy = saving || clearingKey || refreshing;
   const closeLocked = saving || clearingKey;
-  const isDirty = baseUrlDirtyRef.current || apiKey.trim().length > 0 || dirtyDefaultsCount > 0;
+  const baseUrlChanged = configLoadFailed
+    ? baseUrlDirtyRef.current && baseUrl.trim() !== baselineBaseUrlRef.current.trim()
+    : baseUrl.trim() !== baselineBaseUrlRef.current.trim();
+  const isDirty = baseUrlChanged || apiKey.trim().length > 0 || dirtyDefaultsCount > 0;
 
   const requestClose = useCallback(() => {
     if (closeLocked) return;
@@ -294,6 +303,10 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !closeLocked) {
+        if (confirmClearKey) {
+          setConfirmClearKey(false);
+          return;
+        }
         if (confirmDiscardClose) {
           setConfirmDiscardClose(false);
           return;
@@ -303,7 +316,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [closeLocked, confirmDiscardClose, requestClose]);
+  }, [closeLocked, confirmClearKey, confirmDiscardClose, requestClose]);
 
   useEffect(() => {
     if (!isDirty) setConfirmDiscardClose(false);
@@ -317,7 +330,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
     if (e.key !== 'Tab' || !drawerRef.current) return;
     const focusables = Array.from(
       drawerRef.current.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], summary, [tabindex]:not([tabindex="-1"])',
       ),
     );
     if (focusables.length === 0) return;
@@ -380,7 +393,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
         }
       }
       const patch: Parameters<typeof api.updateConfig>[0] = {
-        ...(baseUrlDirtyRef.current || (!configLoadFailed && trimmedUrl !== config.baseUrl)
+        ...(baseUrlChanged || (!configLoadFailed && trimmedUrl !== config.baseUrl)
           ? { baseUrl: trimmedUrl }
           : {}),
         ...(trimmedKey ? { apiKey: trimmedKey } : {}),
@@ -388,6 +401,8 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
       };
       const updated = await api.updateConfig(patch);
       if (seq !== actionSeqRef.current) return;
+      baselineBaseUrlRef.current = updated.baseUrl;
+      baselineDefaultsRef.current = { ...updated.defaults };
       baseUrlDirtyRef.current = false;
       dirtyDefaultsRef.current.clear();
       setDirtyDefaultsCount(0);
@@ -438,6 +453,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
               if (persisted) {
                 effectiveUpdated = persisted;
                 autoSelectedVideo = preferred;
+                baselineDefaultsRef.current = { ...persisted.defaults };
                 setDefaults(persisted.defaults);
               }
             }
@@ -497,9 +513,19 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
           const freshCfg = await api.getConfig();
           if (seq !== actionSeqRef.current) return;
           effectiveCfg = freshCfg;
+          baselineBaseUrlRef.current = freshCfg.baseUrl;
+          baselineDefaultsRef.current = { ...freshCfg.defaults };
           if (!baseUrlDirtyRef.current) {
             setBaseUrl(freshCfg.baseUrl);
+          } else {
+            baseUrlDirtyRef.current = baseUrl.trim() !== freshCfg.baseUrl.trim();
           }
+          for (const key of Array.from(dirtyDefaultsRef.current)) {
+            if (defaults[key] === freshCfg.defaults[key]) {
+              dirtyDefaultsRef.current.delete(key);
+            }
+          }
+          setDirtyDefaultsCount(dirtyDefaultsRef.current.size);
           setDefaults((prev) => ({
             llm: dirtyDefaultsRef.current.has('llm') ? prev.llm : freshCfg.defaults.llm,
             image: dirtyDefaultsRef.current.has('image') ? prev.image : freshCfg.defaults.image,
@@ -563,7 +589,11 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
     if (key === 'video') {
       videoExplicitlyClearedRef.current = !value.trim();
     }
-    dirtyDefaultsRef.current.add(key);
+    if (value === baselineDefaultsRef.current[key]) {
+      dirtyDefaultsRef.current.delete(key);
+    } else {
+      dirtyDefaultsRef.current.add(key);
+    }
     setDirtyDefaultsCount(dirtyDefaultsRef.current.size);
     setDefaults((prev) => ({ ...prev, [key]: value }));
   };
@@ -653,8 +683,10 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
                 value={baseUrl}
                 disabled={busy}
                 onChange={(e) => {
-                  baseUrlDirtyRef.current = true;
-                  setBaseUrl(e.target.value);
+                  const next = e.target.value;
+                  baseUrlDirtyRef.current = next.trim() !== baselineBaseUrlRef.current.trim();
+                  setBaseUrl(next);
+                  if (err) setErr('');
                 }}
                 placeholder="https://your-maas.example"
               />
@@ -714,7 +746,10 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
                   autoComplete="off"
                   value={apiKey}
                   disabled={busy}
-                  onChange={(e) => setApiKey(e.target.value)}
+                  onChange={(e) => {
+                    setApiKey(e.target.value);
+                    if (err) setErr('');
+                  }}
                   placeholder="仅存本机受限配置，永不回传浏览器"
                 />
                 <button
@@ -731,14 +766,14 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
             </div>
 
             <div className="wb-row" style={{ justifyContent: 'space-between' }}>
-              <span className="wb-muted">已拉取模型：{catalog.all.length} 个（分类优先，全量兜底）</span>
+              <span className="wb-muted">已发现 {catalog.all.length} 个可用模型（已按用途分组）</span>
               <button
                 type="button"
                 className="wb-btn wb-btn-sm"
                 onClick={() => void handleRefreshModels()}
                 disabled={busy}
               >
-                {refreshing ? '拉取中...' : '刷新 /v1/models'}
+                {refreshing ? '拉取中...' : '刷新模型列表'}
               </button>
             </div>
 
@@ -759,9 +794,13 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
                 value={defaults.videoResolution}
                 disabled={busy}
                 onChange={(e) => {
-                  dirtyDefaultsRef.current.add('videoResolution');
-                  setDirtyDefaultsCount(dirtyDefaultsRef.current.size);
                   const value = e.target.value as JobModels['videoResolution'];
+                  if (value === baselineDefaultsRef.current.videoResolution) {
+                    dirtyDefaultsRef.current.delete('videoResolution');
+                  } else {
+                    dirtyDefaultsRef.current.add('videoResolution');
+                  }
+                  setDirtyDefaultsCount(dirtyDefaultsRef.current.size);
                   setDefaults((prev) => ({ ...prev, videoResolution: value }));
                 }}
               >
@@ -788,7 +827,11 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
                         className="wb-btn wb-btn-sm"
                         disabled={busy}
                         onClick={() => {
-                          dirtyDefaultsRef.current.add('videoResolution');
+                          if (suggested === baselineDefaultsRef.current.videoResolution) {
+                            dirtyDefaultsRef.current.delete('videoResolution');
+                          } else {
+                            dirtyDefaultsRef.current.add('videoResolution');
+                          }
                           setDirtyDefaultsCount(dirtyDefaultsRef.current.size);
                           setDefaults((prev) => ({ ...prev, videoResolution: suggested }));
                         }}
@@ -824,11 +867,18 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
                 <span className={`wb-badge ${config.tools.ocr ? 'wb-badge-ok' : 'wb-badge-warn'}`}>
                   本地 OCR {config.tools.ocr ? '就绪' : '未配置'}
                 </span>
-                <span className={`wb-badge ${config.tools.vision ? 'wb-badge-muted' : 'wb-badge-warn'}`}>
-                  本地视觉分析 {config.tools.vision ? '已配置' : '未配置'}
+                <span className={`wb-badge ${config.tools.vision ? 'wb-badge-ok' : 'wb-badge-warn'}`}>
+                  本地视觉分析 {config.tools.vision ? '就绪' : '未配置'}
                 </span>
               </div>
-              <details className="wb-label">
+              <details
+                className="wb-label"
+                onToggle={(e) => {
+                  if (e.currentTarget.open && typeof e.currentTarget.scrollIntoView === 'function') {
+                    e.currentTarget.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+                  }
+                }}
+              >
                 <summary>逐镜视觉质检配置</summary>
                 <p>设置 POPOST_VISION_PYTHON 为安装了 PyTorch、Transformers、OpenCV、NumPy 和 Pillow 的 Python 路径。POPOST_VISION_MODEL 指向本机 CLIP ViT-B/32 模型目录（含 model.safetensors 和处理器）。也可使用已缓存的 sentence-transformers/clip-ViT-B-32。</p>
                 <p>保存环境变量后重启工作台并重新质检。不会自动下载权重或上传视频，缺少视觉证据时无法验收。</p>

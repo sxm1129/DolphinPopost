@@ -7,6 +7,8 @@ interface Props {
   events: JobEvent[];
   trimming?: boolean;
   step?: 1 | 2 | 3 | 4;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
 }
 
 type LogFilter = 'all' | 'progress' | 'issues';
@@ -40,7 +42,7 @@ function formatLogTime(iso: string): string {
   return `${hh}:${mm}:${ss}`;
 }
 
-export function RightPreviewPanel({ job, events, trimming, step }: Props) {
+export function RightPreviewPanel({ job, events, trimming, step, collapsed = false, onToggleCollapse }: Props) {
   const [logsOpen, setLogsOpen] = useState(true);
   const [logFilter, setLogFilter] = useState<LogFilter>('all');
   const [mediaTab, setMediaTab] = useState<'anchor' | 'ref'>('anchor');
@@ -60,10 +62,10 @@ export function RightPreviewPanel({ job, events, trimming, step }: Props) {
       setMediaTab('anchor');
       setLogFilter('all');
     }
-    if (logsOpen && stickToBottomRef.current && logsBodyRef.current) {
+    if (!collapsed && logsOpen && stickToBottomRef.current && logsBodyRef.current) {
       logsBodyRef.current.scrollTop = logsBodyRef.current.scrollHeight;
     }
-  }, [lastEventId, logsOpen, job?.id, logFilter]);
+  }, [lastEventId, logsOpen, job?.id, logFilter, collapsed]);
 
   const { annotatedEvents, issueCount, progressCount } = useMemo(() => {
     let lastRunStartIdx = -1;
@@ -135,6 +137,28 @@ export function RightPreviewPanel({ job, events, trimming, step }: Props) {
     return null;
   }
 
+  if (collapsed && onToggleCollapse) {
+    return (
+      <aside className="wb-right wb-right-collapsed" aria-label="预览与执行日志">
+        <button
+          type="button"
+          className="wb-right-rail-btn"
+          aria-expanded={false}
+          title="展开预览与执行日志"
+          onClick={onToggleCollapse}
+        >
+          <span className="wb-right-rail-icon" aria-hidden="true">◂</span>
+          <span className="wb-right-rail-label">预览与日志</span>
+          {events.length > 0 && (
+            <span className={`wb-badge ${issueCount > 0 ? 'wb-badge-warn' : 'wb-badge-accent'}`}>
+              {events.length}
+            </span>
+          )}
+        </button>
+      </aside>
+    );
+  }
+
   const refVideo = job.assets?.find((a) => a.role === 'ref_video');
   const reference = job.assets?.find(a => a.role === 'person_image');
   const anchorAsset = job.assets?.find((a) => a.role === 'anchor_image');
@@ -160,7 +184,20 @@ export function RightPreviewPanel({ job, events, trimming, step }: Props) {
         <div className="wb-preview-stage wb-preview-stage-compact">
           <div className="wb-card-title">
             <span>执行日志视图</span>
-            <span className="wb-muted">{job.anchorStrategy === 'source_edit' ? '原视频编辑' : '按镜头复刻'}</span>
+            <div className="wb-row" style={{ gap: 6 }}>
+              <span className="wb-muted">{job.anchorStrategy === 'source_edit' ? '原视频编辑' : '按镜头复刻'}</span>
+              {onToggleCollapse && (
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-sm wb-right-collapse-btn"
+                  aria-expanded={true}
+                  title="收起预览与执行日志栏"
+                  onClick={onToggleCollapse}
+                >
+                  收起 ▸
+                </button>
+              )}
+            </div>
           </div>
           <span className="wb-muted">成片对比、质检与下载操作已在左侧主视图展开，此处保留运行日志便于排查。</span>
         </div>
@@ -168,7 +205,20 @@ export function RightPreviewPanel({ job, events, trimming, step }: Props) {
         <div className="wb-preview-stage">
           <div className="wb-card-title">
             <span>{trimming ? '素材核对' : '预览与对照'}</span>
-            <span className="wb-muted">{job.anchorStrategy === 'source_edit' ? '原视频编辑' : '按镜头复刻'}</span>
+            <div className="wb-row" style={{ gap: 6 }}>
+              <span className="wb-muted">{job.anchorStrategy === 'source_edit' ? '原视频编辑' : '按镜头复刻'}</span>
+              {onToggleCollapse && (
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-sm wb-right-collapse-btn"
+                  aria-expanded={true}
+                  title="收起预览与执行日志栏"
+                  onClick={onToggleCollapse}
+                >
+                  收起 ▸
+                </button>
+              )}
+            </div>
           </div>
 
           {trimming && !outputUrl && !anchorUrl && (

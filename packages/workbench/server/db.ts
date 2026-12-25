@@ -453,6 +453,7 @@ export class WorkbenchDb {
           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(input.id, input.jobId, input.role, input.filename, input.relPath, input.mime, input.sizeBytes, now);
+      this.db.prepare('UPDATE jobs SET updated_at = ? WHERE id = ?').run(now, input.jobId);
       this.db.exec('COMMIT;');
     } catch (err) {
       try {
@@ -479,10 +480,26 @@ export class WorkbenchDb {
   deleteAssetsByRoles(jobId: string, roles: readonly AssetRole[]): number {
     if (roles.length === 0) return 0;
     const placeholders = roles.map(() => '?').join(', ');
-    const info = this.db
-      .prepare(`DELETE FROM job_assets WHERE job_id = ? AND role IN (${placeholders})`)
-      .run(jobId, ...roles);
-    return Number(info.changes ?? 0);
+    const now = new Date().toISOString();
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const info = this.db
+        .prepare(`DELETE FROM job_assets WHERE job_id = ? AND role IN (${placeholders})`)
+        .run(jobId, ...roles);
+      const deleted = Number(info.changes ?? 0);
+      if (deleted > 0) {
+        this.db.prepare('UPDATE jobs SET updated_at = ? WHERE id = ?').run(now, jobId);
+      }
+      this.db.exec('COMMIT;');
+      return deleted;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore if already rolled back
+      }
+      throw err;
+    }
   }
 
   listAssets(jobId: string): JobAsset[] {

@@ -38,7 +38,7 @@ interface Props {
   loadingMore?: boolean;
   activeJobId: string | null;
   onSelect: (jobId: string) => void;
-  onCreate: (entry?: 'remake' | 'portrait') => void;
+  onCreate: (entry?: 'remake' | 'portrait' | 'source_edit') => void;
   onDelete: (jobId: string) => void | Promise<void>;
   onLoadMore?: () => void;
 }
@@ -54,7 +54,7 @@ export function SidebarJobs({
   onLoadMore,
 }: Props) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deletingIds, setDeletingIds] = useState<Record<string, true>>({});
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
   const splitRef = useRef<HTMLDivElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
@@ -67,6 +67,19 @@ export function SidebarJobs({
   }, [jobs, confirmDeleteId]);
 
   useEffect(() => {
+    if (!confirmDeleteId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
+      if (e.key === 'Escape' && !deletingIds[confirmDeleteId]) {
+        setConfirmDeleteId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [confirmDeleteId, deletingIds]);
+
+  useEffect(() => {
     if (!createMenuOpen) return;
     menuItemRefs.current[0]?.focus();
     const onPointerDown = (e: PointerEvent) => {
@@ -75,6 +88,8 @@ export function SidebarJobs({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
       if (e.key === 'Escape') {
         setCreateMenuOpen(false);
         toggleRef.current?.focus();
@@ -89,11 +104,16 @@ export function SidebarJobs({
   }, [createMenuOpen]);
 
   const handleConfirmDelete = async (jobId: string) => {
-    setDeletingId(jobId);
+    setDeletingIds((prev) => ({ ...prev, [jobId]: true }));
     try {
       await onDelete(jobId);
     } finally {
-      setDeletingId((prev) => (prev === jobId ? null : prev));
+      setDeletingIds((prev) => {
+        if (!prev[jobId]) return prev;
+        const next = { ...prev };
+        delete next[jobId];
+        return next;
+      });
       setConfirmDeleteId((prev) => (prev === jobId ? null : prev));
     }
   };
@@ -180,6 +200,19 @@ export function SidebarJobs({
                 <strong>一键换人（AI 导演）</strong>
                 <span>锁主角换脸，保留原声（4–15s）</span>
               </button>
+              <button
+                ref={(el) => { menuItemRefs.current[2] = el; }}
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setCreateMenuOpen(false);
+                  toggleRef.current?.focus();
+                  onCreate('source_edit');
+                }}
+              >
+                <strong>原视频自由编辑</strong>
+                <span>换物品 / 局部替换，保留原声（4–15s）</span>
+              </button>
             </div>
           )}
         </div>
@@ -196,8 +229,10 @@ export function SidebarJobs({
             : STATUS_META[job.status] ?? STATUS_META.draft;
           const isRunning = RUNNING_STATUSES.has(job.status);
           const isConfirming = confirmDeleteId === job.id;
-          const isDeleting = deletingId === job.id;
+          const isDeleting = Boolean(deletingIds[job.id]);
           const label = job.topic || job.title;
+          const compactLabel = label.replace(/\s+/g, ' ').trim();
+          const confirmLabel = compactLabel.length > 24 ? `${compactLabel.slice(0, 24)}…` : compactLabel;
           const shortTime = formatShortTime(job.createdAt);
           const modeTag =
             job.anchorStrategy === 'source_edit'
@@ -245,16 +280,15 @@ export function SidebarJobs({
 
               {isConfirming && (
                 <div className="wb-confirm-box">
-                  <div className="wb-confirm-text">
+                  <div className="wb-confirm-text" title={compactLabel}>
                     {isRunning
-                      ? `警告：任务「${label}」正在运行（${st.label}），删除将尝试中止当前可能计费的流水线并永久清理所有产物。确定删除吗？`
-                      : `删除「${label}」？将永久清理已生成的视频、音频和定妆照。`}
+                      ? `警告：任务「${confirmLabel}」正在运行（${st.label}），删除将尝试中止当前可能计费的流水线并永久清理所有产物。确定删除吗？`
+                      : `删除「${confirmLabel}」？将永久清理已生成的视频、音频和定妆照。`}
                   </div>
                   <div className="wb-row" style={{ justifyContent: 'flex-end', gap: 6 }}>
                     <button
                       type="button"
                       className="wb-btn wb-btn-sm"
-                      style={{ padding: '2px 8px', fontSize: 11 }}
                       disabled={isDeleting}
                       onClick={() => setConfirmDeleteId(null)}
                     >
@@ -263,7 +297,6 @@ export function SidebarJobs({
                     <button
                       type="button"
                       className="wb-btn wb-btn-danger wb-btn-sm"
-                      style={{ padding: '2px 8px', fontSize: 11 }}
                       disabled={isDeleting}
                       onClick={() => void handleConfirmDelete(job.id)}
                     >

@@ -5,13 +5,16 @@ import { DirectorDelivery } from './DirectorDelivery.tsx';
 import { QualityReview } from './QualityReview.tsx';
 import { useConfirmDialog } from './ConfirmDialog.tsx';
 
+let globalStudioOpenToken = 0;
+const latestStudioOpenTokenByJob = new Map<string, number>();
+
 interface Props {
   job: JobRecord;
   isLocked?: boolean;
   studioSessionActive?: boolean;
   onStudioSessionChange?: (jobId: string, active: boolean) => void;
   onJobUpdated?: (job: JobRecord) => void;
-  onGoStep?: (step: 2) => void;
+  onGoStep?: (step: 1 | 2 | 3 | 4) => void;
   onError: (msg: string) => void;
 }
 
@@ -167,6 +170,7 @@ export function Step4Deliver({
     return () => {
       mountedRef.current = false;
       openSeqRef.current += 1;
+      openingStudioRef.current = false;
       if (syncTimerRef.current !== null) {
         window.clearTimeout(syncTimerRef.current);
       }
@@ -184,7 +188,9 @@ export function Step4Deliver({
     closingStudioRef.current = false;
     approveConfirmOpenRef.current = false;
     externalTabOpenedRef.current = false;
+    studioRef.current = null;
     setOpeningStudio(false);
+    setSyncingStudio(false);
     setStudio(null);
     setEmbedStudio(false);
     setBlockedStudioUrl(null);
@@ -199,6 +205,8 @@ export function Step4Deliver({
       openingStudioRef.current = false;
       setOpeningStudio(false);
       externalTabOpenedRef.current = false;
+      studioSessionActiveRef.current = false;
+      studioRef.current = null;
       setStudio(null);
       setEmbedStudio(false);
       setBlockedStudioUrl(null);
@@ -211,13 +219,15 @@ export function Step4Deliver({
     const wasActive = prevStudioSessionActiveRef.current;
     prevStudioSessionActiveRef.current = studioSessionActive;
     if (wasActive === true && studioSessionActive === false) {
-      openSeqRef.current += 1;
-      openingStudioRef.current = false;
-      setOpeningStudio(false);
       externalTabOpenedRef.current = false;
+      studioRef.current = null;
       setStudio(null);
       setEmbedStudio(false);
       setBlockedStudioUrl(null);
+      if (!openingStudioRef.current) {
+        openSeqRef.current += 1;
+        setOpeningStudio(false);
+      }
     }
   }, [studioSessionActive]);
 
@@ -429,8 +439,9 @@ export function Step4Deliver({
   const hasAnyVideo = Boolean(job.result?.refClipMp4Url || job.result?.outputMp4Url);
 
   const refVideoAsset = job.assets?.find((a) => a.role === 'ref_video');
+  const refClipAsset = job.assets?.find((a) => a.role === 'ref_clip');
   const { outputUrl: outputSrc, reviewSheetUrl: reviewSheetSrc } = deliveryPreviewUrls(job);
-  const refClipSrc = withCacheBuster(job.result?.refClipMp4Url, refVideoAsset?.createdAt);
+  const refClipSrc = withCacheBuster(job.result?.refClipMp4Url, refClipAsset?.createdAt ?? refVideoAsset?.createdAt);
   useEffect(() => { seekOffset.current = 0; }, [job.id, refClipSrc, outputSrc]);
 
   const {
@@ -471,17 +482,31 @@ export function Step4Deliver({
   const handleOpenStudio = async (inline: boolean) => {
     if (!hasOutput || isLockedRef.current || openingStudioRef.current || syncingStudioRef.current || checkingRef.current || approveConfirmOpenRef.current) return;
     const seq = ++openSeqRef.current;
+    const targetJobId = job.id;
+    const hadExistingSessionAtStart = Boolean(
+      externalTabOpenedRef.current || studioSessionActiveRef.current || studioRef.current,
+    );
+    const openToken = ++globalStudioOpenToken;
+    latestStudioOpenTokenByJob.set(targetJobId, openToken);
     openingStudioRef.current = true;
     setOpeningStudio(true);
     setBlockedStudioUrl(null);
     onError('');
-    const targetJobId = job.id;
     const popup = !inline ? window.open('about:blank', '_blank') : null;
     try {
       const session = await api.openStudio(targetJobId);
       if (!mountedRef.current || jobIdRef.current !== targetJobId || seq !== openSeqRef.current) {
         if (popup && !popup.closed) popup.close();
-        if (!externalTabOpenedRef.current && !studioSessionActiveRef.current) {
+        const supersededByAnotherInstance = latestStudioOpenTokenByJob.get(targetJobId) !== openToken;
+        const shouldCloseStale = supersededByAnotherInstance
+          ? false
+          : jobIdRef.current !== targetJobId
+            ? !hadExistingSessionAtStart
+            : !externalTabOpenedRef.current &&
+              !studioSessionActiveRef.current &&
+              !openingStudioRef.current &&
+              !studioRef.current;
+        if (shouldCloseStale) {
           void api.closeStudio(targetJobId).catch(() => undefined);
         }
         return;
@@ -492,6 +517,7 @@ export function Step4Deliver({
         return;
       }
       onStudioSessionChangeRef.current?.(targetJobId, true);
+      studioRef.current = session;
       setStudio(session);
       if (inline) {
         setEmbedStudio(true);
@@ -516,6 +542,9 @@ export function Step4Deliver({
         onError(e instanceof Error ? e.message : String(e));
       }
     } finally {
+      if (latestStudioOpenTokenByJob.get(targetJobId) === openToken) {
+        latestStudioOpenTokenByJob.delete(targetJobId);
+      }
       if (seq === openSeqRef.current) {
         openingStudioRef.current = false;
       }
@@ -560,6 +589,7 @@ export function Step4Deliver({
     openingStudioRef.current = false;
     setOpeningStudio(false);
     externalTabOpenedRef.current = false;
+    studioSessionActiveRef.current = false;
     studioRef.current = null;
     setEmbedStudio(false);
     setStudio(null);
@@ -812,6 +842,7 @@ export function Step4Deliver({
               type="button"
               className={`wb-btn wb-btn-sm${audioSource === 'ref' ? ' wb-ab-active' : ''}`}
               aria-pressed={audioSource === 'ref'}
+              disabled={!hasAnyVideo}
               onClick={() => setAudioSource('ref')}
             >
               原片声
@@ -820,6 +851,7 @@ export function Step4Deliver({
               type="button"
               className={`wb-btn wb-btn-sm${audioSource === 'out' ? ' wb-ab-active' : ''}`}
               aria-pressed={audioSource === 'out'}
+              disabled={!hasAnyVideo}
               onClick={() => setAudioSource('out')}
             >
               成片声
@@ -831,7 +863,7 @@ export function Step4Deliver({
           </>}
         </div>
       </div>
-      {!director && studioNotice}
+      {!director && hasOutput && studioNotice}
       {voiceModeMismatchNotice && (
         <div className="wb-alert-warn" role="status">
           {voiceModeMismatchNotice}
@@ -930,7 +962,62 @@ export function Step4Deliver({
       </div>
     </>
   );
-  const tools = (
+  const emptyDraftDelivery = !hasOutput && !hasAnyVideo;
+  const tools = emptyDraftDelivery ? (
+    <div className="wb-card wb-empty-state">
+      <strong className="wb-empty-title">尚未生成复刻成片</strong>
+      <p className="wb-muted" style={{ margin: 0 }}>
+        完成成片渲染后，这里将提供原片/成片并排同步对比、逐帧检视、自动质检验收以及 Popost Video Studio 时间轴精修入口。
+      </p>
+      {onGoStep && (
+        <div className="wb-row" style={{ marginTop: 4 }}>
+          {job.plan ? (
+            <>
+              <button
+                type="button"
+                className="wb-btn wb-btn-primary"
+                onClick={() => onGoStep(isLocked ? 3 : 2)}
+              >
+                {isLocked ? '查看当前制作进度 →' : '前往步骤 ② 确认方案并生成 →'}
+              </button>
+              <button
+                type="button"
+                className="wb-btn"
+                onClick={() => onGoStep(1)}
+              >
+                返回步骤 ①
+              </button>
+            </>
+          ) : isLocked ? (
+            <>
+              <button
+                type="button"
+                className="wb-btn wb-btn-primary"
+                onClick={() => onGoStep(3)}
+              >
+                查看当前制作进度 →
+              </button>
+              <button
+                type="button"
+                className="wb-btn"
+                onClick={() => onGoStep(1)}
+              >
+                返回步骤 ①
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="wb-btn wb-btn-primary"
+              onClick={() => onGoStep(1)}
+            >
+              ← 前往步骤 ① 上传素材
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  ) : (
     <>
       {captionNotes.length > 0 && (
         <details className="wb-modal-details">

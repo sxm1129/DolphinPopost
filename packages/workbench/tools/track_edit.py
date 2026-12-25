@@ -15,6 +15,16 @@ except ImportError:
     raise
 
 
+def _clip_load_errors():
+    errors = [ImportError, OSError, ValueError, RuntimeError, KeyError, TypeError]
+    try:
+        from safetensors import SafetensorError
+        errors.append(SafetensorError)
+    except Exception:
+        pass
+    return tuple(errors)
+
+
 def area(box):
     return box[2]*box[3]
 
@@ -252,7 +262,7 @@ def track(request, detect=None):
                 seeds, merged = selection
             else:
                 merged = associate(frames, cuts, seeds, times, match)
-        except (ImportError, OSError):
+        except _clip_load_errors():
             return {"error": "identity_unavailable"}
         if merged is None:
             return {"error": "conflict"}
@@ -341,6 +351,6 @@ if __name__ == "__main__":
     else:
         try:
             result = track(request)
-        except (ImportError, OSError, ValueError, cv.error):
+        except (*_clip_load_errors(), cv.error):
             result = {"error": "unavailable"}
     print(json.dumps(result, separators=(",", ":"), allow_nan=False))

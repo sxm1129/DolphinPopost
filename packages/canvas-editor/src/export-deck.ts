@@ -1,4 +1,11 @@
 /** Shared browser export for the local Skill and the web workbench. */
+import { defaultTreeAdapter, html as p5Html, parse, serializeOuter } from 'parse5';
+import type { DefaultTreeAdapterMap } from 'parse5';
+import { STATIC_CSP } from './app/static-html';
+
+type P5Node = DefaultTreeAdapterMap['node'];
+type P5Element = DefaultTreeAdapterMap['element'];
+
 export const EXPORT_FORMATS = ['png', 'jpg', 'svg', 'psd', 'html', 'pdf'] as const;
 export type ExportFormat = (typeof EXPORT_FORMATS)[number];
 export interface ExportOptions {
@@ -25,6 +32,56 @@ const downloadBlob = (blob: Blob, filename: string): void => {
   setTimeout(() => URL.revokeObjectURL(url), 3000);
 };
 
+const LOCAL_EXPORT_CSP =
+  "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; base-uri 'self'";
+
+const stripCspMetas = (children: P5Node[]): void => {
+  for (let i = children.length - 1; i >= 0; i--) {
+    const child = children[i];
+    if (!child || !defaultTreeAdapter.isElementNode(child)) continue;
+    const isCspMeta =
+      child.tagName === 'meta' &&
+      child.attrs.some((a) => a.name.toLowerCase() === 'http-equiv' && a.value.trim().toLowerCase() === 'content-security-policy');
+    if (isCspMeta) {
+      children.splice(i, 1);
+      continue;
+    }
+    const nested = 'content' in child ? child.content.childNodes : child.childNodes;
+    stripCspMetas(nested);
+  }
+};
+
+/** Prepare a static-HTML deck for local iframe staging: replace prior CSP metas so same-origin CSS can load. */
+export const prepareLocalStageHtml = (source: string, origin: string): string => {
+  const doc = parse(source, { scriptingEnabled: false });
+  const root = doc.childNodes.find((n): n is P5Element => defaultTreeAdapter.isElementNode(n) && n.tagName === 'html');
+  if (!root) return source;
+  stripCspMetas(root.childNodes);
+  let head = root.childNodes.find((n): n is P5Element => defaultTreeAdapter.isElementNode(n) && n.tagName === 'head');
+  if (!head) {
+    head = defaultTreeAdapter.createElement('head', p5Html.NS.HTML, []);
+    const first = root.childNodes[0];
+    if (first) defaultTreeAdapter.insertBefore(root, head, first);
+    else defaultTreeAdapter.appendChild(root, head);
+  }
+  const baseEl = defaultTreeAdapter.createElement('base', p5Html.NS.HTML, [{ name: 'href', value: `${origin}/pages/` }]);
+  const cspEl = defaultTreeAdapter.createElement('meta', p5Html.NS.HTML, [
+    { name: 'data-pp-export-csp', value: '1' },
+    { name: 'http-equiv', value: 'Content-Security-Policy' },
+    { name: 'content', value: LOCAL_EXPORT_CSP },
+  ]);
+  const firstHeadChild = head.childNodes[0];
+  if (firstHeadChild) {
+    defaultTreeAdapter.insertBefore(head, baseEl, firstHeadChild);
+    defaultTreeAdapter.insertBefore(head, cspEl, firstHeadChild);
+  } else {
+    defaultTreeAdapter.appendChild(head, baseEl);
+    defaultTreeAdapter.appendChild(head, cspEl);
+  }
+  const hasDoctype = doc.childNodes.some((n) => defaultTreeAdapter.isDocumentTypeNode(n));
+  return (hasDoctype ? '<!DOCTYPE html>\n' : '') + serializeOuter(root);
+};
+
 export const loadExportStage = async (html: string, local = false): Promise<{ frame: HTMLIFrameElement; doc: Document }> => {
   const frame = document.createElement('iframe');
   frame.setAttribute('sandbox', 'allow-same-origin');
@@ -34,7 +91,7 @@ export const loadExportStage = async (html: string, local = false): Promise<{ fr
   const loaded = new Promise<void>((resolve) => {
     frame.onload = () => resolve();
   });
-  frame.srcdoc = local ? html.replace(/<head>/i, `<head><base href="${location.origin}/pages/"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; base-uri 'self'">`) : html;
+  frame.srcdoc = local ? prepareLocalStageHtml(html, location.origin) : html;
   document.body.append(frame);
   await loaded;
   const doc = frame.contentDocument;
@@ -90,6 +147,11 @@ export const exportDeck = async (options: ExportOptions, progress: ExportProgres
       if (options.format === 'html') {
         const clone = doc.documentElement.cloneNode(true) as HTMLElement;
         clone.querySelector('base')?.remove();
+        const exportCsp = clone.querySelector('meta[data-pp-export-csp]');
+        if (exportCsp) {
+          exportCsp.removeAttribute('data-pp-export-csp');
+          exportCsp.setAttribute('content', STATIC_CSP);
+        }
         topLevelSlides(clone).forEach((page, at) => {
           if (index !== at) page.remove();
         });
