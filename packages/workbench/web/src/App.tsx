@@ -580,7 +580,10 @@ export function App() {
       const pending = initialCatalog.current ?? (!config ? api.listMaasModels() : null);
       const catalog = pending ? await pending.catch(() => models) : models;
       if (seq !== selectSeqRef.current || (generation && generation !== maasFetchSeqRef.current)) return;
-      const video = defaultVideoModel(catalog);
+      const video =
+        config && !configLoadFailed && !config.defaults.video.trim()
+          ? defaultVideoModel(catalog)
+          : undefined;
       const currentRes = config?.defaults.videoResolution ?? '480P';
       const nextRes = video ? pickSupportedVideoResolution(catalog.meta?.[video], currentRes) : currentRes;
       const modelPatch = video
@@ -841,7 +844,7 @@ export function App() {
               <div className="wb-empty-hero-head">
                 <h2 style={{ margin: 0 }}>选择爆款视频复刻入口</h2>
                 <p className="wb-muted" style={{ margin: 0 }}>
-                  先在本机免费拆解镜头与字幕，确认方案与费用后再调用 MaaS 生成视频（默认优先使用普通版 HappyWan）。
+                  先在本机免费拆解镜头与字幕，确认方案与费用后再调用 MaaS 生成视频。
                 </p>
               </div>
               <div className="wb-entry-cards" aria-label="爆款视频复刻主流程入口">

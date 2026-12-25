@@ -375,11 +375,12 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  editPreflight: (jobId: string, confirmation: EditConfirmation) =>
+  editPreflight: (jobId: string, confirmation: EditConfirmation, signal?: AbortSignal) =>
     requestJson<{ preflight: EditPreflight }>(`/api/jobs/${encodeURIComponent(jobId)}/edit-preflight`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(confirmation),
+      signal,
     }),
 
   startProduce: (jobId: string, confirmation?: (ConfirmedPlan & { confirmSourceEdit?: never }) | TicketedEdit) =>

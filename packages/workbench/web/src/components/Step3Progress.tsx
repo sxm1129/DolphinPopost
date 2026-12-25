@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { JobRecord, JobStage, JobStatus } from '../../../shared/types.ts';
+import { selectionContext, type JobRecord, type JobStage, type JobStatus } from '../../../shared/types.ts';
 import { api } from '../api.ts';
 import { getReanalyzeWarning } from '../hooks/useJobDraft.ts';
 import { requiresMultiShotCostConfirm } from './Step2ReviewPlan.tsx';
@@ -189,7 +189,12 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
     setReanalyzing(true);
     onError('');
     try {
-      const res = await api.startAnalyze(jobIdAtStart, undefined, job.plan?.portraitEdit);
+      const res = await api.startAnalyze(
+        jobIdAtStart,
+        undefined,
+        job.plan?.portraitEdit,
+        job.plan?.director ? { context: selectionContext(job) } : undefined,
+      );
       if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
       if (res.job) onJobUpdatedRef.current(res.job);
     } catch (e) {

@@ -1202,7 +1202,7 @@ export function Step1Inputs({
                 config?.defaults.video.trim()
                   ? `沿用默认 (${config.defaults.video.trim()})`
                   : recommendedVideo
-                    ? `默认普通版 HappyWan (${recommendedVideo})`
+                    ? `平台默认 (${recommendedVideo})`
                     : '-- 请选择模型 --'
               }
               disabled={controlsDisabled}
@@ -1212,7 +1212,7 @@ export function Step1Inputs({
             />
             {!draft.models.video.trim() && !config?.defaults.video.trim() && recommendedVideo && (
               <span className="wb-muted" style={{ fontSize: 11 }}>
-                未单独指定时，启动后默认使用普通版 HappyWan（{recommendedVideo}）。
+                未单独指定时，启动后默认使用平台声明的默认视频模型（{recommendedVideo}）。
               </span>
             )}
           </div>

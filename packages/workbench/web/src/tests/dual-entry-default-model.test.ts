@@ -2,12 +2,15 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { GroupedModels, JobRecord, WorkbenchPublicConfig } from '../../../shared/types.ts';
+import { selectionContext, type GroupedModels, type JobRecord, type WorkbenchPublicConfig } from '../../../shared/types.ts';
 import { App } from '../App.tsx';
 import { DEFAULT_JOB_TITLE, EMPTY_MODELS, FALLBACK_CONFIG } from '../api.ts';
+import { DirectorStart } from '../components/DirectorStart.tsx';
+import { EditPreflightReview } from '../components/EditPreflightReview.tsx';
 import { SettingsDrawer } from '../components/SettingsDrawer.tsx';
 import { Step1Inputs } from '../components/Step1Inputs.tsx';
 import { computeConfirmBlockers, Step2ReviewPlan } from '../components/Step2ReviewPlan.tsx';
+import { Step3Progress } from '../components/Step3Progress.tsx';
 
 let container: HTMLElement;
 let root: Root;
@@ -73,14 +76,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('dual entry cards & happywan default flows', () => {
+describe('dual entry cards, metadata default video model & P2 UI regressions', () => {
   it('renders dual entry cards in App empty state and creates shot-by-shot vs portrait jobs cleanly', async () => {
-    const happywan = 'provider/happywan';
+    const defaultVid = 'provider/video-default';
     const catalog: GroupedModels = {
       ...EMPTY_MODELS,
-      video: [happywan],
-      all: [happywan],
-      meta: { [happywan]: { available: true } },
+      video: [defaultVid],
+      all: [defaultVid],
+      meta: { [defaultVid]: { available: true, isDefault: true } },
     };
     const jobs: JobRecord[] = [];
     const request = vi.fn(async (url: string, init?: RequestInit) => {
@@ -119,16 +122,16 @@ describe('dual entry cards & happywan default flows', () => {
     const postBodies = request.mock.calls
       .filter(([url, init]) => url === '/api/jobs' && init?.method === 'POST')
       .map(([, init]) => JSON.parse(String(init!.body)));
-    expect(postBodies[0]).toEqual({ title: DEFAULT_JOB_TITLE, models: { video: happywan } });
+    expect(postBodies[0]).toEqual({ title: DEFAULT_JOB_TITLE, models: { video: defaultVid } });
   });
 
   it('creates an explicit portrait task from the second empty-state entry card and opens DirectorStart', async () => {
-    const happywan = 'provider/happywan';
+    const defaultVid = 'provider/video-default';
     const catalog: GroupedModels = {
       ...EMPTY_MODELS,
-      video: [happywan],
-      all: [happywan],
-      meta: { [happywan]: { available: true } },
+      video: [defaultVid],
+      all: [defaultVid],
+      meta: { [defaultVid]: { available: true, isDefault: true } },
     };
     const request = vi.fn(async (url: string, init?: RequestInit) => {
       if (url === '/api/config') return Response.json(makeConfig());
@@ -163,22 +166,22 @@ describe('dual entry cards & happywan default flows', () => {
       anchorStrategy: 'source_edit',
       editTarget: 'person',
       voiceMode: 'native_host',
-      models: { video: happywan },
+      models: { video: defaultVid },
     });
   });
 
-  it('auto-selects and persists happywan + compatible resolution in SettingsDrawer when defaults.video is empty', async () => {
-    const happywan = 'provider/happywan';
+  it('auto-selects and persists platform-default video + compatible resolution on initial SettingsDrawer connect', async () => {
+    const defaultVid = 'provider/video-default';
     const initialCfg = makeConfig({ baseUrl: '', hasApiKey: false });
     const savedInitial = makeConfig();
-    const savedWithHappywan = makeConfig({
-      defaults: { llm: '', image: '', video: happywan, videoResolution: '720P', tts: '' },
+    const savedWithDefault = makeConfig({
+      defaults: { llm: '', image: '', video: defaultVid, videoResolution: '720P', tts: '' },
     });
     const catalog: GroupedModels = {
       ...EMPTY_MODELS,
-      video: [happywan],
-      all: [happywan],
-      meta: { [happywan]: { available: true, supportedResolutions: ['720P', '1080P'] } },
+      video: [defaultVid],
+      all: [defaultVid],
+      meta: { [defaultVid]: { available: true, isDefault: true, supportedResolutions: ['720P', '1080P'] } },
     };
 
     const putPayloads: unknown[] = [];
@@ -187,7 +190,7 @@ describe('dual entry cards & happywan default flows', () => {
       if (url === '/api/config' && init?.method === 'PUT') {
         putPayloads.push(JSON.parse(String(init.body)));
         putCount += 1;
-        return Response.json(putCount === 1 ? savedInitial : savedWithHappywan);
+        return Response.json(putCount === 1 ? savedInitial : savedWithDefault);
       }
       if (url === '/api/maas/models') return Response.json(catalog);
       return Response.json({});
@@ -224,18 +227,19 @@ describe('dual entry cards & happywan default flows', () => {
 
     expect(putPayloads).toEqual([
       { baseUrl: 'https://maas.example.test', apiKey: 'sk-new-key' },
-      { defaults: { video: happywan, videoResolution: '720P' } },
+      { defaults: { video: defaultVid, videoResolution: '720P' } },
     ]);
-    expect(onSaved).toHaveBeenLastCalledWith(savedWithHappywan, catalog, 'connected', '');
-    expect(container.textContent).toContain(`已连接并自动设为默认视频模型 ${happywan}`);
+    expect(onSaved).toHaveBeenLastCalledWith(savedWithDefault, catalog, 'connected', '');
+    expect(container.textContent).toContain(`已连接并自动设为默认视频模型 ${defaultVid}`);
   });
 
-  it('auto-binds happywan before analyze in Step1Inputs and falls back to happywan in DirectorStart without custom metadata', async () => {
-    const happywan = 'provider/happywan';
+  it('auto-binds platform-default video before analyze in Step1Inputs and falls back cleanly in DirectorStart', async () => {
+    const defaultVid = 'provider/video-default';
     const catalog: GroupedModels = {
       ...EMPTY_MODELS,
-      video: [happywan],
-      all: [happywan],
+      video: [defaultVid],
+      all: [defaultVid],
+      meta: { [defaultVid]: { available: true, isDefault: true } },
     };
     const job = makeJob({
       assets: [
@@ -276,7 +280,6 @@ describe('dual entry cards & happywan default flows', () => {
       ),
     );
 
-    // Click analyze without manually selecting a video model -> auto-binds happywan first
     const analyzeBtn = [...container.querySelectorAll('button')].find((b) =>
       b.textContent?.includes('开始本地拆解'),
     );
@@ -286,10 +289,9 @@ describe('dual entry cards & happywan default flows', () => {
       ['/api/jobs/job-1/analyze', 'POST'],
     ]);
     expect(JSON.parse(String(request.mock.calls[0]![1]!.body))).toEqual({
-      models: { video: happywan },
+      models: { video: defaultVid },
     });
 
-    // Switch via Dual Entry Card to 一键换人 -> persists source_edit/person and opens DirectorStart with happywan fallback
     const portraitCard = [...container.querySelectorAll('button')].find((b) =>
       b.textContent?.includes('一键换人（4–15s）'),
     );
@@ -305,20 +307,20 @@ describe('dual entry cards & happywan default flows', () => {
       editTarget: 'person',
     });
     const directorSelect = container.querySelector<HTMLSelectElement>('#director-video');
-    expect(directorSelect?.value).toBe(happywan);
-    expect(container.textContent).toContain('默认普通版 HappyWan');
+    expect(directorSelect?.value).toBe(defaultVid);
+    expect(container.textContent).toContain('平台默认视频模型');
   });
 
   it('does not clobber recovered video default on SettingsDrawer refresh and preserves explicit clear across saves', async () => {
-    const happywan = 'provider/happywan';
+    const defaultVid = 'provider/video-default';
     const savedOnDisk = makeConfig({
-      defaults: { llm: 'llm-1', image: 'img-1', video: 'provider/seedance-2.0', videoResolution: '1080P', tts: 'tts-1' },
+      defaults: { llm: 'llm-1', image: 'img-1', video: 'provider/video-alt', videoResolution: '1080P', tts: 'tts-1' },
     });
     const catalog: GroupedModels = {
       ...EMPTY_MODELS,
-      video: [happywan, 'provider/seedance-2.0'],
-      all: [happywan, 'provider/seedance-2.0'],
-      meta: { [happywan]: { available: true, supportedResolutions: ['720P', '1080P'] } },
+      video: [defaultVid, 'provider/video-alt'],
+      all: [defaultVid, 'provider/video-alt'],
+      meta: { [defaultVid]: { available: true, isDefault: true, supportedResolutions: ['720P', '1080P'] } },
     };
 
     const request = vi.fn(async (url: string) => {
@@ -342,7 +344,7 @@ describe('dual entry cards & happywan default flows', () => {
 
     const refreshBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('刷新'));
     await act(async () => refreshBtn!.click());
-    expect(container.querySelector<HTMLSelectElement>('#settings-model-video')?.value).toBe('provider/seedance-2.0');
+    expect(container.querySelector<HTMLSelectElement>('#settings-model-video')?.value).toBe('provider/video-alt');
     expect(container.querySelector<HTMLSelectElement>('#settings-video-resolution')?.value).toBe('1080P');
 
     // Explicit clear of video default must survive a second save in the same open drawer
@@ -377,23 +379,153 @@ describe('dual entry cards & happywan default flows', () => {
     });
     const saveBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '保存配置')!;
     await act(async () => saveBtn.click());
-    // Second save in same open drawer (changing resolution) must NOT auto-refill happywan
     const resSelect = container.querySelector<HTMLSelectElement>('#settings-video-resolution')!;
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(resSelect, '720P');
       resSelect.dispatchEvent(new Event('change', { bubbles: true }));
     });
     await act(async () => saveBtn.click());
-    expect(putBodies).toEqual([{ defaults: { video: '' } }, { defaults: { videoResolution: '720P' } }]);
+    expect(putBodies).toEqual([
+      { defaults: { video: '' } },
+      { defaults: { videoResolution: '720P' } },
+    ]);
   });
 
-  it('auto-binds happywan even when user selects another model and switches back to empty default in Step2ReviewPlan', async () => {
-    const happywan = 'provider/happywan';
+  it('P2-4: preserves explicitly cleared defaults.video across reopen AND configLoadFailed recovery on refresh/save', async () => {
+    const defaultVid = 'provider/video-default';
+    const clearedOnDisk = makeConfig({
+      defaults: { llm: 'llm-1', image: 'img-1', video: '', videoResolution: '1080P', tts: 'tts-1' },
+    });
     const catalog: GroupedModels = {
       ...EMPTY_MODELS,
-      video: [happywan, 'provider/alt-vid'],
-      all: [happywan, 'provider/alt-vid'],
-      meta: { [happywan]: { available: true, supportedResolutions: ['720P', '1080P'] } },
+      llm: ['llm-1', 'llm-2'],
+      video: [defaultVid, 'provider/video-alt'],
+      all: ['llm-1', 'llm-2', defaultVid, 'provider/video-alt'],
+      meta: { [defaultVid]: { available: true, isDefault: true, supportedResolutions: ['720P', '1080P'] } },
+    };
+
+    const putBodies: unknown[] = [];
+    const request = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/config' && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body));
+        putBodies.push(body);
+        return Response.json({
+          ...clearedOnDisk,
+          defaults: { ...clearedOnDisk.defaults, ...body.defaults },
+        });
+      }
+      if (url === '/api/config') return Response.json(clearedOnDisk);
+      if (url === '/api/maas/models') return Response.json(catalog);
+      return Response.json({});
+    });
+    vi.stubGlobal('fetch', request);
+
+    // Case A: Reopened SettingsDrawer with cleared defaults.video === ""
+    act(() =>
+      root.render(
+        createElement(SettingsDrawer, {
+          config: clearedOnDisk,
+          models: catalog,
+          onClose: vi.fn(),
+          onSaved: vi.fn(),
+        }),
+      ),
+    );
+
+    const refreshBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('刷新'))!;
+    await act(async () => refreshBtn.click());
+    expect(container.querySelector<HTMLSelectElement>('#settings-model-video')?.value).toBe('');
+
+    const llmSelect = container.querySelector<HTMLSelectElement>('#settings-model-llm')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(llmSelect, 'llm-2');
+      llmSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const saveBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '保存配置')!;
+    await act(async () => saveBtn.click());
+    expect(putBodies).toEqual([{ defaults: { llm: 'llm-2' } }]);
+
+    // Case B: configLoadFailed=true recovers configured gateway whose defaults.video === ""
+    putBodies.length = 0;
+    act(() => root.unmount());
+    root = createRoot(container);
+    act(() =>
+      root.render(
+        createElement(SettingsDrawer, {
+          config: FALLBACK_CONFIG,
+          models: EMPTY_MODELS,
+          configLoadFailed: true,
+          onClose: vi.fn(),
+          onSaved: vi.fn(),
+        }),
+      ),
+    );
+    const recoverRefreshBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('刷新'))!;
+    await act(async () => recoverRefreshBtn.click());
+    expect(container.querySelector<HTMLSelectElement>('#settings-model-video')?.value).toBe('');
+
+    const recoverLlm = container.querySelector<HTMLSelectElement>('#settings-model-llm')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(recoverLlm, 'llm-2');
+      recoverLlm.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const recoverSaveBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '保存配置')!;
+    await act(async () => recoverSaveBtn.click());
+    expect(putBodies).toEqual([{ defaults: { llm: 'llm-2' } }]);
+  });
+
+  it('[R1-3] App.handleCreateJob does not override user defaults before GET /api/config resolves', async () => {
+    const defaultVid = 'provider/video-default';
+    const catalog: GroupedModels = {
+      ...EMPTY_MODELS,
+      video: [defaultVid, 'user/custom-vid'],
+      all: [defaultVid, 'user/custom-vid'],
+      meta: { [defaultVid]: { available: true, isDefault: true, supportedResolutions: ['720P'] } },
+    };
+    const postedBodies: unknown[] = [];
+    vi.stubGlobal(
+      'EventSource',
+      class {
+        addEventListener() {}
+        close() {}
+      },
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === '/api/config') {
+          // Keep GET /api/config pending while user clicks "+ 新建"
+          return await new Promise<Response>(() => {});
+        }
+        if (url === '/api/jobs' && init?.method === 'POST') {
+          postedBodies.push(JSON.parse(String(init.body)));
+          return Response.json({ job: makeJob({ models: { llm: '', image: '', video: 'user/custom-vid', videoResolution: '1080P', tts: '' } }) });
+        }
+        if (url.startsWith('/api/jobs')) return Response.json({ jobs: [], total: 0 });
+        if (url === '/api/maas/models') return Response.json(catalog);
+        return Response.json({});
+      }),
+    );
+
+    await act(async () => {
+      root.render(createElement(App));
+      await Promise.resolve();
+    });
+
+    const createBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('新建'));
+    expect(createBtn).toBeDefined();
+    await act(async () => createBtn!.click());
+    expect(postedBodies).toHaveLength(1);
+    expect((postedBodies[0] as Record<string, unknown>).models).toBeUndefined();
+  });
+
+  it('auto-binds platform-default video when user switches back to empty default in Step2ReviewPlan', async () => {
+    const defaultVid = 'provider/video-default';
+    const catalog: GroupedModels = {
+      ...EMPTY_MODELS,
+      video: [defaultVid, 'provider/alt-vid'],
+      all: [defaultVid, 'provider/alt-vid'],
+      meta: { [defaultVid]: { available: true, isDefault: true, supportedResolutions: ['720P', '1080P'] } },
     };
     const plan = {
       planVersion: 'v1',
@@ -414,7 +546,7 @@ describe('dual entry cards & happywan default flows', () => {
       }
       if (url === '/api/jobs/job-1/plan' && init?.method === 'PATCH') {
         return Response.json({
-          job: { ...job, models: { ...job.models, video: happywan, videoResolution: '720P' } },
+          job: { ...job, models: { ...job.models, video: defaultVid, videoResolution: '720P' } },
         });
       }
       return Response.json({ job });
@@ -433,7 +565,6 @@ describe('dual entry cards & happywan default flows', () => {
       ),
     );
 
-    // Pick alt-vid, then switch back to empty default placeholder ""
     const videoSelect = container.querySelector<HTMLSelectElement>('#step2-model-video')!;
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(videoSelect, 'provider/alt-vid');
@@ -453,17 +584,17 @@ describe('dual entry cards & happywan default flows', () => {
     )!;
     await act(async () => confirmProduce.click());
 
-    // Must auto-bind happywan + 720P (NOT send empty video "") and pause for refreshed quote confirmation
-    expect(patches).toEqual([{ models: { video: happywan, videoResolution: '720P' } }]);
+    expect(patches).toEqual([{ models: { video: defaultVid, videoResolution: '720P' } }]);
     expect(request.mock.calls.some(([url]) => url === '/api/jobs/job-1/produce')).toBe(false);
   });
 
-  it('returns to DirectorStart on an existing portrait job without false mode-reset confirmation and uses fresh selectionContext', async () => {
-    const happywan = 'provider/happywan';
+  it('returns to DirectorStart on an existing portrait job without false mode-reset confirmation', async () => {
+    const defaultVid = 'provider/video-default';
     const catalog: GroupedModels = {
       ...EMPTY_MODELS,
-      video: [happywan],
-      all: [happywan],
+      video: [defaultVid],
+      all: [defaultVid],
+      meta: { [defaultVid]: { available: true, isDefault: true } },
     };
     const portraitJob = makeJob({
       anchorStrategy: 'source_edit',
@@ -511,7 +642,6 @@ describe('dual entry cards & happywan default flows', () => {
       ),
     );
 
-    // Clicking 一键换人 on an already-portrait job with no edits must NOT prompt destructive reset or PATCH
     const portraitCard = [...container.querySelectorAll('button')].find((b) =>
       b.textContent?.includes('一键换人（4–15s）'),
     )!;
@@ -522,12 +652,12 @@ describe('dual entry cards & happywan default flows', () => {
   });
 
   it('supports inline video model/resolution selection and fallbackVideoModel in Step2ReviewPlan', async () => {
-    const happywan = 'provider/happywan';
+    const defaultVid = 'provider/video-default';
     const catalog: GroupedModels = {
       ...EMPTY_MODELS,
-      video: [happywan, 'provider/alt-vid'],
-      all: [happywan, 'provider/alt-vid'],
-      meta: { [happywan]: { available: true, supportedResolutions: ['720P', '1080P'] } },
+      video: [defaultVid, 'provider/alt-vid'],
+      all: [defaultVid, 'provider/alt-vid'],
+      meta: { [defaultVid]: { available: true, isDefault: true, supportedResolutions: ['720P', '1080P'] } },
     };
     const plan = {
       referenceDurationSec: 6,
@@ -538,7 +668,6 @@ describe('dual entry cards & happywan default flows', () => {
       shots: [{ id: 'host-01', kind: 'host_talk' as const, seconds: 6, aspect: '9:16' as const, prompt: '画面' }],
     };
 
-    // Blocker unblocked when fallbackVideoModel is present
     const gate = computeConfirmBlockers({
       hasPersonImage: false,
       hasAnchorAsset: false,
@@ -549,7 +678,7 @@ describe('dual entry cards & happywan default flows', () => {
       rewriteWarningAcked: true,
       config: makeConfig(),
       videoModel: '',
-      fallbackVideoModel: happywan,
+      fallbackVideoModel: defaultVid,
       ttsModel: '',
     });
     expect(gate.blockers).toEqual([]);
@@ -561,7 +690,7 @@ describe('dual entry cards & happywan default flows', () => {
         return Response.json({ job: { ...job, models: { ...job.models, ...body.models } } });
       }
       if (url === '/api/jobs/job-1/plan' && init?.method === 'PATCH') {
-        return Response.json({ job: { ...job, models: { ...job.models, video: happywan, videoResolution: '720P' } } });
+        return Response.json({ job: { ...job, models: { ...job.models, video: defaultVid, videoResolution: '720P' } } });
       }
       return Response.json({ job });
     });
@@ -582,16 +711,224 @@ describe('dual entry cards & happywan default flows', () => {
     expect(container.querySelector('#step2-model-video')).not.toBeNull();
     expect(container.querySelector('#step2-video-resolution')).not.toBeNull();
     const applyBtn = [...container.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes(`应用 ${happywan} 并刷新报价`),
+      b.textContent?.includes(`应用 ${defaultVid} 并刷新报价`),
     );
     await act(async () => applyBtn!.click());
-
     expect(request.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
       ['/api/jobs/job-1', 'PATCH'],
       ['/api/jobs/job-1/plan', 'PATCH'],
     ]);
     expect(JSON.parse(String(request.mock.calls[0]![1]!.body))).toEqual({
-      models: { video: happywan, videoResolution: '720P' },
+      models: { video: defaultVid, videoResolution: '720P' },
     });
+  });
+
+  it('P2-3: EditPreflightReview aborts in-flight /edit-preflight on cancel or unmount and clamps >24.85d expiry timer', async () => {
+    const signals: AbortSignal[] = [];
+    const request = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.signal) signals.push(init.signal);
+      return await new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+      });
+    });
+    vi.stubGlobal('fetch', request);
+    const cancel = vi.fn();
+    const mkProps = () => ({
+      jobId: 'job-1',
+      portrait: true,
+      disabled: false,
+      prepare: async () => ({
+        confirmClips: true as const,
+        confirmSourceEdit: true as const,
+        planVersion: 'v1',
+        confirmedQuote: 'q1',
+        confirmedPlan: makeJob().plan ?? ({} as NonNullable<JobRecord['plan']>),
+      }),
+      submit: vi.fn(),
+      cancel,
+      children: createElement('div', null, 'summary'),
+    });
+
+    act(() => root.render(createElement(EditPreflightReview, mkProps())));
+
+    const checkBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('同意上传并预检'))!;
+    await act(async () => {
+      checkBtn.click();
+      await Promise.resolve();
+    });
+    expect(signals[0]?.aborted).toBe(false);
+
+    // 1. Clicking 返回修改 aborts without flashing an AbortError alert
+    const backBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('返回修改'))!;
+    await act(async () => backBtn.click());
+    expect(signals[0]?.aborted).toBe(true);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+
+    // 2. Unmounting while preflight is in-flight also aborts the request
+    await act(async () => {
+      checkBtn.click();
+      await Promise.resolve();
+    });
+    expect(signals[1]?.aborted).toBe(false);
+    act(() => root.unmount());
+    expect(signals[1]?.aborted).toBe(true);
+
+    // 3. Far-future expiresAt (> 24.85 days) clamps setTimeout delay to <= 2_147_483_647 and does not immediately expire
+    root = createRoot(container);
+    vi.useFakeTimers();
+    try {
+      const setTimeoutSpy = vi.spyOn(window, 'setTimeout');
+      const farFuture = new Date(Date.now() + 30 * 86_400_000).toISOString();
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () =>
+          Response.json({
+            preflight: { mode: 'quoted', ticket: 't-far', estimated: '1.20', currency: 'CNY', expiresAt: farFuture },
+          }),
+        ),
+      );
+      act(() => root.render(createElement(EditPreflightReview, mkProps())));
+      const btn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('同意上传并预检'))!;
+      await act(async () => {
+        btn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const scheduledDelays = setTimeoutSpy.mock.calls.map(([, ms]) => Number(ms));
+      expect(scheduledDelays.some((ms) => ms > 0 && ms <= 2_147_483_647)).toBe(true);
+      expect(scheduledDelays.every((ms) => ms <= 2_147_483_647)).toBe(true);
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).toContain('MaaS 实时报价');
+      setTimeoutSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('P2-5: Step3Progress handleReanalyze preserves AI Director mode without triggering paid Vision', async () => {
+    const job = makeJob({
+      status: 'failed',
+      stage: 'video_gen',
+      anchorStrategy: 'source_edit',
+      editTarget: 'person',
+      assets: [
+        {
+          id: 'rv-1',
+          jobId: 'job-1',
+          role: 'ref_video',
+          filename: 'clip.mp4',
+          relPath: 'inputs/clip.mp4',
+          mime: 'video/mp4',
+          sizeBytes: 1024,
+          url: '/api/jobs/job-1/assets/rv-1',
+          createdAt: '2026-12-20T00:00:00Z',
+        },
+      ],
+      plan: {
+        referenceDurationSec: 8,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: '',
+        portraitEdit: true,
+        director: { mode: 'vision', model: 'provider/vlm-1', summary: '测试视觉导演方案', scenes: [] },
+        beats: [],
+        shots: [{ id: 'source-edit', kind: 'host_talk', seconds: 8, aspect: '9:16', prompt: '换人' }],
+      },
+    });
+    const bodies: unknown[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === '/api/jobs/job-1/analyze' && init?.method === 'POST') {
+          bodies.push(JSON.parse(String(init.body)));
+          return Response.json({ job: { ...job, status: 'analyzing' } });
+        }
+        return Response.json({ job });
+      }),
+    );
+
+    act(() =>
+      root.render(
+        createElement(Step3Progress, {
+          job,
+          onJobUpdated: vi.fn(),
+          onError: vi.fn(),
+        }),
+      ),
+    );
+
+    const reanalyzeBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('重新拆解规划'))!;
+    await act(async () => reanalyzeBtn.click());
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toEqual({
+      portraitEdit: true,
+      director: true,
+      directorContext: selectionContext(job),
+    });
+  });
+
+  it('P2-6: DirectorStart rounds IEEE-754 trim subtraction (1.1-16.1s) to exact 15s instead of 16s', () => {
+    // Sanity proof: raw float subtraction overflows 15s to 15.000000000000002 (Math.ceil === 16)
+    expect(Math.ceil(16.1 - 1.1)).toBe(16);
+    const clipAsset = {
+      id: 'rv-1',
+      jobId: 'job-1',
+      role: 'ref_video' as const,
+      filename: 'clip.mp4',
+      relPath: 'inputs/clip.mp4',
+      mime: 'video/mp4',
+      sizeBytes: 1024,
+      url: '/api/jobs/job-1/assets/rv-1',
+      createdAt: '2026-12-20T00:00:00Z',
+    };
+    const job = makeJob({
+      anchorStrategy: 'source_edit',
+      editTarget: 'person',
+      trimStartSec: 1.1,
+      trimEndSec: 16.1,
+      refVideoDurationSec: 20,
+      assets: [clipAsset],
+    });
+    const catalog: GroupedModels = {
+      ...EMPTY_MODELS,
+      video: ['provider/vid-15s'],
+      all: ['provider/vid-15s'],
+      meta: {
+        'provider/vid-15s': {
+          available: true,
+          outputModality: 'video',
+          inputModalities: ['video', 'image'],
+          supportsVideoEdit: true,
+          supportsRealPersonAssets: true,
+          maxDurationSec: 15,
+          supportedResolutions: ['720P'],
+        },
+      },
+    };
+
+    act(() =>
+      root.render(
+        createElement(DirectorStart, {
+          job,
+          models: catalog,
+          blocked: false,
+          errors: [],
+          uploading: null,
+          progress: 0,
+          starting: false,
+          onCancel: vi.fn(),
+          onUpload: vi.fn(),
+          onStart: vi.fn(),
+          onAdvanced: vi.fn(),
+        }),
+      ),
+    );
+
+    const select = container.querySelector<HTMLSelectElement>('#director-video');
+    expect(select?.value).toBe('provider/vid-15s');
   });
 });

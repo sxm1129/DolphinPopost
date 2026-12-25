@@ -1372,7 +1372,7 @@ export class ReplicationPipeline {
     if (!latest) return;
     const rawMsg = err instanceof Error ? err.message : String(err);
     const msg = redact(rawMsg, secret);
-    const cancelled = signal.aborted || (err instanceof Error && err.name === 'AbortError');
+    const cancelled = signal.aborted;
     const updated = this.db.updateJob(jobId, {
       status: cancelled ? 'cancelled' : 'failed',
       errorMessage: cancelled ? '任务已取消' : msg,
@@ -1721,7 +1721,7 @@ export class ReplicationPipeline {
             jobId,
             'info',
             'plan',
-            `未指定视频模型，已默认选用普通版 HappyWan (${preferred} · ${effectiveModels.videoResolution})。`,
+            `未指定视频模型，已默认选用平台默认视频模型 (${preferred} · ${effectiveModels.videoResolution})。`,
           );
         }
       }

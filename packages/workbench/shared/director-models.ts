@@ -46,11 +46,11 @@ export function directorChoices(models: GroupedModels, seconds: number, aspect?:
     ].filter(Boolean).join('。');
     return [{ id, size, reason, prior, edit: meta.supportsVideoEdit === true, real: meta.supportsRealPersonAssets === true }];
   });
-  const ordinary = defaultVideoModel({ ...models, video: candidates.map(c => c.id) });
+  const declared = defaultVideoModel({ ...models, video: candidates.map(c => c.id) });
   return candidates.sort((a, b) => Number(b.id === saved?.video) - Number(a.id === saved?.video) ||
-    Number(b.id === ordinary) - Number(a.id === ordinary) ||
+    Number(b.id === declared) - Number(a.id === declared) ||
     Number(!!b.prior) - Number(!!a.prior) || Number(b.edit) - Number(a.edit) || Number(b.real) - Number(a.real))
-    .map(({ id, size, reason }) => ({ id, size, reason: id === ordinary ? '默认普通版 HappyWan。' + reason : reason }));
+    .map(({ id, size, reason }) => ({ id, size, reason: id === declared ? '平台默认视频模型。' + reason : reason }));
 }
 
 /**
@@ -71,17 +71,17 @@ export function directorFallbackChoices(
     if (assessment.status === 'blocked') return [];
     return [{ id, size }];
   });
-  const ordinary = defaultVideoModel({ ...models, video: candidates.map((c) => c.id) });
+  const declared = defaultVideoModel({ ...models, video: candidates.map((c) => c.id) });
   return candidates
     .sort((a, b) =>
       Number(b.id === saved?.video) - Number(a.id === saved?.video) ||
-      Number(b.id === ordinary) - Number(a.id === ordinary),
+      Number(b.id === declared) - Number(a.id === declared),
     )
     .map(({ id, size }) => ({
       id,
       size,
       reason:
-        (id === ordinary ? '默认普通版 HappyWan。' : '') +
+        (id === declared ? '平台默认视频模型。' : '') +
         '网关未声明完整编辑能力元数据，生成前将核对兼容性与费用',
     }));
 }

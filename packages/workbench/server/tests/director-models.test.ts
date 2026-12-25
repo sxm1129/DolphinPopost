@@ -7,9 +7,9 @@ const video = { output_modality: 'video', input_modalities: ['video', 'image'], 
 const success = { model: 'prior', seconds: 6, aspect: '9:16', resolution: '720P',
   completedAt: '2026-11-01T00:00:00Z' };
 
-it('prefers ordinary HappyWan, then matching generation history and declared edit capability', () => {
+it('prefers platform-declared default video model, then matching generation history and declared edit capability', () => {
   const catalog = classifyModels([
-    { id: 'test/happywan-prime', ...video }, { id: 'test/HappyWan', ...video },
+    { id: 'test/video-pro', ...video }, { id: 'test/video-default', ...video, is_default: true },
     { id: 'prior', ...video }, { id: 'editor', ...video, supports_video_edit: true },
   ]);
   catalog.editHistory = [success];
@@ -17,8 +17,8 @@ it('prefers ordinary HappyWan, then matching generation history and declared edi
   expect(directorChoices(catalog,6,'9:16',{video:'editor',videoResolution:'480P'})[0])
     .toMatchObject({id:'editor',size:'480P'});
   const choices = directorChoices(catalog, 6, '9:16');
-  expect(choices.map(c => c.id)).toEqual(['test/HappyWan', 'prior', 'editor', 'test/happywan-prime']);
-  expect(choices[0]).toMatchObject({ size: '720P', reason: expect.stringMatching(/普通版.*预检/) });
+  expect(choices.map(c => c.id)).toEqual(['test/video-default', 'prior', 'editor', 'test/video-pro']);
+  expect(choices[0]).toMatchObject({ size: '720P', reason: expect.stringMatching(/平台默认.*预检/) });
   expect(choices[1]?.reason).toMatch(/生成.*质检/);
   for (const delta of [{ seconds: 7 }, { aspect: '16:9' }, { model: 'removed' }, { resolution: '1080P' }]) {
     expect(directorChoices({ ...catalog, editHistory: [{ ...success, ...delta }] }, 6, '9:16')[1]?.id)
@@ -28,7 +28,7 @@ it('prefers ordinary HappyWan, then matching generation history and declared edi
 
 it('selects supported sizes within the duration range and never revives incompatible models', () => {
   const catalog = classifyModels([
-    { id: 'HappyWan', ...video, max_duration_sec: 5 },
+    { id: 'video-default', ...video, is_default: true, max_duration_sec: 5 },
     { id: 'prior', ...video, supports_video_edit: false },
     { id: 'hd', ...video, supported_resolutions: ['1080p'], min_duration_sec: 6 },
     { id: 'sd', ...video, pricing_tiers: { '480p': {} }, max_duration_sec: 6 },

@@ -950,19 +950,19 @@ it('never silently retries an ambiguous portrait as an untracked ordinary edit',
 });
 
 
-it.each([false,true])('uses one director plan, ordinary video model and explicit vision consent=%s', async online => {
+it.each([false,true])('uses one director plan, platform default video model and explicit vision consent=%s', async online => {
   withSourceEdit();
   job = { ...job, autoRun:false, status:'draft', stage:'upload', plan:null, editTarget:'person' };
-  const video = 'public/happywan';
+  const video = 'public/video-default';
   const catalog = { ...models, directorScope:'account', video:[video], llm:['vision'], meta:{
-    [video]:{ available:true, inputModalities:['image','video'], outputModality:'video', supportsRealPersonAssets:false },
+    [video]:{ available:true, isDefault:true, inputModalities:['image','video'], outputModality:'video', supportsRealPersonAssets:false },
     vision:{ available:true, inputModalities:['image'], outputModality:'text', supportsJsonMode:true },
   } };
   const saved = { ...job, models:{...job.models,video,videoResolution:'720P'}, updatedAt:'fresh' };
   request.mockResolvedValueOnce(Response.json({ job:saved }));
   act(() => root.render(createElement(Step1Inputs, { ...props, job, models:catalog, directorDefault:true })));
   expect(container.textContent).toContain('AI 导演');
-  expect(container.textContent).toContain('HappyWan');
+  expect(container.textContent).toContain('平台默认视频模型');
   if (online) act(() => container.querySelector<HTMLInputElement>('#director-vision')!.click());
   await click('生成复刻方案');
   expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j','/api/jobs/j/analyze']);

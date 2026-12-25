@@ -360,7 +360,10 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
             (dirtyDefaults.video !== undefined && !dirtyDefaults.video.trim());
           let effectiveUpdated = updated;
           let autoSelectedVideo = '';
-          if (!videoExplicitlyCleared && !updated.defaults.video.trim()) {
+          const allowAutoSelectVideo = configLoadFailed
+            ? Boolean(patch.baseUrl || patch.apiKey)
+            : !config?.baseUrl || !config?.hasApiKey || originChanged;
+          if (allowAutoSelectVideo && !videoExplicitlyCleared && !updated.defaults.video.trim()) {
             const preferred = defaultVideoModel(nextModels);
             if (preferred) {
               const autoRes =
@@ -471,7 +474,10 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
       const currentRes = dirtyDefaultsRef.current.has('videoResolution')
         ? defaults.videoResolution
         : (effectiveCfg?.defaults.videoResolution ?? defaults.videoResolution);
-      if (!currentVideo.trim() && !dirtyDefaultsRef.current.has('video') && !videoExplicitlyClearedRef.current) {
+      const allowRefreshAutoSelect = Boolean(
+        effectiveCfg && (!effectiveCfg.baseUrl || !effectiveCfg.hasApiKey),
+      );
+      if (allowRefreshAutoSelect && !currentVideo.trim() && !dirtyDefaultsRef.current.has('video') && !videoExplicitlyClearedRef.current) {
         const preferred = defaultVideoModel(next);
         if (preferred) {
           const nextRes = dirtyDefaultsRef.current.has('videoResolution')
@@ -641,7 +647,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
         {renderSelect('定妆照生图模型', 'image', catalog.image)}
         {renderSelect('视频生成模型', 'video', catalog.video)}
         {preferredVideo && <span className="wb-muted">
-          新任务优先使用普通版 HappyWan（{preferredVideo}），不可用时采用上方设置。可在步骤①单独更换。
+          未配置上方默认模型时，将自动采用平台声明的默认视频模型（{preferredVideo}）。可在步骤①单独更换。
         </span>}
 
         <div className="wb-field">

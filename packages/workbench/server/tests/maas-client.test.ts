@@ -366,7 +366,7 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
       'demo/lip-sync-v1',
       'demo/lipsync-pro',
       'demo/video-sync',
-      'demo/whisper-stt',
+      'demo/asr-stt',
       { id: 'opaque/i2i', task: 'image-to-image' },
       { id: 'opaque/iedit', task: 'image-editing' },
       { id: 'opaque/v2v', task: 'video-to-video' },
@@ -552,66 +552,62 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
     expect(out).toBe('raw=[REDACTED] up=[REDACTED] lo=[REDACTED] json=[REDACTED]');
   });
 
-  it('prioritizes i2v before image, excludes non-gen models, keeps multimodal audio/vision LLMs in llm, and supports open families & bare/models responses', async () => {
+  it('prioritizes i2v before image, excludes non-gen models, classifies opaque models via metadata, and supports bare/models responses', async () => {
     const grouped = classifyModels([
-      'demo/kling-image2video',
-      'demo/wan-2.1-image-to-video',
+      'demo/alpha-image2video',
+      'demo/beta-image-to-video',
       'demo/img2vid-turbo',
-      'demo/sora-2',
-      'demo/veo-3',
-      'demo/runway-gen4',
-      'demo/luma-ray2',
-      'demo/pika-2',
-      'demo/vidu-q1',
-      'demo/flux-pro',
-      'demo/sdxl-turbo',
-      'demo/dall-e-3',
-      'demo/elevenlabs-v2',
-      'demo/chatterbox-turbo',
-      'demo/gpt-4o-audio',
-      'demo/qwen2-audio',
-      'demo/minicpm-v',
-      'demo/whisper-large-v3',
-      'demo/paraformer-zh',
-      'demo/sensevoice-small',
-      'demo/bge-m3',
-      'demo/gte-large',
-      'demo/e5-mistral',
-      'demo/jina-clip-v1',
+      'demo/t2v-2',
+      'demo/r2v-3',
+      'demo/v2v-gen4',
+      'demo/vid-pro',
+      { id: 'demo/opaque-video-1', output_modality: 'video' },
+      { id: 'demo/opaque-video-edit', supports_video_edit: true },
+      'demo/t2i-pro',
+      'demo/i2i-turbo',
+      'demo/paint-3',
+      'demo/voice-gen-v2',
+      'demo/speech-synth-turbo',
+      'demo/chat-audio-model',
+      'demo/instruct-vision',
+      'demo/asr-large',
+      'demo/stt-small',
+      'demo/embed-v3',
+      'demo/rerank-v2',
       { id: 'opaque/vlm-itt', task: 'image-text-to-text' },
     ]);
 
     expect(grouped.video).toEqual([
+      'demo/alpha-image2video',
+      'demo/beta-image-to-video',
       'demo/img2vid-turbo',
-      'demo/kling-image2video',
-      'demo/luma-ray2',
-      'demo/pika-2',
-      'demo/runway-gen4',
-      'demo/sora-2',
-      'demo/veo-3',
-      'demo/vidu-q1',
-      'demo/wan-2.1-image-to-video',
+      'demo/opaque-video-1',
+      'demo/opaque-video-edit',
+      'demo/r2v-3',
+      'demo/t2v-2',
+      'demo/v2v-gen4',
+      'demo/vid-pro',
     ]);
-    expect(grouped.image).toEqual(['demo/dall-e-3', 'demo/flux-pro', 'demo/sdxl-turbo']);
-    expect(grouped.tts).toEqual(['demo/chatterbox-turbo', 'demo/elevenlabs-v2']);
-    expect(grouped.llm).toEqual(['demo/gpt-4o-audio', 'demo/minicpm-v', 'demo/qwen2-audio', 'opaque/vlm-itt']);
+    expect(grouped.image).toEqual(['demo/i2i-turbo', 'demo/paint-3', 'demo/t2i-pro']);
+    expect(grouped.tts).toEqual(['demo/speech-synth-turbo', 'demo/voice-gen-v2']);
+    expect(grouped.llm).toEqual(['demo/chat-audio-model', 'demo/instruct-vision', 'opaque/vlm-itt']);
 
     // Bare-array response
     const bareRes = await listGroupedModels(
       'https://maas.example',
       'sk-key',
-      async () => new Response(JSON.stringify(['demo/flux-schnell', 'demo/sora-turbo']), { status: 200 }),
+      async () => new Response(JSON.stringify(['demo/t2i-fast', 'demo/t2v-turbo']), { status: 200 }),
     );
-    expect(bareRes.image).toEqual(['demo/flux-schnell']);
-    expect(bareRes.video).toEqual(['demo/sora-turbo']);
+    expect(bareRes.image).toEqual(['demo/t2i-fast']);
+    expect(bareRes.video).toEqual(['demo/t2v-turbo']);
 
     // { models: [...] } response
     const modelsRes = await listGroupedModels(
       'https://maas.example',
       'sk-key',
-      async () => new Response(JSON.stringify({ models: [{ id: 'demo/chatterbox-v1' }] }), { status: 200 }),
+      async () => new Response(JSON.stringify({ models: [{ id: 'demo/tts-v1' }] }), { status: 200 }),
     );
-    expect(modelsRes.tts).toEqual(['demo/chatterbox-v1']);
+    expect(modelsRes.tts).toEqual(['demo/tts-v1']);
 
     // Truncated + redacted HTTP error snippet
     const secret = 'sk-models-secret-999';
@@ -1023,20 +1019,18 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
       'org/withdrawal-v2',
     ]);
 
-    // [R1] Concatenated well-known TTS model IDs still classify as tts without metadata
+    // [R1] Concatenated generic TTS capability tokens still classify as tts without metadata
     const ttsGrouped = classifyModels([
-      'org/cosyvoice',
-      'org/cosyvoice-v2',
-      'org/openvoice-v2',
+      'org/voicegen-v1',
+      'org/voicesynth-v2',
       'org/voiceclone-pro',
       'org/voicebox-1',
     ]);
     expect(ttsGrouped.tts).toEqual([
-      'org/cosyvoice',
-      'org/cosyvoice-v2',
-      'org/openvoice-v2',
       'org/voicebox-1',
       'org/voiceclone-pro',
+      'org/voicegen-v1',
+      'org/voicesynth-v2',
     ]);
   });
 
@@ -1402,11 +1396,11 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
       { id: 'vendor/mesh-3d', output_modality: '3d', modalities: ['text', 'image'] },
       { id: 'vendor/embed-v4', output_modality: 'embedding', modalities: ['text'] },
       { id: 'vendor/text-rerank', output_modality: 'rerank', modalities: ['text'] },
-      { id: 'vendor/qwen3-asr-flash', output_modality: 'text', modalities: ['audio'] },
-      { id: 'vendor/qwen-vl-ocr', output_modality: 'text', modalities: ['image', 'text'] },
-      { id: 'vendor/mineru-html', output_modality: 'text', modalities: ['text'] },
-      { id: 'vendor/flashvsr', output_modality: 'video', modalities: ['video'] },
-      { id: 'vendor/latentsync-1.6', output_modality: 'video', modalities: ['video', 'audio'] },
+      { id: 'vendor/asr-flash', output_modality: 'text', modalities: ['audio'] },
+      { id: 'vendor/vl-ocr', output_modality: 'text', modalities: ['image', 'text'] },
+      { id: 'vendor/ocr-html', output_modality: 'text', modalities: ['text'] },
+      { id: 'vendor/video-vsr', output_modality: 'video', modalities: ['video'] },
+      { id: 'vendor/lip-sync-1.6', output_modality: 'video', modalities: ['video', 'audio'] },
     ]);
 
     expect(grouped.llm).toEqual(['vendor/llm-vision']);
@@ -1495,5 +1489,35 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
     ]);
     expect(grouped.llm).toEqual([]);
     expect(grouped.tts).toEqual([]);
+  });
+
+  it('[R1] parses isDefault strictly without label-map or negated-tag false positives and honors explicit false', () => {
+    const grouped = classifyModels([
+      { id: 'provider/a-tier-default', output_modality: 'video', labels: { tier: 'default' } },
+      { id: 'provider/b-label-disabled', output_modality: 'video', labels: { default: 'disabled' } },
+      { id: 'provider/c-not-recommended', output_modality: 'video', tags: ['not recommended'] },
+      { id: 'provider/d-explicit-false', output_modality: 'video', is_default: false, tags: ['recommended'] },
+      { id: 'provider/e-label-bool-true', output_modality: 'video', labels: { default: true } },
+      { id: 'provider/f-tag-recommended', output_modality: 'video', tags: ['video', 'recommended'] },
+      { id: 'provider/g-tag-csv', output_modality: 'video', tags: 'general, default' },
+    ]);
+    expect(grouped.meta?.['provider/a-tier-default']?.isDefault).toBeUndefined();
+    expect(grouped.meta?.['provider/b-label-disabled']?.isDefault).toBeUndefined();
+    expect(grouped.meta?.['provider/c-not-recommended']?.isDefault).toBeUndefined();
+    expect(grouped.meta?.['provider/d-explicit-false']?.isDefault).toBeUndefined();
+    expect(grouped.meta?.['provider/e-label-bool-true']?.isDefault).toBe(true);
+    expect(grouped.meta?.['provider/f-tag-recommended']?.isDefault).toBe(true);
+    expect(grouped.meta?.['provider/g-tag-csv']?.isDefault).toBe(true);
+  });
+
+  it('[R1] guards supports_video_edit against utility/excluded IDs while preserving explicit generation signal over secondary tags', () => {
+    const grouped = classifyModels([
+      { id: 'vendor/lip-sync-1.6', supports_video_edit: true },
+      { id: 'vendor/video-upscaler', supports_video_edit: true },
+      { id: 'vendor/video-vsr', supports_video_edit: true },
+      { id: 'vendor/opaque-edit', supports_video_edit: true, tags: ['upscale'] },
+      { id: 'vendor/opaque-primary-upscale', supports_video_edit: true, type: 'upscale' },
+    ]);
+    expect(grouped.video).toEqual(['vendor/opaque-edit']);
   });
 });

@@ -113,14 +113,21 @@ async function pairedMasks(req: MuxRequest, detailAlpha: boolean, dir: string, c
   if (result.code !== 0) throw new Error('无法对齐原片与回片的分割帧。');
   const { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE } = process.env;
   const timeout = AbortSignal.timeout(360000);
-  const analysis = await runner(tools.vision.python, ['-I',join(tools.repoRoot,'packages/workbench/tools/adaptive_guard.py'),dir], {
-    cwd: req.cwd, stdinText: JSON.stringify({track, fps, frames, boundaries, width, height, detailAlpha, portraitEdit: req.portraitEdit}),
-    signal: options.signal ? AbortSignal.any([options.signal,timeout]) : timeout,
-    env: { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE,
-      HF_HUB_OFFLINE:'1', HF_HUB_DISABLE_TELEMETRY:'1' },
-  });
-  options.signal?.throwIfAborted();
   const failed = '原片与回片的主体分割未完成，请检查本地视觉环境和回片时长。';
+  let analysis: Awaited<ReturnType<ChildRunner>>;
+  try {
+    analysis = await runner(tools.vision.python, ['-I',join(tools.repoRoot,'packages/workbench/tools/adaptive_guard.py'),dir], {
+      cwd: req.cwd, stdinText: JSON.stringify({track, fps, frames, boundaries, width, height, detailAlpha, portraitEdit: req.portraitEdit}),
+      signal: options.signal ? AbortSignal.any([options.signal,timeout]) : timeout,
+      env: { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE,
+        HF_HUB_OFFLINE:'1', HF_HUB_DISABLE_TELEMETRY:'1' },
+    });
+  } catch (err) {
+    options.signal?.throwIfAborted();
+    if (timeout.aborted) throw new Error('原片与回片的主体分割超时（超过 360 秒），请缩短片段或检查本地视觉环境。');
+    throw err;
+  }
+  options.signal?.throwIfAborted();
   if (analysis.code !== 0 || timeout.aborted) throw new Error(failed);
   let stats: { risks?: PortraitRisk[]; protectedFrames?: number; adapted: number; expanded: number; repaired: number; vetoed?: number; neural?: number; generated?: number; reused?: number; motion?: [number,number][] };
   try { stats = JSON.parse(analysis.stdout); } catch { throw new Error(failed); }

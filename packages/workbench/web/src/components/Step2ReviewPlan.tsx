@@ -1584,7 +1584,7 @@ export function Step2ReviewPlan({
                 config?.defaults.video.trim()
                   ? `沿用默认 (${config.defaults.video.trim()})`
                   : recommendedVideo
-                    ? `默认普通版 HappyWan (${recommendedVideo})`
+                    ? `平台默认 (${recommendedVideo})`
                     : '-- 请选择模型 --'
               }
               disabled={editDisabled}

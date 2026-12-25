@@ -13,7 +13,7 @@ const hasVideoOutput = (output: string) => output.split(/[,;+|/\s]+/).includes('
 export function defaultVideoModel(models: GroupedModels) {
   return models.video.find(id => {
     const meta = models.meta?.[id];
-    return id.split('/').at(-1)?.toLowerCase() === 'happywan' && meta?.available !== false &&
+    return meta?.isDefault === true && meta?.available !== false &&
       (!meta?.outputModality || hasVideoOutput(meta.outputModality));
   });
 }

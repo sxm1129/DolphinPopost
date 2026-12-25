@@ -33,21 +33,27 @@ export function EditPreflightReview({ jobId, portrait, disabled, prepare, submit
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const active = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
   const result = review?.result;
   const expires = result?.expiresAt ? Date.parse(result.expiresAt) : Infinity;
   const expired = '预检已过期，请刷新预检。';
 
   useEffect(() => {
     active.current = true;
-    return () => { active.current = false; };
+    return () => {
+      active.current = false;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
   }, []);
 
   useEffect(() => {
     if (expires === Infinity) return;
+    const delay = Math.min(2_147_483_647, Math.max(0, expires - Date.now()));
     const timer = window.setTimeout(() => {
       setReview(null);
       setError(expired);
-    }, expires - Date.now());
+    }, delay);
     return () => window.clearTimeout(timer);
   }, [expires]);
 
@@ -56,19 +62,24 @@ export function EditPreflightReview({ jobId, portrait, disabled, prepare, submit
     setBusy(true);
     setError('');
     setReview(null);
+    const ac = new AbortController();
+    abortRef.current?.abort();
+    abortRef.current = ac;
     try {
       const confirmation = await prepare();
-      if (!active.current || !confirmation) return;
-      const { preflight } = await api.editPreflight(jobId, confirmation);
-      if (!active.current) return;
+      if (!active.current || ac.signal.aborted || !confirmation) return;
+      const { preflight } = await api.editPreflight(jobId, confirmation, ac.signal);
+      if (!active.current || ac.signal.aborted) return;
       if (!preflight?.ticket || !['quoted', 'cached', 'legacy'].includes(preflight.mode)) {
         throw new Error('未收到有效的预检结果，请重试。');
       }
       if (preflight.expiresAt && !(Date.parse(preflight.expiresAt) > Date.now())) throw new Error(expired);
       setReview({ result: preflight, confirmation });
     } catch (e) {
-      if (active.current) setError(e instanceof Error ? e.message : String(e));
+      if (ac.signal.aborted || !active.current) return;
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
+      if (abortRef.current === ac) abortRef.current = null;
       if (active.current) setBusy(false);
     }
   };
@@ -83,7 +94,17 @@ export function EditPreflightReview({ jobId, portrait, disabled, prepare, submit
     </span>
     {error && <div className="wb-alert-warn" role="alert">{error}</div>}
     <div className="wb-row" style={{ justifyContent: 'flex-end' }}>
-      <button type="button" className="wb-btn" onClick={cancel}>返回修改</button>
+      <button
+        type="button"
+        className="wb-btn"
+        onClick={() => {
+          abortRef.current?.abort();
+          abortRef.current = null;
+          cancel();
+        }}
+      >
+        返回修改
+      </button>
       <button type="button" className="wb-btn" disabled={disabled || busy} onClick={() => void check()}>
         {busy ? '预检中…' : result || error ? '刷新预检' : '同意上传并预检'}
       </button>

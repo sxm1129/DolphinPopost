@@ -617,7 +617,7 @@ const EXCLUDED_META_TOKEN_RE =
   /(?:^|[^a-z])(?:embedding|embeddings|embed|rerank|reranker|moderation|ocr|asr|stt|transcrib(?:e|ed|ing|er)?|transcription|translations|3d|upscal(?:e|ed|er|ing)?)(?:$|[^a-z])|speech[-_ ]?to[-_ ]?text|audio[-_ ]?to[-_ ]?text|audio\/transcriptions|audio\/translations/;
 
 const UTILITY_MODEL_ID_RE =
-  /(?:^|[^a-z])(?:mineru|flashvsr|latentsync|vsr|upscal(?:e|ed|er|ing)?|lip[-_ ]?sync|ocr|asr|stt|rerank(?:er)?|embedding(?:s)?)(?:$|[^a-z])/;
+  /(?:^|[^a-z])(?:vsr|upscal(?:e|ed|er|ing)?|lip[-_ ]?sync|ocr|asr|stt|rerank(?:er)?|embedding(?:s)?)(?:$|[^a-z])/;
 
 function explicitRawModalities(meta: Record<string, unknown>, side: 'input' | 'output'): string[] {
   const result: string[] = [];
@@ -654,6 +654,38 @@ function explicitModalities(meta: Record<string, unknown>, side: 'input' | 'outp
     .map((t) => t.replace(/^(video|image)s$/, '$1'));
 }
 
+function hasStrictDefaultTag(field: unknown): boolean {
+  if (typeof field === 'string') {
+    return field
+      .split(/[,;]+/)
+      .map((part) => part.trim().toLowerCase())
+      .some((part) => part === 'default' || part === 'recommended');
+  }
+  if (Array.isArray(field)) {
+    return field.some((item) => {
+      if (typeof item === 'string') {
+        const norm = item.trim().toLowerCase();
+        return norm === 'default' || norm === 'recommended';
+      }
+      if (item && typeof item === 'object') {
+        const obj = item as Record<string, unknown>;
+        for (const k of ['name', 'id']) {
+          if (typeof obj[k] === 'string') {
+            const norm = (obj[k] as string).trim().toLowerCase();
+            if (norm === 'default' || norm === 'recommended') return true;
+          }
+        }
+      }
+      return false;
+    });
+  }
+  if (field && typeof field === 'object') {
+    const obj = field as Record<string, unknown>;
+    return obj.is_default === true || obj.default === true || obj.recommended === true;
+  }
+  return false;
+}
+
 function extractModelCapabilityMeta(meta: Record<string, unknown>): ModelCapabilityMeta | undefined {
   const out: ModelCapabilityMeta = {};
   const tokens = (...fields: unknown[]) => {
@@ -679,6 +711,19 @@ function extractModelCapabilityMeta(meta: Record<string, unknown>): ModelCapabil
   } else if (meta.available === true || availability.some(s => ['available', 'active'].includes(s))) {
     out.available = true;
   }
+  const explicitDefaultFlag =
+    typeof meta.is_default === 'boolean'
+      ? meta.is_default
+      : typeof meta.default === 'boolean'
+        ? meta.default
+        : undefined;
+  const isDefault =
+    explicitDefaultFlag !== undefined
+      ? explicitDefaultFlag
+      : meta.recommended === true ||
+        (meta.recommended !== false &&
+          (hasStrictDefaultTag(meta.tags) || hasStrictDefaultTag(meta.labels)));
+  if (isDefault) out.isDefault = true;
   const min = parsePositiveNumber(meta.min_duration_sec ?? meta.min_duration_seconds ?? meta.min_duration);
   const max = parsePositiveNumber(meta.max_duration_sec ?? meta.max_duration_seconds ?? meta.max_duration);
   if (min) out.minDurationSec = min;
@@ -744,6 +789,17 @@ function matchGroupsFromMetadata(
     return { groups, hasMetadataSignal };
   }
 
+  let hasExplicitGenSignal = false;
+  if (meta.supports_video_edit === true) {
+    const lowerId = id.toLowerCase();
+    if (UTILITY_MODEL_ID_RE.test(lowerId) || EXCLUDED_ID_RE.test(lowerId)) {
+      return { groups: new Set(), hasMetadataSignal: true };
+    }
+    groups.add('video');
+    hasMetadataSignal = true;
+    hasExplicitGenSignal = true;
+  }
+
   // 2. General metadata fields (type, category, model_type, capabilities, tags, task, tasks, pricing_unit, endpoints)
   const primaryTokens: string[] = [];
   for (const field of ['type', 'category', 'model_type', 'task', 'tasks', 'pricing_unit']) {
@@ -776,7 +832,6 @@ function matchGroupsFromMetadata(
     ...secondaryTokens.map((tok) => ({ tok, isSecondary: true })),
   ];
   let hasSecondaryExclusion = false;
-  let hasExplicitGenSignal = false;
   let hasSecondaryBareAudio = false;
 
   for (const { tok, isSecondary } of tokenEntries) {
@@ -896,7 +951,7 @@ function matchGroupsFromMetadata(
 }
 
 const EXCLUDED_ID_RE =
-  /(?:^|[^a-z])(?:embedding|embeddings|embed|rerank|reranker|ocr|asr|stt|transcrib(?:e|ed|ing|er)?|transcription|3d|upscal(?:e|ed|er|ing)?|moderation|sync|whisper|paraformer|sensevoice)(?:$|[^a-z])|(?:^|[^a-z0-9])(?:bge|gte|e5)(?:$|[^a-z0-9])|jina[-_ ]?clip|speech[-_ ]?to[-_ ]?text|lip[-_ ]?sync/;
+  /(?:^|[^a-z])(?:embedding|embeddings|embed|rerank|reranker|ocr|asr|stt|transcrib(?:e|ed|ing|er)?|transcription|3d|upscal(?:e|ed|er|ing)?|moderation|sync)(?:$|[^a-z])|speech[-_ ]?to[-_ ]?text|lip[-_ ]?sync/;
 
 function classifyByIdFallback(id: string): ModelGroup[] {
   const lower = id.toLowerCase();
@@ -914,29 +969,26 @@ function classifyByIdFallback(id: string): ModelGroup[] {
   }
 
   const isExplicitLlm =
-    /(?:^|[^a-z])(?:chat|instruct|coder|reasoner|llm|qa|caption|captioning)(?:$|[^a-z])/.test(lower) ||
-    /(?:^|[^a-z])(?:gpt[-_ ]?\d*[a-z]*[-_ ]?audio|qwen[\d._-]*audio|minicpm[-_ ]?v)(?:$|[^a-z0-9])/.test(lower);
+    /(?:^|[^a-z])(?:chat|instruct|coder|reasoner|llm|qa|caption|captioning)(?:$|[^a-z])/.test(lower);
 
   // Prioritize i2v/image-to-video/image2video/img2vid before image checks so they classify as video.
   const isI2V = /(?:(?:^|[^a-z])i2v(?:$|[^a-z0-9])|image[-_ ]?to[-_ ]?video|image2video|img2vid)/.test(lower);
   if (isI2V && !isExplicitLlm) return ['video'];
 
   const isVideo =
-    /(?:video|(?:^|[^a-z])(?:t2v|r2v|vid|sora|veo|kling|runway|luma|pika|vidu|happywan|seedance|hailuo|jimeng|cogvideo|wan(?=\d|[._-]|$))(?:$|[^a-z]))/.test(
-      lower,
-    ) &&
+    /(?:video|(?:^|[^a-z])(?:t2v|r2v|v2v|vid)(?:$|[^a-z]))/.test(lower) &&
     !/(?:tts|image|img|t2i|i2i)/.test(lower) &&
     !isExplicitLlm;
   if (isVideo) return ['video'];
 
   const isImage =
-    /(?:image|(?:^|[^a-z])(?:t2i|i2i|paint|draw|img|flux|sdxl|dall[-_ ]?e)(?:$|[^a-z]))/.test(lower) &&
+    /(?:image|(?:^|[^a-z])(?:t2i|i2i|paint|draw|img)(?:$|[^a-z]))/.test(lower) &&
     !/(?:tts)/.test(lower) &&
     !isExplicitLlm;
   if (isImage) return ['image'];
 
   const isTts =
-    /(?:tts|speech|(?:cosy|open)voice|voice(?:clone|box|gen|synth)|(?:^|[^a-z])(?:voice|clone|elevenlabs|chatterbox)(?:$|[^a-z])|(?:^|[^a-z])audio[-_ ]?(?:gen|synth|tts|clone|speech)(?:$|[^a-z])|(?:^|[^a-z])cpm[-_ ]?(?:tts|voice|speech|clone)(?:$|[^a-z]))/.test(
+    /(?:tts|speech|voice(?:clone|box|gen|synth)|(?:^|[^a-z])(?:voice|clone)(?:$|[^a-z])|(?:^|[^a-z])audio[-_ ]?(?:gen|synth|tts|clone|speech)(?:$|[^a-z]))/.test(
       lower,
     ) && !isExplicitLlm;
   if (isTts) return ['tts'];

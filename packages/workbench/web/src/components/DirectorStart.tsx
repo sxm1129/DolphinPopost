@@ -32,7 +32,7 @@ export function DirectorStart({ job, models, blocked, errors, uploading, progres
   const [enabled, setEnabled] = useState(false);
   const clip = job.assets?.find(a => a.role === 'ref_video');
   const image = job.assets?.find(a => a.role === 'person_image');
-  const duration = job.trimEndSec - job.trimStartSec;
+  const duration = Number(Math.max(0, job.trimEndSec - job.trimStartSec).toFixed(6));
   const [aspect, setAspect] = useState(job.plan?.aspect);
   const strictChoices = directorChoices(models, Math.ceil(duration), aspect, job.models);
   const choices = strictChoices.length > 0 ? strictChoices : directorFallbackChoices(models, Math.ceil(duration), job.models);

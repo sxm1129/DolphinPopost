@@ -108,16 +108,24 @@ export async function trackSelection(job: JobRecord, tools: ResolvedToolPaths, r
   if (!tools.vision) throw new Error(unavailable);
   const { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE } = process.env;
   const relative = ({ atSec, x, y, w, h }: EditMark) => ({ atSec: atSec - job.trimStartSec, x, y, w, h });
-  const response = await runner(tools.vision.python, ['-I', join(tools.repoRoot, 'packages/workbench/tools/track_edit.py'),
-    JSON.stringify({ target: job.editTarget, ...(box
-      ? { ...relative(box), ...(portraitEdit && { portraitEdit: true }), ...(box.additional && { additional: box.additional.map(relative) }) }
-      : { automatic: true }) })], {
-    cwd: job.workDir, env: { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE,
-      HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_TELEMETRY: '1', POPOST_VISION_MODEL: tools.vision.model },
-    signal: AbortSignal.any([signal, AbortSignal.timeout(360000)]),
-  });
+  const timeout = AbortSignal.timeout(360000);
+  let response: Awaited<ReturnType<ChildRunner>>;
+  try {
+    response = await runner(tools.vision.python, ['-I', join(tools.repoRoot, 'packages/workbench/tools/track_edit.py'),
+      JSON.stringify({ target: job.editTarget, ...(box
+        ? { ...relative(box), ...(portraitEdit && { portraitEdit: true }), ...(box.additional && { additional: box.additional.map(relative) }) }
+        : { automatic: true }) })], {
+      cwd: job.workDir, env: { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE,
+        HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_TELEMETRY: '1', POPOST_VISION_MODEL: tools.vision.model },
+      signal: AbortSignal.any([signal, timeout]),
+    });
+  } catch (err) {
+    signal.throwIfAborted();
+    if (timeout.aborted) throw new Error('本地目标跟踪超时（超过 360 秒），请缩短片段或检查本地视觉环境。');
+    throw err;
+  }
   signal.throwIfAborted();
-  if (response.code !== 0) throw new Error(unavailable);
+  if (response.code !== 0 || timeout.aborted) throw new Error(unavailable);
   const result = JSON.parse(response.stdout);
   if (result?.error === 'no_head') throw new Error('无法提取清晰的头部轮廓，请换用能看到头肩的片段或改用普通编辑。');
   if (result?.error === 'unavailable') throw new Error(unavailable);

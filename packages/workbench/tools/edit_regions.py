@@ -231,6 +231,7 @@ class Regions:
             for offset in (0, step):
                 x, y = j+offset, k+offset
                 if offset and (i >= phases or min(len(original), len(rendered)) < 2*phases or
+                               x < 0 or y < 0 or x >= len(original) or y >= len(rendered) or
                                x in used_a or y in used_b or any(x == p or y == q for p, q in probes)):
                     break
                 a, b = original[x][1], rendered[y][1]

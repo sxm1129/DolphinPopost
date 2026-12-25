@@ -2732,12 +2732,19 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               strategy = body.strategy as AnchorStrategy;
             }
 
+            const resolvedBeforeRegen = deps.configStore.getResolved();
             if ((strategy ?? prevStrategy) !== 'raw_original') {
               if (body.confirmImage !== true) throw new HttpError(409, '请先确认定妆照生成费用。');
-              await assertRenderReady(deps.configStore.getResolved().tools, op.signal, beforeRegen.workDir);
+              await assertRenderReady(resolvedBeforeRegen.tools, op.signal, beforeRegen.workDir);
             }
             await deps.studioPool.closeJobAndWait(jobId);
             requireLiveEditableJob(jobId, op);
+            if (
+              (strategy ?? prevStrategy) !== 'raw_original' &&
+              directorScope(deps.configStore.getResolved()) !== directorScope(resolvedBeforeRegen)
+            ) {
+              throw new HttpError(409, 'MaaS 供应商配置已变化，请刷新后重新确认定妆照生成。');
+            }
 
             const out = await deps.pipeline.generateAnchorImage(jobId, {
               ...(prompt !== undefined ? { prompt } : {}),
@@ -2779,6 +2786,14 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
 
         if (method === 'POST' && (sub === 'produce' || sub === 'edit-preflight')) {
           await withJobOp(jobId, async (op) => {
+            const onPreflightClose =
+              sub === 'edit-preflight'
+                ? () => {
+                    if (!res.writableEnded) op.abort();
+                  }
+                : undefined;
+            if (onPreflightClose) res.once('close', onPreflightClose);
+            try {
             const body = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
             const currentJob = requireLiveEditableJob(jobId, op);
             if (!currentJob.plan) {
@@ -2882,6 +2897,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             const enrichedLatest = latest ? enrichJobWithStudioState(latest, deps.db, () => deps.configStore.getResolved().defaults.image) : null;
             if (enrichedLatest) deps.hub.emit(jobId, 'job', enrichedLatest);
             sendJson(res, 202, { ok: true, position: queued.position, job: enrichedLatest });
+            } finally {
+              if (onPreflightClose) res.off('close', onPreflightClose);
+            }
           });
           return;
         }

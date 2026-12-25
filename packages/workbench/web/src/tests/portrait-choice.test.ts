@@ -8,14 +8,14 @@ import { App } from '../App.tsx';
 import { DEFAULT_JOB_TITLE, EMPTY_MODELS, FALLBACK_CONFIG } from '../api.ts';
 import { PortraitModel, portraitChoice } from '../components/PortraitModel.tsx';
 
-const ordinary = 'test/HappyWan';
+const ordinary = 'test/video-default';
 const candidate = { inputModalities: ['image', 'video'], supportsRealPersonAssets: true,
   resolutions: ['720P', '1080P'] };
 const success = { model: 'proven', resolution: '720P', seconds: 6, aspect: '9:16', completedAt: '2026-10-01T00:00:00Z' };
 const models: GroupedModels = {
   ...EMPTY_MODELS, video: [ordinary, 'editor', 'proven'], all: [ordinary, 'editor', 'proven'],
   meta: {
-    [ordinary]: { ...candidate, supportsRealPersonAssets: false },
+    [ordinary]: { ...candidate, isDefault: true, supportsRealPersonAssets: false },
     editor: { ...candidate, supportsVideoEdit: true }, proven: candidate,
   },
   editHistory: [{ ...success, model: ordinary }, success],
@@ -34,11 +34,11 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it.each([[true,false,false],[false,false,false],[true,true,false],[false,true,true]])('sends only the exact ordinary HappyWan on creation when available=%s, delayed=%s, refreshed=%s', async (available, delayed, refreshed) => {
+it.each([[true,false,false],[false,false,false],[true,true,false],[false,true,true]])('sends only the platform-declared default video on creation when available=%s, delayed=%s, refreshed=%s', async (available, delayed, refreshed) => {
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release=resolve; });
-  const video = ['test/happywan-prime', 'test/happywan_prime', 'test/myhappywan', ordinary, 'manual', 'fallback'];
-  const defaults = { ...FALLBACK_CONFIG.defaults, video: 'fallback' };
+  const video = ['test/video-prime', 'test/video-alt', 'test/video-extra', ordinary, 'manual', 'fallback'];
+  const defaults = { ...FALLBACK_CONFIG.defaults, video: '' };
   const previous: JobRecord = {
     id: 'previous', title: 'existing', status: 'draft', stage: 'upload', autoRun: false, topic: '',
     trimStartSec: 0, trimEndSec: 6, refVideoDurationSec: null, anchorStrategy: 'source_edit',
@@ -56,7 +56,7 @@ it.each([[true,false,false],[false,false,false],[true,true,false],[false,true,tr
         if (refreshed) return Response.json(models);
       }
       return Response.json({ ...models, video, all: video,
-      meta: { [ordinary]: { available, supportsRealPersonAssets: false } } });
+      meta: { [ordinary]: { available, isDefault: true, supportsRealPersonAssets: false } } });
     }
     if (url === '/api/jobs/previous') return Response.json({ job: previous, events: [] });
     if (init?.method === 'POST') {
@@ -88,7 +88,7 @@ it.each([[true,false,false],[false,false,false],[true,true,false],[false,true,tr
     expect(request.mock.calls.some(([,init]) => init?.method === 'POST')).toBe(false);
     await act(async () => release());
   }
-  expect(picker()).toBe(available ? ordinary : 'fallback');
+  expect(picker()).toBe(available ? ordinary : '');
   expect(request.mock.calls.some(([url, init]) => url !== '/api/config' && init?.method === 'PATCH')).toBe(false);
   const posts = request.mock.calls.filter(([, init]) => init?.method === 'POST');
   expect(posts.map(([url, init]) => [url, JSON.parse(String(init!.body))])).toEqual([

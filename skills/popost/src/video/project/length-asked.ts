@@ -17,7 +17,7 @@ export interface LengthAsked { seconds: number; asked: string }
 
 /** The length the user asked for, as the project keeps it; undefined when it keeps none. */
 export const readLengthAsked = async (rt: Runtime, dir: string): Promise<LengthAsked | undefined> => {
-  const raw = await rt.fs.readText(rt.path.join(dir, LENGTH_ASKED_FILE)).then((t) => JSON.parse(t) as Partial<LengthAsked> | null, () => undefined);
+  const raw = await rt.fs.readText(rt.path.join(dir, LENGTH_ASKED_FILE)).then((t) => JSON.parse(t) as Partial<LengthAsked> | null).catch(() => undefined);
   return raw && typeof raw.seconds === 'number' && raw.seconds > 0 && typeof raw.asked === 'string' && raw.asked.trim() ? { seconds: raw.seconds, asked: raw.asked.trim() } : undefined;
 };
 
@@ -44,7 +44,7 @@ const FACTS_FILE = 'reference.facts.json';
  */
 export const referenceSeconds = async (rt: Runtime, dir: string): Promise<number | undefined> => {
   const read = (file: string): Promise<Record<string, unknown> | undefined> =>
-    rt.fs.readText(rt.path.join(dir, file)).then((t) => JSON.parse(t) as Record<string, unknown>, () => undefined);
+    rt.fs.readText(rt.path.join(dir, file)).then((t) => JSON.parse(t) as Record<string, unknown>).catch(() => undefined);
   const facts = await read(FACTS_FILE) as { canvas?: { fps?: unknown }; shots?: { frames?: unknown }[] } | undefined;
   const fps = facts?.canvas?.fps;
   if (typeof fps === 'number' && fps > 0 && Array.isArray(facts?.shots) && facts.shots.length) {

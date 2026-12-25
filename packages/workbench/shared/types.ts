@@ -504,6 +504,7 @@ export interface WorkbenchPublicConfig {
 }
 
 export interface ModelCapabilityMeta {
+  isDefault?: boolean;
   inputModalities?: string[];
   supportsVideoInput?: boolean;
   supportsImageInput?: boolean;

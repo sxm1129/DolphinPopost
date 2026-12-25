@@ -38,7 +38,7 @@ def local_model():
     else:
         from huggingface_hub import try_to_load_from_cache
         file = try_to_load_from_cache("sentence-transformers/clip-ViT-B-32", "0_CLIPModel/config.json")
-        if not file:
+        if not isinstance(file, str):
             raise FileNotFoundError("no cached CLIP model")
         folder = Path(file).parent
     if not (folder / "model.safetensors").is_file():

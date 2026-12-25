@@ -4,6 +4,7 @@ import type { Runtime } from '../../src/runtime';
 import type { Measure } from '../../src/video/types';
 import { sha256 } from '../../src/core/util';
 import { VERSION } from '../../src/version';
+import { LENGTH_ASKED_FILE, readLengthAsked, referenceSeconds } from '../../src/video/project/length-asked';
 
 const computed = vi.hoisted(() => vi.fn());
 vi.mock('../../src/video/measure/index', () => ({ measureVideo: computed }));
@@ -97,5 +98,14 @@ describe('content-bound video measurement cache', () => {
     await rt.fs.writeFile('/reference.mp4', 'before');
     await Promise.all([measureCached(rt, '/reference.mp4'), measureCached(rt, '/reference.mp4')]);
     expect(computed).toHaveBeenCalledTimes(2);
+  });
+
+  it('survives corrupt production/length-asked.json, reference.facts.json, and reference.measure.json without crashing', async () => {
+    const rt = runtime();
+    await rt.fs.writeFile(`/proj/${LENGTH_ASKED_FILE}`, '{corrupt');
+    await rt.fs.writeFile('/proj/reference.facts.json', '{corrupt');
+    await rt.fs.writeFile('/proj/reference.measure.json', '{corrupt');
+    await expect(readLengthAsked(rt, '/proj')).resolves.toBeUndefined();
+    await expect(referenceSeconds(rt, '/proj')).resolves.toBeUndefined();
   });
 });

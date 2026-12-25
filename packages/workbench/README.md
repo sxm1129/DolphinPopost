@@ -34,14 +34,30 @@ Terminal 2 (Vite dev server with proxy):
 npm run dev:web -w @popost/workbench
 ```
 
-## Optional Local ASR & OCR
+## Optional Local ASR, OCR & Vision
 
 Workbench auto-detects isolated Python virtual environments under `$HOME/.local/share/`:
 
 - **ASR (speech transcription)**: `~/.local/share/popost-asr/venv/bin/python` (Windows: `venv\Scripts\python.exe`) with `skills/popost/tools/video/asr-faster-whisper/asr.py`
 - **OCR (on-screen text)**: `~/.local/share/popost-ocr/venv/bin/python` (Windows: `venv\Scripts\python.exe`) with `skills/popost/tools/video/ocr-rapidocr/ocr.py`
+- **Local Vision (quality review, subject tracking & portrait compositing)**: `~/.local/share/popost-vision/venv/bin/python` (or active Conda `python`; override via `POPOST_VISION_PYTHON`). Requires `opencv-python`, `numpy`, `pillow`, `torch`, and `transformers`.
+  - Optional offline local weights (never auto-downloaded by Workbench; missing or corrupt files degrade gracefully):
+    - CLIP model cache (`POPOST_VISION_MODEL` pointing to a local directory containing `model.safetensors`, or local HuggingFace cache for `sentence-transformers/clip-ViT-B-32`)
+    - `~/.cache/popost/object_detection_yolox_2022nov.onnx` (local subject detection/tracking)
+    - `~/.cache/popost/sam2-tiny/` (optional local segmentation masks)
+    - `~/.cache/popost/lama_fp32.onnx` (optional local background plate synthesis via `onnxruntime`)
+    - `~/.cache/popost/face_detection_yunet_2023mar.onnx` & `face_recognition_sface_2021dec.onnx` (optional portrait identity check)
 
-You can also override them via `POPOST_ASR_CMD` and `POPOST_OCR_CMD`.
+You can also override ASR/OCR commands via `POPOST_ASR_CMD` and `POPOST_OCR_CMD`.
+
+## Workflows & Model Selection
+
+Workbench supports two entry workflows against any OpenAI-compatible MaaS gateway:
+
+1. **Shot-by-shot Video Replication (up to 60s)**: Local trim, OCR/ASR breakdown, optional LLM script rewrite, anchor image, parallel video generation, optional voice cloning / split-screen B-roll, and Popost Studio refinement.
+2. **AI Director / Source Video Edit (4–15s)**: Preserves original audio and background while replacing a selected subject or portrait. Before paid video submission, Workbench queries `/v1/video/integration-profile` and `/v1/video/generations/preflight` (falling back to compatibility mode when a gateway omits those endpoints) and requires explicit user confirmation.
+
+Model groups (`llm`, `image`, `video`, `tts`) and optional default video model (`is_default` / `default` / `recommended`) are derived strictly from `/v1/models` metadata (with generic capability-keyword fallback when metadata is omitted).
 
 ## Configuration
 
@@ -51,7 +67,7 @@ Settings can be configured in the UI (`Settings` drawer) or via environment vari
 - `POPOST_LLM_MODEL`, `MAAS_IMAGE_MODEL`, `MAAS_VIDEO_MODEL`, `MAAS_VIDEO_RESOLUTION`, `MAAS_TTS_MODEL`
 - `POPOST_WORKBENCH_HOME` (defaults to `~/.popost/workbench`)
 - `WORKBENCH_PORT` (defaults to `4320`), `WORKBENCH_HOST` (defaults to `127.0.0.1`), `WORKBENCH_MAX_CONCURRENCY` (defaults to `2`)
-- Optional overrides: `POPOST_LLM_URL`, `POPOST_LLM_KEY`, `POPOST_GEN_CMD`, `POPOST_GEN_FRAMES`, `POPOST_GEN_NO_WAIT`, `POPOST_TTS_CMD`, `POPOST_VIDEO_CACHE`, `MAAS_TTS_REF_AUDIO`, `MAAS_TTS_REF_TEXT`, `POPOST_HOME`, `POPOST_API_KEY`, `POPOST_BASE_URL`
+- Optional overrides: `POPOST_LLM_URL`, `POPOST_LLM_KEY`, `POPOST_GEN_CMD`, `POPOST_GEN_FRAMES`, `POPOST_GEN_NO_WAIT`, `POPOST_TTS_CMD`, `POPOST_VIDEO_CACHE`, `MAAS_TTS_REF_AUDIO`, `MAAS_TTS_REF_TEXT`, `POPOST_VISION_PYTHON`, `POPOST_VISION_MODEL`, `POPOST_MEDIA_MAX_UPLOAD_BYTES`, `POPOST_MEDIA_MAX_TOTAL_UPLOAD_BYTES`, `POPOST_HOME`, `POPOST_API_KEY`, `POPOST_BASE_URL`
 
 ## Studio Export Sync
 
