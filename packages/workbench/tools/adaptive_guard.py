@@ -13,7 +13,7 @@ from portrait_backdrop import PortraitBackdrop
 from portrait_risk import PortraitRisks
 from portrait_detail import detail_alpha, finish_rim, refine_strands
 from portrait_motion import PortraitMotion, retain_foreground
-from portrait_matte import anchors, clean_rim, matte
+from portrait_matte import anchors, clean_rim, matte, remove_spill
 from subject_masks import WIDTH, HEIGHT, decode, region, Segmenter
 from subject_motion import contact, recover_visible, trajectory, translate
 from subject_plate import Plate, blend_rim, neighbours, recover, synthesize
@@ -353,6 +353,7 @@ def run(detect, segmenter):
                                 exclusion = blocked | veto
                                 veto = veto | moving
                                 stats["repaired"] += clean_rim(ref, edit, pixels, patch, source, target, blocked, veto)
+                                stats["repaired"] += remove_spill(ref, edit, source, target, view, aspect, pixels, patch, blocked | veto)
                                 stats["repaired"] += refine_strands(ref, edit, pixels, patch, source, target, veto, view, aspect)
                                 stats["repaired"] += backdrop.recover(i, lo, hi, frame, edit, source, target,
                                                                       veto, blocked, moving, view, pixels, patch)

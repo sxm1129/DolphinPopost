@@ -126,6 +126,66 @@ def matte(source, target, blocked, view, aspect):
     return np.rint(255*weight**2*(3-2*weight)).astype(np.uint8)
 
 
+def remove_spill(ref, edit, source, target, view, aspect, pixels, patch, protected):
+    """Reject a blurred fingertip or cuff extending past a detached return arm."""
+    if view is None or not pixels.any():
+        return 0
+    cx, top, width = view
+    gap = max(2, round(.06*width))
+    reach = max(gap, round(.17*width))
+    zone = np.zeros_like(source)
+    y = np.arange(len(source))[:,None]
+    for side in (-1,1):
+        cols = round(cx)+side*np.arange(round(width))
+        cols = cols[(cols >= 0) & (cols < source.shape[1])]
+        if len(cols) <= gap:
+            continue
+        # Follow the inner edge even when the wrist approaches the jaw.
+        # Closing joins tiny mask gaps. Opening rejects thin fragments.
+        runs = cv.morphologyEx(target[:,cols].astype(np.uint8),cv.MORPH_CLOSE,np.ones((1,3),np.uint8))
+        runs = cv.morphologyEx(runs,cv.MORPH_OPEN,np.ones((1,2*(gap//2)+1),np.uint8))
+        x = np.arange(len(cols))
+        end = np.argmax(runs == 0,axis=1)[:,None]
+        arm = np.argmax((runs != 0) & (x >= end+gap),axis=1)[:,None]
+        zone[:,cols] = ((end >= gap) & (arm > 0) & (x >= end+gap) & (x >= arm-reach) &
+                        (x < arm+gap) & (y >= top) & (y < top+1.5*width*aspect))
+    zone &= cv.medianBlur(zone.astype(np.uint8),3) != 0
+    zone &= (pixels > 0) & (patch[:,:,3] == 0)
+    if not zone.any():
+        return 0
+    kernel = np.ones((3,3),np.uint8)
+    a,b = [cv.morphologyEx(m,cv.MORPH_GRADIENT,kernel).max(2) for m in (ref,edit)]
+    # Expose the clean original gap. A narrower replacement can still
+    # leave old hair in this area, so do not uncover source edges.
+    delta = cv.absdiff(ref,edit).max(2)
+    evidence = cv.dilate((zone & (delta > 23) & (b > 20)).astype(np.uint8),kernel) != 0
+    clean = zone & ~source & (a < 32)
+    fade = cv.GaussianBlur((clean & evidence).astype(np.float32),(5,5),.85)
+    pixels[clean] = np.rint(pixels[clean]*(1-np.minimum(1,fade[clean]*3)))
+    # Where two edges cross, neither frame alone is clean. Require both
+    # plates to agree on nearby visible backdrop from the original.
+    band = (y > top+.16*width*aspect) & (y < top+.63*width*aspect)
+    eligible = zone & band & ~protected & ~target & ~clean
+    crossed = eligible & evidence & (b > 24) & (a > 34)
+    if not crossed.any():
+        return 0
+    crossed &= cv.absdiff(edit,cv.medianBlur(edit,5)).max(2) > 12
+    if not crossed.any():
+        return 0
+    clear = ~(protected | target | source) & (a < 24) & (delta < 20)
+    size = (2*reach+1,)*2
+    weight = clear.astype(np.float32)
+    mass = cv.GaussianBlur(weight,size,reach*.42)
+    color = cv.GaussianBlur(ref*weight[:,:,None],size,reach*.42)/np.maximum(mass[:,:,None],.001)
+    overlap = cv.dilate(crossed.astype(np.uint8),kernel) != 0
+    count = cv.boxFilter(weight,-1,size,normalize=False,borderType=cv.BORDER_CONSTANT)
+    take = overlap & eligible & (count >= 3) & (mass > .003) & (np.abs(color-ref).max(2) < 65)
+    pixels[take] = 0
+    patch[take,:3] = np.rint(color[take]).clip(0,255)
+    patch[take,3] = 255
+    return int(take.sum())
+
+
 def clean_rim(ref, edit, pixels, patch, source, target, blocked, veto):
     # A generated exclusion can leave a strip of old hair against the new
     # profile. Fill only a narrow, vacated strip with neighbouring background

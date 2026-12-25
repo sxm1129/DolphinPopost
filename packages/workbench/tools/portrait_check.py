@@ -62,7 +62,13 @@ class PortraitCheck:
                  (not point or face_in_scope(point, (r[0]+r[2]/2)/w, (r[1]+r[3]/2)/h))]
         if len(faces) != 1:
             return None
-        values = self.net.feature(self.net.alignCrop(image, faces[0])).flatten()
+        face = faces[0]
+        # On a turned back YuNet can put both eyes on the same edge.
+        # A collapsed baseline cannot orient the SFace crop. Check both
+        # clocks before measuring similarity, independent of nose position.
+        if np.linalg.norm(face[4:6] - face[6:8]) < face[2] / 8:
+            return None
+        values = self.net.feature(self.net.alignCrop(image, face)).flatten()
         norm = np.linalg.norm(values)
         return values/norm if norm > 0 else None
 

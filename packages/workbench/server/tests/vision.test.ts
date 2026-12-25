@@ -215,6 +215,22 @@ it.runIf(tools.vision)('never accepts an occluded pair via the whole frame even 
   expect(visualVerdict(rows![1]!, true, true).status).toBe('accepted');
 });
 
+it.runIf(tools.vision)('locates a portrait scene warning by its semantic sample, including an extra trajectory probe', () => {
+  const result = execFileSync(tools.vision!.python, ['-I', '-B', '-c', `
+import runpy, sys, numpy as np
+sample = runpy.run_path(sys.argv[1])['review_sample']
+subject = np.array([.56,.63,.68,.65,.66,.61])
+semantic = np.array([.95,.96,.99,.88,.83,.79])
+portrait = {'instance': {'portrait': {'available':True, 'firstConflictSec':.1}}}
+assert sample(portrait, subject, semantic)==5
+assert sample(portrait, subject[:-1], semantic[:-1])==4
+assert sample({}, subject, semantic)==0
+assert sample({'instance': {}}, subject, semantic)==0
+print('ok')
+`, join(tools.repoRoot, 'packages/workbench/tools/vision.py')], { encoding: 'utf8' });
+  expect(result.trim()).toBe('ok');
+}, 60_000);
+
 it.runIf(tools.vision)('keeps repeated phases above the floor and the one-point edit boundary stable', () => {
   const result = execFileSync(tools.vision!.python, ['-I', '-c', [
     'import json, runpy, sys, numpy as np',

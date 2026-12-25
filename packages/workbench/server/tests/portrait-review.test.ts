@@ -73,6 +73,36 @@ print('ok')
   expect(out.trim()).toBe('ok');
 });
 
+it.runIf(tools.vision)('excludes collapsed landmarks on either clock but keeps real profile conflicts', () => {
+  const out = execFileSync(tools.vision!.python, ['-I', '-B', '-c', `
+import sys, json, numpy as np
+sys.path.insert(0,sys.argv[1])
+from portrait_check import PortraitCheck
+from subject_masks import encode
+class Detector:
+    def setInputSize(self, size): pass
+    def detect(self, image):
+        gap = image[0,0,0].item()
+        return None, [np.array([20,10,40,48, 44,26,44+gap,26, 60,34, 45,46,51,46, .92])]
+class Recognizer:
+    def alignCrop(self, image, row): return image
+    def feature(self, image): return np.array([0.,1.])
+checker=PortraitCheck.__new__(PortraitCheck)
+checker.detector, checker.net = Detector(), Recognizer()
+checker.target, checker.samples = np.array([1.,0.]), {}
+point=dict(box=[0,0,1,1],mask=encode(np.ones((216,384),np.uint8)))
+for i,(a,b) in enumerate([(1,8),(8,1),(0,0),(8,8),(8,8),(8,8)]):
+    for side,gap in [('reference',a),('other',b)]:
+        checker.sample(side,i,np.full((100,100,3),gap,np.uint8),point)
+print(json.dumps([checker.report([(i,i) for i in range(n)]) for n in [3,6]]))
+`, resolve(tools.repoRoot, 'packages/workbench/tools')], { encoding: 'utf8' });
+  const [hidden, visible] = JSON.parse(out);
+  expect(hidden).toMatchObject({ available: true, comparable: 0, conflicts: 0 });
+  expect(check({ portrait: hidden }).review.join()).toContain('背身');
+  expect(visible).toMatchObject({ comparable: 3, conflicts: 3, firstConflictSec: 3 });
+  expect(check({ portrait: visible }).failures.join()).toContain('多帧人脸');
+});
+
 it('binds face evidence to each requested portrait window and preserves motion failures', async () => {
   const track: EditTrack = { label: 0, fps: 12, segmentation: 'sam2', points: Array.from({ length: 24 },
     (_, i) => ({ t: i / 12, box: [0, 0, .4, 1], others: [[.6, 0, .4, 1]] })) };

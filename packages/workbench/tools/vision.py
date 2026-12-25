@@ -275,6 +275,15 @@ def visual_floors(subject, semantic):
                 pairedFloor=float(np.maximum(subject, semantic).min()))
 
 
+def review_sample(row, subject, semantic):
+    # Portrait identity has its own tracked conflict times. The scene
+    # warning must point to its semantic minimum, not the least similar
+    # full-body crop compared with the headshot.
+    if "portrait" in row.get("instance", {}):
+        return int(semantic.argmin())
+    return int(np.minimum(semantic, subject).argmin())
+
+
 @torch.inference_mode()
 def inspect(request):
     torch.set_num_threads(2)
@@ -386,7 +395,7 @@ def inspect(request):
                         break
                 if subject.min() >= .84:
                     recurring.append((crops[middle], subjects[middle]))
-            worst = int(np.minimum(semantic, subject).argmin())
+            worst = review_sample(row, subject, semantic)
             paired_worst = int(np.maximum(semantic, subject).argmin())
             span = windows[index]["reference"]
             phase = PHASES[worst] if worst < len(PHASES) else float(np.clip(

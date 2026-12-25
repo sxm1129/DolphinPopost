@@ -159,6 +159,88 @@ print('ok')
   expect(output.trim()).toBe('ok');
 });
 
+it.runIf(tools.vision)('keeps an unsegmented fingertip and sleeve out of the blend next to a narrowing profile', () => {
+  const output = execFileSync(tools.vision!.python, ['-I','-c',`
+import sys, numpy as np
+sys.dont_write_bytecode = True
+sys.path.insert(0,sys.argv[1])
+from portrait_motion import PortraitMotion, retain_foreground
+from portrait_matte import matte, remove_spill
+from portrait_detail import detail_alpha
+for flip in (False, True):
+ for aspect in (1., .65):
+    def mirror(x):return x[:,::-1].copy() if flip else x.copy()
+    def y(v):return round(25+v*56*aspect)
+    h,w=160,230
+    source=np.zeros((h,w),bool)
+    source[25:y(1.45),65:121]=True
+    source[y(.83):,102:]=False
+    target=source.copy()
+    target[:y(.83),106:]=False
+    view=[w-93 if flip else 93,25,56]
+    ref=np.full((h,w,3),120,np.uint8)
+    edited=ref.copy()
+    ref[source]=31
+    edited[target]=52
+    clear=np.zeros_like(source)
+    def blend():
+        a,b,s,t=map(mirror,(ref,edited,source,target))
+        alpha=matte(s,t,clear,view,aspect)
+        guard=PortraitMotion().protect(a,b,s,t,clear,view,aspect,25)
+        retain_foreground(alpha,guard)
+        patch=np.zeros((h,w,4),np.uint8)
+        remove_spill(a,b,s,t,view,aspect,alpha,patch,guard)
+        high=detail_alpha(alpha,b,clear)
+        return mirror(high).reshape(h,2,w,2).max((1,3))
+    before=blend()
+    source[y(.16):y(1.4),140:162]=True
+    ref[source]=31
+    target[y(.16):y(.83),133:154]=True
+    target[y(.83):y(1.4),117:154]=True
+    edited[target]=52
+    # The model's bright rim extends beyond the coarse arm mask.
+    edited[y(.27):y(.46),128:133]=220
+    edited[y(.90):y(1.16),113:117]=242
+    alpha=blend()
+    assert alpha[y(.3):y(.43),128:133].max()<18
+    assert alpha[y(.95):y(1.1),113:117].max()<18
+    assert alpha[y(.3):y(.43),111:121].min()>248
+    assert np.array_equal(alpha[y(.3):y(.6),73:99],before[y(.3):y(.6),73:99])
+
+    # A single detached segmentation row does not establish an arm.
+    isolated=target.copy()
+    isolated[:,110:]=False
+    isolated[y(.36),133:154]=True
+    s,t=mirror(source),mirror(isolated)
+    mask=matte(s,t,clear,view,aspect)
+    untouched=mask.copy()
+    patch=np.zeros((h,w,4),np.uint8)
+    remove_spill(mirror(ref),mirror(edited),s,t,view,aspect,mask,patch,clear)
+    assert np.array_equal(mask,untouched) and not patch.any()
+
+    # An old strand and the return fingertip can overlap. Neither
+    # foreground colour is a valid substitute for the background.
+    strand=np.zeros_like(clear)
+    strand[y(.60),125:127]=True
+    ref[strand]=166
+    edited[strand]=48
+    a,b,s,t=map(mirror,(ref,edited,source,target))
+    for veto,expected in [(clear, True),(strand, False),(~strand, False)]:
+        mask=matte(s,t,clear,view,aspect)
+        patch=np.zeros((h,w,4),np.uint8)
+        remove_spill(a,b,s,t,view,aspect,mask,patch,mirror(veto))
+        recovered=mirror(patch)[strand]
+        assert not patch[mirror(veto),3].any()
+        if expected:
+            assert (recovered[:,3]==255).all() and (recovered[:,:3]==120).all()
+            assert not mirror(mask)[strand].any()
+        else:
+            assert not recovered[:,3].any()
+print('ok')
+`,join(tools.repoRoot,'packages/workbench/tools')], {encoding:'utf8'});
+  expect(output.trim()).toBe('ok');
+});
+
 it.runIf(tools.vision)('releases shifted return pixels outside a moving foreground without erasing the replacement', () => {
   const output = execFileSync(tools.vision!.python, ['-I','-c',`
 import sys, numpy as np, cv2 as cv

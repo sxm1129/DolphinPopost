@@ -3,6 +3,27 @@ import cv2 as cv
 import numpy as np
 
 
+def smooth_plate(patch, region, edit):
+    """Resample only observed paint, without flattening illumination ramps."""
+    y,x = np.nonzero(region)
+    if not len(x):
+        return
+    # Use the return to rank real samples, never as a colour source.
+    # Mixing neighbours indiscriminately can push an exposure boundary
+    # into the background or create a flat shelf along the mask edge.
+    offsets = np.arange(-3,4)
+    yy = (y[:,None,None]+offsets[None,:,None]).clip(0,region.shape[0]-1)
+    xx = (x[:,None,None]+offsets).clip(0,region.shape[1]-1)
+    bank = patch[yy,xx]
+    diff = np.abs(bank[...,:3].astype(np.float32)-edit[y,x,None,None,:]).max(3)
+    valid = (bank[...,3] > 190) & (diff < 36)
+    weight = valid / (1+(diff/7)**4)
+    count = weight.sum((1,2))
+    rgb = (bank[...,:3]*weight[...,None]).sum((1,2)) / np.maximum(count[:,None],1e-6)
+    better = (np.abs(rgb-edit[y,x]).max(1) < diff[:,3,3]) & (count > .15)
+    patch[y[better],x[better],:3] = np.rint(rgb[better]).astype(np.uint8)
+
+
 def finish_rim(ref, edit, pixels, patch, source, target, blocked, veto):
     # Narrow gaps between two independently resampled layers can expose the
     # source hair again. Require an existing repair and neighbouring evidence
@@ -13,6 +34,10 @@ def finish_rim(ref, edit, pixels, patch, source, target, blocked, veto):
     near = cv.dilate(fixed.astype(np.uint8), np.ones((7, 7), np.uint8)) != 0
     delta = cv.absdiff(ref, edit).max(2)
     fringe = near & ~target & ~veto & ~fixed & (pixels < 200) & (delta > 12)
+    # A smooth colour/exposure difference is not a broken hair. Extending
+    # the opaque patch there would reveal the rectangular repair grid.
+    detail = cv.absdiff(ref,cv.medianBlur(ref,5)).max(2)
+    fringe &= source | (detail > 8)
     donors = fixed | (~source & ~target & ~veto & (delta < 26))
     colors = np.where(fixed[:, :, None], patch[:, :, :3], ref)
     weight = donors.astype(np.float32)
@@ -21,6 +46,7 @@ def finish_rim(ref, edit, pixels, patch, source, target, blocked, veto):
     holes = fringe & (np.abs(plate-edit).max(2) < 46) & (count > .18)
     patch[holes, :3] = plate[holes].clip(0, 255)
     patch[holes, 3] = 255
+    smooth_plate(patch, fixed & source & blocked & ~target & ~veto, edit)
 
     # Underlap by one sample on the opaque side to avoid multiplying two
     # opposing soft edges. This uses only already-authorized return pixels.
@@ -36,6 +62,11 @@ def finish_rim(ref, edit, pixels, patch, source, target, blocked, veto):
     norm = cv.blur(weight, (5, 5))
     margin = (weight == 0) & (norm > 0)
     patch[margin, :3] = (rgb[margin]/norm[margin, None]).clip(0, 255)
+    # Continue the actual background ramp through the interpolation
+    # margin. Averaging only opaque neighbours makes a staircase on
+    # defocused highlights, even when the opacity boundary is exact.
+    ramp = (norm > 0) & ~source & ~target & ~veto & (detail < 7) & (delta < 18)
+    patch[ramp,:3] = ref[ramp]
     return int(holes.sum())
 
 
