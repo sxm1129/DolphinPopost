@@ -309,7 +309,7 @@ function isPreConnectNetworkError(err: unknown): boolean {
   return false;
 }
 
-async function readResponseTextLimited(res: Response, maxBytes = MAX_JSON_BYTES): Promise<string> {
+export async function readResponseTextLimited(res: Response, maxBytes = MAX_JSON_BYTES): Promise<string> {
   const rawLen = res.headers?.get?.('content-length');
   if (rawLen !== null && rawLen !== undefined && rawLen.trim() !== '') {
     const declared = Number(rawLen.trim());
@@ -619,11 +619,64 @@ const EXCLUDED_META_TOKEN_RE =
 const UTILITY_MODEL_ID_RE =
   /(?:^|[^a-z])(?:mineru|flashvsr|latentsync|vsr|upscal(?:e|ed|er|ing)?|lip[-_ ]?sync|ocr|asr|stt|rerank(?:er)?|embedding(?:s)?)(?:$|[^a-z])/;
 
+function explicitModalities(meta: Record<string, unknown>, side: 'input' | 'output'): string[] {
+  const result: string[] = [];
+  const read = (obj: Record<string, unknown>) => {
+    collectTokens(obj[side + '_modality'], result);
+    collectTokens(obj[side + '_modalities'], result);
+  };
+  const arrow = (value: unknown) => {
+    if (typeof value !== 'string' || !value.includes('->')) return;
+    if (side === 'output') result.push(...extractOutputModalitiesFromArrow(value));
+    else collectTokens(value.slice(0, value.indexOf('->')), result);
+  };
+  read(meta);
+  arrow(meta.modality);
+  const arch = meta.architecture;
+  if (arch && typeof arch === 'object' && !Array.isArray(arch)) {
+    read(arch as Record<string, unknown>);
+    arrow((arch as Record<string, unknown>).modality);
+  } else arrow(arch);
+  if (meta.modalities && typeof meta.modalities === 'object' && !Array.isArray(meta.modalities)) {
+    const nested = meta.modalities as Record<string, unknown>;
+    read(nested);
+    collectTokens(nested[side], result);
+  }
+  return result.flatMap(t => t.split(/[+|/\s]+/)).filter(Boolean)
+    .map(t => t.replace(/^(video|image)s$/, '$1'));
+}
+
 function extractModelCapabilityMeta(meta: Record<string, unknown>): ModelCapabilityMeta | undefined {
   const out: ModelCapabilityMeta = {};
-  if (typeof meta.output_modality === 'string' && meta.output_modality.trim()) {
-    out.outputModality = meta.output_modality.trim().toLowerCase();
+  const tokens = (...fields: unknown[]) => {
+    const values: string[] = [];
+    for (const field of fields) collectTokens(field, values);
+    return values.flatMap(value => value.split(/[+|/\s]+/)).filter(Boolean);
+  };
+  const inputs = explicitModalities(meta, 'input');
+  const outputs = explicitModalities(meta, 'output');
+  if (inputs.length) out.inputModalities = inputs;
+  if (outputs.length) out.outputModality = outputs.join(',');
+  if (typeof meta.supports_video === 'boolean') out.supportsVideoInput = meta.supports_video;
+  if (typeof meta.supports_vision === 'boolean') out.supportsImageInput = meta.supports_vision;
+  const caps = meta.capabilities as Record<string, unknown> | undefined;
+  const flags = [meta.supports_video_edit, caps?.video_edit, caps?.supports_video_edit];
+  if (flags.includes(false)) out.supportsVideoEdit = false;
+  else if (flags.includes(true) || tokens(meta.task, meta.tasks, meta.capabilities).includes('video_edit'))
+    out.supportsVideoEdit = true;
+  const availability = tokens(meta.status, meta.availability);
+  if (meta.available === false || meta.availability === false ||
+      availability.some(s => ['disabled', 'unavailable', 'inactive', 'offline', 'suspended'].includes(s))) {
+    out.available = false;
+  } else if (meta.available === true || availability.some(s => ['available', 'active'].includes(s))) {
+    out.available = true;
   }
+  const min = parsePositiveNumber(meta.min_duration_sec ?? meta.min_duration_seconds ?? meta.min_duration);
+  const max = parsePositiveNumber(meta.max_duration_sec ?? meta.max_duration_seconds ?? meta.max_duration);
+  if (min) out.minDurationSec = min;
+  if (max) out.maxDurationSec = max;
+  const sizes = tokens(meta.supported_resolutions);
+  if (sizes.length) out.supportedResolutions = sizes.map(s => s.toUpperCase());
   if (typeof meta.supports_json_mode === 'boolean') {
     out.supportsJsonMode = meta.supports_json_mode;
   }
@@ -655,37 +708,7 @@ function matchGroupsFromMetadata(
   let hasMetadataSignal = false;
 
   // 1. Explicit output modalities (singular or plural; never treat input_modalities as generation outputs)
-  const outputModalities: string[] = [];
-  if (meta.output_modality !== undefined) {
-    collectTokens(meta.output_modality, outputModalities);
-  }
-  if (meta.output_modalities !== undefined) {
-    collectTokens(meta.output_modalities, outputModalities);
-  }
-  if (meta.architecture && typeof meta.architecture === 'object' && !Array.isArray(meta.architecture)) {
-    const arch = meta.architecture as Record<string, unknown>;
-    if (arch.output_modality !== undefined) {
-      collectTokens(arch.output_modality, outputModalities);
-    }
-    if (arch.output_modalities !== undefined) {
-      collectTokens(arch.output_modalities, outputModalities);
-    }
-    if (typeof arch.modality === 'string' && arch.modality.includes('->')) {
-      outputModalities.push(...extractOutputModalitiesFromArrow(arch.modality));
-    }
-  } else if (typeof meta.architecture === 'string' && meta.architecture.includes('->')) {
-    outputModalities.push(...extractOutputModalitiesFromArrow(meta.architecture));
-  }
-  if (typeof meta.modality === 'string' && meta.modality.includes('->')) {
-    outputModalities.push(...extractOutputModalitiesFromArrow(meta.modality));
-  }
-  if (meta.modalities && typeof meta.modalities === 'object' && !Array.isArray(meta.modalities)) {
-    const modObj = meta.modalities as Record<string, unknown>;
-    if (modObj.output !== undefined) collectTokens(modObj.output, outputModalities);
-    if (modObj.output_modality !== undefined) collectTokens(modObj.output_modality, outputModalities);
-    if (modObj.output_modalities !== undefined) collectTokens(modObj.output_modalities, outputModalities);
-  }
-
+  const outputModalities = explicitModalities(meta, 'output');
   if (outputModalities.length > 0) {
     const lowerId = id.toLowerCase();
     if (UTILITY_MODEL_ID_RE.test(lowerId) || EXCLUDED_ID_RE.test(lowerId)) {
@@ -888,7 +911,9 @@ function classifyByIdFallback(id: string): ModelGroup[] {
   if (isI2V && !isExplicitLlm) return ['video'];
 
   const isVideo =
-    /(?:video|(?:^|[^a-z])(?:t2v|r2v|vid|sora|veo|kling|runway|luma|pika|vidu)(?:$|[^a-z]))/.test(lower) &&
+    /(?:video|(?:^|[^a-z])(?:t2v|r2v|vid|sora|veo|kling|runway|luma|pika|vidu|happywan|seedance|hailuo|jimeng|cogvideo|wan(?=\d|[._-]|$))(?:$|[^a-z]))/.test(
+      lower,
+    ) &&
     !/(?:tts|image|img|t2i|i2i)/.test(lower) &&
     !isExplicitLlm;
   if (isVideo) return ['video'];
@@ -1395,8 +1420,8 @@ function buildFallbackRewrite(input: RewriteScriptInput): RewriteScriptOutput {
   }));
   const anchorPrompt =
     input.anchorStrategy === 'faithful_bg'
-      ? `严格保持参考图中人物的真实面部轮廓、五官、发型、配饰（如眼镜/墨镜）与服装完全一致，仅将背景替换为温暖的室内木质书架书房，${orientation}中近景口播构图，柔和自然室内灯光，写实风格，无文字，无水印。`
-      : `以参考图中的人物为主角，温暖的室内书房书架背景，面对镜头亲切微笑准备口播，${orientation}写实摄影质感，无文字，无水印。`;
+      ? `严格保持参考图中人物的真实面部轮廓、五官、发型、配饰（如眼镜/墨镜）与服装完全一致，仅将背景替换为契合「${topic}」主题的真实自然场景，${orientation}中近景口播构图，柔和自然光，写实风格，无文字，无水印。`
+      : `以参考图中的人物为主角，自然融入契合「${topic}」主题的真实拍摄场景，面对镜头自然表达准备口播，${orientation}写实摄影质感，无文字，无水印。`;
   const brollPrompt = `白天城市真实场景，高质量展示与「${topic}」相关的现代产品与使用画面，流畅自然运镜，高清写实，无文字，无水印。`;
   return { beats, anchorPrompt, brollPrompt };
 }
@@ -1713,10 +1738,11 @@ export async function rewriteScriptWithLlm(
         ? 'You are a senior short-video script rewriter. Rewrite every beat for the requested new topic while keeping the SAME language as each original beat. Match each beat\'s spoken duration and unmarked length closely without exceeding its cap (if maxCjk/maxLatin are provided, combined CJK/Latin width usage must stay <= 100%; otherwise stay <= maxChars; *highlight* markers do not count toward length). Also output concise descriptive anchorPrompt and brollPrompt. Return JSON only: {"beats":[{"index":0,"newText":"..."}],"anchorPrompt":"...","brollPrompt":"..."}'
         : `You are a senior short-video script rewriter. Rewrite every beat in language "${promptLang}" for the requested new topic. Match each beat's spoken duration and unmarked length closely without exceeding its cap (if maxCjk/maxLatin are provided, combined CJK/Latin width usage must stay <= 100%; otherwise stay <= maxChars; *highlight* markers do not count toward length). Also output concise descriptive anchorPrompt and brollPrompt. Return JSON only: {"beats":[{"index":0,"newText":"..."}],"anchorPrompt":"...","brollPrompt":"..."}`;
 
+  const topicLabel = input.topic.trim() || '当前主题';
   const strategyHint =
     input.anchorStrategy === 'faithful_bg'
-      ? '定妆照必须严格保留参考图人物的真实五官、配饰（不要摘掉墨镜/眼镜）和服装，仅将背景替换为温暖室内书房书架。'
-      : '定妆照以参考图人物为基础，自然融入温暖室内书房口播场景。';
+      ? `定妆照必须严格保留参考图人物的真实五官、配饰（不要摘掉墨镜/眼镜）和服装，仅将背景替换为契合新主题「${topicLabel}」的真实自然拍摄场景。`
+      : `定妆照以参考图人物为基础，自然融入契合新主题「${topicLabel}」的真实拍摄场景。`;
 
   const userPrompt = `新主题：${input.topic}\n目标画幅：${describeOrientation(input.aspect)}\n目标语言：${promptLang}\n${strategyHint}\n是否有分屏B-roll：${input.hasSplitScreen ? '是' : '否'}\n原视频逐句节拍：\n${beatLines}`;
 

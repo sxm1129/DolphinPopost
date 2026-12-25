@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { JobRecord, StudioSessionInfo, VoiceMode } from '../../../shared/types.ts';
 import { api, deliveryPreviewUrls, isSafeHttpUrl, withCacheBuster } from '../api.ts';
+import { DirectorDelivery } from './DirectorDelivery.tsx';
 import { QualityReview } from './QualityReview.tsx';
 
 interface Props {
@@ -26,6 +27,20 @@ function formatVoiceModeLabel(mode: VoiceMode): string {
 
 function boundedTime(video: HTMLVideoElement | null, time: number): number {
   return Math.max(0, video && Number.isFinite(video.duration) ? Math.min(time, video.duration) : time);
+}
+
+function adjacentFrame(video: HTMLVideoElement | null, fps: number, count: number, direction: number) {
+  if (!video) return 0;
+  const length = Number.isFinite(video.duration) && video.duration > 0
+    ? Math.min(count, Math.round(video.duration * fps)) : count;
+  const last = Math.max(0, length - 1);
+  // Frames occupy half-open intervals. Allow only sub-millisecond clock
+  // quantization at the next boundary, not half a frame of lookahead.
+  const current = Math.min(last, Math.floor((video.currentTime + .000101) * fps));
+  const frame = Math.min(last, Math.max(0, current + direction));
+  // Seek slightly inside the requested frame. Exact fractional PTS can round
+  // down to the previous frame in the browser's media timebase.
+  return frame === 0 ? 0 : (frame + .02) / fps;
 }
 
 const CLONED_PREVIEW_URL_RE = /cloned-preview/i;
@@ -346,7 +361,9 @@ export function Step4Deliver({
       ? `${previewVoiceUrl.split('?')[0]}?download=1`
       : undefined;
 
-  const outputDownloadHref = job.result?.outputMp4Url
+  const accepted = job.result?.quality?.status === 'accepted';
+  const deliveryBlocked = job.result?.quality?.status === 'needs_iteration';
+  const outputDownloadHref = job.result?.outputMp4Url && !deliveryBlocked
     ? `${job.result.outputMp4Url.split('?')[0]}?download=1`
     : undefined;
 
@@ -483,151 +500,185 @@ export function Step4Deliver({
     }
   };
 
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      {hasOutput && (
-        <QualityReview
-          report={job.result?.quality}
-          sourceEdit={job.anchorStrategy === 'source_edit'}
-          disabled={isLocked || syncingStudio || openingStudio || Boolean(checking)}
-          pending={checking}
-          onCheck={(action) => void handleQuality(action)}
-          onSeek={seekBoth}
-          onEdit={job.plan && onGoStep ? () => onGoStep(2) : undefined}
-        />
+  const director = hasOutput && job.plan?.director;
+  const frames = job.result?.quality?.basis?.portraitFrames;
+  const fps = frames?.fps ?? (frames && durationSec ? frames.total / durationSec : 0);
+  const stepFrame = (direction: number) => {
+    if (!frames) return;
+    const refRate = job.plan?.editTrack?.fps || fps;
+    seekBoth(
+      adjacentFrame(refVideoEl.current, refRate, Math.round(frames.total * refRate / fps), direction),
+      adjacentFrame(outVideoEl.current, fps, frames.total, direction),
+    );
+  };
+  const limitations = job.result?.limitations ?? [];
+  const captionNotes = director ? limitations.filter(note => /^The (fill|plan) has 0 caption lines;/.test(note)) : [];
+  const warnings = limitations.filter(note => !captionNotes.includes(note));
+  const quality = hasOutput && (
+    <QualityReview
+      report={job.result?.quality}
+      sourceEdit={job.anchorStrategy === 'source_edit'}
+      disabled={isLocked || syncingStudio || openingStudio || Boolean(checking)}
+      pending={checking}
+      onCheck={(action) => void handleQuality(action)}
+      onSeek={seekBoth}
+      onEdit={job.plan && onGoStep ? () => onGoStep(2) : undefined}
+    />
+  );
+  const download = outputDownloadHref ? (
+    <a
+      className={director ? 'wb-btn wb-btn-primary' : 'wb-btn'}
+      href={outputDownloadHref}
+      download={accepted ? 'remake-final.mp4' : 'remake-review.mp4'}
+      style={{ textDecoration: 'none' }}
+    >
+      {accepted ? '下载成片 MP4' : '下载待复核样片 MP4'}
+    </a>
+  ) : (
+    <button
+      type="button"
+      className="wb-btn"
+      disabled
+      title={deliveryBlocked ? '成片质检未通过，不能作为交付成片' : '请先完成成片渲染'}
+    >
+      {deliveryBlocked ? '待修改 · 暂不可交付' : '下载成片 MP4'}
+    </button>
+  );
+  const studioNotice = director ? (
+    <div className="wb-info-banner" role="status">
+      在 Studio 导出后，点击「同步 Studio 最新导出为成片」更新对比视频和下载文件。
+    </div>
+  ) : (
+    <div className="wb-info-banner" role="status">
+      <span>
+        Studio 导出路径说明：在 Popost Video Studio 内点「导出」会输出到 Studio 导出目录（不会自动覆盖下方交付成片 <code>final.mp4</code>）。精修导出后，可点击下方「同步 Studio 最新导出为成片」更新并排对比与下载链接。
+      </span>
+    </div>
+  );
+  const comparison = (
+    <>
+      <div className="wb-card-title">
+        {!director && <span>原片 vs 复刻成片并排同步对比</span>}
+        <div className="wb-row">
+          {durationSec !== null && (
+            <span className="wb-badge wb-badge-muted">成片时长 {durationSec.toFixed(1)}s</span>
+          )}
+          {speechShare !== null && (
+            <span className={`wb-badge ${speechShare < 0.7 ? 'wb-badge-warn' : 'wb-badge-ok'}`}>
+              口播词级匹配 {Math.round(speechShare * 100)}%
+            </span>
+          )}
+          <button
+            type="button"
+            className="wb-btn wb-btn-sm wb-btn-primary"
+            disabled={!hasAnyVideo}
+            onClick={syncPlay}
+          >
+            ▶ 同步从头播放
+          </button>
+          <button
+            type="button"
+            className="wb-btn wb-btn-sm"
+            disabled={!hasAnyVideo}
+            onClick={syncPause}
+          >
+            ⏸ 暂停
+          </button>
+          {director && frames && frames.total > 1 && fps >= 1 && fps <= 120 && <>
+            <button type="button" className="wb-btn wb-btn-sm" onClick={() => stepFrame(-1)}>上一帧</button>
+            <button type="button" className="wb-btn wb-btn-sm" onClick={() => stepFrame(1)}>下一帧</button>
+          </>}
+        </div>
+      </div>
+      {!director && studioNotice}
+      {voiceModeMismatchNotice && (
+        <div className="wb-alert-warn" role="status">
+          {voiceModeMismatchNotice}
+        </div>
       )}
+
+      {job.result?.studioModifiedAt && !studioExportAvailable && (
+        <div className="wb-alert-warn" role="status">
+          检测到 Studio 中有未导出的工程修改，请在 Studio 中点击「导出」后再同步为成片
+        </div>
+      )}
+
+      {syncNotice && (
+        <div className="wb-badge wb-badge-ok" role="status" style={{ alignSelf: 'flex-start', padding: '6px 10px' }}>
+          {syncNotice}
+        </div>
+      )}
+
+      {warnings.length > 0 && (
+        <div className="wb-alert-warn" role="status">
+          <strong>质检说明：</strong>
+          {warnings.join('；')}
+        </div>
+      )}
+      <div className="wb-compare-grid">
+        <div className="wb-field">
+          <span className="wb-label">参考原片片段</span>
+          {refClipSrc ? (
+            failedMedia[refClipSrc] ? (
+              <div className="wb-alert-warn wb-alert-dismissible" role="status">
+                <span>参考片段加载失败。</span>
+                <button type="button" className="wb-btn wb-btn-sm" onClick={() => retryMedia(refClipSrc)}>
+                  重试
+                </button>
+              </div>
+            ) : (
+              <video
+                ref={refVideoEl}
+                controls
+                src={refClipSrc}
+                muted
+                onPlay={() => mirror(refVideoEl.current, outVideoEl.current, 'play')}
+                onPause={() => mirror(refVideoEl.current, outVideoEl.current, 'pause')}
+                onSeeked={() => mirror(refVideoEl.current, outVideoEl.current, 'seek')}
+                onError={() => markMediaFailed(refClipSrc)}
+              />
+            )
+          ) : (
+            <div className="wb-muted">无参考片段</div>
+          )}
+        </div>
+        <div className="wb-field">
+          <span className="wb-label">复刻成片 MP4</span>
+          {outputSrc ? (
+            failedMedia[outputSrc] ? (
+              <div className="wb-alert-warn wb-alert-dismissible" role="status">
+                <span>成片视频加载失败，请确认文件可用或重试。</span>
+                <button type="button" className="wb-btn wb-btn-sm" onClick={() => retryMedia(outputSrc)}>
+                  重试
+                </button>
+              </div>
+            ) : (
+              <video
+                ref={outVideoEl}
+                controls
+                src={outputSrc}
+                onPlay={() => mirror(outVideoEl.current, refVideoEl.current, 'play')}
+                onPause={() => mirror(outVideoEl.current, refVideoEl.current, 'pause')}
+                onSeeked={() => mirror(outVideoEl.current, refVideoEl.current, 'seek')}
+                onError={() => markMediaFailed(outputSrc)}
+              />
+            )
+          ) : (
+            <div className="wb-muted">尚未生成成片</div>
+          )}
+        </div>
+      </div>
+    </>
+  );
+  const tools = (
+    <>
+      {captionNotes.length > 0 && <div className="wb-label">未叠加新字幕。{captionNotes.join(' ')}</div>}
+      {quality}
       <div className="wb-card">
-        <div className="wb-card-title">
-          <span>原片 vs 复刻成片并排同步对比</span>
-          <div className="wb-row">
-            {durationSec !== null && (
-              <span className="wb-badge wb-badge-muted">成片时长 {durationSec.toFixed(1)}s</span>
-            )}
-            {speechShare !== null && (
-              <span className={`wb-badge ${speechShare < 0.7 ? 'wb-badge-warn' : 'wb-badge-ok'}`}>
-                口播词级匹配 {Math.round(speechShare * 100)}%
-              </span>
-            )}
-            <button
-              type="button"
-              className="wb-btn wb-btn-sm wb-btn-primary"
-              disabled={!hasAnyVideo}
-              onClick={syncPlay}
-            >
-              ▶ 同步从头播放
-            </button>
-            <button
-              type="button"
-              className="wb-btn wb-btn-sm"
-              disabled={!hasAnyVideo}
-              onClick={syncPause}
-            >
-              ⏸ 暂停
-            </button>
-          </div>
-        </div>
-
-        <div className="wb-info-banner" role="status">
-          <span>
-            Studio 导出路径说明：在 Popost Video Studio 内点「导出」会输出到 Studio 导出目录（不会自动覆盖下方交付成片 <code>final.mp4</code>）。精修导出后，可点击下方「同步 Studio 最新导出为成片」更新并排对比与下载链接。
-          </span>
-        </div>
-
-        {voiceModeMismatchNotice && (
-          <div className="wb-alert-warn" role="status">
-            {voiceModeMismatchNotice}
-          </div>
-        )}
-
-        {job.result?.studioModifiedAt && !studioExportAvailable && (
-          <div className="wb-alert-warn" role="status">
-            检测到 Studio 中有未导出的工程修改，请在 Studio 中点击「导出」后再同步为成片
-          </div>
-        )}
-
-        {syncNotice && (
-          <div className="wb-badge wb-badge-ok" role="status" style={{ alignSelf: 'flex-start', padding: '6px 10px' }}>
-            {syncNotice}
-          </div>
-        )}
-
-        {job.result?.limitations && job.result.limitations.length > 0 && (
-          <div className="wb-alert-warn" role="status">
-            <strong>质检说明：</strong>
-            {job.result.limitations.join('；')}
-          </div>
-        )}
-
-        <div className="wb-compare-grid">
-          <div className="wb-field">
-            <span className="wb-label">参考原片片段</span>
-            {refClipSrc ? (
-              failedMedia[refClipSrc] ? (
-                <div className="wb-alert-warn wb-alert-dismissible" role="status">
-                  <span>参考片段加载失败。</span>
-                  <button type="button" className="wb-btn wb-btn-sm" onClick={() => retryMedia(refClipSrc)}>
-                    重试
-                  </button>
-                </div>
-              ) : (
-                <video
-                  ref={refVideoEl}
-                  controls
-                  src={refClipSrc}
-                  muted
-                  onPlay={() => mirror(refVideoEl.current, outVideoEl.current, 'play')}
-                  onPause={() => mirror(refVideoEl.current, outVideoEl.current, 'pause')}
-                  onSeeked={() => mirror(refVideoEl.current, outVideoEl.current, 'seek')}
-                  onError={() => markMediaFailed(refClipSrc)}
-                />
-              )
-            ) : (
-              <div className="wb-muted">无参考片段</div>
-            )}
-          </div>
-          <div className="wb-field">
-            <span className="wb-label">复刻成片 MP4</span>
-            {outputSrc ? (
-              failedMedia[outputSrc] ? (
-                <div className="wb-alert-warn wb-alert-dismissible" role="status">
-                  <span>成片视频加载失败，请确认文件可用或重试。</span>
-                  <button type="button" className="wb-btn wb-btn-sm" onClick={() => retryMedia(outputSrc)}>
-                    重试
-                  </button>
-                </div>
-              ) : (
-                <video
-                  ref={outVideoEl}
-                  controls
-                  src={outputSrc}
-                  onPlay={() => mirror(outVideoEl.current, refVideoEl.current, 'play')}
-                  onPause={() => mirror(outVideoEl.current, refVideoEl.current, 'pause')}
-                  onSeeked={() => mirror(outVideoEl.current, refVideoEl.current, 'seek')}
-                  onError={() => markMediaFailed(outputSrc)}
-                />
-              )
-            ) : (
-              <div className="wb-muted">尚未生成成片</div>
-            )}
-          </div>
-        </div>
-
+        {director ? studioNotice : comparison}
         <div className="wb-row" style={{ justifyContent: 'space-between', marginTop: 6 }}>
           <div className="wb-row">
-            {outputDownloadHref ? (
-              <a
-                className="wb-btn"
-                href={outputDownloadHref}
-                download="remake-final.mp4"
-                style={{ textDecoration: 'none' }}
-              >
-                下载成片 MP4
-              </a>
-            ) : (
-              <button type="button" className="wb-btn" disabled title="请先完成成片渲染">
-                下载成片 MP4
-              </button>
-            )}
+            {!director && download}
             {deliveredIsClone && deliveredVoiceDownloadHref && (
               <a
                 className="wb-btn"
@@ -774,6 +825,17 @@ export function Step4Deliver({
           )}
         </div>
       )}
+    </>
+  );
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {director ? (
+        <DirectorDelivery key={job.id} report={job.result?.quality} scenes={director.scenes}
+          comparison={comparison} download={download} onSeek={seekBoth}>
+          {tools}
+        </DirectorDelivery>
+      ) : tools}
 
       {embedStudio && safeStudioUrl && !isLocked && (
         <div className="wb-card">

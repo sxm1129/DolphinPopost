@@ -1,6 +1,6 @@
 import { mkdtemp, open, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import { trackAt, type EditTrack } from '../shared/types.ts';
+import { trackAt, type EditTrack, type PortraitRisk } from '../shared/types.ts';
 import { MASK_WIDTH as W, MASK_HEIGHT as H, pixelMaskAt } from '../shared/subject-mask.ts';
 import type { ChildRunner, ChildRunOptions } from './pipeline.ts';
 import type { ResolvedToolPaths } from './config.ts';
@@ -46,6 +46,7 @@ interface MuxRequest {
   cwd: string; input: string; edited: string; out: string; ffmpeg: string; fps: number; frames: number;
   track?: EditTrack; width?: number; height?: number; runner: ChildRunner; options: ChildRunOptions;
   tools?: ResolvedToolPaths;
+  portraitEdit?: boolean;
   /** A temporary raw mask. Consume it before the callback resolves. */
   onLayer?: (coverage: string) => Promise<void>;
 }
@@ -99,7 +100,7 @@ async function alignCuts(req: MuxRequest, clock: string, reference: string) {
 
 // Decode both inputs on the very same presentation clock as the final mux.
 // OpenCV seeking by frame number would drift on VFR and different-rate edits.
-async function pairedMasks(req: MuxRequest, dir: string, clock: string, reference: string, boundaries: Record<number,number>) {
+async function pairedMasks(req: MuxRequest, detailAlpha: boolean, dir: string, clock: string, reference: string, boundaries: Record<number,number>) {
   const { tools, runner, options, ffmpeg, edited, input, fps, frames, track, width, height } = req;
   if (!tools?.vision || !track?.segmentation || !width || !height) return;
   const pair = join(dir,'pair.mkv');
@@ -113,7 +114,7 @@ async function pairedMasks(req: MuxRequest, dir: string, clock: string, referenc
   const { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE } = process.env;
   const timeout = AbortSignal.timeout(360000);
   const analysis = await runner(tools.vision.python, ['-I',join(tools.repoRoot,'packages/workbench/tools/adaptive_guard.py'),dir], {
-    cwd: req.cwd, stdinText: JSON.stringify({track, fps, frames, boundaries, width, height}),
+    cwd: req.cwd, stdinText: JSON.stringify({track, fps, frames, boundaries, width, height, detailAlpha, portraitEdit: req.portraitEdit}),
     signal: options.signal ? AbortSignal.any([options.signal,timeout]) : timeout,
     env: { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE,
       HF_HUB_OFFLINE:'1', HF_HUB_DISABLE_TELEMETRY:'1' },
@@ -121,12 +122,20 @@ async function pairedMasks(req: MuxRequest, dir: string, clock: string, referenc
   options.signal?.throwIfAborted();
   const failed = '原片与回片的主体分割未完成，请检查本地视觉环境和回片时长。';
   if (analysis.code !== 0 || timeout.aborted) throw new Error(failed);
-  let stats: { adapted: number; expanded: number; repaired: number; vetoed?: number; neural?: number; generated?: number; reused?: number; motion?: [number,number][] };
+  let stats: { risks?: PortraitRisk[]; protectedFrames?: number; adapted: number; expanded: number; repaired: number; vetoed?: number; neural?: number; generated?: number; reused?: number; motion?: [number,number][] };
   try { stats = JSON.parse(analysis.stdout); } catch { throw new Error(failed); }
   if (!stats || ![stats.adapted,stats.expanded,stats.repaired].every(n =>
     Number.isSafeInteger(n) && n >= 0 && n <= frames*W*H) || stats.adapted > frames) throw new Error(failed);
   // A return may provide only negative evidence. Its exclusions must still
   // reach FFmpeg, without claiming a positive foreground match.
+  if (stats.protectedFrames !== undefined && (!Number.isSafeInteger(stats.protectedFrames) ||
+      stats.protectedFrames < 0 || stats.protectedFrames > frames)) throw new Error(failed);
+  if (stats.risks !== undefined && (!req.portraitEdit || !Array.isArray(stats.risks) || stats.risks.length > 8 ||
+      !stats.risks.every(r => r && (r.kind === 'rim' || r.kind === 'occlusion') &&
+        Number.isFinite(r.atSec) && r.atSec >= 0 && r.atSec < frames/fps &&
+        (r.startSec === undefined || (Number.isFinite(r.startSec) && r.startSec >= 0 && r.startSec <= r.atSec)) &&
+        (r.endSec === undefined || (Number.isFinite(r.endSec) && r.endSec >= r.atSec && r.endSec < frames/fps)) &&
+        Number.isFinite(r.score) && r.score > 0 && r.score <= 1))) throw new Error(failed);
   const vetoed = stats.vetoed ?? 0;
   if (!Number.isSafeInteger(vetoed) || vetoed < 0 || stats.adapted + vetoed > frames) throw new Error(failed);
   const counts = [stats.neural,stats.generated,stats.reused];
@@ -138,7 +147,7 @@ async function pairedMasks(req: MuxRequest, dir: string, clock: string, referenc
   if (stats.motion !== undefined && (!Array.isArray(stats.motion) || stats.motion.length !== frames ||
     !stats.motion.every(pair => Array.isArray(pair) && pair.length === 2 &&
       pair.every((n,j) => Number.isSafeInteger(n) && Math.abs(n) <= (j ? H : W)*.17)))) throw new Error(failed);
-  if ((await stat(join(dir,'blend.gray'))).size !== W*H*frames ||
+  if ((await stat(join(dir,'blend.gray'))).size !== W*H*frames*(detailAlpha ? 4 : 1) ||
       (await stat(join(dir,'repair.bgra'))).size !== W*H*frames*4) throw new Error(failed);
   return stats;
 }
@@ -180,6 +189,9 @@ async function layerCoverage(folder: string, paired: boolean, frames: number, si
 
 export async function muxEdit(req: MuxRequest) {
   const { cwd, input, edited, out, ffmpeg, fps, frames, track, width, height, runner, options } = req;
+  if (req.portraitEdit && (!track?.segmentation || track.label !== 0 || !req.tools?.vision)) {
+    throw new Error('一键换人需要本地视觉模型和已跟踪的人物轮廓。');
+  }
   if (req.onLayer && !track) throw new Error('独立编辑需要框选轨迹。');
   // Preserve the original audio and limit missing tails to 125 ms.
   const reference = `setpts=PTS-STARTPTS,fps=${fps}`;
@@ -200,16 +212,29 @@ export async function muxEdit(req: MuxRequest) {
           await handle.writeFile(alpha(track, i / fps));
         }
       } finally { await handle.close(); }
-      const scale = `scale=${Math.ceil(width/2)*2}:${Math.ceil(height/2)*2},setsar=1`;
-      stats = await pairedMasks(req, dir, clock, reference, boundaries);
+      const size = `${Math.ceil(width/2)*2}:${Math.ceil(height/2)*2}`;
+      const scale = `scale=${size},setsar=1`;
+      // Layer export consumes the original fixed-size support planes.
+      const detailAlpha = !!req.portraitEdit && !req.onLayer;
+      stats = await pairedMasks(req, detailAlpha, dir, clock, reference, boundaries);
+      if (req.portraitEdit && !stats?.adapted) throw new Error('回片未匹配到人物轮廓，请检查画面和选人。');
+      const detail = req.portraitEdit ? ',unsharp=5:5:0.42:3:3:0' : '';
       const align = stats?.motion ? await registration(folder,stats.motion,width,height,fps) : '';
-      const raw = (format: string, file: string) => ['-f','rawvideo','-pixel_format',format,
-        '-video_size',`${W}x${H}`,'-framerate',String(fps),'-i',join(folder,file)];
-      video = [...raw('gray',stats?'blend.gray':'source.gray'), ...(stats ? raw('bgra','repair.bgra') : []),
+      const raw = (format: string, file: string, factor = 1) => ['-f','rawvideo','-pixel_format',format,
+        '-video_size',`${W*factor}x${H*factor}`,'-framerate',String(fps),'-i',join(folder,file)];
+      // A bilinear repair alpha would spill across a hard veto. Retain
+      // smooth colour scaling but project the authorised cells exactly.
+      const patch = req.portraitEdit ? [
+        '[3:v]split[repair][coverage]',
+        `[repair]${scale},format=yuv420p[paint]`,
+        `[coverage]alphaextract,scale=${size}:flags=neighbor,setsar=1[allowed]`,
+        '[paint][allowed]alphamerge[patch]',
+      ] : [`[3:v]${scale},format=yuva420p[patch]`];
+      video = [...raw('gray',stats?'blend.gray':'source.gray',detailAlpha ? 2 : 1), ...(stats ? raw('bgra','repair.bgra') : []),
         '-filter_complex', [
-          `[0:v]${clock},${scale},format=yuv420p${align}[edit]`,
+          `[0:v]${clock},${scale}${detail},format=yuv420p${align}[edit]`,
           `[1:v]${reference},${scale},format=yuv420p[${stats?'original':'ref'}]`,
-          ...(stats ? [`[3:v]${scale},format=yuva420p[patch]`,'[original][patch]overlay=shortest=1[ref]'] : []),
+          ...(stats ? [...patch, '[original][patch]overlay=shortest=1[ref]'] : []),
           `[2:v]${scale},format=gray[alpha]`,
           '[edit][alpha]alphamerge=shortest=1[top]',
           '[ref][top]overlay=shortest=1[v]',

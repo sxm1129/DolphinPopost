@@ -1,5 +1,6 @@
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { GroupedModels, JobModels, ModelCapabilityMeta, WorkbenchPublicConfig } from '../../../shared/types.ts';
+import { defaultVideoModel, pickSupportedVideoResolution } from '../../../shared/portrait-model.ts';
 import {
   api,
   buildModelOptions,
@@ -14,6 +15,7 @@ export interface ModelPickerProps {
   id: string;
   value: string;
   primaryOptions: string[];
+  primaryLabel?: string;
   allOptions: string[];
   meta?: Record<string, ModelCapabilityMeta>;
   capabilityKind?: 'llm' | 'image' | 'video' | 'tts';
@@ -48,8 +50,8 @@ function ModelCapabilityHints({
   if (kind === 'video' && cap.supportsRealPersonAssets !== undefined) {
     pills.push(
       cap.supportsRealPersonAssets
-        ? { label: '支持真人', tone: 'wb-badge-ok' }
-        : { label: '未标支持真人', tone: 'wb-badge-muted' },
+        ? { label: '支持真人资产库', tone: 'wb-badge-ok' }
+        : { label: '未开放真人资产库', tone: 'wb-badge-muted' },
     );
   }
   if (kind === 'video' && cap.resolutions && cap.resolutions.length > 0) {
@@ -74,6 +76,7 @@ export function ModelPicker({
   id,
   value,
   primaryOptions,
+  primaryLabel = '推荐分类',
   allOptions,
   meta,
   capabilityKind,
@@ -137,7 +140,7 @@ export function ModelPicker({
       >
         <option value="">{placeholder}</option>
         {dedupedPrimary.length > 0 && (
-          <optgroup label="推荐分类">
+          <optgroup label={primaryLabel}>
             {dedupedPrimary.map((m) => (
               <option key={m} value={m}>
                 {m}
@@ -347,15 +350,45 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
             setErr('配置已保存，但服务端提示 MaaS 尚未完成配置，请核对 Base URL 与 API Key。');
             return;
           }
+          const videoExplicitlyCleared = dirtyDefaults.video === '';
+          let effectiveUpdated = updated;
+          let autoSelectedVideo = '';
+          if (!videoExplicitlyCleared && !updated.defaults.video.trim()) {
+            const preferred = defaultVideoModel(nextModels);
+            if (preferred) {
+              const autoRes =
+                dirtyDefaults.videoResolution !== undefined
+                  ? updated.defaults.videoResolution
+                  : pickSupportedVideoResolution(nextModels.meta?.[preferred], updated.defaults.videoResolution);
+              const persisted = await api
+                .updateConfig({
+                  defaults: {
+                    video: preferred,
+                    ...(autoRes !== updated.defaults.videoResolution ? { videoResolution: autoRes } : {}),
+                  },
+                })
+                .catch(() => null);
+              if (seq !== actionSeqRef.current) return;
+              if (persisted) {
+                effectiveUpdated = persisted;
+                autoSelectedVideo = preferred;
+                setDefaults(persisted.defaults);
+              }
+            }
+          }
           setCatalog(nextModels);
-          onSaved(updated, nextModels, 'connected', '');
+          onSaved(effectiveUpdated, nextModels, 'connected', '');
           const missingDefault =
-            !updated.defaults.llm.trim() ||
-            !updated.defaults.image.trim() ||
-            !updated.defaults.video.trim() ||
-            !updated.defaults.tts.trim();
+            !effectiveUpdated.defaults.llm.trim() ||
+            !effectiveUpdated.defaults.image.trim() ||
+            !effectiveUpdated.defaults.video.trim() ||
+            !effectiveUpdated.defaults.tts.trim();
           if (missingDefault) {
-            setNotice('已连接，请选择默认模型后再保存');
+            setNotice(
+              autoSelectedVideo
+                ? `已连接并自动设为默认视频模型 ${autoSelectedVideo}，请补全其余默认模型后再保存`
+                : '已连接，请选择默认模型后再保存',
+            );
             return;
           }
           onClose();
@@ -425,6 +458,21 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
       }
       setCatalog(next);
       onSaved(effectiveCfg, next, 'connected', '');
+      if (!defaults.video.trim() && !dirtyDefaultsRef.current.has('video')) {
+        const preferred = defaultVideoModel(next);
+        if (preferred) {
+          const nextRes = dirtyDefaultsRef.current.has('videoResolution')
+            ? defaults.videoResolution
+            : pickSupportedVideoResolution(next.meta?.[preferred], defaults.videoResolution);
+          dirtyDefaultsRef.current.add('video');
+          if (nextRes !== defaults.videoResolution) {
+            dirtyDefaultsRef.current.add('videoResolution');
+          }
+          setDirtyDefaultsCount(dirtyDefaultsRef.current.size);
+          setDefaults((prev) => ({ ...prev, video: preferred, videoResolution: nextRes }));
+          setNotice(`已自动推荐默认视频模型 ${preferred}，点击「保存配置」后持久化生效。`);
+        }
+      }
     } catch (e) {
       if (seq !== actionSeqRef.current) return;
       const msg = e instanceof Error ? e.message : String(e);
@@ -463,6 +511,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
     );
   };
 
+  const preferredVideo = defaultVideoModel(catalog);
   const toolHints: string[] = [];
   if (!config.tools.cliBuilt) toolHints.push('Popost CLI 未构建：请在仓库根目录执行 npm run build:skill');
   if (!config.tools.ffmpeg) toolHints.push('缺少 FFmpeg：请先安装 FFmpeg 并确保在 PATH 中可用（如 brew install ffmpeg）');
@@ -575,6 +624,9 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
         {renderSelect('剧本改编 LLM / VLM 模型', 'llm', catalog.llm)}
         {renderSelect('定妆照生图模型', 'image', catalog.image)}
         {renderSelect('视频生成模型', 'video', catalog.video)}
+        {preferredVideo && <span className="wb-muted">
+          新任务优先使用普通版 HappyWan（{preferredVideo}），不可用时采用上方设置。可在步骤①单独更换。
+        </span>}
 
         <div className="wb-field">
           <label className="wb-label" htmlFor="settings-video-resolution">
@@ -597,14 +649,33 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
             <option value="1080P">1080P（超清）</option>
           </select>
           {(() => {
-            const tiers = catalog.meta?.[defaults.video.trim()]?.resolutions;
+            const effectiveVideoId = defaults.video.trim() || preferredVideo || '';
+            const meta = catalog.meta?.[effectiveVideoId];
+            const tiers = meta?.supportedResolutions?.length ? meta.supportedResolutions : meta?.resolutions;
             if (!tiers || tiers.length === 0) return null;
             const matched = tiers.some((t) => t.toUpperCase() === defaults.videoResolution.toUpperCase());
             if (matched) return null;
+            const suggested = pickSupportedVideoResolution(meta, defaults.videoResolution);
             return (
-              <span className="wb-muted" style={{ fontSize: 11, color: 'var(--warn)' }}>
-                当前视频模型仅声明支持：{tiers.join(' / ')}，所选 {defaults.videoResolution} 可能不被接受。
-              </span>
+              <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                <span className="wb-muted" style={{ fontSize: 11, color: 'var(--warn)' }}>
+                  当前视频模型仅声明支持：{tiers.join(' / ')}，所选 {defaults.videoResolution} 可能不被接受。
+                </span>
+                {suggested !== defaults.videoResolution && (
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-sm"
+                    disabled={busy}
+                    onClick={() => {
+                      dirtyDefaultsRef.current.add('videoResolution');
+                      setDirtyDefaultsCount(dirtyDefaultsRef.current.size);
+                      setDefaults((prev) => ({ ...prev, videoResolution: suggested }));
+                    }}
+                  >
+                    切换为 {suggested}
+                  </button>
+                )}
+              </div>
             );
           })()}
         </div>

@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,6 +33,107 @@ function makeDeps(fetchImpl: typeof fetch, nowRef = { value: 1_000_000 }) {
     allowPrivateHosts: true,
   };
 }
+
+describe('gen-openai-compatible quoted video jobs', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  });
+
+  function setup() {
+    const dir = mkdtempSync(join(tmpdir(), 'popost-quoted-video-'));
+    dirs.push(dir);
+    const path = join(dir, 'req.json');
+    const out = join(dir, 'out.mp4');
+    const img = join(dir, 'ref.png');
+    writeFileSync(img, PNG_BYTES);
+    const req = { prompt: 'zoom', aspect: '9:16', seconds: 4, audio: false, images: [img] };
+    const body = {
+      model: 'video-test', prompt: req.prompt, duration: 4, resolution: '720P', generate_audio: false,
+      ratio: req.aspect, reference_images: ['data:image/png;base64,' + PNG_BYTES.toString('base64')],
+    };
+    const now = { value: 1_000_000 };
+    const quote = {
+      id: 'quote-1', expiresAt: new Date(now.value + 5000).toISOString(), key: randomUUID(),
+      bodyHash: createHash('sha256').update(JSON.stringify(body)).digest('hex'),
+    };
+    const calls: string[] = [];
+    const replies: Response[] = [];
+    const deps = makeDeps(async (url, init) => {
+      calls.push(init?.method + ' ' + new URL(String(url)).pathname);
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer ' + makeEnv().MAAS_API_KEY);
+      if (init?.method === 'POST' && String(url).endsWith('/v1/video/generations')) {
+        expect(new Headers(init.headers).get('idempotency-key')).toBe(quote.key);
+        expect(JSON.parse(String(init.body))).toEqual({ ...body, quote_id: quote.id });
+      }
+      return replies.shift() ?? new Response(null, { status: 400 });
+    }, now);
+    function run(fields: object, overrides: Record<string, string> = {}) {
+      writeFileSync(path, JSON.stringify({ ...req, ...fields }));
+      const env = makeEnv({ POPOST_GEN_NO_WAIT: '1', MAAS_VIDEO_MODEL: body.model, ...overrides });
+      return runGenerator(['video', path, out], env, deps);
+    }
+    return { calls, replies, quote, run, out, now, img };
+  }
+
+  it('binds the quote to the original submission and resumes via GET after expiry, including result recovery', async () => {
+    const { calls, replies, quote, run, out, now } = setup();
+    const mp4 = Buffer.from('000000186674797069736f6d00000200', 'hex');
+    replies.push(Response.json({ job_id: 'j1', status: 'processing' }),
+      Response.json({ status: 'succeeded' }), Response.json({ error: 'not video' }),
+      Response.json({ status: 'succeeded' }), new Response(mp4, { headers: { 'Content-Type': 'video/mp4' } }));
+    expect((await run({ maasQuote: quote })).exitCode).toBe(4);
+    now.value += 6000;
+    expect((await run({ maasQuote: { ...quote, key: randomUUID() } })).exitCode).toBe(1);
+    expect((await run({ resumeOnly: true, prompt: 'changed' })).exitCode).toBe(1);
+    expect((await run({ maasQuote: quote })).exitCode).toBe(1);
+    expect(existsSync(out)).toBe(false);
+    expect(existsSync(out + '.maas-job.json')).toBe(true);
+    const done = await run({ resumeOnly: true });
+    expect(JSON.parse(done.stdout)).toEqual({ task: 'j1', quoted: true });
+    expect(readFileSync(out)).toEqual(mp4);
+    expect(existsSync(out + '.maas-job.json')).toBe(false);
+    expect((await run({ resumeOnly: true })).exitCode).toBe(1);
+    expect(calls).toEqual(['POST /v1/video/generations',
+      'GET /v1/video/jobs/j1', 'GET /v1/video/jobs/j1/result',
+      'GET /v1/video/jobs/j1', 'GET /v1/video/jobs/j1/result']);
+  });
+
+  it('blocks invalid quotes, changed inputs, and resume without a matching receipt before network access', async () => {
+    const { calls, quote, run, img } = setup();
+    for (const maasQuote of [null, {}, { ...quote, key: 'bad' }, { ...quote, id: ' ' },
+      { ...quote, expiresAt: 'invalid' }, { ...quote, expiresAt: new Date(0).toISOString() },
+      { ...quote, bodyHash: 'f'.repeat(64) }]) {
+      expect((await run({ maasQuote })).exitCode).toBe(1);
+    }
+    expect((await run({ resumeOnly: true, maasQuote: quote })).exitCode).toBe(1);
+    expect((await run({ maasQuote: quote }, { MAAS_VIDEO_REF_IMAGES_FIELD: 'images' })).exitCode).toBe(1);
+    writeFileSync(img, 'edited');
+    expect((await run({ maasQuote: quote })).exitCode).toBe(1);
+    expect(calls).toEqual([]);
+  });
+
+  it('does not request a paid retry after failed submission', async () => {
+    const { calls, replies, quote, run } = setup();
+    replies.push(new Response(null, { status: 429 }));
+    const result = await run({ maasQuote: quote });
+    expect(JSON.parse(result.stdout)).toMatchObject({ error: { code: 'HTTP_429', retryable: false } });
+    expect(calls).toEqual(['POST /v1/video/generations']);
+  });
+
+  it('resumes a matching legacy receipt only by GET, even when the server expires the job', async () => {
+    const { calls, replies, quote, run } = setup();
+    replies.push(Response.json({ job_id: 'old', status: 'processing' }), new Response(null, { status: 410 }));
+    expect((await run({})).exitCode).toBe(4);
+    expect((await run({ maasQuote: quote })).exitCode).toBe(1);
+    expect((await run({ resumeOnly: true, seconds: 5 })).exitCode).toBe(1);
+    expect(calls).toEqual(['POST /v1/videos/generations']);
+    const expired = await run({ resumeOnly: true });
+    expect(JSON.parse(expired.stdout)).toMatchObject({ error: { code: 'JOB_NOT_FOUND', retryable: false } });
+    expect((await run({ resumeOnly: true })).exitCode).toBe(1);
+    expect(calls).toEqual(['POST /v1/videos/generations', 'GET /v1/videos/generations/old']);
+  });
+});
 
 describe('gen-openai-compatible async image polling', () => {
   const dirs: string[] = [];

@@ -1,5 +1,7 @@
 import type {
   AnchorStrategy,
+  VisionConsent,
+  EditPreflight,
   EditTarget,
   EditBox,
   AssetRole,
@@ -34,6 +36,17 @@ export type PlanWithMeta = Omit<JobPlan, 'beats'> & {
 };
 
 export type MaaSConnectionState = 'unconfigured' | 'checking' | 'connected' | 'error';
+
+interface ConfirmedPlan {
+  planVersion?: string;
+  confirmClips: true;
+  confirmedPlan: JobPlan;
+  confirmedQuote: string;
+  redoClipIds?: string[];
+}
+
+export type EditConfirmation = ConfirmedPlan & { confirmSourceEdit: true };
+export type TicketedEdit = EditConfirmation & { editTicket: string };
 
 export const EMPTY_MODELS: GroupedModels = {
   llm: [],
@@ -274,7 +287,7 @@ export const api = {
     jobId: string,
     role: AssetRole,
     file: File,
-    options?: { onProgress?: (pct: number) => void; signal?: AbortSignal },
+    options?: { onProgress?: (pct: number) => void; signal?: AbortSignal; revision?: string },
   ): Promise<{ asset: JobAsset; durationSec: number | null; job: JobRecord }> =>
     new Promise((resolve, reject) => {
       if (options?.signal?.aborted) {
@@ -297,6 +310,7 @@ export const api = {
       options?.signal?.addEventListener('abort', onAbort, { once: true });
 
       xhr.open('POST', url);
+      if (options?.revision) xhr.setRequestHeader('X-Workbench-Revision', options.revision);
       xhr.upload.onprogress = (event) => {
         if (!event.lengthComputable || event.total <= 0) return;
         const pct = Math.max(0, Math.min(100, Math.round((event.loaded / event.total) * 100)));
@@ -339,9 +353,12 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  startAnalyze: (jobId: string) =>
+  startAnalyze: (jobId: string, confirmRewriteModel?: string, portraitEdit?: boolean,
+    director?: { confirmVision?: VisionConsent; context: string }) =>
     requestJson<{ ok: boolean; position: number; job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}/analyze`, {
       method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ confirmRewriteModel, portraitEdit, ...(director && { director: true, directorContext: director.context, confirmVision: director.confirmVision }) }),
     }),
 
   savePlan: (jobId: string, plan: PlanWithMeta, voiceMode?: VoiceMode) =>
@@ -351,21 +368,21 @@ export const api = {
       body: JSON.stringify({ plan, voiceMode }),
     }),
 
-  regenerateAnchor: (jobId: string, body: { prompt?: string; strategy?: AnchorStrategy; imageModel?: string }) =>
+  regenerateAnchor: (jobId: string, body: { prompt?: string; strategy?: AnchorStrategy; imageModel?: string; confirmImage: boolean }) =>
     requestJson<{ anchorUrl: string; job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}/anchor/regenerate`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     }),
 
-  startProduce: (jobId: string, confirmation?: {
-    planVersion?: string;
-    confirmClips: true;
-    confirmSourceEdit?: true;
-    confirmedPlan: JobPlan;
-    confirmedQuote: string;
-    redoClipIds?: string[];
-  }) =>
+  editPreflight: (jobId: string, confirmation: EditConfirmation) =>
+    requestJson<{ preflight: EditPreflight }>(`/api/jobs/${encodeURIComponent(jobId)}/edit-preflight`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(confirmation),
+    }),
+
+  startProduce: (jobId: string, confirmation?: (ConfirmedPlan & { confirmSourceEdit?: never }) | TicketedEdit) =>
     requestJson<{ ok: boolean; position: number; job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}/produce`, {
       method: 'POST',
       ...(confirmation ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(confirmation) } : {}),

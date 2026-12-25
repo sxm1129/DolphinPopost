@@ -5,6 +5,7 @@ import { deliveryPreviewUrls, withCacheBuster } from '../api.ts';
 interface Props {
   job: JobRecord | null;
   events: JobEvent[];
+  trimming?: boolean;
 }
 
 function formatLogTime(iso: string): string {
@@ -17,7 +18,7 @@ function formatLogTime(iso: string): string {
   return `${hh}:${mm}:${ss}`;
 }
 
-export function RightPreviewPanel({ job, events }: Props) {
+export function RightPreviewPanel({ job, events, trimming }: Props) {
   const [logsOpen, setLogsOpen] = useState(true);
   const [mediaTab, setMediaTab] = useState<'anchor' | 'ref'>('anchor');
   const [failedUrls, setFailedUrls] = useState<Record<string, true>>({});
@@ -80,13 +81,14 @@ export function RightPreviewPanel({ job, events }: Props) {
   }
 
   const refVideo = job.assets?.find((a) => a.role === 'ref_video');
+  const reference = job.assets?.find(a => a.role === 'person_image');
   const anchorAsset = job.assets?.find((a) => a.role === 'anchor_image');
   const { outputUrl, reviewSheetUrl } = deliveryPreviewUrls(job);
   const anchorUrl = withCacheBuster(
     job.result?.anchorImageUrl ?? anchorAsset?.url,
     anchorAsset?.createdAt,
   );
-  const refVideoUrl = refVideo ? withCacheBuster(refVideo.url, refVideo.createdAt) : undefined;
+  const refVideoUrl = !trimming && refVideo ? withCacheBuster(refVideo.url, refVideo.createdAt) : undefined;
   const limitations = job.result?.limitations ?? [];
   const showRefAndAnchorTabs = Boolean(refVideoUrl && (anchorUrl || outputUrl));
   const activeTab = showRefAndAnchorTabs ? (mediaTab === 'anchor' && !anchorUrl ? 'ref' : mediaTab) : 'anchor';
@@ -95,10 +97,20 @@ export function RightPreviewPanel({ job, events }: Props) {
     <aside className="wb-right">
       <div className="wb-preview-stage">
         <div className="wb-card-title">
-          <span>实时预览画布</span>
-          <span className="wb-muted">{job.id}</span>
+          <span>{trimming ? '素材核对' : '预览与对照'}</span>
+          <span className="wb-muted">{job.anchorStrategy === 'source_edit' ? '原视频编辑' : '按镜头复刻'}</span>
         </div>
 
+        {trimming && !outputUrl && !anchorUrl && (
+          <div className="wb-field">
+            {reference ? <>
+              <span className="wb-label">{job.anchorStrategy === 'source_edit' ? '替换目标图' : '人物参考图'}</span>
+              <img className="wb-media-frame" src={withCacheBuster(reference.url, reference.createdAt)} alt="上传的参考图" />
+            </> : <span className="wb-muted">上传参考图后，可以在这里与选段对照。</span>}
+            {refVideo && <span className="wb-muted">请在选段预览中核对起止时间。{job.anchorStrategy === 'source_edit' &&
+              '多人同框时请只框选一个人，切镜和遮挡之后要再次核对。'}</span>}
+          </div>
+        )}
         {limitations.length > 0 && (
           <div className="wb-alert-warn" role="status">
             <strong>质检说明：</strong>

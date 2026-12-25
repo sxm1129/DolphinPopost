@@ -1,3 +1,7 @@
+import { nearestAspectRatio } from '../shared/director-models.ts';
+import { editFingerprint, type EditApproval } from './edit-contract.ts';
+import { directPortrait } from './director.ts';
+import { rememberEdit } from './edit-history.ts';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -41,6 +45,7 @@ import {
   countTtsChars,
   detectScriptLanguage,
   estimateProductionCost,
+  listGroupedModels,
   normalizeLanguageTag,
   redactSecret,
   rewriteScriptWithLlm,
@@ -53,7 +58,9 @@ import { addSingleShotCues, checkReferenceTiming, mapReferenceShots, type ShotTe
 import { selectSourceFrame, type WindowMeasure } from './shot-window.ts';
 import { assessQuality, CUT_ANALYSIS_PREFIX } from './quality.ts';
 import { sha256File } from './file-hash.ts';
-import { checkEditInputs, sourceEditPlan, sourceEditRequest } from './source-edit.ts';
+import { checkEditInputs, reusablePortrait, sourceEditPlan, sourceEditRequest } from './source-edit.ts';
+import { prepareReference } from './edit-reference.ts';
+import { assessPortraitModel, defaultVideoModel } from '../shared/portrait-model.ts';
 import { trackSelection } from './instance-track.ts';
 import { hasEditablePixels, muxEdit } from './instance-guard.ts';
 import { expireVisual, layoutStamp, localVision, stageSubjects, visualStamp } from './vision.ts';
@@ -81,6 +88,20 @@ export {
   MAX_SINGLE_CLIP_SEC,
   MAX_TOTAL_DURATION_SEC,
 };
+
+export const QUALITY_DELIVERY_BLOCK = '成片质检未通过，不能作为交付成片。';
+
+export function applyQualityDeliveryGate(result: JobResult): JobResult {
+  const limitations = (result.limitations ?? []).filter(
+    (item) => item !== QUALITY_DELIVERY_BLOCK && !item.includes('渲染未达到交付质检条件'),
+  );
+  if (result.quality?.status === 'needs_iteration') limitations.push(QUALITY_DELIVERY_BLOCK);
+  const next = { ...result };
+  if (limitations.length > 0) next.limitations = limitations;
+  else delete next.limitations;
+  return next;
+}
+
 const MAX_SHOT_COUNT = 100;
 const MAX_STDOUT_CHARS = 2 * 1024 * 1024;
 const STDERR_SOFT_LINE_LIMIT = 65_536;
@@ -400,30 +421,7 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
     });
   });
 
-const SUPPORTED_ASPECTS: ReadonlyArray<{ label: '16:9' | '9:16' | '4:3' | '3:4' | '1:1'; ratio: number }> = [
-  { label: '16:9', ratio: 16 / 9 },
-  { label: '9:16', ratio: 9 / 16 },
-  { label: '4:3', ratio: 4 / 3 },
-  { label: '3:4', ratio: 3 / 4 },
-  { label: '1:1', ratio: 1 },
-];
-
-export function nearestAspectRatio(width: number, height: number): '16:9' | '9:16' | '4:3' | '3:4' | '1:1' {
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-    return '9:16';
-  }
-  const target = width / height;
-  let best = SUPPORTED_ASPECTS[0]!;
-  let bestDiff = Infinity;
-  for (const candidate of SUPPORTED_ASPECTS) {
-    const diff = Math.abs(Math.log(target / candidate.ratio));
-    if (diff < bestDiff) {
-      bestDiff = diff;
-      best = candidate;
-    }
-  }
-  return best.label;
-}
+export { nearestAspectRatio };
 
 function evenDim(n: number): number {
   return Math.max(2, Math.round(n / 2) * 2);
@@ -536,6 +534,7 @@ interface RawMeasureJson {
 }
 
 export interface StructuredAnalysis {
+  shotRanges?: { startSec: number; endSec: number }[];
   beats: ScriptBeat[];
   shotCount: number;
   fps: number;
@@ -716,8 +715,8 @@ export function readStructuredAnalysis(workDir: string): StructuredAnalysis {
     for (const s of template.shots) {
       const f = typeof s?.frames === 'number' && Number.isFinite(s.frames) && s.frames > 0 ? s.frames : 1;
       shotRanges.push({
-        startSec: Number((cursorFrames / fps).toFixed(2)),
-        endSec: Number(((cursorFrames + f) / fps).toFixed(2)),
+        startSec: Number((cursorFrames / fps).toFixed(6)),
+        endSec: Number(((cursorFrames + f) / fps).toFixed(6)),
       });
       cursorFrames += f;
     }
@@ -729,8 +728,8 @@ export function readStructuredAnalysis(workDir: string): StructuredAnalysis {
     for (const s of measure.shots) {
       if (typeof s?.start === 'number' && typeof s?.end === 'number') {
         shotRanges.push({
-          startSec: Number((s.start / mFps).toFixed(2)),
-          endSec: Number((s.end / mFps).toFixed(2)),
+          startSec: Number((s.start / mFps).toFixed(6)),
+          endSec: Number((s.end / mFps).toFixed(6)),
         });
       }
     }
@@ -873,13 +872,15 @@ export function readStructuredAnalysis(workDir: string): StructuredAnalysis {
   }
 
   const inset = detectInsetRegion(insetRaw);
-  const secondShot = shotRanges[1];
+  const secondShot = shotRanges[1] && { startSec: Number(shotRanges[1].startSec.toFixed(2)),
+    endSec: Number(shotRanges[1].endSec.toFixed(2)) };
   const fallbackEnd = durationSec ? Math.min(durationSec, Math.max(2.5, Number((durationSec * 0.7).toFixed(2)))) : 5.2;
   const fallbackStart = durationSec ? Math.min(1.5, Number((durationSec * 0.2).toFixed(2))) : 1.5;
 
   return {
     beats,
     shotCount,
+    shotRanges,
     fps,
     ...(canvasWidth !== undefined ? { canvasWidth } : {}),
     ...(canvasHeight !== undefined ? { canvasHeight } : {}),
@@ -1558,7 +1559,7 @@ export class ReplicationPipeline {
           JSON.stringify({
             prompt:
               effectivePrompt ||
-              `保持参考图人物五官与服装一致，室内温暖书房书架背景，${aspect} 写实口播风格，无文字。`,
+              `保持参考图人物五官与服装一致，背景自然契合「${job.topic.trim() || '当前视频主题'}」场景，${aspect} 写实风格，无文字。`,
             aspect,
             images: [personAbs],
           }),
@@ -1649,7 +1650,8 @@ export class ReplicationPipeline {
     }
   }
 
-  async runAnalyzeStage(jobId: string, signal: AbortSignal): Promise<void> {
+  async runAnalyzeStage(jobId: string, signal: AbortSignal, confirmedRewriteModel = '', portraitEdit = false,
+    director?: { model?: string; verifyConsent?: (actual: ResolvedWorkbenchConfig) => boolean }): Promise<void> {
     const job = this.db.getJob(jobId);
     if (!job) return;
 
@@ -1667,6 +1669,16 @@ export class ReplicationPipeline {
       }
 
       const effectiveModels = resolveEffectiveModels(job, resolved.defaults);
+      if (!effectiveModels.video && resolved.baseUrl && resolved.apiKey) {
+        const catalog = await listGroupedModels(resolved.baseUrl, resolved.apiKey, this.fetchImpl, signal)
+          .catch(() => undefined);
+        assertNotAborted(signal);
+        const preferred = catalog ? defaultVideoModel(catalog) : undefined;
+        if (preferred) {
+          effectiveModels.video = preferred;
+          this.log(jobId, 'info', 'plan', `未指定视频模型，已默认选用普通版 HappyWan (${preferred})。`);
+        }
+      }
       const env = buildToolEnv(resolved, effectiveModels, null, undefined, job.workDir);
       const localCliEnv = { ...stripApiSecrets(env), POPOST_API_KEY: '' };
       const ffmpegEnv = stripApiSecrets(process.env);
@@ -1787,7 +1799,8 @@ export class ReplicationPipeline {
       assertNotAborted(signal);
       if (!this.db.getJob(jobId)) return;
 
-      const clipAsset = this.db.upsertAsset({
+      const prior = director && portraitEdit && reuseTrim ? reusablePortrait(job) : undefined;
+      const clipAsset = prior?.clip ?? this.db.upsertAsset({
         id: randomUUID(),
         jobId,
         role: 'ref_clip',
@@ -1936,15 +1949,30 @@ export class ReplicationPipeline {
       if (job.anchorStrategy === 'source_edit') {
         const current = this.db.getJob(jobId);
         if (!current) return;
-        if (current.editBox) this.log(jobId, 'info', 'plan', '正在本地跟踪框选目标，检测需要保留的其他主体。');
-        const track = await trackSelection(current, resolved.tools, this.runner, signal);
+        if (prior) this.log(jobId, 'info', 'plan', '原片、头像和选区均未变化，复用已核对的人物轨迹。');
+        else if (current.editBox) this.log(jobId, 'info', 'plan', '正在本地跟踪框选目标，检测需要保留的其他主体。');
+        if (portraitEdit && !current.editBox) this.log(jobId, 'info', 'plan', '正在跨镜头定位前景人物并提取轮廓。');
+        const track = prior?.track ?? await trackSelection(current, resolved.tools, this.runner, signal, portraitEdit);
         assertNotAborted(signal);
-        const plan = sourceEditPlan(current, refDurationSec, structured.shotCount, canvasWidth, canvasHeight, targetAspect, track);
-        validateTemplateForPlan(plan, job.workDir);
+        const reference = await prepareReference(clipAbs, canvasWidth, canvasHeight, ffmpegBin, this.runner,
+          { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey });
+        if (reference) this.log(jobId, 'info', 'plan',
+          `模型输入已适配至 ${reference.width}×${reference.height}，本地合成保留 ${canvasWidth}×${canvasHeight}。`);
+        assertNotAborted(signal);
+        const initial = sourceEditPlan(current, refDurationSec, structured.shotCount, canvasWidth, canvasHeight, targetAspect, track, reference, portraitEdit);
+        validateTemplateForPlan(initial, job.workDir);
+        if (director?.model) this.log(jobId, 'info', 'plan', '正在逐镜提取关键帧，交给视觉模型分析动作和遮挡。');
+        const plan = director && portraitEdit ? await directPortrait({
+          plan: initial, ranges: structured.shotRanges ?? [], clip: clipAbs, workDir: job.workDir, ffmpeg: ffmpegBin,
+          config: resolved, runner: this.runner, fetchImpl: this.fetchImpl, signal, ...director,
+        }) : initial;
+        assertNotAborted(signal);
+        if (plan.director?.warning) this.log(jobId, 'warn', 'plan', plan.director.warning);
         const estimate = await estimateProductionCost(resolved.baseUrl, resolved.apiKey, effectiveModels,
           plan.shots, job.voiceMode, 0, this.fetchImpl, signal, { sourceEdit: true });
         assertNotAborted(signal);
-        this.db.updateJob(jobId, { models: effectiveModels, plan, estimate, result: { refClipMp4Url: clipAsset.url } });
+        this.db.updateJob(jobId, { models: effectiveModels, plan, estimate,
+          ...(portraitEdit && current.editBox && { editBox: current.editBox }), result: { refClipMp4Url: clipAsset.url } });
         this.setStage(jobId, 'awaiting_confirm', 'plan', signal);
         this.log(jobId, 'info', 'plan', `已拆解 ${plan.shotCount} 镜。确认后将发送裁切原片（含原声）和目标图，整段编辑一次。`);
         return;
@@ -1966,7 +1994,7 @@ export class ReplicationPipeline {
       const rewritten = await rewriteScriptWithLlm(
         resolved.baseUrl,
         resolved.apiKey,
-        effectiveModels.llm,
+        confirmedRewriteModel === effectiveModels.llm ? confirmedRewriteModel : '',
         {
           topic: job.topic,
           beats: structured.beats,
@@ -2023,7 +2051,7 @@ export class ReplicationPipeline {
         ? job.voiceMode === 'clone_narration'
           ? '未识别到可用的口播或字幕，克隆旁白需要台词。请补充文案，或切换语音模式生成无口播画面。'
           : '未识别到可用的口播或字幕，已按主题规划无口播画面。请核对画面提示词，确认后再付费生成。'
-        : rewritten.fallbackReason;
+        : confirmedRewriteModel ? rewritten.fallbackReason : '仅做本地拆解，保留参考文案。请在下方核对并改写台词。';
       let anchorPrompt = rewritten.anchorPrompt;
       if (noScript) {
         const subject = job.topic.trim() || '参考视频中的主体';
@@ -2096,7 +2124,7 @@ export class ReplicationPipeline {
       });
       if (updatedAfterPlan) this.emitJob(jobId, updatedAfterPlan);
 
-      // Stop before paid anchor generation if the script requires manual review.
+      // Legacy automatic jobs must also wait for review.
       const preAnchorAutoCheck = this.db.getJob(jobId);
       if (!preAnchorAutoCheck || preAnchorAutoCheck.status === 'cancelled') return;
       if (preAnchorAutoCheck.autoRun && rewriteWarning) {
@@ -2110,7 +2138,7 @@ export class ReplicationPipeline {
         return;
       }
 
-      // 4. Generate anchor portrait if person image was uploaded (content-hash cache check)
+      // 4. Only local copies and exact cache hits are allowed during analysis.
       if (personAsset && spanSec <= MAX_TOTAL_DURATION_SEC) {
         this.setStage(jobId, 'analyzing', 'anchor', signal);
         const personAbs = join(job.workDir, personAsset.relPath);
@@ -2139,6 +2167,17 @@ export class ReplicationPipeline {
           (!storedAnchorMeta.personSha256 || storedAnchorMeta.personSha256 === personSha256) &&
           (!storedAnchorMeta.imageModel || storedAnchorMeta.imageModel === effectiveModels.image);
 
+        if (!reuseAnchor && job.anchorStrategy !== 'raw_original') {
+          assertNotAborted(signal);
+          // Hide stale output but keep the paid file and key for a matching re-analysis.
+          this.db.deleteAssetsByRoles(jobId, ['anchor_image']);
+          const current = this.db.getJob(jobId);
+          if (!current) return;
+          this.db.updateJob(jobId, { result: { ...current.result, anchorImageUrl: undefined } });
+          this.setStage(jobId, 'awaiting_confirm', 'plan', signal);
+          this.log(jobId, 'info', 'plan', '方案已就绪。请在第 2 步确认定妆照费用，或选择原图直出。');
+          return;
+        }
         if (!reuseAnchor) {
           assertNotAborted(signal);
           if (!this.db.getJob(jobId)) return;
@@ -2184,33 +2223,20 @@ export class ReplicationPipeline {
       if (!latest || latest.status === 'cancelled') return;
 
       if (latest.autoRun) {
-        if (rewriteWarning) {
-          this.setStage(jobId, 'awaiting_confirm', 'anchor', signal);
-          this.log(
-            jobId,
-            'warn',
-            'anchor',
-            `全自动模式已暂停于确认页：${rewriteWarning} 请核对方案后手动生成视频。`,
-          );
-          return;
-        }
-        if (shots.length > 1) {
-          this.setStage(jobId, 'awaiting_confirm', 'anchor', signal);
-          this.log(
-            jobId,
-            'info',
-            'anchor',
-            `当前方案包含 ${shots.length} 个生成分镜（多段/多窗编排），已暂停于确认页等待逐段费用确认后再提交生成。`,
-          );
-          return;
-        }
-        this.log(jobId, 'info', 'anchor', '已开启全自动模式，直接进入生视频与渲染阶段...');
-        await this.runProduceStage(jobId, signal);
+        this.setStage(jobId, 'awaiting_confirm', 'anchor', signal);
+        this.log(
+          jobId,
+          rewriteWarning ? 'warn' : 'info',
+          'anchor',
+          rewriteWarning
+            ? `全自动模式已暂停于确认页：${rewriteWarning} 请核对方案并确认生成费用后再提交。`
+            : '全自动模式已暂停于确认页，请核对方案并确认生成费用后再提交生成。',
+        );
         return;
       }
 
       this.setStage(jobId, 'awaiting_confirm', 'anchor', signal);
-      this.log(jobId, 'info', 'anchor', '拆解、脚本与定妆照已就绪，请核对后点击「确认并一键生成成片」。');
+      this.log(jobId, 'info', 'anchor', '拆解与方案已就绪，请核对镜头、脚本和费用后确认生成。');
     } catch (err) {
       this.recordFailure(jobId, signal, err, apiKeyForRedaction);
     }
@@ -2218,7 +2244,7 @@ export class ReplicationPipeline {
 
   async reviewOutput(
     job: JobRecord, signal: AbortSignal,
-    options: Pick<Parameters<typeof assessQuality>[0], 'render' | 'speechShare' | 'studio' | 'basis'>,
+    options: Pick<Parameters<typeof assessQuality>[0], 'render' | 'speechShare' | 'studio' | 'basis' | 'portraitFrames'>,
   ): Promise<Pick<JobResult, 'quality' | 'durationSec' | 'reviewSheetUrl'>> {
     const { tools } = this.configStore.getResolved();
     const file = join(job.workDir, 'project/out/final.mp4');
@@ -2257,7 +2283,8 @@ export class ReplicationPipeline {
   }
 
   async runProduceStage(jobId: string, signal: AbortSignal, redoClipIds: readonly string[] = [],
-    stillConfirmed?: (job: JobRecord, config: ResolvedWorkbenchConfig) => boolean): Promise<void> {
+    stillConfirmed?: (job: JobRecord, config: ResolvedWorkbenchConfig) => boolean,
+    approval?: EditApproval): Promise<void> {
     const job = this.db.getJob(jobId);
     if (!job) return;
 
@@ -2413,6 +2440,7 @@ export class ReplicationPipeline {
       mkdirSync(assetsDir, { recursive: true });
       mkdirSync(join(job.workDir, 'inputs'), { recursive: true });
 
+      if (editing && plan.portraitEdit && !resolved.tools.vision) throw new Error('一键换人需要本地视觉环境，请恢复后重试。');
       const edit = editing ? sourceEditRequest(job, plan) : undefined;
       const anchorAsset = editing ? null : this.db.getAssetByRole(jobId, 'anchor_image');
       const personAsset = this.db.getAssetByRole(jobId, 'person_image');
@@ -2552,7 +2580,7 @@ export class ReplicationPipeline {
             : { ...(firstFramePath ? { firstFrame: firstFramePath } : {}) }),
           ...(job.voiceMode === 'clone_narration' ? { audio: false } : {}),
         };
-        const hostFp = sha256Json({
+        const hostFp = edit ? editFingerprint(job, plan, edit, resolved) : sha256Json({
           baseUrl: resolved.baseUrl,
           model: effectiveModels.video,
           res: effectiveModels.videoResolution,
@@ -2561,7 +2589,6 @@ export class ReplicationPipeline {
           seconds: shot.seconds,
           aspect: shot.aspect,
           audio: !editing && job.voiceMode !== 'clone_narration',
-          ...(edit ? { editInputKey: plan.editInputKey } : {}),
           firstFrameSha256,
           refAudioSha256,
           refClipSha256,
@@ -2630,6 +2657,40 @@ export class ReplicationPipeline {
         }
       }
 
+      let editReceipt = '';
+      if (edit && approval && pendingTasks.length) {
+        if (approval.expires <= Date.now()) throw new Error('报价已过期，请重新预检。');
+        const latest = this.db.getJob(jobId);
+        if (!latest || !stillConfirmed?.(latest, this.configStore.getResolved())) {
+          throw new Error('模型或方案变化，请重新预检。');
+        }
+        sourceEditRequest(latest, plan);
+        const task = pendingTasks[0]!;
+        if (approval.mode === 'cached') task.payload.resumeOnly = true;
+        if (approval.mode === 'quoted') {
+          if (!approval.quote) throw new Error('缺少模型报价，请重新预检。');
+          task.payload.maasQuote = approval.quote;
+        }
+      }
+      if (edit && plan.portraitEdit && pendingTasks.length && (!approval || approval.mode === 'legacy')) {
+        // A catalog lookup is advisory when a private provider omits metadata.
+        // Never silently switch the model or resolution under an approved quote.
+        const catalog = await listGroupedModels(resolved.baseUrl, resolved.apiKey, this.fetchImpl, signal)
+          .catch(() => undefined);
+        assertNotAborted(signal);
+        const latest = this.db.getJob(jobId);
+        if (!latest) return;
+        if (!stillConfirmed?.(latest, this.configStore.getResolved())) {
+          this.setStage(jobId, 'awaiting_confirm', 'plan', signal);
+          this.log(jobId, 'warn', 'video_gen', '核对模型期间配置发生变化，请重新确认费用。');
+          return;
+        }
+        const check = assessPortraitModel(catalog?.meta?.[effectiveModels.video], effectiveModels.videoResolution, edit.seconds);
+        if (check.status === 'blocked') throw new Error(`一键换人未提交。${check.reason}，请返回步骤①调整模型或片段。`);
+        // Revalidate the bound bytes after the asynchronous catalog request.
+        sourceEditRequest(latest, plan);
+        this.log(jobId, check.status === 'edit' ? 'info' : 'warn', 'video_gen', check.reason);
+      }
       const genAc = new AbortController();
       const onOuterAbort = () => genAc.abort();
       assertNotAborted(signal);
@@ -2659,6 +2720,7 @@ export class ReplicationPipeline {
             // Persist fingerprint immediately on exit 0 even if abort fired right after completion.
             const produced = r.code === 0 && existsSync(dest) && statSync(dest).size > 0;
             if (produced) {
+              if (edit && approval && approval.mode !== 'legacy') editReceipt = r.stdout;
               if (dest !== task.outPath) renameSync(dest, task.outPath);
               atomicWriteFsync(task.fpFile, task.fp, 0o600);
             }
@@ -2686,6 +2748,7 @@ export class ReplicationPipeline {
       this.setStage(jobId, 'rendering', 'speech_check', signal);
       let activeClipRel = 'assets/host-talk.mp4';
       let activeClipAbs = hostOut;
+      let portraitFrames: Parameters<typeof assessQuality>[0]['portraitFrames'];
       if (edit) {
         // Keep the actual source audio. The video model only supplies picture.
         activeClipRel = 'assets/source-edit-mux.mp4';
@@ -2693,10 +2756,17 @@ export class ReplicationPipeline {
         const fps = safeFpsFromProbe(template?.canvas?.fps);
         const frames = template?.frames ?? Math.round(plan.referenceDurationSec * fps);
         const maskStats = await muxEdit({ cwd: job.workDir, input: refClipAbs, edited: hostOut, out: activeClipAbs, tools: resolved.tools,
-          ffmpeg: ffmpegBin, fps, frames, track: plan.editTrack, width: plan.canvasWidth, height: plan.canvasHeight,
+          ffmpeg: ffmpegBin, fps, frames, portraitEdit: plan.portraitEdit, track: plan.editTrack, width: plan.canvasWidth, height: plan.canvasHeight,
           runner: this.runner, options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey } });
         assertNotAborted(signal);
         if (!existsSync(activeClipAbs)) throw new Error('原视频编辑结果无法与原声合并，请检查视频输出。');
+        if (plan.portraitEdit && maskStats) {
+          portraitFrames = { adapted: maskStats.adapted, total: frames, fps, risks: maskStats.risks };
+          if (editReceipt && maskStats.adapted === frames) rememberEdit(resolved, editReceipt, {
+            model:effectiveModels.video, resolution:effectiveModels.videoResolution, seconds:edit.seconds, aspect:edit.aspect,
+          });
+          this.log(jobId, 'info', 'render', `头部边缘精修完成，${maskStats.protectedFrames ?? 0} 帧在快速遮挡处保留了原片像素。`);
+        }
         if (plan.editTrack?.segmentation) {
           this.log(jobId, maskStats ? 'info' : 'warn', 'render', maskStats
             ? `双向主体分割匹配 ${maskStats.adapted}/${frames} 帧，其余帧沿用原片保护范围。`
@@ -2843,7 +2913,7 @@ export class ReplicationPipeline {
           if (wavRes.code !== 0 || !existsSync(wavAbs) || statSync(wavAbs).size === 0) {
             rmSync(wavAbs, { force: true });
             throw new Error(
-              `生成的真人口播视频无有效音轨，音频提取失败：${wavRes.stderr.trim() || `ffmpeg exit ${wavRes.code}`}`,
+              `生成的真人口播视频无有效音轨，音频提取失败：${wavRes.stderr.trim() || `ffmpeg exit ${wavRes.code}`}（若当前视频模型不支持原生语音生成，请切换「克隆旁白模式」或更换支持原生音频的视频模型）`,
             );
           }
 
@@ -3105,7 +3175,7 @@ export class ReplicationPipeline {
         }
       }
       this.log(jobId, 'info', 'render', '正在比对参考片、检查切点和复核成片…');
-      const reviewed = await this.reviewOutput(job, signal, { render: parsedRender ?? undefined, speechShare });
+      const reviewed = await this.reviewOutput(job, signal, { render: parsedRender ?? undefined, speechShare, portraitFrames });
       for (const reason of reviewed.quality?.reasons ?? []) {
         if (reason.includes('look exit')) runLimitations.push(reason);
         this.log(jobId, 'warn', 'render', reason);
@@ -3136,7 +3206,7 @@ export class ReplicationPipeline {
       if (job.voiceMode === 'native_host') {
         delete prevResult.clonedWavUrl;
       }
-      const result: JobResult = {
+      const result = applyQualityDeliveryGate({
         ...prevResult,
         outputMp4Url: `${finalAsset.url}?v=${Date.now()}`,
         renderedVoiceMode: job.voiceMode,
@@ -3145,11 +3215,18 @@ export class ReplicationPipeline {
         ...reviewed,
         ...(speechShare !== undefined ? { speechShare } : {}),
         ...(runLimitations.length > 0 ? { limitations: runLimitations } : {}),
-      };
+      });
 
       const completed = this.db.updateJob(jobId, { status: 'completed', stage: 'done', result, errorMessage: null });
       if (completed) this.emitJob(jobId, completed);
-      this.log(jobId, 'info', 'done', '复刻成片渲染完成！可并排对比预览或跳转 Popost Video Studio 精修。');
+      this.log(
+        jobId,
+        result.quality?.status === 'needs_iteration' ? 'warn' : 'info',
+        'done',
+        result.quality?.status === 'needs_iteration'
+          ? '成片已渲染，但质检未通过，不能作为交付成片。请查看质检说明并修改后重做。'
+          : '复刻成片渲染完成！可并排对比预览或跳转 Popost Video Studio 精修。',
+      );
     } catch (err) {
       this.recordFailure(jobId, signal, err, apiKeyForRedaction);
     }

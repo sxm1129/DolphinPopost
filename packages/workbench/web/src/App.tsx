@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { defaultVideoModel } from '../../shared/portrait-model.ts';
 import type { GroupedModels, JobEvent, JobRecord, WorkbenchPublicConfig } from '../../shared/types.ts';
 import { api, DEFAULT_JOB_TITLE, EMPTY_MODELS, FALLBACK_CONFIG, type MaaSConnectionState } from './api.ts';
 import { RightPreviewPanel } from './components/RightPreviewPanel.tsx';
@@ -141,6 +142,17 @@ export function App() {
   const refreshSeqRef = useRef(0);
   const deletedJobIdsRef = useRef<Set<string>>(new Set());
   const maasFetchSeqRef = useRef(0);
+  const initialCatalog = useRef<Promise<GroupedModels> | null>(null);
+  const runningJobs = useRef(new Set<string>());
+  useEffect(() => {
+    const finished = jobs.some(job => job.status === 'completed' && runningJobs.current.has(job.id));
+    runningJobs.current = new Set(jobs.filter(job => RUNNING_STATUSES.has(job.status)).map(job => job.id));
+    if (!finished) return;
+    const seq = maasFetchSeqRef.current;
+    void api.listMaasModels().then(catalog => {
+      if (seq === maasFetchSeqRef.current && !catalog.unconfigured) setModels(catalog);
+    }).catch(() => { /* History is advisory. Keep the last usable catalog. */ });
+  }, [jobs]);
   const jobsCountRef = useRef(JOBS_PAGE_SIZE);
   const prevStatusRef = useRef<JobRecord['status'] | null>(null);
   const activeJobRef = useRef<JobRecord | null>(null);
@@ -254,9 +266,9 @@ export function App() {
         if (cfg.baseUrl && cfg.hasApiKey) {
           const maasSeq = ++maasFetchSeqRef.current;
           setMaasState('checking');
-          api
-            .listMaasModels()
-            .then((m) => {
+          const pending = api.listMaasModels();
+          initialCatalog.current = pending;
+          pending.then((m) => {
               if (cancelled || maasSeq !== maasFetchSeqRef.current) return;
               if (m.unconfigured) {
                 setModels(EMPTY_MODELS);
@@ -273,6 +285,8 @@ export function App() {
               setModels(EMPTY_MODELS);
               setMaasState('error');
               setMaasError(e instanceof Error ? e.message : String(e));
+            }).finally(() => {
+              if (initialCatalog.current === pending) initialCatalog.current = null;
             });
         } else {
           setMaasState('unconfigured');
@@ -555,14 +569,29 @@ export function App() {
     }
   };
 
-  const handleCreateJob = async () => {
+  const handleCreateJob = async (mode: 'remake' | 'portrait' = 'remake') => {
     const seq = ++selectSeqRef.current;
     const canLeave = await confirmLeaveCurrentStep();
     if (!canLeave || seq !== selectSeqRef.current) return;
     setErrorMsg('');
     setSseDisconnected(false);
     try {
-      const { job } = await api.createJob({ title: DEFAULT_JOB_TITLE });
+      const generation = maasFetchSeqRef.current;
+      const pending = initialCatalog.current ?? (!config ? api.listMaasModels() : null);
+      const catalog = pending ? await pending.catch(() => models) : models;
+      if (seq !== selectSeqRef.current || (generation && generation !== maasFetchSeqRef.current)) return;
+      const video = defaultVideoModel(catalog);
+      const payload =
+        mode === 'portrait'
+          ? {
+              title: '一键换人任务',
+              anchorStrategy: 'source_edit' as const,
+              editTarget: 'person' as const,
+              voiceMode: 'native_host' as const,
+              ...(video && { models: { video } }),
+            }
+          : { title: DEFAULT_JOB_TITLE, ...(video && { models: { video } }) };
+      const { job } = await api.createJob(payload);
       let refreshErr = '';
       try {
         await refreshJobList();
@@ -694,6 +723,13 @@ export function App() {
     step !== 3 &&
     (activeJob?.status === 'failed' || activeJob?.status === 'cancelled') &&
     dismissedStatusKey !== activeStatusKey;
+  const directorDefault =
+    !!activeJob &&
+    (!!activeJob.plan?.director ||
+      (!activeJob.plan &&
+        (activeJob.status === 'draft' || activeJob.status === 'failed') &&
+        activeJob.anchorStrategy === 'source_edit' &&
+        activeJob.editTarget === 'person'));
   const step2Done =
     activeJob?.status === 'generating' ||
     activeJob?.status === 'rendering' ||
@@ -704,22 +740,13 @@ export function App() {
       <header className="wb-topbar">
         <div className="wb-brand">
           <span className="wb-brand-dot" />
-          <span>Popost MaaS 爆款复刻工作台</span>
-        </div>
-
-        <div className="wb-tabs">
-          <button type="button" className="wb-tab active">
-            短视频复刻
-          </button>
-          <button type="button" className="wb-tab" disabled title="二期规划：对接 Popost Canvas Editor">
-            图文复刻（二期）
-          </button>
+          <span>Popost · 视频复刻工作台</span>
         </div>
 
         <div className="wb-topbar-actions">
           {sseReconnecting && (
             <span className="wb-badge wb-badge-warn" role="status">
-              SSE 重连中...
+              正在恢复任务连接…
             </span>
           )}
           {renderMaasBadge()}
@@ -805,14 +832,54 @@ export function App() {
           )}
 
           {!activeJob ? (
-            <div className="wb-card" style={{ alignItems: 'center', padding: 48, textAlign: 'center' }}>
-              <h3 style={{ margin: 0 }}>开始一次短视频爆款复刻</h3>
-              <p className="wb-muted" style={{ maxWidth: 420 }}>
-                上传爆款参考视频、人物图与参考人声，自动完成本地拆解（FFmpeg + RapidOCR + faster-whisper）、MaaS 声音克隆试听、卡点脚本改编、高保真定妆照生成与成片渲染，并一键跳转 Popost Video Studio 精修。
-              </p>
-              <button type="button" className="wb-btn wb-btn-primary" onClick={() => void handleCreateJob()}>
-                + 新建爆款复刻任务
-              </button>
+            <div className="wb-card wb-empty-hero">
+              <div className="wb-empty-hero-head">
+                <h2 style={{ margin: 0 }}>选择爆款视频复刻入口</h2>
+                <p className="wb-muted" style={{ margin: 0 }}>
+                  先在本机免费拆解镜头与字幕，确认方案与费用后再调用 MaaS 生成视频（默认优先使用普通版 HappyWan）。
+                </p>
+              </div>
+              <div className="wb-entry-cards" aria-label="爆款视频复刻主流程入口">
+                <div className="wb-entry-card active">
+                  <div className="wb-entry-card-head">
+                    <strong>按镜头爆款复刻（改脚本/配音/分屏，最长 60s）</strong>
+                    <span className="wb-badge wb-badge-accent">默认主流程</span>
+                  </div>
+                  <p className="wb-muted">
+                    自动拆解原片镜头、OCR/ASR 字幕与节奏，支持改编新主题、声音克隆旁白、定妆首帧、B-roll 分屏与 Studio 精修。
+                  </p>
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-primary"
+                    onClick={() => void handleCreateJob('remake')}
+                  >
+                    + 新建爆款复刻任务
+                  </button>
+                </div>
+                <div className="wb-entry-card">
+                  <div className="wb-entry-card-head">
+                    <strong>一键换人（4–15s）</strong>
+                    <span className="wb-badge wb-badge-muted">AI 导演</span>
+                  </div>
+                  <p className="wb-muted">
+                    上传原视频与目标人物头像，自动定位主角并整段直编换人，保留原声、动作与背景；支持逐镜复核。
+                  </p>
+                  <button
+                    type="button"
+                    className="wb-btn"
+                    onClick={() => void handleCreateJob('portrait')}
+                  >
+                    + 新建一键换人任务
+                  </button>
+                </div>
+              </div>
+              {config && (!config.hasApiKey || !config.baseUrl || (!config.defaults.video && !defaultVideoModel(models))) && (
+                <div>
+                  <button type="button" className="wb-btn wb-btn-sm" onClick={() => setSettingsOpen(true)}>
+                    配置模型与密钥
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             <>
@@ -823,7 +890,7 @@ export function App() {
                   aria-current={step === 1 ? 'step' : undefined}
                   onClick={() => void handleStepChange(1)}
                 >
-                  {activeJob.anchorStrategy === 'source_edit' ? '① 原视频与目标图' : '① 素材与克隆试听'}
+                  {directorDefault ? '① 上传素材' : activeJob.anchorStrategy === 'source_edit' ? '① 原视频与目标图' : '① 素材与克隆试听'}
                 </button>
                 <button
                   type="button"
@@ -831,7 +898,7 @@ export function App() {
                   aria-current={step === 2 ? 'step' : undefined}
                   onClick={() => void handleStepChange(2)}
                 >
-                  {activeJob.anchorStrategy === 'source_edit' ? '② 编辑指令与费用' : '② 拆解与定妆确认'}
+                  {directorDefault ? '② 方案与预算' : activeJob.anchorStrategy === 'source_edit' ? '② 编辑指令与费用' : '② 拆解与定妆确认'}
                 </button>
                 <button
                   type="button"
@@ -839,7 +906,7 @@ export function App() {
                   aria-current={step === 3 ? 'step' : undefined}
                   onClick={() => void handleStepChange(3)}
                 >
-                  ③ 生成与渲染进度
+                  {directorDefault ? '③ 处理进度' : '③ 生成与渲染进度'}
                 </button>
                 <button
                   type="button"
@@ -847,12 +914,13 @@ export function App() {
                   aria-current={step === 4 ? 'step' : undefined}
                   onClick={() => void handleStepChange(4)}
                 >
-                  ④ 并排对比 &amp; Studio
+                  {directorDefault ? '④ 成片与复核' : '④ 并排对比 & Studio'}
                 </button>
               </div>
 
               {step === 1 && (
                 <Step1Inputs
+                  directorDefault={directorDefault}
                   key={activeJob.id}
                   job={activeJob}
                   config={config}
@@ -900,7 +968,7 @@ export function App() {
           )}
         </main>
 
-        <RightPreviewPanel job={activeJob} events={events} />
+        <RightPreviewPanel job={activeJob} events={events} trimming={step === 1} />
       </div>
 
       {settingsOpen && (
@@ -912,6 +980,7 @@ export function App() {
           onClose={() => setSettingsOpen(false)}
           onSaved={(nextCfg, nextModels, connectionState, errDetail) => {
             maasFetchSeqRef.current += 1;
+            initialCatalog.current = null;
             if (nextCfg) {
               if (configLoadFailed) {
                 setErrorMsg((prev) => (prev.startsWith('读取配置失败：') ? '' : prev));

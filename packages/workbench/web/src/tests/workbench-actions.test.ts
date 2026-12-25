@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { productionQuoteKey, type JobRecord } from '../../../shared/types.ts';
+import { productionQuoteKey, selectionContext, type JobRecord } from '../../../shared/types.ts';
 import { sourceEditPlan } from '../../../server/source-edit.ts';
 import { getAssetReplaceConfirmMessage, Step1Inputs } from '../components/Step1Inputs.tsx';
 import { getTrimInvalidationWarning } from '../hooks/useJobDraft.ts';
@@ -59,11 +59,11 @@ async function click(label: string) {
 it.each(['脚本方案', 'Studio'])('checks %s before Step 1 reanalysis even without a trim change', async (warning) => {
   if (warning === 'Studio') job.result = { studioModifiedAt: job.updatedAt };
   act(() => root.render(createElement(Step1Inputs, { ...props, job })));
-  await click('拆解与规划');
+  await click('开始本地拆解');
   expect(confirm).toHaveBeenCalledWith(expect.stringContaining(warning));
   expect(request).not.toHaveBeenCalled();
   confirm.mockReturnValue(true);
-  await click('拆解与规划');
+  await click('开始本地拆解');
   expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/analyze']);
 });
 
@@ -74,7 +74,8 @@ it('keeps the destructive trim warning ahead of the general reanalysis warning',
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(trim, '1');
     trim.dispatchEvent(new Event('input', { bubbles: true }));
   });
-  await click('拆解与规划');
+  expect(container.querySelector<HTMLVideoElement>('[aria-label="裁切区间预览"]')!.currentTime).toBe(1);
+  await click('开始本地拆解');
   expect(confirm).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('永久删除整个 project/'));
   expect(request).not.toHaveBeenCalled();
 });
@@ -83,8 +84,9 @@ it('does not prompt for the first analysis', async () => {
   job.plan = null;
   job.status = 'draft';
   act(() => root.render(createElement(Step1Inputs, { ...props, job })));
-  await click('拆解与规划');
+  await click('开始本地拆解');
   expect(confirm).not.toHaveBeenCalled();
+  expect(JSON.parse(request.mock.calls[0]![1].body)).toEqual({});
   expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/analyze']);
 });
 
@@ -107,16 +109,18 @@ it.each(['failed', 'cancelled'] as const)('routes %s multi-shot retries through 
     confirm.mockReturnValue(true);
   }
   await click('一键生成成片');
-  expect(container.querySelector('[role=dialog]')?.textContent).toContain('多镜生成费用确认');
+  expect(container.querySelector('[role=dialog]')?.textContent).toContain('生成费用确认');
   expect(request).not.toHaveBeenCalled();
   await click('确认并开始付费生成');
   expect(request.mock.calls.map(([url]) => url)).toContain('/api/jobs/j/produce');
 });
 
-it('retains direct single-shot retry', async () => {
-  act(() => root.render(createElement(Step3Progress, { ...props, job })));
+it('routes single-shot retries through cost confirmation', async () => {
+  const onGoStep = vi.fn();
+  act(() => root.render(createElement(Step3Progress, { ...props, job, onGoStep })));
   await click('重试');
-  expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/produce']);
+  expect(onGoStep).toHaveBeenCalledWith(2);
+  expect(request).not.toHaveBeenCalled();
 });
 
 function withSourceEdit() {
@@ -148,7 +152,7 @@ it('opts in only in Step 1, warns in both directions and switches from clone nar
   job = { ...job, anchorStrategy: 'source_edit', voiceMode: 'native_host' };
   render();
   expect(toggle().checked).toBe(true);
-  await act(async () => toggle().click());
+  await act(async () => container.querySelector<HTMLInputElement>('#step1-remake')!.click());
   expect(confirm).toHaveBeenCalledTimes(3);
   expect(JSON.parse(request.mock.calls[1]![1].body)).toMatchObject({ anchorStrategy: 'faithful_bg' });
 });
@@ -237,13 +241,93 @@ it.each([1, 8])('confirms a single source edit for %i reference shots, including
   expect(request).not.toHaveBeenCalled();
   await click('确认整段编辑');
   request.mockResolvedValueOnce(Response.json({ job: { ...job, plan: { ...edited, planVersion: 'version-b' } } }));
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  request.mockResolvedValueOnce(Response.json({ preflight: {
+    ticket: 'fresh', mode: 'quoted', currency: 'USD', estimated: '0.021', reserve: '0.023', expiresAt, warning: '价格浮动',
+  } }));
+  expect(dialog?.textContent).toMatch(/上传.*MaaS/);
+  await click('同意上传并预检');
+  expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/plan', '/api/jobs/j/edit-preflight']);
+  for (const s of ['USD 0.021', 'USD 0.023', '价格浮动', '有效期']) expect(container.textContent).toContain(s);
   await click('确认并开始付费生成');
-  expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/plan', '/api/jobs/j/produce']);
+  expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/plan', '/api/jobs/j/edit-preflight', '/api/jobs/j/produce']);
+  expect(JSON.parse(request.mock.calls[2]![1].body)).toEqual({ ...JSON.parse(request.mock.calls[1]![1].body), editTicket: 'fresh' });
   expect(JSON.parse(request.mock.calls[0]![1].body)).toEqual({ plan: edited, voiceMode: 'native_host' });
   expect(JSON.parse(request.mock.calls[1]![1].body)).toEqual({
     planVersion: 'version-b', confirmClips: true, confirmSourceEdit: true,
     confirmedPlan: { ...edited, planVersion: 'version-b' }, confirmedQuote: productionQuoteKey(job),
   });
+});
+
+it('expires a quote, discards a failed refresh and never submits a stale ticket', async () => {
+  vi.useFakeTimers();
+  try {
+    withSourceEdit();
+    act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+    await click('确认整段编辑');
+    const paid = () => [...container.querySelectorAll('button')].find(b => b.textContent === '确认并开始付费生成');
+    expect(paid()?.disabled).toBe(true);
+    request.mockResolvedValueOnce(Response.json({ job })).mockResolvedValueOnce(Response.json({
+      preflight: { ticket: 'expired', mode: 'quoted', currency: 'USD', estimated: '1', expiresAt: new Date(Date.now() + 2000).toISOString() },
+    }));
+    await click('同意上传并预检');
+    expect(paid()?.disabled).toBe(false);
+    expect(container.textContent).toContain('预估和预留金额都不是扣费上限');
+    act(() => vi.advanceTimersByTime(2100));
+    expect(paid()?.disabled).toBe(true);
+    request.mockResolvedValueOnce(Response.json({ job })).mockRejectedValueOnce(new Error('报价服务不可用'));
+    await click('刷新预检');
+    expect(container.textContent).toContain('报价服务不可用');
+    expect(container.textContent).not.toContain('USD 1');
+    expect(paid()?.disabled).toBe(true);
+    expect(request.mock.calls.some(([url]) => url.endsWith('/produce'))).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(['save', 'quote'])('ignores a late %s after cancelling and reopening the review', async stage => {
+  withSourceEdit();
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  await click('确认整段编辑');
+  let finish!: (response: Response) => void;
+  if (stage === 'quote') request.mockResolvedValueOnce(Response.json({ job }));
+  request.mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+  await click('同意上传并预检');
+  await click('返回修改');
+  if (stage === 'quote') await click('确认整段编辑');
+  await act(async () => finish(Response.json(stage === 'save' ? { job } : { preflight: { ticket: 'old', mode: 'legacy' } })));
+  if (stage === 'save') await click('确认整段编辑');
+  expect(request.mock.calls.map(([url]) => url)).toEqual(stage === 'save' ?
+    ['/api/jobs/j/plan'] : ['/api/jobs/j/plan', '/api/jobs/j/edit-preflight']);
+  expect(container.textContent).not.toContain('兼容模式');
+  expect([...container.querySelectorAll('button')].find(b => b.textContent === '确认并开始付费生成')?.disabled).toBe(true);
+});
+
+it('keeps the dialog through the matching save event but discards preflight on a model change', async () => {
+  withSourceEdit();
+  const render = () => act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  render();
+  const prompt = container.querySelector('textarea')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(prompt, '局部替换');
+    prompt.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await click('确认整段编辑');
+  let finish!: (response: Response) => void;
+  request.mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(Response.json({ preflight: { ticket: 'a', mode: 'legacy' } }));
+  await click('同意上传并预检');
+  job = { ...job, plan: { ...JSON.parse(request.mock.calls[0]![1].body).plan, planVersion: 'save-b' } };
+  render();
+  await act(async () => finish(Response.json({ job })));
+  expect(container.querySelector('[role=dialog]')?.textContent).toContain('兼容模式');
+  job = { ...job, models: { ...job.models, video: 'new-model' } };
+  render();
+  expect(container.querySelector('[role=dialog]')).toBeNull();
+  await click('确认整段编辑');
+  expect(container.textContent).not.toContain('兼容模式');
+  expect(request).toHaveBeenCalledTimes(2);
 });
 
 it('waits for a new source edit version before accepting another prompt', async () => {
@@ -296,7 +380,7 @@ it('blocks an edit if the confirmed source or target changes on save', async () 
   act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
   await click('确认整段编辑');
   request.mockResolvedValueOnce(Response.json({ job: { ...job, plan: { ...job.plan, editInputKey: 'inputs-b' } } }));
-  await click('确认并开始付费生成');
+  await click('同意上传并预检');
   expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/plan']);
   expect(props.onError).toHaveBeenCalledWith(expect.stringContaining('重新确认'));
 });
@@ -338,8 +422,14 @@ it('round-trips a measured server plan and applies only the requested repair to 
     expect(request).not.toHaveBeenCalled();
     const saved = { ...edited, planVersion: 'saved-edit' };
     request.mockResolvedValueOnce(Response.json({ job: { ...job, plan: saved } }));
+    request.mockResolvedValueOnce(Response.json({ preflight: { ticket: 'legacy-edit', mode: 'legacy' } }));
+    await click('同意上传并预检');
+    expect(container.textContent).toMatch(/兼容模式.*账单/);
     await click('确认并开始付费生成');
-    expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/plan', '/api/jobs/j/produce']);
+    expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/plan', '/api/jobs/j/edit-preflight', '/api/jobs/j/produce']);
+    expect(JSON.parse(request.mock.calls[2]![1].body)).toStrictEqual({
+      ...JSON.parse(request.mock.calls[1]![1].body), editTicket: 'legacy-edit',
+    });
     expect(JSON.parse(request.mock.calls[0]![1].body).plan).toStrictEqual(edited);
     expect(JSON.parse(request.mock.calls[1]![1].body)).toStrictEqual({
       planVersion: saved.planVersion, confirmClips: true, confirmSourceEdit: true,
@@ -363,6 +453,17 @@ it('blocks an overlong source repair and dismisses the open confirmation when th
   job = { ...job, assets: job.assets!.map(a => a.role === 'person_image' ? { ...a, id: 'other' } : a) };
   render();
   expect(container.querySelector('[role=dialog]')).toBeNull();
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('guides a timed-out edit to check the existing task before any new payment', async () => {
+  withSourceEdit();
+  job.errorMessage = '主视频生成失败: Video job vid-original timed out after 900s';
+  const onGoStep = vi.fn();
+  act(() => root.render(createElement(Step3Progress, { ...props, job, onGoStep })));
+  expect(container.textContent).toContain('使用缓存继续');
+  await click('检查原任务');
+  expect(onGoStep).toHaveBeenCalledWith(2);
   expect(request).not.toHaveBeenCalled();
 });
 
@@ -476,12 +577,41 @@ it('shows only the selected video price and requires a fresh confirmation if the
   expect(props.onError).toHaveBeenCalledWith(expect.stringContaining('费用预估已更新'));
 });
 
+it('does not send the portrait until its own model charge is approved', async () => {
+  job.status = 'awaiting_confirm';
+  job.models.image = 'image-test';
+  job.assets!.push({ ...job.assets![0]!, role: 'person_image', id: 'target', filename: 'target.png' });
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  await click('生成定妆照（需确认费用）');
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining('image-test'));
+  expect(request).not.toHaveBeenCalled();
+  confirm.mockReturnValue(true);
+  await click('生成定妆照（需确认费用）');
+  expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/anchor/regenerate']);
+  expect(JSON.parse(request.mock.calls[0]![1].body)).toMatchObject({ confirmImage: true, imageModel: 'image-test' });
+});
+
+it('requires cost confirmation before a single-shot produce', async () => {
+  job.status = 'awaiting_confirm';
+  job.plan!.planVersion = 'plan-a';
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  await click('一键生成成片');
+  expect(request).not.toHaveBeenCalled();
+  expect(container.querySelector('[role=dialog]')?.textContent).toContain('生成费用确认');
+  await click('确认并开始付费生成');
+  expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/plan', '/api/jobs/j/produce']);
+  expect(JSON.parse(request.mock.calls.at(-1)![1].body)).toMatchObject({
+    planVersion: 'plan-a', confirmClips: true, confirmedQuote: productionQuoteKey(job),
+  });
+});
+
 it('keeps legacy output available for local recheck without claiming acceptance or triggering paid generation', async () => {
   withOutput();
   act(() => root.render(createElement(Step4Deliver, { ...props, job })));
   expect(container.textContent).toContain('待复核');
   expect(container.textContent).not.toContain('验收通过');
-  expect(container.textContent).toContain('下载成片');
+  expect(container.textContent).toContain('下载待复核样片');
+  expect(container.querySelector('a[download="remake-review.mp4"]')).toBeTruthy();
   request.mockResolvedValueOnce(Response.json({ error: '成片已变动' }, { status: 409 }));
   await click('重新质检');
   expect(props.onError).toHaveBeenCalledWith('成片已变动');
@@ -500,6 +630,7 @@ it('exposes scores, timing and correction entry for failed shots without approvi
   const onGoStep = vi.fn();
   act(() => root.render(createElement(Step4Deliver, { ...props, job, onGoStep })));
   expect(container.textContent).toContain('需修改');
+  expect(container.querySelector('a[download="remake-final.mp4"]')).toBeNull();
   expect(container.textContent).toContain('0/2');
   expect(container.textContent).toContain('结构');
   expect(container.textContent).toContain('镜头静止');
@@ -800,4 +931,52 @@ it('requires explicit review before approving and binds the decision to the disp
   await click('人工验收通过');
   expect(request.mock.calls[0]![0]).toBe('/api/jobs/j/quality/approve');
   expect(JSON.parse(request.mock.calls[0]![1].body)).toEqual({ artifactHash: 'film-a', checkedAt: job.updatedAt });
+});
+
+it('never silently retries an ambiguous portrait as an untracked ordinary edit', async () => {
+  withSourceEdit();
+  job.editTarget = 'person';
+  const onGoStep = vi.fn();
+  job.plan!.portraitEdit = true;
+  confirm.mockReturnValue(true);
+  act(() => root.render(createElement(Step3Progress, { ...props, job, onGoStep })));
+  await click('重新拆解规划');
+  expect(JSON.parse(request.mock.calls[0]![1].body)).toEqual({ portraitEdit: true });
+  job = { ...job, status: 'failed', stage: 'plan', plan: null };
+  act(() => root.render(createElement(Step3Progress, { ...props, job, onGoStep })));
+  await click('重试');
+  expect(onGoStep).toHaveBeenCalledWith(1);
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+
+it.each([false,true])('uses one director plan, ordinary video model and explicit vision consent=%s', async online => {
+  withSourceEdit();
+  job = { ...job, autoRun:false, status:'draft', stage:'upload', plan:null, editTarget:'person' };
+  const video = 'public/happywan';
+  const catalog = { ...models, directorScope:'account', video:[video], llm:['vision'], meta:{
+    [video]:{ available:true, inputModalities:['image','video'], outputModality:'video', supportsRealPersonAssets:false },
+    vision:{ available:true, inputModalities:['image'], outputModality:'text', supportsJsonMode:true },
+  } };
+  const saved = { ...job, models:{...job.models,video,videoResolution:'720P'}, updatedAt:'fresh' };
+  request.mockResolvedValueOnce(Response.json({ job:saved }));
+  act(() => root.render(createElement(Step1Inputs, { ...props, job, models:catalog, directorDefault:true })));
+  expect(container.textContent).toContain('AI 导演');
+  expect(container.textContent).toContain('HappyWan');
+  if (online) act(() => container.querySelector<HTMLInputElement>('#director-vision')!.click());
+  await click('生成复刻方案');
+  expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j','/api/jobs/j/analyze']);
+  expect(JSON.parse(request.mock.calls[0]![1].body).models).toEqual({ video, videoResolution:'720P' });
+  expect(JSON.parse(request.mock.calls[0]![1].body).selectionContext).toBe(selectionContext(job));
+  expect(JSON.parse(request.mock.calls[1]![1].body)).toEqual({ portraitEdit:true, director:true, directorContext:selectionContext(saved as JobRecord),
+    ...(online && {confirmVision:{model:'vision',scope:'account',asset:'ref',start:0,end:10,updatedAt:'fresh'}}) });
+});
+
+it('keeps advanced editing accessible from the simple upload view', async () => {
+  job = { ...job, status:'draft', stage:'upload', plan:null, assets:[] };
+  act(() => root.render(createElement(Step1Inputs, { ...props, job, directorDefault:true })));
+  expect(container.querySelectorAll('input[type=file]')).toHaveLength(2);
+  await click('专业模式');
+  expect(container.querySelector('#step1-trim-start') || container.textContent?.includes('参考视频')).toBeTruthy();
+  expect(request).not.toHaveBeenCalled();
 });

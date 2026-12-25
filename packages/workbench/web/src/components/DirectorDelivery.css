@@ -1,0 +1,51 @@
+.wb-director-delivery > .wb-card-title:first-child {
+  font-size: 16px;
+}
+
+.wb-director-checks ol {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  max-height: 18rem;
+  overflow-y: auto;
+}
+
+.wb-director-checks li {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 4px;
+  border-top: 1px solid var(--border);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.wb-director-checks button {
+  color: var(--accent-hover);
+  background: var(--accent-soft);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.wb-director-checks > summary,
+.wb-director-advanced > summary {
+  color: var(--text-1);
+  cursor: pointer;
+  padding: 12px 0;
+}
+
+.wb-director-checks > summary:hover,
+.wb-director-advanced > summary:hover {
+  color: var(--text-0);
+}
+
+.wb-director-advanced > .wb-card + .wb-card {
+  margin-top: 14px;
+}
+
+@media (max-width: 520px) {
+  .wb-director-checks li {
+    flex-direction: column;
+    gap: 6px;
+  }
+}

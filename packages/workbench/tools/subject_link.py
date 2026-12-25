@@ -23,7 +23,7 @@ def candidate_run(frames, similarities):
     return []
 
 
-def recover(frames, cuts, chosen, times, encoder=None):
+def recover(frames, cuts, chosen, times, encoder=None, *, max_rivals=64, support=None):
     """Search past the short motion horizon, within each shot and in either direction."""
     recovered = set()
     edges = sorted({0, *cuts, len(frames)})
@@ -31,9 +31,9 @@ def recover(frames, cuts, chosen, times, encoder=None):
     # A bystander may re-enter alone, in a shot where it was never seen before.
     rivals = [d for row, subject in zip(frames,chosen) if subject is not None
               for d in row if d is not subject and d.label == subject.label]
-    if len(rivals) > 64:
+    if len(rivals) > max_rivals:
         return recovered
-    budget = 256
+    budget = 192 + max_rivals
     for start, end in zip(edges, edges[1:]):
         # Freeze the reference gallery. Never learn from our own predictions.
         known = [i for i in range(start, end) if chosen[i] is not None]
@@ -69,8 +69,13 @@ def recover(frames, cuts, chosen, times, encoder=None):
             similar = np.median([d.difference(other) for other in gallery]) <= 32
             # A rival remains a competitor even if it cannot itself win.
             scores[d] = min(1.,positive) if np.isfinite(row).all() else 0.
-            if d.confidence >= .38 and similar and positive-negative >= .035:
-                eligible.add(d)
+            if d.confidence >= .38 and similar and np.isfinite(row).all():
+                if positive-negative >= .035:
+                    eligible.add(d)
+                # A weaker but still positive margin may only corroborate
+                # bidirectional motion between two confirmed runs.
+                if support is not None and positive >= .83 and positive-negative >= .02:
+                    support.add(d)
         for window, rows in searches:
             for j in range(len(rows)-2):
                 if j and window[j-1] in recovered and window[j] not in recovered:
@@ -138,7 +143,28 @@ def reference_scores(seed, anchor, chosen, times, rivals, candidates, encoder, e
     return scores
 
 
-def reconnect(frames, cuts, seed, anchor, chosen, times, match, encoder=features):
+def marked_scores(frames, marks, candidates, encoder, evidence):
+    # A new shot may match a later manual view better than the first one.
+    # Never add automatic links to this bank, even for subsequent shots.
+    positives = list(marks.values())
+    rivals = [d for i, subject in marks.items() for d in frames[i]
+              if d is not subject and d.label == subject.label and d.confidence >= .38]
+    refs = [*positives, *rivals]
+    vectors = encoder([*refs, *candidates])
+    if not np.isfinite(vectors).all():
+        return {}
+    scores = {}
+    views = vectors[len(refs):]
+    for d, vector, row in zip(candidates, views, views @ vectors[:len(refs)].T):
+        similar = row[:len(positives)]
+        rival = max(row[len(positives):], default=-1.)
+        evidence[d] = (vector, rival)
+        margin = max(similar) - rival
+        scores[d] = min(1., max(similar)) if min(similar) >= .65 and margin >= .035 else 0.
+    return scores
+
+
+def reconnect(frames, cuts, seed, anchor, chosen, times, match, encoder=features, *, marks=None):
     if not cuts:
         return {}
     ranges = sorted({0, *cuts, len(frames)})
@@ -147,14 +173,14 @@ def reconnect(frames, cuts, seed, anchor, chosen, times, match, encoder=features
     # discard a bystander to fit the encoder budget (384 + up to 25 views).
     rivals = [d for row,subject in zip(frames,chosen) if subject is not None
               for d in row if d is not subject and d.label == anchor.label and d.confidence >= .38]
-    if sum(d is not anchor and d.label == anchor.label and d.confidence >= .38 for d in frames[seed]) > 12:
+    if not marks and sum(d is not anchor and d.label == anchor.label and d.confidence >= .38 for d in frames[seed]) > 12:
         return {}
-    budget = min(256,384-len(rivals))
+    budget = 256 if marks else min(256,384-len(rivals))
     if budget < 3:
         return {}
     pending = []
     for left, right in zip(ranges, ranges[1:]):
-        if left <= seed < right or right-left < 3:
+        if right-left < 3 or left <= seed < right or (marks and any(left <= i < right for i in marks)):
             continue
         # Reserve a complete consecutive run per shot before any extras.
         # Keep empty frames at their real offsets, including long lead-ins.
@@ -190,7 +216,10 @@ def reconnect(frames, cuts, seed, anchor, chosen, times, match, encoder=features
         return {}
     evidence = {}
     try:
-        scores = reference_scores(seed, anchor, chosen, times, rivals, candidates, encoder, evidence)
+        if marks:
+            scores = marked_scores(frames, marks, candidates, encoder, evidence)
+        else:
+            scores = reference_scores(seed, anchor, chosen, times, rivals, candidates, encoder, evidence)
     except (ImportError, OSError):
         return {}
     if not scores:

@@ -34,7 +34,20 @@ export const EDIT_RULE = {
 } as const;
 
 /** Selection time is absolute in the upload. Track times start at the trim. */
-export type EditBox = { assetId: string; atSec: number; x: number; y: number; w: number; h: number };
+export const MAX_EDIT_MARKS = 12;
+export type EditMark = { assetId: string; atSec: number; x: number; y: number; w: number; h: number };
+/** The first mark stays readable by single-frame projects in edit_box_json. */
+export type EditBox = EditMark & { additional?: EditMark[] };
+export function editMarks(box?: EditBox): EditMark[] {
+  if (!box) return [];
+  const { additional = [], ...first } = box;
+  return [first, ...additional];
+}
+
+export function packMarks(marks: EditMark[]): EditBox | undefined {
+  const [first, ...additional] = [...marks].sort((a,b) => a.atSec - b.atSec);
+  return first && (additional.length ? { ...first, additional } : first);
+}
 export type EditRect = [x: number, y: number, w: number, h: number];
 export type EditTrack = {
   label: number;
@@ -43,7 +56,7 @@ export type EditTrack = {
   points: {
     t: number; box: EditRect | null; others: EditRect[];
     mask?: string; protected?: string; embedded?: number[]; cut?: boolean; reidentified?: number;
-    temporal?: boolean; contested?: number[]; parts?: number[]; recovered?: true;
+    manual?: true; automatic?: true; temporal?: boolean; contested?: number[]; parts?: number[]; recovered?: true;
   }[];
 };
 
@@ -74,7 +87,7 @@ export function sourceEditPrompt(target: EditTarget = 'auto', prompt: string, tr
   const starts = new Set(timeline.filter((p,i) => p.cut || !timeline[i-1]?.box ||
     (p.recovered && !timeline[i-1]?.recovered)));
   const points = timeline.filter(p => p.box);
-  const guide = points.filter((p, i) => p.reidentified !== undefined || starts.has(p) ||
+  const guide = points.filter((p, i) => p.manual || p.automatic || p.reidentified !== undefined || starts.has(p) ||
     i % Math.ceil(points.length / 8) === 0 || i === points.length - 1)
     .map(p => `${p.t.toFixed(2)}秒[${p.box!.map(v => (v * 100).toFixed(1)).join(',')}]`).join('，');
   const focus = guide && `只跟踪并替换一个指定主体。位置按视频1左上角起的百分比[左,上,宽,高]，${guide}。其他人物与物品全部保持原样，遮挡时不换人、不换物，不要画框。保留切点、运动轨迹、接触位置和前后遮挡关系。被挡住的部分不可透出。`;
@@ -142,10 +155,30 @@ export interface ReferenceShot {
 
 export const MAX_PLANNED_CLIPS = 50;
 
+export interface DirectorScene {
+  keyframes?: Array<{ atSec: number; reason: 'anchor' | 'motion' | 'recovery' | 'coverage' }>;
+  startSec: number;
+  endSec: number;
+  sampleSec: number;
+  action: string;
+  preserve: string;
+  risk: string;
+}
+
+export interface DirectorPlan {
+  mode: 'local' | 'vision';
+  model?: string;
+  warning?: string;
+  summary: string;
+  scenes: DirectorScene[];
+}
+
 export interface JobPlan {
+  director?: DirectorPlan;
   /** Server-bound fingerprint of the trimmed source and target image for one video edit. */
   editInputKey?: string;
   portraitEdit?: true;
+  editReference?: { width: number; height: number; sha256: string };
   editTrack?: EditTrack;
   referenceShots?: ReferenceShot[];
   measuredSingleShot?: boolean;
@@ -355,11 +388,20 @@ export interface ShotQuality {
   status: 'accepted' | 'needs_review' | 'needs_iteration';
 }
 
+export interface PortraitRisk {
+  /** Trimmed source clock, aligned to the final composite. */
+  atSec: number;
+  startSec?: number;
+  endSec?: number;
+  kind: 'rim' | 'occlusion';
+  score: number;
+}
+
 export interface QualityReport {
   policyVersion?: number;
   motionEvents?: EventCounts;
   shots?: ShotQuality[];
-  basis?: { shotCount: number; referenceDurationSec: number; spoken: boolean; strict: boolean };
+  basis?: { shotCount: number; referenceDurationSec: number; spoken: boolean; strict: boolean; portraitFrames?: { adapted: number; total: number; fps?: number; artifactHash?: string; risks?: PortraitRisk[] } };
   source?: 'render' | 'studio';
   fileStamp?: string;
   visualStamp?: string;
@@ -462,6 +504,14 @@ export interface WorkbenchPublicConfig {
 }
 
 export interface ModelCapabilityMeta {
+  inputModalities?: string[];
+  supportsVideoInput?: boolean;
+  supportsImageInput?: boolean;
+  supportsVideoEdit?: boolean;
+  available?: boolean;
+  minDurationSec?: number;
+  maxDurationSec?: number;
+  supportedResolutions?: string[];
   outputModality?: string;
   supportsJsonMode?: boolean;
   supportsRealPersonAssets?: boolean;
@@ -469,7 +519,36 @@ export interface ModelCapabilityMeta {
   resolutions?: string[];
 }
 
+export interface EditPreflight {
+  ticket: string;
+  mode: 'quoted' | 'legacy' | 'cached';
+  currency?: string;
+  estimated?: string;
+  reserve?: string;
+  expiresAt?: string;
+  warning?: string;
+}
+
+export interface EditSuccess {
+  model: string;
+  resolution: string;
+  seconds: number;
+  aspect: string;
+  completedAt: string;
+}
+
+export interface VisionConsent {
+  model: string;
+  scope: string;
+  asset: string;
+  start: number;
+  end: number;
+  updatedAt: string;
+}
+
 export interface GroupedModels {
+  directorScope?: string;
+  editHistory?: EditSuccess[];
   llm: string[];
   image: string[];
   video: string[];

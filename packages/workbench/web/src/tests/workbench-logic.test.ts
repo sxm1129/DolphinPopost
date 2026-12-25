@@ -275,7 +275,7 @@ describe('computeConfirmBlockers', () => {
       ttsModel: 'tts-1',
     });
     expect(blocked.missingAnchor).toBe(true);
-    expect(blocked.blockers).toContain('请先重新生成定妆照，或将定妆策略切换为原图直出');
+    expect(blocked.blockers).toContain('请先生成定妆照，或选择原图直出');
 
     const rawAllowed = computeConfirmBlockers({
       hasPersonImage: true,
@@ -307,7 +307,7 @@ describe('computeConfirmBlockers', () => {
       videoModel: 'veo-2',
       ttsModel: 'tts-1',
     });
-    expect(unacked.blockers).toContain('请先勾选确认已检查回退/拼凑文案');
+    expect(unacked.blockers).toContain('请先确认已核对脚本和画面');
 
     const acked = computeConfirmBlockers({
       hasPersonImage: false,
@@ -448,7 +448,7 @@ describe('computeConfirmBlockers', () => {
     });
     expect(noAnchor.anchorPromptStale).toBe(false);
     expect(noAnchor.missingAnchor).toBe(true);
-    expect(noAnchor.blockers).toEqual(['请先重新生成定妆照，或将定妆策略切换为原图直出']);
+    expect(noAnchor.blockers).toEqual(['请先生成定妆照，或选择原图直出']);
 
     const fresh = computeConfirmBlockers({ ...base, anchorPromptStale: false });
     expect(fresh.anchorPromptStale).toBe(false);
@@ -477,11 +477,11 @@ describe('computeConfirmBlockers', () => {
     const switchedFaithful = computeConfirmBlockers({ ...base, anchorPromptStale: true });
     expect(switchedFaithful.missingAnchor).toBe(true);
     expect(switchedFaithful.anchorPromptStale).toBe(false);
-    expect(switchedFaithful.blockers).toEqual(['请先重新生成定妆照，或将定妆策略切换为原图直出']);
+    expect(switchedFaithful.blockers).toEqual(['请先生成定妆照，或选择原图直出']);
 
     const switchedCreative = computeConfirmBlockers({ ...base, anchorStrategy: 'creative' });
     expect(switchedCreative.missingAnchor).toBe(true);
-    expect(switchedCreative.blockers).toEqual(['请先重新生成定妆照，或将定妆策略切换为原图直出']);
+    expect(switchedCreative.blockers).toEqual(['请先生成定妆照，或选择原图直出']);
 
     const stayedRaw = computeConfirmBlockers({ ...base, anchorStrategy: 'raw_original' });
     expect(stayedRaw.missingAnchor).toBe(false);
@@ -1062,13 +1062,13 @@ describe('getStep3ActionConfirmMessage', () => {
 });
 
 describe('[S05] multi-segment gates and cost confirmation modal trigger', () => {
-  it('requires multi-shot confirm modal only for >1 host segments or active secondary shots', () => {
+  it('requires cost confirm for a single host clip as well as multi-shot plans', () => {
     const singleHost = makePlan({
       referenceDurationSec: 12,
       hasSplitScreen: false,
       shots: [{ id: 'host-talk', kind: 'host_talk', seconds: 12, aspect: '9:16', prompt: 'h' }],
     });
-    expect(requiresMultiShotCostConfirm(singleHost)).toBe(false);
+    expect(requiresMultiShotCostConfirm(singleHost)).toBe(true);
 
     const twoHosts = makePlan({
       referenceDurationSec: 24,

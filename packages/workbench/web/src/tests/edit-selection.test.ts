@@ -68,7 +68,7 @@ async function click(name: string) {
 }
 
 function loadVideo() {
-  const video = container.querySelector('video')!;
+  const video = container.querySelector<HTMLVideoElement>('.wb-edit-frame video')!;
   Object.defineProperties(video, { duration: { value: 12 }, videoWidth: { value: 1080 }, videoHeight: { value: 1920 },
     readyState: { value: 4 } });
   act(() => {
@@ -142,6 +142,30 @@ it('saves a backwards drag on the video in normalized coordinates at absolute ti
   });
 });
 
+it('keeps confirmed frames while seeking, removes one and saves all remaining marks atomically', async () => {
+  renderInputs();
+  await click('框选人物');
+  const video = loadVideo();
+  draw();
+  await click('记下此框');
+  for (const value of ['4', '6']) {
+    seek(value);
+    act(() => { video.dispatchEvent(new Event('seeked')); });
+    draw();
+    await click('记下此框');
+  }
+  expect(request).not.toHaveBeenCalled();
+  await click('4.00s');
+  act(() => { video.dispatchEvent(new Event('seeked')); });
+  expect(video.currentTime).toBe(4);
+  await click('移除此框');
+  await click('保存框选');
+  const first = { assetId: 'a', atSec: 2, x: .1, y: .2, w: .65, h: .55 };
+  expect(JSON.parse(request.mock.calls[0]![1].body).editBox).toEqual({
+    ...first, additional: [{ ...first, atSec: 6 }],
+  });
+});
+
 it('discards uncommitted selections on cancellation and changes to the task, asset, target or trim', async () => {
   renderInputs();
   await click('框选人物');
@@ -172,6 +196,38 @@ function trackedJob() {
     })) },
   };
 }
+
+it('lets the user remove the final saved mark without discarding the plan until confirmed', async () => {
+  trackedJob();
+  renderInputs();
+  await click('查看或重画');
+  loadVideo();
+  await click('移除此框');
+  await click('保存并清除框选');
+  expect(request).not.toHaveBeenCalled();
+  confirm.mockReturnValue(true);
+  await click('保存并清除框选');
+  expect(JSON.parse(request.mock.calls[0]![1].body).editBox).toBeNull();
+});
+
+it('jumps to selected frames, cuts and the first recovered frame and keeps the manual prompt positions', async () => {
+  trackedJob();
+  const track = job.plan!.editTrack!;
+  track.points[4]!.manual = true;
+  track.points[6]!.cut = true;
+  track.points[8]!.recovered = track.points[9]!.recovered = true;
+  track.points[11]!.manual = true;
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  const video = loadVideo();
+  await click('切镜 · 1.50s');
+  expect(video.currentTime).toBe(1.5);
+  await click('恢复 · 2.00s');
+  expect(video.currentTime).toBe(2);
+  expect(button('恢复 · 2.25s')).toBeUndefined();
+  await click('框选 · 2.75s');
+  expect(video.currentTime).toBe(2.75);
+  expect(sourceEditPrompt('person', '', track)).toContain('2.75秒[');
+});
 
 it('requires confirmation to clear a selection when this invalidates a plan', async () => {
   trackedJob();
@@ -226,5 +282,124 @@ it('reviews clip-relative tracking, protected subjects and missing frames, then 
   const text = container.querySelector('[role=dialog]')!.textContent;
   expect(text).toContain(sourceEditPrompt(job.editTarget, '左边的行人', job.plan!.editTrack));
   expect(text).toContain('整段裁切原片');
+  expect(text).toContain('0.25–0.50 秒');
+  expect(button('确认并开始付费生成')?.disabled).toBe(true);
+  await act(async () => container.querySelector<HTMLInputElement>('[role=dialog] input[type=checkbox]')!.click());
+  expect(button('确认并开始付费生成')?.disabled).toBe(true);
+  request.mockResolvedValueOnce(Response.json({ job })).mockResolvedValueOnce(Response.json({
+    preflight: { mode: 'legacy', ticket: 'a' },
+  }));
+  await click('同意上传并预检');
+  expect(button('确认并开始付费生成')?.disabled).toBe(false);
   expect(text).toContain('目标框内');
+});
+
+it('starts one-click portrait analysis from auto without a prompt or paid generation', async () => {
+  job.editTarget = 'auto';
+  renderInputs();
+  await click('一键换人 · 先核对人物');
+  expect(request.mock.calls.map(([url, init]) => [url, init.method, JSON.parse(init.body)])).toEqual([
+    ['/api/jobs/j', 'PATCH', { editTarget: 'person' }],
+    ['/api/jobs/j/analyze', 'POST', { portraitEdit: true }],
+  ]);
+  job = { ...job, editTarget: 'object' };
+  renderInputs();
+  expect(button('一键换人 · 先核对人物')).toBeUndefined();
+});
+
+it('reviews automatic portrait anchors and the outgoing dimensions before accepting payment', async () => {
+  trackedJob();
+  const plan = job.plan!;
+  plan.portraitEdit = true;
+  plan.editReference = { width: 720, height: 1280, sha256: 'a'.repeat(64) };
+  plan.editTrack!.segmentation = 'sam2';
+  plan.editTrack!.points[0]!.automatic = true;
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  expect(container.textContent).toContain('自动定位 1 处');
+  expect(button('自动定位 · 0.00s')).toBeDefined();
+  await click('核对换人费用');
+  expect(container.querySelector('[role=dialog]')?.textContent).toContain('发送适配版 720×1280');
+  expect(button('确认费用并一键换人')?.disabled).toBe(true);
+  expect(request).not.toHaveBeenCalled();
+  await act(async () => container.querySelector<HTMLInputElement>('[role=dialog] input[type=checkbox]')!.click());
+  request.mockResolvedValueOnce(Response.json({ job })).mockResolvedValueOnce(Response.json({
+    preflight: { mode: 'quoted', ticket: 'portrait', estimated: '1.502', reserve: '2.30', currency: 'CNY' },
+  }));
+  await click('同意上传并预检');
+  expect(container.textContent).toContain('CNY 1.502');
+  expect(button('确认费用并一键换人')?.disabled).toBe(false);
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, models: {
+    ...props.models, meta: { v: { maxDurationSec: 4 } },
+  }, job })));
+  expect(button('确认费用并一键换人')?.disabled).toBe(true);
+  expect(container.textContent).not.toContain('CNY 1.502');
+});
+
+it('warns before one-click can discard an existing automatic edit and cancels without mutations', async () => {
+  trackedJob();
+  job.editTarget = 'auto';
+  job.editBox = undefined;
+  job.status = 'completed';
+  renderInputs();
+  await click('一键换人 · 先核对人物');
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining(EDIT_RESET_WARNING));
+  expect(request).not.toHaveBeenCalled();
+});
+
+const portraitCatalog = {
+  ...props.models, all: ['v','dual','editor'], video: ['v','dual','editor'],
+  meta: {
+    v: { outputModality: 'video', supportsRealPersonAssets: false },
+    dual: { outputModality: 'video', supportsRealPersonAssets: true,
+      inputModalities: ['image','video'], resolutions: ['480P','720P'] },
+    editor: { outputModality: 'video', supportsRealPersonAssets: true, supportsVideoEdit: true,
+      inputModalities: ['image','video'], resolutions: ['480P','1080P'], maxDurationSec: 15 },
+  },
+};
+
+it('offers a higher detail portrait model only on explicit request and leaves ordinary editing intact', async () => {
+  act(() => root.render(createElement(Step1Inputs, { ...props, models: portraitCatalog, job })));
+  expect(button('一键换人 · 先核对人物')?.disabled).toBe(true);
+  expect(button('分析原视频')?.disabled).toBe(false);
+  expect(request).not.toHaveBeenCalled();
+  expect(container.querySelector('optgroup[label="换人候选"] option')?.textContent).toBe('editor');
+  await click('应用 editor · 1080P');
+  expect(request.mock.calls.map(([url, init]) => [url, init.method, JSON.parse(init.body)])).toEqual([
+    ['/api/jobs/j', 'PATCH', { models: { video: 'editor', videoResolution: '1080P' } }],
+  ]);
+});
+
+it('allows cached portrait recovery even when a changed listing blocks new uploads', async () => {
+  trackedJob();
+  job.plan!.portraitEdit = true;
+  job.models.video = 'dual';
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, models: portraitCatalog, job })));
+  await click('核对换人费用');
+  const dialog = container.querySelector('[role=dialog]')!;
+  expect(dialog.textContent).toContain('未声明整段编辑');
+  expect(dialog.textContent).toContain('未声明时长上限');
+  const updated = { ...portraitCatalog, meta: { ...portraitCatalog.meta, dual: { ...portraitCatalog.meta.dual, maxDurationSec: 4 } } };
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, models: updated, job })));
+  expect(button('核对换人费用')?.disabled).toBe(false);
+  expect(request).not.toHaveBeenCalled();
+  await act(async () => container.querySelector<HTMLInputElement>('[role=dialog] input[type=checkbox]')!.click());
+  request.mockResolvedValueOnce(Response.json({ job })).mockResolvedValueOnce(Response.json({
+    preflight: { mode: 'cached', ticket: 'local' },
+  }));
+  await click('同意上传并预检');
+  expect(dialog.textContent).toContain('本地缓存');
+  expect(button('确认费用并一键换人')).toBeUndefined();
+  await click('使用缓存继续');
+  expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/jobs/j/plan', '/api/jobs/j/edit-preflight', '/api/jobs/j/produce']);
+  expect(JSON.parse(request.mock.calls[2]![1].body)).toEqual({ ...JSON.parse(request.mock.calls[1]![1].body), editTicket: 'local' });
+});
+
+it('allows correcting an explicitly unsupported output tier without forcing a model switch', async () => {
+  const models = { ...portraitCatalog, video: ['v'], meta: { v: { ...portraitCatalog.meta.editor,
+    supportedResolutions: ['720P'] } } };
+  act(() => root.render(createElement(Step1Inputs, { ...props, models, job })));
+  expect(button('一键换人 · 先核对人物')?.disabled).toBe(true);
+  expect(request).not.toHaveBeenCalled();
+  await click('应用 v · 720P');
+  expect(JSON.parse(request.mock.calls[0]![1].body)).toEqual({ models: { video: 'v', videoResolution: '720P' } });
 });

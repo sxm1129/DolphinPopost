@@ -13,6 +13,7 @@ import { JobQueue } from '../queue.ts';
 import * as maasClient from '../maas-client.ts';
 import { checkLoopbackCsrf, createRequestHandler } from '../router.ts';
 import { StudioProcessPool } from '../studio-pool.ts';
+import { productionQuoteKey, type JobRecord } from '../../shared/types.ts';
 
 interface TestHarness {
   dir: string;
@@ -28,6 +29,20 @@ interface TestHarness {
 
 const harnesses: TestHarness[] = [];
 
+function produceConfirmInit(h: TestHarness, jobId: string): RequestInit {
+  const job = h.db.getJob(jobId) as JobRecord;
+  return {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      confirmClips: true,
+      planVersion: job.plan?.planVersion,
+      confirmedPlan: job.plan,
+      confirmedQuote: productionQuoteKey(job, h.configStore.getResolved()),
+    }),
+  };
+}
+
 async function startHarness(opts: {
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
@@ -35,19 +50,21 @@ async function startHarness(opts: {
   staticDir?: string;
   hub?: JobEventHub;
   withReadyTools?: boolean;
+  withDecoder?: boolean;
   pipelineOverrides?: Partial<Pick<ReplicationPipeline, 'runVoiceClonePreview' | 'generateAnchorImage' | 'setJobEnricher'>>;
 } = {}): Promise<TestHarness> {
   const dir = mkdtempSync(join(tmpdir(), 'wb-router-'));
   let repoRoot: string | undefined;
   let extraToolEnv: NodeJS.ProcessEnv | undefined;
-  if (opts.withReadyTools) {
+  if (opts.withReadyTools || opts.withDecoder) {
     repoRoot = join(dir, 'fake-repo');
     mkdirSync(join(repoRoot, 'skills/popost/dist'), { recursive: true });
-    writeFileSync(join(repoRoot, 'skills/popost/dist/cli.js'), '// fake cli\n', 'utf8');
+    if (opts.withReadyTools) writeFileSync(join(repoRoot, 'skills/popost/dist/cli.js'),
+      'if (process.argv.slice(2).join(" ") === "video doctor") console.log(JSON.stringify({ok:true,browser:true,ffmpeg:"test"}))');
     const fakeFfmpeg = join(dir, process.platform === 'win32' ? 'fake-ffmpeg.cmd' : 'fake-ffmpeg.sh');
     writeFileSync(
       fakeFfmpeg,
-      process.platform === 'win32' ? '@echo off\r\nexit /b 0\r\n' : '#!/bin/sh\nexit 0\n',
+      process.platform === 'win32' ? '@echo off\r\necho frame=24\r\necho progress=end\r\n' : '#!/bin/sh\necho frame=24\necho progress=end\n',
       'utf8',
     );
     if (process.platform !== 'win32') chmodSync(fakeFfmpeg, 0o755);
@@ -177,7 +194,7 @@ describe('Workbench HTTP Router security & API invariants', () => {
   });
 
   it('enforces upload extension allowlist, atomic writes, old-ext cleanup, artifact invalidation, and safe /files/* headers', async () => {
-    const h = await startHarness({ maxUploadBytes: 64 });
+    const h = await startHarness({ maxUploadBytes: 64, withDecoder: true });
     const createdRes = await fetch(`${h.baseUrl}/api/jobs`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -569,6 +586,7 @@ describe('Workbench HTTP Router security & API invariants', () => {
 
   it('rejects clone_narration on POST /analyze and POST /produce when ref_audio is missing (400)', async () => {
     const h = await startHarness({
+      withDecoder: true,
       env: {
         MAAS_BASE_URL: 'https://maas.example',
         MAAS_API_KEY: 'sk-test-key-123456',
@@ -690,7 +708,16 @@ describe('Workbench HTTP Router security & API invariants', () => {
     });
 
     // POST /produce on a completed job (stage='done') immediately moves stage to 'video_gen'
-    const prodRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/produce`, { method: 'POST' });
+    expect((await fetch(`${h.baseUrl}/api/jobs/${job.id}/produce`, { method: 'POST' })).status).toBe(409);
+    const cli = h.configStore.getResolved().tools.cliPath;
+    const ready = readFileSync(cli);
+    writeFileSync(cli, 'console.log(JSON.stringify({ok:false,browser:false,ffmpeg:"test"}))');
+    const blocked = await fetch(`${h.baseUrl}/api/jobs/${job.id}/produce`, produceConfirmInit(h, job.id));
+    expect(blocked.status).toBe(400);
+    expect(await blocked.text()).toContain('Chrom');
+    expect(h.db.getJob(job.id)?.status).toBe('completed');
+    writeFileSync(cli, ready);
+    const prodRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/produce`, produceConfirmInit(h, job.id));
     expect(prodRes.status).toBe(202);
     const prodBody = (await prodRes.json()) as { job: { status: string; stage: string } };
     expect(prodBody.job.stage).toBe('video_gen');
@@ -964,7 +991,7 @@ describe('Workbench HTTP Router security & API invariants', () => {
   });
 
   it('closes Studio session before removing project/ on ref_video replacement and resets refVideoDurationSec', async () => {
-    const h = await startHarness();
+    const h = await startHarness({ withDecoder: true });
     const { job } = (await (
       await fetch(`${h.baseUrl}/api/jobs`, {
         method: 'POST',
@@ -1349,15 +1376,19 @@ describe('Workbench HTTP Router security & API invariants', () => {
     await h.queue.cancelAndWait(job.id);
 
     closeSpy.mockClear();
-    expect((await fetch(`${h.baseUrl}/api/jobs/${job.id}/produce`, { method: 'POST' })).status).toBe(202);
+    expect((await fetch(`${h.baseUrl}/api/jobs/${job.id}/produce`, produceConfirmInit(h, job.id))).status).toBe(202);
     expect(closeSpy).toHaveBeenCalledWith(job.id);
     await h.queue.cancelAndWait(job.id);
 
     closeSpy.mockClear();
+    expect((await fetch(`${h.baseUrl}/api/jobs/${job.id}/anchor/regenerate`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    })).status).toBe(409);
+    expect(closeSpy).not.toHaveBeenCalled();
     const anchorRes = await fetch(`${h.baseUrl}/api/jobs/${job.id}/anchor/regenerate`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ prompt: 'new prompt' }),
+      body: JSON.stringify({ prompt: 'new prompt', confirmImage: true }),
     });
     expect(anchorRes.status).toBe(200);
     expect(closeSpy).toHaveBeenCalledWith(job.id);
@@ -1443,6 +1474,7 @@ describe('Workbench HTTP Router security & API invariants', () => {
           speechShare?: number;
           limitations?: string[];
           renderedVoiceMode?: string;
+          quality?: { status?: string };
         };
       };
     };
@@ -1452,7 +1484,10 @@ describe('Workbench HTTP Router security & API invariants', () => {
     expect(syncBody.job.result?.renderedVoiceMode).toBe('clone_narration');
     expect(syncBody.job.result?.reviewSheetUrl).toBeUndefined();
     expect(syncBody.job.result?.speechShare).toBeUndefined();
-    expect(syncBody.job.result?.limitations).toBeUndefined();
+    expect(syncBody.job.result?.limitations ?? []).not.toContain('old limitation');
+    if (syncBody.job.result?.quality?.status === 'needs_iteration') {
+      expect(syncBody.job.result?.limitations).toContain('成片质检未通过，不能作为交付成片。');
+    }
     expect(readFileSync(finalPath, 'utf8')).toBe('NEW_STUDIO_EXPORT');
   });
 
@@ -1468,12 +1503,12 @@ describe('Workbench HTTP Router security & API invariants', () => {
       expect(checkLoopbackCsrf('POST', { host: '127.0.0.1:4320', origin: 'https://127.0.0.1:4320' }).ok).toBe(false);
 
       const h = await startHarness({
+      withDecoder: true,
         staticDir,
         env: {
           MAAS_BASE_URL: 'https://maas.example',
           MAAS_API_KEY: 'sk-test-key',
           MAAS_VIDEO_MODEL: 'demo-video',
-          POPOST_FFMPEG: 'nonexistent-ffmpeg-binary-xyz',
         },
       });
 
@@ -1566,9 +1601,9 @@ describe('Workbench HTTP Router security & API invariants', () => {
       // Null probe on ref_video replacement resets trimStartSec=0, trimEndSec=10.7
       h.db.updateJob(job.id, { trimStartSec: 2, trimEndSec: 6, refVideoDurationSec: 15 });
       const nullProbeRes = (await (
-        await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_video&filename=broken.mp4`, {
+        await fetch(`${h.baseUrl}/api/jobs/${job.id}/upload?role=ref_video&filename=unknown-duration.mp4`, {
           method: 'POST',
-          body: Buffer.from('BROKEN'),
+          body: Buffer.from('DECODED_WITHOUT_DURATION'),
         })
       ).json()) as { job: { trimStartSec: number; trimEndSec: number; refVideoDurationSec: number | null } };
       expect(nullProbeRes.job.trimStartSec).toBe(0);
@@ -2162,6 +2197,61 @@ describe('Workbench HTTP Router security & API invariants', () => {
   });
 
   const hasFfmpeg = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
+  it.skipIf(process.platform === 'win32')('cancels a staged upload if the client disconnects during decode', async () => {
+    const h = await startHarness({ withDecoder: true });
+    const { job } = await (await fetch(h.baseUrl + '/api/jobs', { method: 'POST' })).json() as {job: JobRecord};
+    const endpoint = h.baseUrl + '/api/jobs/' + job.id + '/upload?role=ref_video&filename=test.mp4';
+    expect((await fetch(endpoint, { method: 'POST', body: 'original' })).status).toBe(200);
+    const close = vi.spyOn(h.studioPool, 'closeJobAndWait');
+    const started = join(h.dir, 'decoding');
+    const inputs = join(job.workDir, 'inputs');
+    const files = readdirSync(inputs);
+    const tool = h.configStore.getResolved().tools.ffmpegBin;
+    writeFileSync(tool, '#!/bin/sh\nif [ "$1" = "-version" ]; then exit 0; fi\n' +
+      'touch "' + started + '"\nsleep 0.7\necho frame=12\necho progress=end\n');
+    const ac = new AbortController();
+    const upload = fetch(endpoint, { method: 'POST', body: 'replacement', signal: ac.signal });
+    await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 3000 });
+    ac.abort();
+    await expect(upload).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.waitFor(() => expect(readdirSync(inputs)).toEqual(files), { timeout: 3000 });
+    expect(readFileSync(join(inputs, 'ref_video.mp4'), 'utf8')).toBe('original');
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!hasFfmpeg)('rejects corrupt and truncated replacements before closing Studio or invalidating any assets', async () => {
+    const h = await startHarness({ env: { PATH: process.env.PATH, POPOST_FFMPEG: 'ffmpeg' } });
+    const { job } = await (await fetch(h.baseUrl + '/api/jobs', { method: 'POST' })).json() as { job: JobRecord };
+    const endpoint = h.baseUrl + '/api/jobs/' + job.id + '/upload?role=ref_video&filename=test.mp4';
+    const sample = join(h.dir, 'test.mp4');
+    expect(spawnSync('ffmpeg', ['-v','error','-f','lavfi','-i','testsrc2=s=160x120:r=10:d=2',
+      '-c:v','mpeg4','-movflags','+faststart',sample]).status).toBe(0);
+    const valid = readFileSync(sample);
+    expect((await fetch(endpoint, { method: 'POST', body: valid })).status).toBe(200);
+    const before = h.db.updateJob(job.id, { status: 'completed', stage: 'done' });
+    const close = vi.spyOn(h.studioPool, 'closeJobAndWait');
+    const saved = join(job.workDir, 'project/.studio/exports');
+    mkdirSync(saved, { recursive: true });
+    writeFileSync(join(saved, 'edit.mp4'), valid);
+    const inputs = join(job.workDir, 'inputs');
+    const files = readdirSync(inputs);
+    const mkv = join(h.dir, 'test.mkv');
+    expect(spawnSync('ffmpeg', ['-v', 'error', '-i', sample, '-c', 'copy', mkv]).status).toBe(0);
+    const matroska = readFileSync(mkv);
+    const png = spawnSync('ffmpeg', ['-v', 'error', '-i', sample, '-frames:v', '1', '-c:v', 'png',
+      '-f', 'image2pipe', 'pipe:1']);
+    expect(png.status).toBe(0);
+    for (const body of [Buffer.from('broken'), valid.subarray(0, valid.length / 2),
+      matroska.subarray(0, matroska.length / 2), png.stdout]) {
+      expect((await fetch(endpoint, { method: 'POST', body })).status).toBe(400);
+      expect(h.db.getJob(job.id)).toEqual(before);
+      expect(readFileSync(join(inputs, 'ref_video.mp4')).equals(valid)).toBe(true);
+      expect(readFileSync(join(saved, 'edit.mp4')).equals(valid)).toBe(true);
+      expect(readdirSync(inputs)).toEqual(files);
+      expect(close).not.toHaveBeenCalled();
+    }
+  });
+
   it.skipIf(!hasFfmpeg)('[Batch2][P2-22] studio/sync with real ffmpeg rejects truncated non-MP4 and preserves final.mp4', async () => {
     const h = await startHarness({ env: { PATH: process.env.PATH, POPOST_FFMPEG: 'ffmpeg' } });
     expect(h.configStore.getResolved().tools.ffmpegAvailable).toBe(true);
@@ -2278,7 +2368,7 @@ describe('Workbench HTTP Router security & API invariants', () => {
     const fakeFfmpeg = join(tmp, 'fake-ffmpeg.sh');
     writeFileSync(
       dumpScript,
-      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(envDump)}, JSON.stringify(Object.keys(process.env)));\nprocess.stderr.write('Duration: 00:00:05.00\\n');\n`,
+      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(envDump)}, JSON.stringify(Object.keys(process.env)));\nconsole.log('frame=120\\nprogress=end');\n`,
       'utf8',
     );
     writeFileSync(fakeFfmpeg, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(dumpScript)}\n`, 'utf8');

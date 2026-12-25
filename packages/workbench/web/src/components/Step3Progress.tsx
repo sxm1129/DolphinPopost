@@ -88,14 +88,21 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
   const isCancelled = job.status === 'cancelled';
   const canRetry = isFailed || isCancelled;
   const shouldRetryProduce = STAGE2_STAGES.has(job.stage) && Boolean(job.plan);
+  const chooseEditMode = sourceEdit && !shouldRetryProduce;
   const reviewRetryCost = shouldRetryProduce && job.plan && (sourceEdit || requiresMultiShotCostConfirm(job.plan));
-  const reviewRetryHint = sourceEdit ? '返回步骤②核对整段编辑费用后重试' : '返回步骤②核对多镜头生成费用后重试';
+  const editTimedOut = sourceEdit && isFailed && job.stage === 'video_gen' && shouldRetryProduce
+    && /Video job \S+ timed out after \d+s/i.test(job.errorMessage ?? '');
+  const reviewRetryHint = editTimedOut ? '返回步骤②检查原任务' : sourceEdit ? '返回步骤②核对整段编辑费用后重试' : '返回步骤②核对生成费用后重试';
   const hasRefVideo = Boolean(job.assets?.some((a) => a.role === 'ref_video'));
   const hasPersonImage = Boolean(job.assets?.some((a) => a.role === 'person_image'));
   const hasRefAudio = Boolean(job.assets?.some((a) => a.role === 'ref_audio'));
   const missingCloneAudio = job.voiceMode === 'clone_narration' && !hasRefAudio;
   const actionBusy = cancelling || retrying || reanalyzing;
-  const statusBadge = STATUS_BADGE[job.status] ?? STATUS_BADGE.draft;
+  const statusBadge = editTimedOut
+    ? { label: '等待超时', cls: 'wb-badge-warn' }
+    : job.status === 'completed' && job.result?.quality?.status === 'needs_iteration'
+    ? { label: '需修改', cls: 'wb-badge-err' }
+    : STATUS_BADGE[job.status] ?? STATUS_BADGE.draft;
 
   useEffect(() => {
     setCancelPending(false);
@@ -139,6 +146,11 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
 
   const handleRetry = async () => {
     if (actionBusy) return;
+    if (chooseEditMode) {
+      if (onGoStep) onGoStep(1);
+      else onError('请返回步骤①选择换人或普通编辑后重试。');
+      return;
+    }
     if (reviewRetryCost) {
       if (onGoStep) onGoStep(2);
       else onError('请' + reviewRetryHint);
@@ -177,7 +189,7 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
     setReanalyzing(true);
     onError('');
     try {
-      const res = await api.startAnalyze(jobIdAtStart);
+      const res = await api.startAnalyze(jobIdAtStart, undefined, job.plan?.portraitEdit);
       if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
       if (res.job) onJobUpdatedRef.current(res.job);
     } catch (e) {
@@ -235,7 +247,7 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
                       ? '请先上传参考视频'
                       : missingCloneAudio
                         ? '克隆旁白模式需要先上传参考人声'
-                        : sourceEdit ? '重新分析原视频与目标图' : '从阶段一重新拆解参考视频、改编脚本与定妆照'
+                        : sourceEdit ? '重新分析原视频与目标图' : '重新本地拆解，不调用改写或生图模型'
                   }
                 >
                   {reanalyzing ? '重新拆解中...' : '重新拆解规划'}
@@ -258,7 +270,7 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
                           : '从阶段一重试拆解与规划'
                 }
               >
-                {retrying ? '启动中...' : reviewRetryCost ? '返回步骤②确认费用后重试' : '断点续跑 / 重试'}
+                {retrying ? '启动中...' : chooseEditMode ? '返回步骤①选择编辑方式后重试' : editTimedOut ? reviewRetryHint : reviewRetryCost ? '返回步骤②确认费用后重试' : '断点续跑 / 重试'}
               </button>
             </>
           )}
@@ -282,10 +294,14 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
 
       {job.errorMessage && (
         <div
-          className={isCancelled ? 'wb-alert-warn' : 'wb-alert-err'}
+          className={isCancelled || editTimedOut ? 'wb-alert-warn' : 'wb-alert-err'}
           role={isCancelled ? 'status' : 'alert'}
         >
-          {job.errorMessage}
+          {editTimedOut ? <>
+            平台可能仍在生成。保持素材、模型和指令不变，返回步骤②预检。仅在显示「使用缓存继续」时续查原任务。
+            如果出现新报价，请先核对平台记录，避免重复付费。
+            <details><summary>查看超时详情</summary>{job.errorMessage}</details>
+          </> : job.errorMessage}
         </div>
       )}
 
@@ -332,6 +348,10 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
             icon = '✓';
             badgeCls = 'wb-badge-ok';
             badgeText = '已完成';
+          } else if (isStageFailed && editTimedOut) {
+            icon = '…';
+            badgeCls = 'wb-badge-warn';
+            badgeText = '等待超时';
           } else if (isStageFailed) {
             icon = '✕';
             badgeCls = 'wb-badge-err';

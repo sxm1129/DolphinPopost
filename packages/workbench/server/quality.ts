@@ -2,9 +2,9 @@ import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { complete, inspectComparison, type FidelityComparison } from './fidelity.ts';
-import { inspectVisual, measureVisual } from './visual-review.ts';
+import { inspectVisual, measureVisual, portraitSpan } from './visual-review.ts';
 import type { VisionReader } from './vision.ts';
-import { QUALITY_POLICY_VERSION, type JobRecord, type QualityReport } from '../shared/types.ts';
+import { QUALITY_POLICY_VERSION, type JobRecord, type PortraitRisk, type QualityReport } from '../shared/types.ts';
 import { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
 import type { ChildRunner, ChildRunResult } from './pipeline.ts';
 
@@ -37,6 +37,7 @@ interface Input {
   hasAudio?: boolean;
   speechShare?: number;
   basis?: QualityReport['basis'];
+  portraitFrames?: NonNullable<QualityReport['basis']>['portraitFrames'];
   render?: Verdict & { gate?: { problem?: string }; qualityStatus?: string };
   studio?: boolean;
 }
@@ -44,6 +45,42 @@ interface Input {
 type Comparison = Verdict & FidelityComparison;
 
 const score = (v: number) => Number.isFinite(v) && v >= 0 && v <= 1;
+
+function inspectPortraitPeaks(risks: PortraitRisk[], comparison: FidelityComparison,
+  report: QualityReport, review: string[]) {
+  const seen = new Set<string>();
+  const fps = report.basis?.portraitFrames?.fps;
+  const spans = comparison.shots.map(s => ({
+    reference: portraitSpan(s.reference, fps), other: s.other && portraitSpan(s.other, fps),
+  }));
+  for (const risk of [...risks].sort((a, b) => a.atSec - b.atSec)) {
+    const { atSec, kind } = risk;
+    if (!Number.isFinite(atSec) || atSec < 0 || !score(risk.score) || !risk.score ||
+        (kind !== 'rim' && kind !== 'occlusion')) continue;
+    const key = kind + '/' + atSec;
+    if (seen.has(key)) continue;
+    // Compositing peaks are on the trimmed input clock, unlike detected
+    // face conflicts. A frame on a cut belongs to the following shot.
+    const i = spans.findIndex(s => atSec >= s.reference.from - 1e-6 && atSec < s.reference.to - 1e-6);
+    const span = spans[i], shot = report.shots?.[i];
+    if (!shot || !span) continue;
+    seen.add(key);
+    const { reference, other } = span;
+    const phase = Math.max(0, atSec - reference.from) / (reference.to - reference.from);
+    // A CFR compositor peak already names the rendered frame. A detected
+    // cut drift must not retime it. Preserve projection for older reports.
+    const outputAtSec = !fps && other && other.to > other.from ? other.from + phase * (other.to - other.from) : atSec;
+    const { startSec, endSec } = risk;
+    const interval = startSec !== undefined && endSec !== undefined && startSec >= 0 &&
+      startSec <= atSec && endSec >= atSec && endSec < spans.at(-1)!.reference.to && endSec > startSec
+      ? ` · 原片 ${startSec.toFixed(2)}–${endSec.toFixed(2)} 秒` : '';
+    const reason = kind === 'rim' ? '发际线附近可能有残留边缘' : '快速遮挡，建议核对前后层次';
+    report.issues.push({ shot: shot.shot, fromSec: reference.from, toSec: reference.to, atSec, outputAtSec,
+      provenance: kind, reason: reason + interval });
+    if (shot.status === 'accepted') Object.assign(shot, { status: 'needs_review', atSec, outputAtSec });
+  }
+  if (seen.size) review.push(`合成时标记了 ${seen.size} 处轮廓或遮挡风险，请逐帧复核。`);
+}
 
 export async function artifactHash(file: string, signal?: AbortSignal): Promise<string | undefined> {
   try {
@@ -78,7 +115,15 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
     return { body, ok: result.code === 0 && body?.ok === true, code: result.code, stdout: result.stdout };
   };
   const failures: string[] = [], missing: string[] = [], review: string[] = [];
+  const previous = input.basis?.portraitFrames;
+  const coverage = input.portraitFrames ? { ...input.portraitFrames, artifactHash: before }
+    : before && previous?.artifactHash === before ? previous : undefined;
+  if (plan?.portraitEdit && (!coverage || coverage.adapted < coverage.total)) {
+    review.push(coverage ? `人物轮廓匹配 ${coverage.adapted}/${coverage.total} 帧，其余帧保留原画面，请核对身份和遮挡。`
+      : '缺少换人轮廓覆盖记录，请核对身份和遮挡。');
+  }
   const basis = {
+    ...(coverage && { portraitFrames: coverage }),
     shotCount: input.basis?.shotCount ?? plan?.shotCount ?? 0,
     referenceDurationSec: input.basis?.referenceDurationSec ?? plan?.referenceDurationSec ?? 0,
     spoken: input.basis?.spoken ?? (input.speechShare !== undefined || !!plan?.beats.some(b => b.newText.trim())),
@@ -95,6 +140,7 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
     const visual = await measureVisual(job, compared, input.vision, signal);
     inspectComparison(compared, quality, { failures, review, missing }, plan, input.templateFps, visual.verified);
     inspectVisual(job, quality, { failures, review, missing }, visual);
+    if (plan?.portraitEdit && coverage?.risks?.length) inspectPortraitPeaks(coverage.risks, compared, quality, review);
   }
   else missing.push(remeasure ? '旧版分镜与当前测量未能对齐，请重新拆解参考片后再验收。'
     : '未取得完整的逐镜对比结果，请检查参考片测量文件后重新验收。');

@@ -77,6 +77,23 @@ it('uses a relative seed time, rejects untrusted geometry and does not expose pa
   }
 });
 
+it('checks every manual frame against the trim clock, geometry and missing segments', async () => {
+  const mark = { assetId: 'src', atSec: 4.5, x: .14, y: .15, w: .25, h: .72 };
+  const job = { workDir: '.', trimStartSec: 4, trimEndSec: 7, editTarget: 'person', anchorStrategy: 'source_edit',
+    editBox: { ...mark, additional: [{ ...mark, atSec: 5.5 }] }, assets: [{ id: 'src', role: 'ref_video' }] } as JobRecord;
+  const points = track.points.map((p, i) => i === 4 || i === 12 ? { ...p, manual: true as const } : p);
+  const data = { ...track, fps: 8, points };
+  expect(validTrack(data, job)).toBe(true);
+  for (const invalid of [{ box: null }, { box: [.7,.1,.2,.5] }, { manual: undefined }]) {
+    expect(validTrack({ ...data, points: points.map((p,i) => i === 12 ? { ...p, ...invalid } : p) }, job)).toBe(false);
+  }
+  await trackSelection(job, { ...tools, vision: { python: 'python', model: '' } }, async (_, args) => {
+    expect(JSON.parse(args[2]!)).toMatchObject({ atSec: .5, additional: [{ atSec: 1.5, x: .14 }] });
+    expect(args[2]).not.toContain('assetId');
+    return { code: 0, stdout: JSON.stringify(data), stderr: '' };
+  }, new AbortController().signal);
+});
+
 it.runIf(tools.vision)('measures overlapping boxes on independent pixels, including a changed neighbour', () => {
   const output = execFileSync(tools.vision!.python, ['-I','-c',`
 import sys, numpy as np
@@ -182,4 +199,67 @@ it.runIf(tools.ffmpegAvailable)('uses original pixels outside the moving target,
     expect(pixel(2, 140)).toBeLessThan(10);
     expect(readdirSync(cwd).sort()).toEqual(['edit.mp4', 'out.mp4', 'ref.mp4']);
   } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+it('never sends an untracked portrait to the full-frame compositor', async () => {
+  await expect(muxEdit({ cwd: '.', input: 'in', edited: 'raw', out: 'out', ffmpeg: 'ffmpeg',
+    options: {}, runner: async () => { throw Error('unexpected render'); }, portraitEdit: true,
+    fps: 25, frames: 25, track })).rejects.toThrow(/人物轮廓/);
+});
+
+it.runIf(tools.vision)('feathers only a matched head and never paints protected pixels or an absent subject', () => {
+  const result = execFileSync(tools.vision!.python, ['-I','-c',`
+import sys, numpy as np
+sys.dont_write_bytecode = True
+sys.path.insert(0,sys.argv[1])
+from portrait_matte import anchors, clean_rim, head, matte, usable_heads
+from subject_masks import encode
+a = np.zeros((216,384),bool)
+a[14:70,100:146] = a[70:210,72:174] = True
+b = np.roll(a,4,axis=1)
+veto = np.zeros_like(a)
+veto[32:45,120:125] = True
+alpha = matte(a,b,veto,head(a,1),1)
+assert alpha[24,120] == 255 and alpha[38,148] > 128
+assert np.any((alpha>0) & (alpha<255))
+assert not alpha[100:].any() and not alpha[veto].any() and not alpha[:,:70].any()
+assert not matte(a,np.zeros_like(a),veto,head(a,1),1).any()
+assert not matte(a,np.roll(b,80,axis=1),veto,head(a,1),1).any()
+p = dict(mask=encode(a),box=[.1,.1,.5,.7])
+q = dict(mask=encode(np.roll(a,80,axis=1)),box=[.3,.1,.5,.7])
+assert usable_heads([dict(p,t=0)],1920,1080,25)
+close = np.zeros_like(a)
+close[:,92:282] = True
+assert not usable_heads([dict(p,t=0,mask=encode(close))],1920,1080,25)
+distant = np.zeros_like(a)
+distant[160:171,180:186] = distant[171:208,170:196] = True
+assert head(distant,1080*216/(1920*384)) is not None
+assert not usable_heads([dict(p,t=i/8,mask=encode(distant)) for i in range(33)],1080,1920,25)
+raised = np.zeros_like(a)
+raised[60:109,155:195] = raised[109:210,133:217] = True
+raised[10:125,105:117] = raised[113:125,105:143] = True
+assert head(raised,1) is None
+views = anchors({0:p,2:dict(q,cut=True),3:dict(box=None),4:p},1,25)
+assert 3 not in views and views[2][0]-views[0][0] == 80 and views[4][0] == views[0][0]
+blocked = np.zeros_like(a)
+blocked[16:28,100:103] = True
+veto[16:18,100:103] = True
+ref = np.full((*a.shape,3),90,np.uint8)
+patch = np.zeros((*a.shape,4),np.uint8)
+alpha = matte(a,b,veto|blocked,head(a,1),1)
+assert clean_rim(ref,ref,alpha,patch,a,b,blocked,veto)>0
+assert not patch[veto].any() and not patch[~blocked].any() and not alpha[blocked].any()
+# A large generated exclusion covers the old hairline. Only sample
+# confirmed original backdrop, retaining every protected source pixel.
+blocked[:,139:] = True
+alpha = matte(a,b,veto|blocked,head(a,1),1)
+patch.fill(0)
+edited = ref.copy()
+edited[32,143] = 255
+clean_rim(ref,edited,alpha,patch,a,b & ~blocked,blocked,veto)
+assert patch[33,143,3] and list(patch[33,143,:3]) == [90]*3
+assert not patch[32,143,3] and not patch[veto].any()
+print("ok")
+`, join(tools.repoRoot,'packages/workbench/tools')], { encoding: 'utf8' });
+  expect(result.trim()).toBe('ok');
 });

@@ -92,6 +92,7 @@ export function SourceEditCostReview({ job, plan, model }: { job: JobRecord; pla
       <strong>向 MaaS 视频模型 {model} 发送以下素材和编辑指令</strong>
       <div className="wb-grid-2">
         <div className="wb-field">
+          {plan.editReference && <strong>发送适配版 {plan.editReference.width}×{plan.editReference.height}，下方预览为本地原片</strong>}
           <span>裁切原片（含原声） · {source?.filename}</span>
           <video className="wb-thumb-preview" controls preload="metadata"
             src={withCacheBuster(source?.url ?? job.result?.refClipMp4Url, source?.createdAt)} />
@@ -103,7 +104,7 @@ export function SourceEditCostReview({ job, plan, model }: { job: JobRecord; pla
         </div>
       </div>
       <strong>替换对象 · {EDIT_LABEL[job.editTarget ?? 'auto']}</strong>
-      {plan.editTrack && <span className="wb-label">模型仍会收到整段裁切原片。本地合成仅采用{plan.editTrack.segmentation ? '目标可见轮廓内' : '目标框内'}的生成画面，
+      {plan.editTrack && <span className="wb-label">模型仍会收到整段裁切原片。本地合成仅采用{plan.portraitEdit ? '头部及轮廓过渡区' : plan.editTrack.segmentation ? '目标可见轮廓内' : '目标框内'}的生成画面，
         保护其他检测到的主体。跟踪丢失时保留原画面。</span>}
       <span style={{ whiteSpace: 'pre-wrap' }}>{sourceEditPrompt(job.editTarget, plan.shots[0]?.prompt ?? '', plan.editTrack)}</span>
       <strong>整段编辑 1 次 · {seconds(plan.shots[0]!.seconds)} · {job.models.videoResolution}</strong>

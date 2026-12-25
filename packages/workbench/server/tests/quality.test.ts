@@ -791,3 +791,123 @@ it('does not attach old verdicts after a file replacement and propagates cancell
   expect(quality.canApprove).toBeFalsy();
   await expect(run(async () => { controller.abort(); return ok(compare); })).rejects.toMatchObject({ name: 'AbortError' });
 });
+
+it('keeps unmatched portrait frames visible at initial review and recheck', async () => {
+  const { job, run, success } = fixture();
+  job.plan!.portraitEdit = true;
+  const initial = await run(success, { portraitFrames: { adapted: 149, total: 150 } });
+  const again = await run(success, { basis: initial.quality.basis });
+  for (const { quality } of [initial, again]) {
+    expect(quality.reasons.join()).toContain('149/150');
+    expect(quality.status).not.toBe('accepted');
+  }
+});
+
+it('does not reuse portrait coverage after a Studio export changes the file', async () => {
+  const { job, run, success } = fixture();
+  job.plan!.portraitEdit = true;
+  const { quality } = await run(success, { portraitFrames: { adapted: 150, total: 150 } });
+  expect(quality.basis?.portraitFrames?.artifactHash).toBe(hash);
+  writeFileSync(join(job.workDir, output), 'edited');
+  const changed = await run(success, { studio: true, basis: quality.basis });
+  expect(changed.quality.basis?.portraitFrames).toBeUndefined();
+  expect(changed.quality.reasons.join()).toContain('缺少换人轮廓覆盖记录');
+});
+
+it('projects trim-relative portrait risk peaks through each paired cut and drops stale or invalid records', async () => {
+  const { run, compare, job, success } = fixture();
+  job.trimStartSec = 11;
+  job.trimEndSec = 17;
+  job.plan!.portraitEdit = true;
+  compare.shots[0]!.other.to = 1.5;
+  compare.shots[1]!.other.from = 1.5;
+  const rim = { kind: 'rim' as const, atSec: 2, score: .74 };
+  const portraitFrames = { adapted: 144, total: 144, risks: [
+    { kind: 'occlusion' as const, atSec: 3, score: .88, startSec: 2.75, endSec: 3.25 }, rim, rim,
+    { ...rim, atSec: 6 }, { ...rim, atSec: -1 }, { ...rim, atSec: NaN },
+  ] };
+  const first = await run(success, { portraitFrames });
+  const again = await run(success, { basis: first.quality.basis });
+  const constantRate = await run(success, { portraitFrames: { ...portraitFrames, fps: 24 } });
+  expect(constantRate.quality.issues).toMatchObject([
+    { shot: 2, atSec: 2, outputAtSec: 2, provenance: 'rim' },
+    { shot: 2, atSec: 3, outputAtSec: 3, provenance: 'occlusion' },
+  ]);
+  for (const { quality } of [first, again]) {
+    expect(quality.status).toBe('needs_review');
+    expect(quality.canApprove).toBe(true);
+    expect(quality.issues).toHaveLength(2);
+    expect(quality.issues).toMatchObject([
+      { shot: 2, atSec: 2, outputAtSec: 1.5, provenance: 'rim' },
+      { shot: 2, atSec: 3, outputAtSec: 2.75, provenance: 'occlusion' },
+    ]);
+    expect(quality.shots?.[1]).toMatchObject({ status: 'needs_review', atSec: 2, outputAtSec: 1.5 });
+    expect(quality.issues[1]?.reason).toContain('原片 2.75–3.25 秒');
+  }
+  writeFileSync(join(job.workDir, output), 'replaced');
+  expect((await run(success, { basis: first.quality.basis })).quality.issues).toHaveLength(0);
+});
+
+it('separates the first face conflict in output time from the semantic sample and keeps its own repair', async () => {
+  const { run, compare, job, success } = sourceEditFixture();
+  job.editTarget = 'person';
+  job.plan!.portraitEdit = true;
+  job.plan!.shots[0]!.prompt = '只换人物';
+  job.editBox = { assetId: 'source', atSec: 1, x: .2, y: .1, w: .2, h: .3 };
+  job.plan!.editTrack = { label: 0, fps: 8, segmentation: 'sam2',
+    points: Array.from({ length: 48 }, (_, i) => ({ t: i / 8, box: [.2,.1,.2,.3], others: [] })) };
+  compare.shots[0]!.other.to = 1.5;
+  compare.shots[1]!.other.from = 1.5;
+  const { quality } = await run(success, { portraitFrames: { adapted: 144, total: 144 },
+    vision: async spans => spans.map((_, index) => ({
+      index, ...match, semantic: index === 1 ? .81 : .97, subject: .72, editMatch: { before: .52, after: .89 },
+      instance: { total: 16, tracked: 16, samples: 8, before: .54, after: .78, improved: .875, segmentation: 'sam2',
+        changed: .54, others: 0, reidentified: 0, collateral: 0, outside: .001, targetFound: true, interrupted: false,
+        portrait: { available: true, comparable: 16, matched: index === 1 ? 15 : 16, conflicts: Number(index === 1),
+          firstConflictSec: index === 1 ? 2.125 : undefined, before: .12, after: .59 } },
+    })),
+  });
+  expect(quality.issues).toHaveLength(2);
+  const [face, sample] = quality.issues;
+  expect(face).toMatchObject({ shot: 2, atSec: 2.5, outputAtSec: 2.125, provenance: 'face' });
+  expect(face?.reason).toContain('人脸');
+  expect(face?.reason).not.toContain('语义');
+  expect(face?.repairs).toBeUndefined();
+  expect(sample).toMatchObject({ shot: 2, atSec: 3, outputAtSec: 2.75, provenance: 'sample' });
+  expect(sample?.reason).toContain('语义');
+  expect(sample?.reason).not.toContain('人脸');
+  expect(sample?.repairs?.['source-edit']).toContain('语义');
+});
+
+it('locates compositor peaks on the first frame of a cut despite CLI centisecond rounding', async () => {
+  const { run, compare, job, success } = fixture();
+  job.plan!.portraitEdit = true;
+  compare.shots[0]!.reference.to = 2.13;
+  compare.shots[1]!.reference.from = 2.13;
+  const { quality } = await run(success, { portraitFrames: { fps: 24, adapted: 144, total: 144, risks: [
+    { kind: 'occlusion', atSec: 51 / 24, score: .72 },
+  ] } });
+  expect(quality.issues).toMatchObject([{ shot: 2, provenance: 'occlusion', atSec: 51 / 24, outputAtSec: 51 / 24 }]);
+});
+
+it('retains the paired source frame when an output face comparison rounded down on a shorter shot', async () => {
+  const { run, compare, job, success } = sourceEditFixture();
+  job.editTarget = 'person';
+  job.plan!.portraitEdit = true;
+  job.plan!.shots[0]!.prompt = '只换人物';
+  job.editBox = { assetId: 'source', atSec: .125, x: .2, y: .1, w: .2, h: .3 };
+  job.plan!.editTrack = { label: 0, fps: 24, segmentation: 'sam2',
+    points: Array.from({ length: 48 }, (_, i) => ({ t: i / 8, box: [.2,.1,.2,.3], others: [] })) };
+  compare.shots[0]!.other.to = 1.5;
+  compare.shots[1]!.other.from = 1.5;
+  const { quality } = await run(success, { portraitFrames: { adapted: 144, total: 144, fps: 24 },
+    vision: async spans => spans.map((_, index) => ({
+      index, ...match, subject: .72, editMatch: { before: .52, after: .89 },
+      instance: { total: 16, tracked: 16, samples: 8, before: .54, after: .78, improved: .875, segmentation: 'sam2',
+        changed: .54, others: 0, reidentified: 0, collateral: 0, outside: .001, targetFound: true, interrupted: false,
+        portrait: { available: true, comparable: 16, matched: index ? 16 : 15, conflicts: Number(!index),
+          ...(index ? {} : { firstConflictSec: 2 / 24, firstConflictRefSec: 3 / 24 }), before: .12, after: .59 } },
+    })),
+  });
+  expect(quality.issues).toMatchObject([{ shot: 1, atSec: 3 / 24, outputAtSec: 2 / 24, provenance: 'face' }]);
+});

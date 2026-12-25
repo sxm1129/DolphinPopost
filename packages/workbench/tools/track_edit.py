@@ -1,4 +1,5 @@
 """Track a selected COCO detection on the workbench's local, constant-rate clip."""
+from bisect import bisect_left
 import json
 import math
 from pathlib import Path
@@ -168,19 +169,32 @@ def sample(capture, indices, detect):
 def track(request, detect=None):
     if not isinstance(request, dict) or request.get("target") not in ("person", "object"):
         return {"error": "invalid"}
-    t, x, y, w, h = values = [request.get(k) for k in ("atSec", "x", "y", "w", "h")]
-    if (any(type(v) not in (int, float) or not 0 <= v <= 15 for v in values)
-            or min(w, h) < .03 or x+w > 1.000001 or y+h > 1.000001):
+    extra = request.get("additional", [])
+    if not isinstance(extra, list) or len(extra) >= 12:
         return {"error": "invalid"}
+    automatic = request.get("automatic") is True
+    if automatic and (request["target"] != "person" or extra or "atSec" in request):
+        return {"error": "invalid"}
+    marks = []
+    for row in ([] if automatic else [request, *extra]):
+        if not isinstance(row, dict):
+            return {"error": "invalid"}
+        at, u, v, a, b = mark = [row.get(k) for k in ("atSec", "x", "y", "w", "h")]
+        if (any(type(n) not in (int, float) or not 0 <= n <= 15 for n in mark)
+                or min(a, b) < .03 or u+a > 1.000001 or v+b > 1.000001):
+            return {"error": "invalid"}
+        marks.append(mark)
     path = Path.cwd() / "inputs/ref-clip.mp4"
     if path.resolve() != path or not path.is_file():
         return {"error": "unavailable"}
     local = detect is None
+    # -I excludes the script directory. Only import our bundled modules.
+    sys.dont_write_bytecode = True
+    directory = str(Path(__file__).resolve().parent)
+    if not sys.path or sys.path[0] != directory:
+        sys.path.insert(0, directory)
+    from subject_marks import associate, boundaries, propagate
     if local:
-        # Python -I excludes the script directory. Import only our bundled
-        # detector, never a module in the job's current working directory.
-        sys.dont_write_bytecode = True
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
         from edit_regions import Detector
         from subject_gap import confirm
         from subject_link import reconnect, recover
@@ -189,45 +203,68 @@ def track(request, detect=None):
         detect = Detector()
     capture = cv.VideoCapture(str(path))
     try:
+        width, height = capture.get(cv.CAP_PROP_FRAME_WIDTH), capture.get(cv.CAP_PROP_FRAME_HEIGHT)
         fps = capture.get(cv.CAP_PROP_FPS)
         count = round(capture.get(cv.CAP_PROP_FRAME_COUNT))
         if not 1 <= fps <= 1000 or count < 1:
             return {"error": "unavailable"}
-        if count > 15*fps + .5 or t*fps > count:
+        if count > 15*fps + .5 or any(m[0]*fps > count for m in marks):
             return {"error": "invalid"}
         # The source-edit trim is CFR. Include the exact frame displayed at
         # the selection time and the last frame even between regular probes.
-        selected = min(int(t*fps+1e-6), count-1)
+        selected = {min(int(m[0]*fps+1e-6), count-1): m for m in marks}
+        if len(selected) != len(marks):
+            return {"error": "duplicate"}
         indices = {round(k*fps/8) for k in range(math.ceil(count*8/fps))}
-        indices = {i for i in indices if i < count} | {selected, count-1}
+        indices = {i for i in indices if i < count} | set(selected) | {count-1}
+        measured = set()
+        if automatic or extra:
+            measured = boundaries(count, fps)
+            # Sample both sides, so interpolation never crosses a cut.
+            for boundary in sorted(measured):
+                if len(indices) + 2 > 160:
+                    break
+                indices.update((boundary-1, boundary))
         frames, cuts = sample(capture, indices, detect)
     finally:
         capture.release()
     order = sorted(indices)
-    start = order.index(selected)
-    anchor = select(frames[start], request["target"] == "person", (x, y, w, h))
-    if isinstance(anchor, str):
-        return {"error": anchor}
     times = [i/fps for i in order]
-    chosen = [None]*len(times)
-    chosen[start] = anchor
-    for step in (1, -1):
-        last, velocity = start, np.zeros(2)
-        for i in range(start+step, len(times) if step == 1 else -1, step):
-            elapsed = abs(times[i]-times[last])
-            if max(i, i-step) in cuts or elapsed > .8:
-                break
-            d = match(anchor, chosen[last], frames[last], frames[i], velocity, elapsed, i-step != last)
-            if d is not None:
-                # A seed next to a regular probe may be only one frame away.
-                weight = min(.65, 5*elapsed)
-                velocity = (1-weight)*velocity + weight*(d.center-chosen[last].center)/elapsed
-                chosen[i], last = d, i
-    if sum(d is not None for d in chosen) < 3:
-        return {"error": "lost"}
-    if local:
-        linked = reconnect(frames, cuts, start, anchor, chosen, times, match)
-        recovered = recover(frames, cuts, chosen, times)
+    seeds = {}
+    for frame, (at, u, v, a, b) in sorted(selected.items()):
+        index = order.index(frame)
+        subject = select(frames[index], request["target"] == "person", (u, v, a, b))
+        if isinstance(subject, str):
+            return {"error": subject, **({"atSec": at} if extra else {})}
+        seeds[index] = subject
+    if automatic or extra:
+        pixel_cuts = bool(cuts)
+        cuts.update(bisect_left(order, boundary) for boundary in measured)
+        try:
+            if automatic:
+                from portrait_selection import continuous, primary
+                selection = primary(frames, cuts, times, match)
+                if not selection and not pixel_cuts:
+                    selection = continuous(frames, cuts, order, count, fps, match)
+                if not selection:
+                    return {"error": "ambiguous"}
+                seeds, merged = selection
+            else:
+                merged = associate(frames, cuts, seeds, times, match)
+        except (ImportError, OSError):
+            return {"error": "identity_unavailable"}
+        if merged is None:
+            return {"error": "conflict"}
+        chosen, linked, recovered = merged
+    start = next(iter(seeds))
+    anchor = seeds[start]
+    if not (extra or automatic):
+        chosen = propagate(frames, cuts, start, anchor, times, match)
+        if sum(d is not None for d in chosen) < 3:
+            return {"error": "lost"}
+        if local:
+            linked = reconnect(frames, cuts, start, anchor, chosen, times, match)
+            recovered = recover(frames, cuts, chosen, times)
     result = {"label": anchor.label, "fps": fps, "points": [
         dict(t=round(t, 6), box=d.box if d else None, others=protected(rows, d))
         for t, d, rows in zip(times, chosen, frames)
@@ -277,6 +314,20 @@ def track(request, detect=None):
                 relink = linked.get(j)
             if p["box"] and relink is not None:
                 p["reidentified"], relink = relink, None
+    if automatic:
+        for left, right in zip(sorted({0, *cuts}), sorted({*cuts, len(times)})):
+            if sum(bool(p["box"]) for p in result["points"][left:right]) < .85*(right-left):
+                return {"error": "lost"}
+    if local and (automatic or request.get("portraitEdit")):
+        from portrait_matte import usable_heads
+        if not usable_heads(result["points"], width, height, fps):
+            return {"error": "no_head"}
+    if automatic or extra:
+        for index in seeds:
+            p = result["points"][index]
+            if not p["box"]:
+                return {"error": "lost", "atSec": p["t"]}
+            p["automatic" if automatic else "manual"] = True
     return result
 
 

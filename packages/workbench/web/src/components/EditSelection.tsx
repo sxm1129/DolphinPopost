@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react';
-import { trackAt, type EditBox, type EditRect, type EditTrack, type JobAsset } from '../../../shared/types.ts';
+import { editMarks, packMarks, MAX_EDIT_MARKS, trackAt, type EditMark, type EditBox, type EditRect, type EditTrack, type JobAsset } from '../../../shared/types.ts';
 import { withCacheBuster } from '../api.ts';
 import { displayedTime, MASK_HEIGHT, MASK_WIDTH, pixelMaskAt } from '../../../shared/subject-mask.ts';
 import './EditSelection.css';
@@ -34,18 +34,18 @@ export function EditSelection(props: SelectionProps) {
       <button type="button" className="wb-btn wb-btn-sm" disabled={disabled || unavailable}
         onClick={() => setOpen(true)}>{saved ? '查看或重画' : '框选' + subject}</button>
       {saved ? <>
-        <span className="wb-badge wb-badge-ok">已框选{subject} · 原片 {saved.atSec.toFixed(2)}s</span>
+        <span className="wb-badge wb-badge-ok">已框选{subject} · {saved.additional ? editMarks(saved).length + ' 处' : '原片 ' + saved.atSec.toFixed(2) + 's'}</span>
         <button type="button" className="wb-btn wb-btn-sm" disabled={disabled || trimDirty}
           onClick={() => void props.onSave(null)}>清除框选</button>
       </> : <span className="wb-muted">可选 · 同框有多个{subject}时，指定要替换的那一个。</span>}
     </div>
     {unavailable ? <span role="status" className="wb-label">请先{rangeInvalid ? '调整' : '保存'}裁切区间，再框选目标。</span>
-      : saved && <span className="wb-muted">分析后可在步骤②核对跟踪。更换原视频、修改区间或替换对象会清除框选。</span>}
+      : saved && <span className="wb-muted">切镜或遮挡后可继续补框。分析后到步骤②核对跟踪。更换原片、区间或替换对象会清除全部框选。</span>}
     {open && <dialog ref={dialog} className="wb-edit-dialog" aria-label={'框选' + subject}
       onCancel={e => { e.preventDefault(); if (!disabled) setOpen(false); }}>
       <div className="wb-field">
         <strong>框选{subject}</strong>
-        <span className="wb-label">拖动进度条，暂停在目标清晰的一帧。在画面上拖出矩形，尽量只框住这个{subject}。</span>
+        <span className="wb-label">暂停在清晰画面，框住一个{subject}，点「记下此框」。切镜或遮挡后再框同一{subject}，最后一起保存。</span>
         <EditVideo asset={props.asset} start={props.start} end={props.end}
           editor={{ ...props, disabled: disabled || unavailable, close: () => setOpen(false) }} />
       </div>
@@ -55,6 +55,8 @@ export function EditSelection(props: SelectionProps) {
 
 export function TrackReview({ asset, track, duration }: { asset: JobAsset; track: EditTrack; duration: number }) {
   const covered = track.points.filter(p => p.box).length;
+  const automatic = track.points.filter(p => p.automatic).length;
+  const manual = track.points.filter(p => p.manual).length;
   const matches = track.points.filter(p => p.reidentified !== undefined);
   return <div className="wb-field">
     <div className="wb-row">
@@ -66,7 +68,10 @@ export function TrackReview({ asset, track, duration }: { asset: JobAsset; track
     {track.segmentation && <div className="wb-label">
       可见轮廓 · {track.segmentation === 'sam2' ? 'SAM 2' : 'GrabCut 估算，请仔细核对遮挡处'}
       {track.points.some(p => p.temporal) && ` · 前后帧联合分割 ${track.points.filter(p => p.temporal).length} 点`}
-      {' · '}检测到 {track.points.filter(p => p.cut).length} 次切镜，跨镜重识别 {matches.length} 次
+      {' · '}检测到 {track.points.filter(p => p.cut).length} 次切镜
+      {automatic > 0 && ' · 自动定位 ' + automatic + ' 处'}
+      {manual > 0 && ' · 已关联 ' + manual + ' 处框选'}
+      {matches.length > 0 && ' · 自动跨镜关联 ' + matches.length + ' 次'}
       {matches.map(p => <span key={p.t}> · {p.t.toFixed(2)}s</span>)}
       {matches.length > 0 && '。请确认切镜前后是同一主体。'}
       {track.points.some(p => p.recovered) && ` · 遮挡后重新关联 ${track.points.filter(p => p.recovered).length} 点，请核对身份`}
@@ -120,14 +125,26 @@ function EditVideo({ asset, start, end, editor, track }: VideoProps) {
   const [playing, setPlaying] = useState(false);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState('');
-  const [selection, setSelection] = useState(editor?.saved);
+  const [marks, setMarks] = useState(() => editMarks(editor?.saved));
+  const [selection, setSelection] = useState<EditMark>();
   const [drawing, setDrawing] = useState(false);
   const frameTime = displayedTime(track, time);
   const point = track && ready ? trackAt(track, frameTime) : undefined;
   const paused = ready && !playing && !editor?.disabled;
-  const box = paused && selection && Math.abs(selection.atSec - time) < .001 ? selection : undefined;
+  const recorded = marks.find(m => Math.abs(m.atSec - time) < .001);
+  const draft = selection && Math.abs(selection.atSec - time) < .001 ? selection : undefined;
+  const box = paused ? draft ?? recorded : undefined;
   const small = box && !drawing && (box.w < .03 || box.h < .03);
-  const canSave = box && box !== editor?.saved && !drawing && !small;
+  const full = marks.length >= MAX_EDIT_MARKS && !recorded;
+  const pending = draft ? [...marks.filter(m => m !== recorded), draft].sort((a,b) => a.atSec-b.atSec) : marks;
+  const packed = packMarks(pending);
+  const savedMarks = editMarks(editor?.saved);
+  const changed = pending.length !== savedMarks.length || pending.some((m, i) => {
+    const other = savedMarks[i]!;
+    return m.atSec !== other.atSec || m.x !== other.x || m.y !== other.y || m.w !== other.w || m.h !== other.h;
+  });
+  const canSave = paused && changed && !drawing && !small && !(draft && full);
+  const manualTimes = track?.points.filter((p, i, all) => p.automatic || p.manual || p.cut || (p.recovered && !all[i-1]?.recovered));
 
   function reset() {
     drag.current = null;
@@ -139,6 +156,7 @@ function EditVideo({ asset, start, end, editor, track }: VideoProps) {
     const el = video.current!;
     el.pause();
     reset();
+    if (el.currentTime === t) return sync();
     setReady(false);
     setTime(t);
     el.currentTime = t;
@@ -192,7 +210,7 @@ function EditVideo({ asset, start, end, editor, track }: VideoProps) {
   async function save() {
     if (!editor || !canSave || !currentFrame()) return;
     setError('');
-    const saved = await editor.onSave(box);
+    const saved = await editor.onSave(packed ?? null);
     if (saved) editor.close();
     else if (saved === false) setError('框选未保存，请重试。');
   }
@@ -238,17 +256,35 @@ function EditVideo({ asset, start, end, editor, track }: VideoProps) {
         value={time} disabled={!ratio || editor?.disabled} onChange={e => seek(e.target.valueAsNumber)} />
       <span>{time.toFixed(2)} / {end.toFixed(2)}s</span>
     </div>
+    {editor && <div className="wb-edit-marks">
+      <strong>同一{editor.target === 'person' ? '人物' : '物品'} · 已记下 {marks.length}/{MAX_EDIT_MARKS}</strong>
+      {marks.map(m => <button type="button" key={m.atSec} className="wb-btn wb-btn-sm"
+        aria-pressed={recorded === m} disabled={!ratio || editor.disabled || drawing}
+        onClick={() => seek(m.atSec)}>{m.atSec.toFixed(2)}s</button>)}
+    </div>}
+    {!!manualTimes?.length && <div className="wb-edit-marks">
+      <strong>核对选段</strong>
+      {manualTimes.map(p => <button type="button" key={p.t} className="wb-btn wb-btn-sm"
+        disabled={!ratio} onClick={() => seek(p.t)}>{p.automatic ? '自动定位' : p.manual ? '框选' : p.cut ? '切镜' : '恢复'} · {p.t.toFixed(2)}s</button>)}
+    </div>}
     {error && <span role="alert" className="wb-alert-err">{error}</span>}
     {track && <span className="wb-label">{!ready ? '正在读取画面…' : point?.box ? '当前目标已定位。'
       : <strong style={{ color: 'var(--warn)' }}>当前未跟踪到目标，保留原画面。</strong>}</span>}
     {editor && <>
       <span role="status" className="wb-label">{small ? '选框过小，请重新框选，宽高至少各占画面的 3%。'
-        : playing ? '请暂停后框选。' : box ? '移动进度或播放会清除本次选框。' : ready ? '在画面上拖动框选。' : '正在读取画面…'}</span>
+        : playing ? '请暂停后框选。' : full ? '已达到上限，可点时间修改或移除已有框。'
+          : draft ? '当前框还没记下，切换画面前请先记下，或直接保存所有框。'
+            : recorded ? '当前帧已记下。可直接重画，或拖动时间轴继续补框。'
+              : ready ? '在画面上拖动框选。' : '正在读取画面…'}</span>
       <div className="wb-row wb-edit-actions">
-        <button type="button" className="wb-btn" onClick={reset} disabled={!box}>重画</button>
+        <button type="button" className="wb-btn" onClick={reset} disabled={!draft || !paused}>重画</button>
+        {recorded && <button type="button" className="wb-btn" disabled={!paused || drawing}
+          onClick={() => { setMarks(marks.filter(m => m !== recorded)); reset(); }}>移除此框</button>}
+        <button type="button" className="wb-btn" disabled={!draft || !paused || small || drawing || full}
+          onClick={() => { setMarks(pending); reset(); }}>{recorded ? '更新此框' : '记下此框'}</button>
         <button type="button" className="wb-btn" onClick={editor.close} disabled={editor.disabled}>取消</button>
         <button type="button" className="wb-btn wb-btn-primary" onClick={() => void save()}
-          disabled={!canSave}>保存框选</button>
+          disabled={!canSave}>{!packed && editor.saved ? '保存并清除框选' : '保存框选'}</button>
       </div>
     </>}
   </>;

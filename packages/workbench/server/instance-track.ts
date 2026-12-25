@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { type EditBox, type EditRect, type EditTrack, type JobRecord } from '../shared/types.ts';
+import { editMarks, MAX_EDIT_MARKS, packMarks, type EditMark, type EditBox, type EditRect, type EditTrack, type JobRecord } from '../shared/types.ts';
 import type { ResolvedToolPaths } from './config.ts';
 import type { ChildRunner } from './pipeline.ts';
 import { hasEditablePixels } from './instance-guard.ts';
@@ -14,12 +14,20 @@ export function selectedBox(raw: unknown, job: Pick<JobRecord, 'assets' | 'trimS
   'refVideoDurationSec' | 'anchorStrategy' | 'editTarget'>): EditBox | undefined {
   if (job.anchorStrategy !== 'source_edit' || (job.editTarget !== 'person' && job.editTarget !== 'object') ||
       !raw || typeof raw !== 'object') return;
-  const { assetId, atSec, x, y, w, h } = raw as EditBox;
-  if (!assetId || assetId !== job.assets?.find(a => a.role === 'ref_video')?.id ||
-      !Number.isFinite(atSec) || atSec < job.trimStartSec || atSec >= job.trimEndSec ||
-      (job.refVideoDurationSec && atSec >= job.refVideoDurationSec) ||
-      !validRect([x, y, w, h]) || w < .03 || h < .03) return;
-  return { assetId, atSec, x, y, w, h };
+  const { additional, ...first } = raw as EditBox;
+  if (additional !== undefined && (!Array.isArray(additional) || additional.length >= MAX_EDIT_MARKS)) return;
+  const marks: EditMark[] = [];
+  const source = job.assets?.find(a => a.role === 'ref_video')?.id;
+  for (const mark of [first, ...(additional ?? [])]) {
+    if (!mark || typeof mark !== 'object' || 'additional' in mark) return;
+    const { assetId, atSec, x, y, w, h } = mark;
+    if (!assetId || assetId !== source || !Number.isFinite(atSec) ||
+        atSec < job.trimStartSec || atSec >= job.trimEndSec ||
+        (job.refVideoDurationSec && atSec >= job.refVideoDurationSec) ||
+        marks.some(m => m.atSec === atSec) || !validRect([x, y, w, h]) || w < .03 || h < .03) return;
+    marks.push({ assetId, atSec, x, y, w, h });
+  }
+  return packMarks(marks);
 }
 
 export function validTrack(data: unknown, job: JobRecord): data is EditTrack {
@@ -54,29 +62,56 @@ export function validTrack(data: unknown, job: JobRecord): data is EditTrack {
     previous = p.t;
   }
   if (points.some((p,i) => p.temporal && (p.cut || points[i+1]?.cut || !points[i-1]?.box || !points[i+1]?.box))) return false;
-  const time = selection.atSec - job.trimStartSec;
   const lastFrame = Math.round(span * fps) - 1;
-  const seedTime = Math.min(Math.floor(time * fps + 1e-6), lastFrame) / fps;
-  const seed = track.fps === undefined ? points.findLast(p => p.t <= time + 1e-6)
-    : points.find(p => Math.abs(p.t - seedTime) <= 1e-6);
-  if (span - previous > Math.max(.26, 1.5 / fps + 1e-6) || !seed?.box || seed.recovered ||
-      (track.fps === undefined && Math.abs(seed.t - time) > .15)) return false;
-  const [x, y, w, h] = seed.box;
-  return x < selection.x + selection.w && x + w > selection.x &&
-    y < selection.y + selection.h && y + h > selection.y &&
+  const marks = editMarks(selection);
+  const multi = marks.length > 1;
+  if (multi && track.fps === undefined) return false;
+  const seeds = new Set<EditTrack['points'][number]>();
+  for (const mark of marks) {
+    const time = mark.atSec - job.trimStartSec;
+    const seedTime = Math.min(Math.floor(time * fps + 1e-6), lastFrame) / fps;
+    const seed = track.fps === undefined ? points.findLast(p => p.t <= time + 1e-6)
+      : points.find(p => Math.abs(p.t - seedTime) <= 1e-6);
+    if (!seed?.box || seed.recovered || seeds.has(seed) ||
+        (track.fps === undefined && Math.abs(seed.t - time) > .15)) return false;
+    const [x, y, w, h] = seed.box;
+    if (x >= mark.x + mark.w || x + w <= mark.x || y >= mark.y + mark.h || y + h <= mark.y) return false;
+    seeds.add(seed);
+  }
+  const automatic = points.some(p => p.automatic === true);
+  if (automatic) {
+    if (track.label !== 0 || !track.fps || !track.segmentation) return false;
+    // One verified seed per shot, including the opening and final runs.
+    let start = 0;
+    for (let i = 1; i <= points.length; i++) {
+      if (i < points.length && !points[i]?.cut) continue;
+      const scene = points.slice(start, i);
+      if (scene.length < 3 || scene.filter(p => p.automatic).length !== 1 ||
+          scene.filter(p => p.box).length < .85 * scene.length) return false;
+      start = i;
+    }
+  }
+  if (points.some(p => p.manual !== (!automatic && multi && seeds.has(p) ? true : undefined) ||
+    p.automatic !== (automatic && seeds.has(p) ? true : undefined))) return false;
+  return span - previous <= Math.max(.26, 1.5 / fps + 1e-6) &&
     points.filter(p => p.box).length >= 3 && hasEditablePixels(track, fps, lastFrame + 1);
 }
 
-export async function trackSelection(job: JobRecord, tools: ResolvedToolPaths, runner: ChildRunner, signal: AbortSignal) {
-  if (!job.editBox) return;
+export async function trackSelection(job: JobRecord, tools: ResolvedToolPaths, runner: ChildRunner, signal: AbortSignal,
+  portraitEdit = false) {
+  const automatic = portraitEdit && job.anchorStrategy === 'source_edit' && job.editTarget === 'person' && !job.editBox;
+  if (!job.editBox && !automatic) return;
   const box = selectedBox(job.editBox, job);
-  if (!box) throw new Error('原视频或裁切时间已变，请重新框选目标。');
-  const unavailable = '框选跟踪需要本地视觉环境和 YOLOX 检测模型，请检查配置或清除框选。';
+  if (!automatic && !box) throw new Error('原视频或裁切时间已变，请重新框选目标。');
+  const unavailable = automatic ? '自动定位需要本地视觉环境和 YOLOX 检测模型，请检查配置。'
+    : '框选跟踪需要本地视觉环境和 YOLOX 检测模型，请检查配置或清除框选。';
   if (!tools.vision) throw new Error(unavailable);
   const { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE } = process.env;
-  const { atSec, x, y, w, h } = box;
+  const relative = ({ atSec, x, y, w, h }: EditMark) => ({ atSec: atSec - job.trimStartSec, x, y, w, h });
   const response = await runner(tools.vision.python, ['-I', join(tools.repoRoot, 'packages/workbench/tools/track_edit.py'),
-    JSON.stringify({ target: job.editTarget, atSec: atSec - job.trimStartSec, x, y, w, h })], {
+    JSON.stringify({ target: job.editTarget, ...(box
+      ? { ...relative(box), ...(portraitEdit && { portraitEdit: true }), ...(box.additional && { additional: box.additional.map(relative) }) }
+      : { automatic: true }) })], {
     cwd: job.workDir, env: { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE,
       HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_TELEMETRY: '1', POPOST_VISION_MODEL: tools.vision.model },
     signal: AbortSignal.any([signal, AbortSignal.timeout(360000)]),
@@ -84,7 +119,32 @@ export async function trackSelection(job: JobRecord, tools: ResolvedToolPaths, r
   signal.throwIfAborted();
   if (response.code !== 0) throw new Error(unavailable);
   const result = JSON.parse(response.stdout);
+  if (result?.error === 'no_head') throw new Error('无法提取清晰的头部轮廓，请换用能看到头肩的片段或改用普通编辑。');
   if (result?.error === 'unavailable') throw new Error(unavailable);
+  if (result?.error === 'identity_unavailable') throw new Error(automatic
+    ? '自动跨镜定位需要本地 CLIP 外观模型，请检查模型缓存后重新分析。'
+    : '多次框选需要本地 CLIP 外观模型，请检查模型缓存后重新分析。');
+  if (automatic) {
+    const failed = '未能在各镜头唯一定位同一位前景人物。请在清晰画面框选目标，必要时跨镜头补框。';
+    if (result?.error || !Array.isArray(result?.points) || !Number.isFinite(result.fps)) throw new Error(failed);
+    const track: EditTrack = result;
+    const assetId = job.assets?.find(a => a.role === 'ref_video')?.id;
+    const marks: EditMark[] = [];
+    for (const point of track.points) {
+      if (!point?.automatic) continue;
+      if (!assetId || !validRect(point.box)) throw new Error(failed);
+      const [x, y, w, h] = point.box;
+      marks.push({ assetId, atSec: job.trimStartSec + Math.round(point.t * result.fps) / result.fps, x, y, w, h });
+    }
+    const selection = selectedBox(packMarks(marks), job);
+    if (!selection || !validTrack(track, { ...job, editBox: selection })) throw new Error(failed);
+    job.editBox = selection;
+    return track;
+  }
+  if (result?.error === 'duplicate') throw new Error('有两个框位于同一帧，请移除重复框或换一帧补框。');
+  if (result?.error === 'conflict') throw new Error('多个框的主体不一致或与旁人混淆。请只框选同一主体，避开重叠和遮挡后重新分析。');
+  if (result?.error && Number.isFinite(result.atSec))
+    throw new Error('原片 ' + (result.atSec + job.trimStartSec).toFixed(2) + ' 秒无法唯一定位，请在清晰的一帧重新框选。');
   if (!validTrack(result, job)) throw new Error('无法唯一跟踪目标或可编辑区域已被其他主体完全遮挡。请选择遮挡较少的一帧，紧贴一个完整主体重新框选。');
   return result;
 }

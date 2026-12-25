@@ -63,6 +63,7 @@ it.each([
 });
 
 it.each([
+  ['person', '只替换指定人物的脸、发型和眼镜，保留屏幕、倒影和其他人物。'],
   ['person', '保持人物姿势，保留原车'], ['person', 'keep the rider’s pose unchanged'],
   ['person', '保留原车并替换骑手'], ['object', '保留骑手并替换摩托车'],
   ['person', '不要保留原骑手'], ['person', 'do not keep the rider'],

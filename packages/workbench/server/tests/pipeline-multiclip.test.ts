@@ -10,7 +10,7 @@ import { WorkbenchDb } from '../db.ts';
 import { JobEventHub } from '../event-hub.ts';
 import { defaultChildRunner, ReplicationPipeline, type ChildRunner } from '../pipeline.ts';
 
-function setupEnv() {
+function setupEnv(withVision = false) {
   const root = mkdtempSync(join(tmpdir(), 'wb-multiclip-'));
   const homeDir = join(root, 'home');
   const workDir = join(root, 'job-1');
@@ -34,6 +34,7 @@ function setupEnv() {
       MAAS_IMAGE_MODEL: 'img-a',
       MAAS_VIDEO_MODEL: 'vid-a',
       MAAS_TTS_MODEL: 'tts-a',
+      ...(withVision && { POPOST_VISION_PYTHON: 'local-python' }),
       POPOST_CLI_PATH: cliPath,
       POPOST_GEN_CMD: genPath,
       POPOST_TTS_CMD: ttsPath,
@@ -50,8 +51,8 @@ describe('pipeline multi-clip orchestration', () => {
     while (cleanups.length > 0) cleanups.pop()!();
   });
 
-  function setupSilentJob(generatedVideo?: Buffer, onVideo?: ChildRunner, source?: Buffer) {
-    const { root, db, workDir, configStore, hub } = setupEnv();
+  function setupSilentJob(generatedVideo?: Buffer, onVideo?: ChildRunner, source?: Buffer, catalog?: typeof fetch) {
+    const { root, db, workDir, configStore, hub } = setupEnv(!!catalog);
     cleanups.push(() => {
       hub.close();
       db.close();
@@ -70,6 +71,11 @@ describe('pipeline multi-clip orchestration', () => {
     const template = { canvas: { width: 576, height: 1024, fps: 30 }, frames: 240, shots: [{ frames: 240 }] };
     const paid: Array<{ kind: string; prompt: string }> = [];
     const runner: ChildRunner = async (cmd, args, opts) => {
+      if (catalog && args[1]?.endsWith('track_edit.py')) {
+        const mask = Buffer.from([0, ...Array<number>(325).fill(255), 69]).toString('base64');
+        const points = Array.from({length:64}, (_,i) => ({ t:i/8, box:[0,0,1,1], mask, others:[] }));
+        return { code: 0, stdout: JSON.stringify({ points, fps: 8, segmentation: 'sam2', label: 0 }), stderr: '' };
+      }
       if (cmd === 'ffmpeg' && source) return defaultChildRunner(cmd, args, opts);
       if (cmd === 'ffmpeg' && args.includes('-ss')) writeFileSync(args.at(-1)!, 'trim');
       else if (cmd === 'ffmpeg' && args.includes('1:a:0?')) writeFileSync(args.at(-1)!, 'edited');
@@ -89,13 +95,13 @@ describe('pipeline multi-clip orchestration', () => {
       return { code: 0, stdout: '{}', stderr: '' };
     };
     const pipeline = new ReplicationPipeline({
-      db, hub, configStore, runner, fetchImpl: async () => Response.json({ data: {} }),
+      db, hub, configStore, runner, fetchImpl: catalog ?? (async () => Response.json({ data: {} })),
     });
     return { db, workDir, job, paid, pipeline, template, signal: new AbortController().signal };
   }
 
-  function editFixture(onVideo?: ChildRunner, source?: Buffer) {
-    const h = setupSilentJob(undefined, onVideo, source);
+  function editFixture(onVideo?: ChildRunner, source?: Buffer, catalog?: typeof fetch) {
+    const h = setupSilentJob(undefined, onVideo, source, catalog);
     h.db.updateJob(h.job.id, { anchorStrategy: 'source_edit' });
     const target = join(h.workDir, 'inputs/target.png');
     writeFileSync(target, 'target');
@@ -104,6 +110,26 @@ describe('pipeline multi-clip orchestration', () => {
     Object.assign(h.template, { format: 'popost-video-template', shots: [{ frames: 120 }, { frames: 120 }] });
     return { ...h, target };
   }
+
+  it.each(['blocked', 'stale', 'changed', 'compatible'])('rechecks a %s portrait request before generation', async mode => {
+    let checked = false;
+    const { db, job, pipeline, target, signal, paid } = editFixture(undefined, undefined, async url => {
+      if (!String(url).endsWith('/v1/models')) return Response.json({ data: {} });
+      checked = true;
+      if (mode === 'changed') writeFileSync(target, 'new image');
+      return Response.json({ data: [{ id: 'vid-a', supports_real_person_assets: mode !== 'blocked' }] });
+    });
+    db.updateJob(job.id, { editTarget: 'person', topic: '左侧的人物',
+      editBox: { assetId: 'ref', atSec: 0, x:0, y:0, w:1, h:1 } });
+    await pipeline.runAnalyzeStage(job.id, signal, '', true);
+    expect(db.getJob(job.id)?.plan?.portraitEdit).toBe(true);
+    await pipeline.runProduceStage(job.id, signal, [], () => !checked || mode !== 'stale');
+    expect(checked).toBe(true);
+    expect(paid).toHaveLength(mode === 'compatible' ? 1 : 0);
+    if (mode === 'blocked') expect(db.getJob(job.id)?.errorMessage).toContain('不支持真人素材');
+    if (mode === 'stale') expect(db.getJob(job.id)?.status).toBe('awaiting_confirm');
+    if (mode === 'changed') expect(db.getJob(job.id)?.errorMessage).toContain('已变化');
+  });
 
   it.each(['person', 'object'] as const)('sends the selected %s edit scope with the saved instruction', async editTarget => {
     const { db, job, pipeline, signal, paid } = editFixture();
@@ -439,6 +465,64 @@ describe('pipeline multi-clip orchestration', () => {
     expect(planned.status).toBe('awaiting_confirm');
     expect(planned.plan?.rewriteWarning).toMatch(/无口播/);
     expect(planned.plan?.anchorPrompt).toContain(job.topic);
+  });
+
+  it('pauses a successful single-shot auto-run until the operator confirms cost', async () => {
+    const { root, db, workDir, configStore, hub } = setupEnv();
+    cleanups.push(() => {
+      hub.close();
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    });
+    const job = db.createJob({
+      id: 'job-1', title: 'spoken', workDir, topic: '红色列车', autoRun: true, refAudioText: '',
+      voiceMode: 'native_host', trimStartSec: 0, trimEndSec: 8, anchorStrategy: 'faithful_bg',
+      models: { llm: 'llm-a', image: 'img-a', video: 'vid-a', videoResolution: '480P', tts: 'tts-a' },
+    });
+    writeFileSync(join(workDir, 'inputs/ref.mp4'), 'ref');
+    db.upsertAsset({
+      id: 'ref', jobId: job.id, role: 'ref_video', filename: 'ref.mp4', relPath: 'inputs/ref.mp4',
+      mime: 'video/mp4', sizeBytes: 3,
+    });
+    const paid: string[] = [];
+    const runner: ChildRunner = async (cmd, args) => {
+      if (cmd === 'ffmpeg' && args.includes('-ss')) writeFileSync(args.at(-1)!, 'trim');
+      if (args.includes('describe')) {
+        mkdirSync(join(workDir, 'ref'), { recursive: true });
+        writeFileSync(join(workDir, 'ref/timeline.md'), '0 0.00-8.00 on camera "原片台词要够长"\n#01 0.00-8.00\n');
+      }
+      if (args[2] === 'template' && args[3] === 'save') {
+        writeFileSync(join(workDir, 'template/template.json'), JSON.stringify({
+          canvas: { width: 576, height: 1024, fps: 30 }, frames: 240, shots: [{ frames: 240 }],
+        }));
+      }
+      if (args[0]?.endsWith('gen.mjs')) {
+        paid.push(args[1]!);
+        writeFileSync(args[3]!, 'generated');
+      }
+      return { code: 0, stdout: '{}', stderr: '' };
+    };
+    const pipeline = new ReplicationPipeline({
+      db, hub, configStore, runner,
+      fetchImpl: async (input) => {
+        if (String(input).includes('/v1/chat/completions')) {
+          return Response.json({
+            choices: [{ message: { content: JSON.stringify({
+              beats: [{ index: 0, newText: '红色列车出发了' }],
+              anchorPrompt: '室内定妆',
+              brollPrompt: '列车',
+            }) } }],
+          });
+        }
+        return Response.json({ data: {} });
+      },
+    });
+    await pipeline.runAnalyzeStage(job.id, new AbortController().signal, 'llm-a');
+    const planned = db.getJob(job.id)!;
+    expect(planned.status).toBe('awaiting_confirm');
+    expect(planned.plan?.rewriteWarning).toBeUndefined();
+    expect(planned.plan?.shots).toHaveLength(1);
+    expect(paid).toEqual([]);
   });
 
   it('keeps silent generation manual and changes the actual request and cache key with the topic', async () => {

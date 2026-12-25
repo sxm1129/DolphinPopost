@@ -49,7 +49,11 @@ function EditDiagnosis({ check }: { check: VisualCheck }) {
       <span>{m.targetFound && m.samples ? `框内匹配 ${pct(m.before)} → ${pct(m.after)}（${m.samples} 次采样）` : '框内目标待确认'}</span>
       <span>{m.outside === null || !m.tracked ? '框外变化待复核' : `框外变化峰值 ${pct(m.outside)}`} · {!m.tracked ? '保护范围待复核'
         : m.others ? `同时保护最多 ${m.others} 个主体，${m.collateral === null ? (m.enclosed == null ? '区域变化待复核' : '无独立可见区域') : '区域变化峰值 ' + pct(m.collateral)}` : '未检测到其他主体'}</span>
-      {m.identity && <span>目标图纹理 · {{matched:'匹配',mismatch:'明显不符',uncertain:'需复核'}[m.identity.status]}
+      {m.portrait && <span>{!m.portrait.available ? '人脸核验不可用，请检查头像和本地 YuNet、SFace 模型'
+        : !m.portrait.comparable ? '没有可比人脸，请复核背身或遮挡镜头'
+        : `人脸余弦相似度中位数（原片 → 成片） ${m.portrait.before.toFixed(3)} → ${m.portrait.after.toFixed(3)} · 匹配 ${m.portrait.matched}/${m.portrait.comparable} 个可比帧，冲突 ${m.portrait.conflicts} 帧`}</span>}
+      {m.portrait?.firstConflictSec !== undefined && <span>首个冲突帧在成片 {m.portrait.firstConflictSec.toFixed(2)} 秒，请核对该处人脸</span>}
+      {m.identity && !m.portrait && <span>目标图纹理 · {{matched:'匹配',mismatch:'明显不符',uncertain:'需复核'}[m.identity.status]}
         {' · '}匹配 {m.identity.matched}/{m.samples} 帧，重复冲突 {m.identity.repeated} 帧，可比 {m.identity.usable} 帧</span>}
       {!!m.recovered && <span>遮挡后重新关联 {m.recovered} 点，请确认主体身份</span>}
       {!!m.attributed && <span>经时序和目标图核对，{m.attributed} 处重叠区域与目标一致</span>}

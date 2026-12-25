@@ -208,6 +208,8 @@ textarea:focus-visible,
 }
 
 .wb-job-meta {
+  flex-wrap: wrap;
+  white-space: nowrap;
   margin-top: 4px;
   display: flex;
   justify-content: space-between;
@@ -408,6 +410,77 @@ textarea:focus-visible,
   background: #000;
   border: 1px solid var(--border);
   object-fit: contain;
+}
+
+.wb-empty-hero {
+  align-items: stretch;
+  padding: 32px 28px;
+  gap: 20px;
+}
+
+.wb-empty-hero-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wb-entry-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.wb-entry-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  text-align: left;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.wb-entry-card p {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.wb-entry-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.wb-entry-card-btn {
+  width: 100%;
+  cursor: pointer;
+}
+
+.wb-entry-card-btn:hover:not(:disabled) {
+  border-color: var(--accent-hover);
+}
+
+.wb-entry-card-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.wb-entry-card-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 960px) {
+  .wb-entry-cards {
+    grid-template-columns: 1fr;
+  }
 }
 
 .wb-radio-group {
@@ -820,7 +893,47 @@ textarea:focus-visible,
   }
 }
 
-@media (max-width: 1280px) {
+.wb-trim-player {
+  background: var(--bg-0);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.wb-trim-player video {
+  width: 100%;
+  display: block;
+  max-height: min(32vh, 300px);
+  background: #000;
+  object-fit: contain;
+}
+
+.wb-trim-player .wb-row {
+  padding: 10px 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-main input[type="range"] {
+  accent-color: var(--accent);
+  width: 100%;
+  margin: 0;
+  min-height: 24px;
+}
+
+.wb-btn:focus-visible, .wb-step-pill:focus-visible, .wb-radio-card:focus-within {
+  outline: 2px solid var(--accent-hover);
+  outline-offset: 2px;
+}
+
+@media (min-width: 1081px) and (max-width: 1280px) {
+  .wb-body {
+    grid-template-columns: 192px minmax(0, 1fr) minmax(264px, 25vw);
+  }
+  .wb-main { padding: 14px; }
+  .wb-step-pill { padding-inline: 4px; }
+  .wb-right, .wb-sidebar { min-width: 0; overflow-wrap: anywhere; }
+}
+
+@media (max-width: 1080px) {
   html, body, #root {
     height: auto;
     min-height: 100%;
@@ -868,7 +981,12 @@ textarea:focus-visible,
   }
 
   .wb-body {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .wb-right, .wb-sidebar {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .wb-sidebar {

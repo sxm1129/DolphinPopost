@@ -1,5 +1,9 @@
+import { EditTickets, type EditApproval } from './edit-contract.ts';
+import { editHistory } from './edit-history.ts';
 import { execFile } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { visionModels } from '../shared/director-models.ts';
+import { defaultVideoModel } from '../shared/portrait-model.ts';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import {
   copyFileSync,
   createReadStream,
@@ -55,6 +59,7 @@ import { artifactHash } from './quality.ts';
 import { reviewStoredShots } from './fidelity.ts';
 import { expireVisual, LAYOUT_CHANGED, layoutChanged, layoutStamp, visualStamp } from './vision.ts';
 import {
+  applyQualityDeliveryGate,
   parseAnchorKeyFile,
   probeMediaDuration,
   readSafeMarkerFile,
@@ -176,7 +181,7 @@ const SAFE_LANGUAGE_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
 const STUDIO_SYNC_MTIME_SKEW_MS = 2000;
 const MAX_STUDIO_SOURCE_BYTES = 16 * 1024 * 1024;
 
-function createBoundedProbeRunner(signal: AbortSignal, timeoutMs = PROBE_TIMEOUT_MS): ChildRunner {
+function createBoundedProbeRunner(signal: AbortSignal, timeoutMs = PROBE_TIMEOUT_MS, toolEnv: NodeJS.ProcessEnv = {}): ChildRunner {
   return (cmd, args) =>
     new Promise((resolveRun) => {
       if (signal.aborted) {
@@ -187,7 +192,7 @@ function createBoundedProbeRunner(signal: AbortSignal, timeoutMs = PROBE_TIMEOUT
         cmd,
         [...args],
         {
-          env: stripApiSecrets(process.env, { includePopostHome: true }),
+          env: { ...stripApiSecrets(process.env, { includePopostHome: true }), ...toolEnv },
           signal,
           timeout: timeoutMs,
           killSignal: 'SIGKILL',
@@ -204,6 +209,38 @@ function createBoundedProbeRunner(signal: AbortSignal, timeoutMs = PROBE_TIMEOUT
         },
       );
     });
+}
+
+// Decode the staged file to EOF. Metadata alone also succeeds for audio-only
+// containers and truncated fast-start MP4s. V excludes attached cover art.
+async function validateVideoUpload(path: string, tools: ResolvedWorkbenchConfig['tools'], signal: AbortSignal) {
+  if (!tools.ffmpegAvailable) throw new HttpError(400, '校验参考视频需要 FFmpeg，请安装或设置 POPOST_FFMPEG。');
+  const decoded = await createBoundedProbeRunner(signal, 180_000)(tools.ffmpegBin, [
+    '-nostdin', '-v', 'error', '-xerror', '-stats_period', '10', '-progress', 'pipe:1',
+    '-format_whitelist', 'mov,mp4,m4a,3gp,3g2,mj2,matroska,webm',
+    '-i', path, '-map', '0:V:0', '-an', '-sn', '-dn', '-f', 'null', '-',
+  ]);
+  if (signal.aborted) throw new HttpError(409, '任务操作已取消');
+  // Matroska/WebM may report premature EOF at error level but still exit 0.
+  if (decoded.code !== 0 || decoded.stderr.trim() || !/^frame= *[1-9]/m.test(decoded.stdout) || !/^progress=end\s*$/m.test(decoded.stdout)) {
+    throw new HttpError(400, '参考视频无法完整解码或校验超时。请检查文件或转为 H.264 MP4 后重试，原素材和工程已保留。');
+  }
+  const us = Number([...decoded.stdout.matchAll(/^out_time_us=(\d+)/gm)].at(-1)?.[1]);
+  return Number.isFinite(us) && us > 0 ? us / 1_000_000 : null;
+}
+
+async function assertRenderReady(tools: ResolvedWorkbenchConfig['tools'], signal: AbortSignal, workDir: string) {
+  const probe = await createBoundedProbeRunner(signal, PROBE_TIMEOUT_MS, {
+    POPOST_FFMPEG: tools.ffmpegBin, POPOST_HOME: join(workDir, '.popost-home'),
+  })(process.execPath, [tools.cliPath, 'video', 'doctor']);
+  if (signal.aborted) throw new HttpError(409, '任务操作已取消');
+  if (probe.code === 0) {
+    try {
+      const report = JSON.parse(probe.stdout);
+      if (report.ok === true && report.browser === true && report.ffmpeg) return;
+    } catch { /* Failed or incomplete probe. */ }
+  }
+  throw new HttpError(400, '渲染环境检查失败，未提交生成。请检查 Chrome / Chromium（POPOST_CHROME）、FFmpeg 和 CLI，再重试。');
 }
 
 function parseOptionalLanguage(raw: unknown): string | undefined {
@@ -767,7 +804,7 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim'
   const replacedEditTarget = role === 'person_image' && job.anchorStrategy === 'source_edit';
   if (role === 'ref_video' || role === 'trim' || replacedEditTarget) {
     if (replacedEditTarget) invalidateAnchorArtifacts(job, db);
-    for (const rel of ['inputs/ref-clip.mp4', 'inputs/ref-clip.key', 'ref', 'template', 'generated', 'project']) {
+    for (const rel of ['inputs/ref-clip.mp4', 'inputs/ref-clip.mp4.model.mp4', 'inputs/ref-clip.key', 'ref', 'template', 'generated', 'project']) {
       safeRmPath(resolveInside(job.workDir, rel));
     }
     const anchorAsset = db.getAssetByRole(job.id, 'anchor_image');
@@ -1554,7 +1591,11 @@ interface EstimateGuardState {
 async function recomputeJobEstimate(
   deps: RouterDeps,
   job: JobRecord,
-  options: { useTrimSpan?: boolean; guard?: EstimateGuardState } = {},
+  options: {
+    useTrimSpan?: boolean;
+    guard?: EstimateGuardState;
+    getFallbackVideoModel?: (config: ResolvedWorkbenchConfig) => string;
+  } = {},
 ): Promise<JobRecord | null> {
   if (!job.plan) return job;
   const resolved = deps.configStore.getResolved();
@@ -1562,7 +1603,7 @@ async function recomputeJobEstimate(
   const effectiveModels: JobModels = {
     llm: job.models.llm || resolved.defaults.llm,
     image: job.models.image || resolved.defaults.image,
-    video: job.models.video || resolved.defaults.video,
+    video: job.models.video || resolved.defaults.video || options.getFallbackVideoModel?.(resolved) || '',
     videoResolution: job.models.videoResolution || resolved.defaults.videoResolution,
     tts: job.models.tts || resolved.defaults.tts,
   };
@@ -1590,7 +1631,11 @@ async function recomputeJobEstimate(
     const currentEffectiveModels: JobModels = {
       llm: latest.models.llm || currentResolved.defaults.llm,
       image: latest.models.image || currentResolved.defaults.image,
-      video: latest.models.video || currentResolved.defaults.video,
+      video:
+        latest.models.video ||
+        currentResolved.defaults.video ||
+        options.getFallbackVideoModel?.(currentResolved) ||
+        '',
       videoResolution: latest.models.videoResolution || currentResolved.defaults.videoResolution,
       tts: latest.models.tts || currentResolved.defaults.tts,
     };
@@ -1790,6 +1835,23 @@ export type WorkbenchRequestHandler = ((req: IncomingMessage, res: ServerRespons
 };
 
 export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler {
+  const editTickets = new EditTickets();
+  const salt = randomUUID();
+  const directorScope = (config: ResolvedWorkbenchConfig) =>
+    createHmac('sha256', salt).update(JSON.stringify([config.baseUrl, config.apiKey])).digest('hex');
+  const DEFAULT_VIDEO_CACHE_TTL_MS = 5 * 60_000;
+  const cachedDefaultVideo = new Map<string, { model: string; expiresAt: number }>();
+  const getCachedDefaultVideo = (config: ResolvedWorkbenchConfig): string => {
+    if (!config.baseUrl || !config.apiKey) return '';
+    const scope = directorScope(config);
+    const entry = cachedDefaultVideo.get(scope);
+    if (!entry) return '';
+    if (entry.expiresAt <= Date.now()) {
+      cachedDefaultVideo.delete(scope);
+      return '';
+    }
+    return entry.model;
+  };
   const activeOps = new Map<string, AbortController>();
   const activeOpPromises = new Map<string, Promise<void>>();
   const deletingJobs = new Set<string>();
@@ -1917,7 +1979,20 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           return;
         }
         const grouped = await listGroupedModels(resolved.baseUrl, resolved.apiKey, deps.fetchImpl);
-        sendJson(res, 200, grouped);
+        const preferredVideo = defaultVideoModel(grouped) ?? '';
+        const scope = directorScope(resolved);
+        if (preferredVideo) {
+          if (cachedDefaultVideo.size >= 32) {
+            const oldestKey = cachedDefaultVideo.keys().next().value;
+            if (oldestKey !== undefined) cachedDefaultVideo.delete(oldestKey);
+          }
+          cachedDefaultVideo.set(scope, { model: preferredVideo, expiresAt: Date.now() + DEFAULT_VIDEO_CACHE_TTL_MS });
+        } else {
+          cachedDefaultVideo.delete(scope);
+        }
+        const history = editHistory(resolved).filter(row => grouped.video.includes(row.model));
+        if (visionModels(grouped).length) grouped.directorScope = scope;
+        sendJson(res, 200, history.length ? { ...grouped, editHistory:history } : grouped);
         return;
       }
 
@@ -1970,7 +2045,8 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
         const autoRun = anchorStrategy !== 'source_edit' && body.autoRun === true;
 
         const resolved = deps.configStore.getResolved();
-        let mergedModels: JobModels = { ...resolved.defaults };
+        const fallbackVideo = resolved.defaults.video || getCachedDefaultVideo(resolved);
+        let mergedModels: JobModels = { ...resolved.defaults, video: fallbackVideo };
         if (body.models !== undefined) {
           if (!isPlainObject(body.models)) {
             throw new HttpError(400, 'models must be an object');
@@ -1991,7 +2067,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           mergedModels = {
             llm: llm?.trim() ?? resolved.defaults.llm,
             image: image?.trim() ?? resolved.defaults.image,
-            video: video?.trim() ?? resolved.defaults.video,
+            video: video?.trim() ?? fallbackVideo,
             videoResolution: m.videoResolution ?? resolved.defaults.videoResolution,
             tts: tts?.trim() ?? resolved.defaults.tts,
           };
@@ -2059,7 +2135,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             const raw = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
             let currentJob = requireLiveEditableJob(jobId, op);
             const assertSelectionCurrent = () => {
-              if (raw.editBox !== undefined && raw.selectionContext !== selectionContext(currentJob)) {
+              if ((raw.editBox !== undefined || raw.selectionContext !== undefined) && raw.selectionContext !== selectionContext(currentJob)) {
                 throw new HttpError(409, '任务已更新，请刷新后核对替换对象，再重新框选。');
               }
             };
@@ -2143,7 +2219,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             if (switchedEdit || changedTarget || trimReallyChanged || raw.editBox === null) safePatch.editBox = null;
             if (raw.editBox != null) {
               const box = selectedBox(raw.editBox, { ...currentJob, ...safePatch });
-              if (!box) throw new HttpError(400, '请选择人物或物品，在当前原片裁切范围内框选单个目标。');
+              if (!box) throw new HttpError(400, '请选择人物或物品，在当前原片裁切范围内分时框选同一目标，检查是否存在重复时间或越界选框。');
               safePatch.editBox = box;
             }
             const changedBox = safePatch.editBox !== undefined && !isDeepStrictEqual(safePatch.editBox, currentJob.editBox ?? null);
@@ -2216,6 +2292,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             if (affectsEstimate && updated.plan) {
               updated = await recomputeJobEstimate(deps, updated, {
                 guard: { deletingJobs, signal: op.signal },
+                getFallbackVideoModel: getCachedDefaultVideo,
               });
               if (!updated) {
                 sendJson(res, 404, { error: 'Job not found' });
@@ -2289,6 +2366,11 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
 
         if (method === 'POST' && sub === 'upload') {
           await withJobOp(jobId, async (op) => {
+            const checkRevision = (current: JobRecord) => {
+              const revision = req.headers['x-workbench-revision'];
+              if (revision !== undefined && current.updatedAt !== revision) throw new HttpError(409, '任务已更新，请刷新后重新确认素材。');
+            };
+            checkRevision(requireLiveEditableJob(jobId, op));
             const roleParam = url.searchParams.get('role');
             if (!isUploadRole(roleParam)) {
               sendJson(res, 400, { error: 'Invalid upload role (ref_video | person_image | ref_audio)' });
@@ -2309,54 +2391,33 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             }
             const prevAsset = deps.db.getAssetByRole(jobId, role);
 
+            // Request 'end' only means all bytes arrived. A cancelled XHR can
+            // still disconnect while FFmpeg is validating the staged file.
+            res.once('close', () => {
+              if (!res.writableEnded) op.abort();
+            });
             const { tmpPath, sizeBytes } = await streamUploadToTempFile(req, absPath, maxUploadBytes, op.signal);
 
-            // Guard against concurrent job deletion or abort before touching existing file or DB
-            if (deletingJobs.has(jobId)) {
-              safeRmPath(tmpPath);
-              sendJson(res, 404, { error: 'Job not found' });
-              return;
-            }
-            if (op.signal.aborted) {
-              safeRmPath(tmpPath);
-              throw new HttpError(409, '任务操作已取消');
-            }
-            let currentJob = deps.db.getJob(jobId);
-            if (!currentJob) {
-              safeRmPath(tmpPath);
-              sendJson(res, 404, { error: 'Job not found' });
-              return;
-            }
-
-            // Close Studio session BEFORE removing project/ artifacts or replacing active inputs
-            const projectVideoJson = resolveInside(currentJob.workDir, 'project/video.json');
-            if (
-              role === 'ref_video' ||
-              role === 'person_image' ||
-              (role === 'ref_audio' &&
-                (currentJob.status === 'completed' || Boolean(projectVideoJson && existsSync(projectVideoJson))))
-            ) {
-              await deps.studioPool.closeJobAndWait(jobId);
-              if (deletingJobs.has(jobId)) {
-                safeRmPath(tmpPath);
-                sendJson(res, 404, { error: 'Job not found' });
-                return;
-              }
-              if (op.signal.aborted) {
-                safeRmPath(tmpPath);
-                throw new HttpError(409, '任务操作已取消');
-              }
-              const refreshed = deps.db.getJob(jobId);
-              if (!refreshed) {
-                safeRmPath(tmpPath);
-                sendJson(res, 404, { error: 'Job not found' });
-                return;
-              }
-              currentJob = refreshed;
-            }
-
+            let durationSec: number | null = null;
+            let currentJob: JobRecord;
             try {
-              requireLiveEditableJob(jobId, op);
+              if (role === 'ref_video') {
+                durationSec = await validateVideoUpload(tmpPath, deps.configStore.getResolved().tools, op.signal);
+              }
+              if (res.destroyed) op.abort();
+              currentJob = requireLiveEditableJob(jobId, op);
+              checkRevision(currentJob);
+              const projectVideoJson = resolveInside(currentJob.workDir, 'project/video.json');
+              if (
+                role === 'ref_video' || role === 'person_image' ||
+                (role === 'ref_audio' &&
+                  (currentJob.status === 'completed' || Boolean(projectVideoJson && existsSync(projectVideoJson))))
+              ) {
+                await deps.studioPool.closeJobAndWait(jobId);
+                if (res.destroyed) op.abort();
+                currentJob = requireLiveEditableJob(jobId, op);
+                checkRevision(currentJob);
+              }
             } catch (err) {
               safeRmPath(tmpPath);
               throw err;
@@ -2432,38 +2493,10 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
 
             invalidateJobArtifacts(currentJob, role, deps.db);
 
-            let durationSec: number | null = null;
             if (role === 'ref_video') {
-              const resolved = deps.configStore.getResolved();
-              durationSec = await probeMediaDuration(
-                absPath,
-                createBoundedProbeRunner(op.signal, PROBE_TIMEOUT_MS),
-                resolved.tools.ffmpegBin,
-              );
-              if (deletingJobs.has(jobId)) {
-                sendJson(res, 404, { error: 'Job not found' });
-                return;
-              }
-              if (op.signal.aborted) {
-                throw new HttpError(409, '任务操作已取消');
-              }
-              const activeRefAsset = deps.db.getAssetByRole(jobId, 'ref_video');
-              if (activeRefAsset?.id === asset.id) {
-                if (durationSec !== null && durationSec > 0) {
-                  const defaultEnd = Math.max(0.1, Number(Math.min(durationSec, 10.7).toFixed(1)));
-                  deps.db.updateJob(jobId, {
-                    refVideoDurationSec: durationSec,
-                    trimStartSec: 0,
-                    trimEndSec: defaultEnd,
-                  });
-                } else {
-                  deps.db.updateJob(jobId, {
-                    refVideoDurationSec: null,
-                    trimStartSec: 0,
-                    trimEndSec: 10.7,
-                  });
-                }
-              }
+              const limit = currentJob.anchorStrategy === 'source_edit' ? MAX_SINGLE_CLIP_SEC : 10.7;
+              const end = durationSec === null ? 10.7 : Math.max(0.1, Math.floor(Math.min(durationSec, limit) * 10) / 10);
+              deps.db.updateJob(jobId, { refVideoDurationSec: durationSec, trimStartSec: 0, trimEndSec: end });
             }
 
             const latest = deps.db.getJob(jobId);
@@ -2506,7 +2539,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               previewText:
                 previewTextRaw !== undefined && previewTextRaw.trim()
                   ? previewTextRaw
-                  : '最近大家发现了吗，咱身边换新能源家庭SUV的，好像是越来越多了！',
+                  : '你好，这是一段声音克隆效果试听文本，用于确认音色和语速是否自然。',
               ttsModel: ttsModelRaw !== undefined ? ttsModelRaw : undefined,
               signal: op.signal,
             };
@@ -2525,7 +2558,12 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
 
         if (method === 'POST' && sub === 'analyze') {
           await withJobOp(jobId, async (op) => {
+            const body = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
             const currentJob = requireLiveEditableJob(jobId, op);
+            if (body.portraitEdit !== undefined && (typeof body.portraitEdit !== 'boolean' ||
+                (body.portraitEdit && (currentJob.anchorStrategy !== 'source_edit' || currentJob.editTarget !== 'person')))) {
+              throw new HttpError(400, '一键换人仅适用于原视频编辑中的人物替换。');
+            }
             if (currentJob.anchorStrategy === 'source_edit') {
               validateEditSettings(currentJob.voiceMode, currentJob.trimEndSec - currentJob.trimStartSec);
               if (!hasEditInput(currentJob, 'ref_video') || !hasEditInput(currentJob, 'person_image')) {
@@ -2549,12 +2587,43 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               sendJson(res, 400, { error: '未检测到 FFmpeg，请先安装 ffmpeg 并确保其在 PATH 中（或设置 POPOST_FFMPEG）' });
               return;
             }
+            const rewriteModel = currentJob.anchorStrategy !== 'source_edit' && body.confirmRewriteModel
+              ? currentJob.models.llm || resolved.defaults.llm : '';
+            if (body.confirmRewriteModel && body.confirmRewriteModel !== rewriteModel) {
+              throw new HttpError(409, '改写模型已变化，请返回素材页重新确认。');
+            }
+            if ((body.director !== undefined && (body.director !== true || body.portraitEdit !== true)) ||
+                (body.confirmVision !== undefined && (!body.director || !isPlainObject(body.confirmVision)))) {
+              throw new HttpError(400, '请在 AI 导演换人模式中确认关键帧分析。');
+            }
+            if (body.directorContext !== undefined && body.directorContext !== selectionContext(currentJob)) {
+              throw new HttpError(409, '任务已更新，请刷新后重新确认导演方案。');
+            }
+            const consent = body.confirmVision;
+            const source = deps.db.getAssetByRole(jobId, 'ref_video');
+            const sameProvider = () => directorScope(deps.configStore.getResolved()) === directorScope(resolved);
+            let model: string | undefined;
+            if (isPlainObject(consent)) {
+              if (typeof consent.model !== 'string' || consent.scope !== directorScope(resolved) ||
+                  consent.asset !== source?.id || consent.start !== currentJob.trimStartSec ||
+                  consent.end !== currentJob.trimEndSec || consent.updatedAt !== currentJob.updatedAt ||
+                  !visionModels(await listGroupedModels(resolved.baseUrl, resolved.apiKey, deps.fetchImpl, op.signal))
+                    .includes(consent.model) || !sameProvider()) {
+                throw new HttpError(409, '素材、选段或视觉模型已变化，请刷新后重新确认。');
+              }
+              model = consent.model;
+            }
+            if (rewriteModel) await assertRenderReady(resolved.tools, op.signal, currentJob.workDir);
             await deps.studioPool.closeJobAndWait(jobId);
             requireLiveEditableJob(jobId, op);
             deps.db.updateJob(jobId, { status: 'queued', stage: 'trim', errorMessage: null });
             const queued = deps.queue.enqueue({
               jobId,
-              run: (signal) => deps.pipeline.runAnalyzeStage(jobId, signal),
+              run: (signal) => body.director
+                ? deps.pipeline.runAnalyzeStage(jobId, signal, '', true, model ? {
+                    model, verifyConsent: actual => directorScope(actual) === directorScope(resolved) && sameProvider(),
+                  } : {})
+                : deps.pipeline.runAnalyzeStage(jobId, signal, rewriteModel, body.portraitEdit === true),
             });
             const latest = deps.db.getJob(jobId);
             const enrichedLatest = latest ? enrichJobWithStudioState(latest, deps.db, () => deps.configStore.getResolved().defaults.image) : null;
@@ -2595,6 +2664,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             if (updated.plan) {
               updated = await recomputeJobEstimate(deps, updated, {
                 guard: { deletingJobs, signal: op.signal },
+                getFallbackVideoModel: getCachedDefaultVideo,
               });
               if (!updated) {
                 sendJson(res, 404, { error: 'Job not found' });
@@ -2631,6 +2701,10 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               strategy = body.strategy as AnchorStrategy;
             }
 
+            if ((strategy ?? prevStrategy) !== 'raw_original') {
+              if (body.confirmImage !== true) throw new HttpError(409, '请先确认定妆照生成费用。');
+              await assertRenderReady(deps.configStore.getResolved().tools, op.signal, beforeRegen.workDir);
+            }
             await deps.studioPool.closeJobAndWait(jobId);
             requireLiveEditableJob(jobId, op);
 
@@ -2659,6 +2733,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             ) {
               latest = await recomputeJobEstimate(deps, latest, {
                 guard: { deletingJobs, signal: op.signal },
+                getFallbackVideoModel: getCachedDefaultVideo,
               });
               if (!latest || deletingJobs.has(jobId)) {
                 sendJson(res, 404, { error: 'Job not found' });
@@ -2672,7 +2747,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           return;
         }
 
-        if (method === 'POST' && sub === 'produce') {
+        if (method === 'POST' && (sub === 'produce' || sub === 'edit-preflight')) {
           await withJobOp(jobId, async (op) => {
             const body = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
             const currentJob = requireLiveEditableJob(jobId, op);
@@ -2709,14 +2784,6 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               confirmedQuote === productionQuoteKey(latest, config) &&
               (!sourceEdit || (isDeepStrictEqual(latest.plan, plan) && latest.trimStartSec === currentJob.trimStartSec &&
                 latest.trimEndSec === currentJob.trimEndSec));
-            if (sourceEdit || plan.referenceShots || redo.length) {
-              if (body.confirmClips !== true || body.planVersion !== plan.planVersion ||
-                  body.confirmedQuote !== confirmedQuote ||
-                  !body.confirmedPlan || !(sourceEdit ? isDeepStrictEqual(body.confirmedPlan, plan)
-                    : isDeepStrictEqual(validateJobPlan(body.confirmedPlan, plan), validateJobPlan(plan, plan)))) {
-                throw new HttpError(409, '请核对最新逐镜计划并确认生成费用。');
-              }
-            }
             const videoModel = currentJob.models.video || resolved.defaults.video;
             const ttsModel = currentJob.models.tts || resolved.defaults.tts;
             if (!resolved.baseUrl || !resolved.apiKey || !videoModel) {
@@ -2748,12 +2815,38 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               sendJson(res, 400, { error: '定妆照缺失，请先返回第 2 步生成定妆照，或将保真策略切换为原图直出' });
               return;
             }
+            if (body.confirmClips !== true || body.planVersion !== plan.planVersion ||
+                body.confirmedQuote !== confirmedQuote ||
+                !body.confirmedPlan || !(sourceEdit ? isDeepStrictEqual(body.confirmedPlan, plan)
+                  : isDeepStrictEqual(validateJobPlan(body.confirmedPlan, plan), validateJobPlan(plan, plan)))) {
+              throw new HttpError(409, '请核对最新计划并确认生成费用。');
+            }
+            let approval: EditApproval | undefined;
+            if (sub === 'edit-preflight' && !sourceEdit) throw new HttpError(409, '仅限原视频编辑。');
+            if (sourceEdit) {
+              try {
+                if (sub === 'edit-preflight') {
+                  const preflight = await editTickets.prepare(currentJob, resolved, redo, op.signal, deps.fetchImpl);
+                  if (!stillConfirmed(requireLiveEditableJob(jobId,op),deps.configStore.getResolved())) {
+                    throw new Error('模型、配置或素材发生变化，请重新预检。');
+                  }
+                  sendJson(res, 200, { preflight });
+                  return;
+                }
+                approval = editTickets.take(currentJob, resolved, redo, body.editTicket);
+              } catch (error) {
+                throw new HttpError(409, error instanceof Error && !(error instanceof SyntaxError)
+                  ? redactSecret(error.message, resolved.apiKey).slice(0,240) : '预检服务返回无效响应，请重新预检。');
+              }
+            }
+            await assertRenderReady(resolved.tools, op.signal, currentJob.workDir);
+            requireLiveEditableJob(jobId, op);
             await deps.studioPool.closeJobAndWait(jobId);
             requireLiveEditableJob(jobId, op);
             deps.db.updateJob(jobId, { status: 'queued', stage: 'video_gen', errorMessage: null });
             const queued = deps.queue.enqueue({
               jobId,
-              run: (signal) => deps.pipeline.runProduceStage(jobId, signal, redo, stillConfirmed),
+              run: (signal) => deps.pipeline.runProduceStage(jobId, signal, redo, stillConfirmed, ...approval ? [approval] : []),
             });
             const latest = deps.db.getJob(jobId);
             const enrichedLatest = latest ? enrichJobWithStudioState(latest, deps.db, () => deps.configStore.getResolved().defaults.image) : null;
@@ -2871,7 +2964,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             }
             op.signal.throwIfAborted();
             requireLiveEditableJob(jobId, op);
-            const updated = deps.db.updateJob(jobId, { result })!;
+            const updated = deps.db.updateJob(jobId, { result: applyQualityDeliveryGate(result) })!;
             const enriched = enrichJobWithStudioState(updated, deps.db, () => deps.configStore.getResolved().defaults.image);
             deps.hub.emit(jobId, 'job', enriched);
             sendJson(res, 200, { job: enriched });
@@ -2985,7 +3078,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               const reviewed = await deps.pipeline.reviewOutput(updated, op.signal, { studio: true, basis: nextResult.quality?.basis });
               op.signal.throwIfAborted();
               requireLiveEditableJob(jobId, op);
-              updated = deps.db.updateJob(jobId, { result: { ...nextResult, ...reviewed } });
+              updated = deps.db.updateJob(jobId, { result: applyQualityDeliveryGate({ ...nextResult, ...reviewed }) });
             }
             if (!updated || deletingJobs.has(jobId)) {
               sendJson(res, 404, { error: 'Job not found' });

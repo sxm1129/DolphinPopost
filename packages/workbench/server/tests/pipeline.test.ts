@@ -408,7 +408,7 @@ describe('ReplicationPipeline & helpers', () => {
     });
     const ac = new AbortController();
 
-    await pipeline.runAnalyzeStage('job-test', ac.signal);
+    await pipeline.runAnalyzeStage('job-test', ac.signal, 'demo-llm');
     const afterAnalyze = db.getJob('job-test');
     expect(afterAnalyze?.status).toBe('awaiting_confirm');
     expect(afterAnalyze?.plan?.planVersion).toBeTruthy();
@@ -438,6 +438,8 @@ describe('ReplicationPipeline & helpers', () => {
     const marker = readFileSync(join(workDir, 'template/.speech-kind'), 'utf8').trim();
     expect(marker).toMatch(/^[a-f0-9]{16}:on-camera$/);
 
+    expect(db.getAssetByRole('job-test', 'anchor_image')).toBeFalsy();
+    await pipeline.generateAnchorImage('job-test');
     // Seed a stale speechShare from a prior ASR run; re-producing without POPOST_ASR_CMD must clear it.
     db.updateJob('job-test', { result: { speechShare: 0.95 } });
     await pipeline.runProduceStage('job-test', ac.signal);
@@ -612,7 +614,7 @@ describe('ReplicationPipeline & helpers', () => {
     };
     const pipeline = new ReplicationPipeline({ db, configStore, hub, runner, fetchImpl: makeStandardFetch() });
 
-    await pipeline.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipeline.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     const failedAnalyze = db.getJob('job-test');
     expect(failedAnalyze?.status).toBe('failed');
     expect(failedAnalyze?.errorMessage).toContain('ref_audio');
@@ -880,7 +882,7 @@ describe('ReplicationPipeline & helpers', () => {
       runner: runner1,
       fetchImpl: failLlmFetch,
     });
-    await pipe1.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipe1.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     const job1 = h1.db.getJob('job-test');
     expect(job1?.status).toBe('awaiting_confirm');
     expect(job1?.plan?.rewriteWarning).toContain('401');
@@ -931,7 +933,7 @@ describe('ReplicationPipeline & helpers', () => {
       runner: runner2,
       fetchImpl: abortingFetch,
     });
-    await pipe2.runAnalyzeStage('job-test', ac.signal);
+    await pipe2.runAnalyzeStage('job-test', ac.signal, 'demo-llm');
     const job2 = h2.db.getJob('job-test');
     expect(job2?.status).toBe('cancelled');
     expect(job2?.status).not.toBe('awaiting_confirm');
@@ -965,25 +967,30 @@ describe('ReplicationPipeline & helpers', () => {
       return { code: 0, stdout: '{}', stderr: '' };
     };
 
-    const pipeline = new ReplicationPipeline({
-      db,
-      configStore,
-      hub,
-      runner,
-      fetchImpl: makeStandardFetch([{ index: 0, newText: '新台词' }]),
-    });
-
-    // Run 1: generates anchor
+    const fetchImpl = vi.fn(makeStandardFetch([{ index: 0, newText: '新台词' }]));
+    const pipeline = new ReplicationPipeline({ db, configStore, hub, runner, fetchImpl });
     await pipeline.runAnalyzeStage('job-test', new AbortController().signal);
+    expect(db.getJob('job-test')?.plan?.beats.length).toBeGreaterThan(0);
+    expect(fetchImpl.mock.calls.some(([url]) => String(url).includes('chat/completions'))).toBe(false);
+    expect(anchorGenCount).toBe(0);
+
+    // Analysis may only reuse paid work. Generation is a separate user action.
+    await pipeline.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
+    expect(anchorGenCount).toBe(0);
+    expect(db.getJob('job-test')?.status).toBe('awaiting_confirm');
+    await pipeline.generateAnchorImage('job-test');
     expect(anchorGenCount).toBe(1);
 
     // Run 2: same person_image bytes -> reuses anchor
-    await pipeline.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipeline.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     expect(anchorGenCount).toBe(1);
 
     // Run 3: person_image bytes changed IN PLACE at same path -> MUST regenerate anchor!
     writeFileSync(join(workDir, 'inputs/person_image.png'), 'DIFFERENT_PERSON_BYTES_V2');
-    await pipeline.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipeline.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
+    expect(anchorGenCount).toBe(1);
+    expect(db.getAssetByRole('job-test', 'anchor_image')).toBeFalsy();
+    await pipeline.generateAnchorImage('job-test');
     expect(anchorGenCount).toBe(2);
 
     hub.close();
@@ -1045,10 +1052,11 @@ describe('ReplicationPipeline & helpers', () => {
       fetchImpl: makeStandardFetch([{ index: 0, newText: '新台词' }]),
     });
 
-    await pipeline.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipeline.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     expect(describeArgs).toContain('--no-sound-analysis');
     expect(describeArgs).not.toContain('--no-speech');
 
+    await pipeline.generateAnchorImage('job-test');
     // First produce generates host-talk.mp4
     await pipeline.runProduceStage('job-test', new AbortController().signal);
     expect(videoGenCount).toBe(1);
@@ -1474,7 +1482,7 @@ describe('ReplicationPipeline & helpers', () => {
     };
     const partialFetch = makeStandardFetch([{ index: 0, newText: '改写一' }]);
     const pipe = new ReplicationPipeline({ db: h.db, configStore: h.configStore, hub: h.hub, runner, fetchImpl: partialFetch });
-    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     const job = h.db.getJob('job-test');
     expect(job?.status).toBe('awaiting_confirm');
     expect(job?.plan?.rewriteWarning).toContain('缺失索引');
@@ -1581,19 +1589,19 @@ describe('ReplicationPipeline & helpers', () => {
       env: { HOME: dir, MAAS_BASE_URL: 'https://maas.example', MAAS_API_KEY: 'sk-test-123456' },
     });
     const pipeNoAsr = new ReplicationPipeline({ db, configStore: csNoAsr, hub, runner, fetchImpl: makeStandardFetch([{ index: 0, newText: '新句' }]) });
-    await pipeNoAsr.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipeNoAsr.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     expect(trimCount).toBe(1);
     expect(describeCount).toBe(1);
     expect(readFileSync(join(workDir, 'ref/.describe-key'), 'utf8').trim()).toMatch(/:0:(0|1):none:/);
 
     // Identical config + artifacts -> both trim and describe reused
-    await pipeNoAsr.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipeNoAsr.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     expect(trimCount).toBe(1);
     expect(describeCount).toBe(1);
 
     // Delete ref/measure.json -> re-runs describe WITHOUT redoing trim
     rmSync(join(workDir, 'ref/measure.json'));
-    await pipeNoAsr.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipeNoAsr.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     expect(trimCount).toBe(1);
     expect(describeCount).toBe(2);
 
@@ -1603,7 +1611,7 @@ describe('ReplicationPipeline & helpers', () => {
       env: { HOME: dir, MAAS_BASE_URL: 'https://maas.example', MAAS_API_KEY: 'sk-test-123456', POPOST_ASR_CMD: '/usr/bin/fake-asr' },
     });
     const pipeWithAsr = new ReplicationPipeline({ db, configStore: csWithAsr, hub, runner, fetchImpl: makeStandardFetch([{ index: 0, newText: '新句' }]) });
-    await pipeWithAsr.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipeWithAsr.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     expect(trimCount).toBe(1);
     expect(describeCount).toBe(3);
     expect(readFileSync(join(workDir, 'ref/.describe-key'), 'utf8').trim()).toMatch(/:1:(0|1):[a-f0-9]{16}:/);
@@ -1614,13 +1622,13 @@ describe('ReplicationPipeline & helpers', () => {
       env: { HOME: dir, MAAS_BASE_URL: 'https://maas.example', MAAS_API_KEY: 'sk-test-123456', POPOST_ASR_CMD: '/usr/bin/other-asr' },
     });
     const pipeOtherAsr = new ReplicationPipeline({ db, configStore: csOtherAsr, hub, runner, fetchImpl: makeStandardFetch([{ index: 0, newText: '新句' }]) });
-    await pipeOtherAsr.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipeOtherAsr.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     expect(trimCount).toBe(1);
     expect(describeCount).toBe(4);
 
     // Delete only template/template.json -> re-runs template save WITHOUT re-running describe
     rmSync(join(workDir, 'template/template.json'));
-    await pipeOtherAsr.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipeOtherAsr.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     expect(trimCount).toBe(1);
     expect(describeCount).toBe(4);
     expect(existsSync(join(workDir, 'template/template.json'))).toBe(true);
@@ -1629,10 +1637,10 @@ describe('ReplicationPipeline & helpers', () => {
     writeFileSync(key, readFileSync(key, 'utf8').replace(/^cuts-v2:/, ''));
     failSave = true;
     const previousSaves = saves;
-    await pipeOtherAsr.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipeOtherAsr.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     expect(db.getJob('job-test')?.status).toBe('failed');
     failSave = false;
-    await pipeOtherAsr.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipeOtherAsr.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     expect(trimCount).toBe(1);
     expect(describeCount).toBe(5);
     expect(saves).toBe(previousSaves + 2);
@@ -1933,7 +1941,7 @@ describe('ReplicationPipeline & helpers', () => {
       runner,
       fetchImpl: makeStandardFetch([{ index: 0, newText: 'Brew anywhere' }]),
     });
-    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     expect(textJsonExistedDuringDescribe).toBe(false);
     const afterAnalyze = db.getJob('job-test');
     expect(afterAnalyze?.plan?.detectedLanguage).toBe('en');
@@ -2046,7 +2054,7 @@ describe('ReplicationPipeline & helpers', () => {
         return { code: 0, stdout: '{}', stderr: '' };
       },
     });
-    await pipeLong.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipeLong.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     expect(hLong.db.getJob('job-test')?.status).toBe('failed');
     expect(hLong.db.getJob('job-test')?.errorMessage).toContain('60s');
     expect(longCalls).toBe(0);
@@ -2076,7 +2084,7 @@ describe('ReplicationPipeline & helpers', () => {
       },
       fetchImpl: makeStandardFetch([{ index: 0, newText: '你好' }]),
     });
-    await pipeShort.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipeShort.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     expect(hShort.db.listEvents('job-test', 50).some((e) => e.level === 'warn' && e.message.includes('3.0s'))).toBe(true);
     hShort.hub.close();
     hShort.db.close();
@@ -2310,7 +2318,7 @@ describe('ReplicationPipeline & helpers', () => {
       runner,
       fetchImpl: makeStandardFetch([{ index: 0, newText: '你好' }]),
     });
-    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     const broll = h.db.getJob('job-test')?.plan?.shots.find((s) => s.kind === 'broll');
     // 1920*0.45 = 864, 1080*0.8 = 864 -> square panel => 1:1
     expect(broll?.aspect).toBe('1:1');
@@ -2358,7 +2366,7 @@ describe('ReplicationPipeline & helpers', () => {
       fetchImpl: makeStandardFetch([{ index: 0, newText: 'Test' }]),
     });
 
-    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     const clipAbs = join(h.workDir, 'inputs/ref-clip.mp4');
     expect(existsSync(clipAbs)).toBe(true);
 
@@ -2412,7 +2420,7 @@ describe('ReplicationPipeline & helpers', () => {
     const anchorSpy = vi.spyOn(pipe, 'generateAnchorImage');
     const produceSpy = vi.spyOn(pipe, 'runProduceStage');
 
-    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     expect(anchorSpy).not.toHaveBeenCalled();
     expect(produceSpy).not.toHaveBeenCalled();
     expect(h.db.getJob('job-test')?.status).toBe('awaiting_confirm');
@@ -2609,14 +2617,15 @@ describe('ReplicationPipeline & helpers', () => {
       fetchImpl: makeStandardFetch([{ index: 0, newText: '你好' }]),
     });
 
-    // 1. Analyze writes host-anchor-prompt.txt matching rewritten anchorPrompt
-    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    // 1. Confirmed generation writes the rewritten anchor prompt.
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
+    await pipe.generateAnchorImage('job-test');
     const promptFile = join(h.workDir, 'inputs/host-anchor-prompt.txt');
     expect(readFileSync(promptFile, 'utf8')).toBe('室内书房定妆照');
 
     // 2. Delete prompt file & re-analyze with matching anchor key -> reuseAnchor backfills it
     rmSync(promptFile);
-    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     expect(readFileSync(promptFile, 'utf8')).toBe('室内书房定妆照');
 
     // 3. Edit job.plan.anchorPrompt without regenerating anchor -> runProduceStage fails BEFORE paid video gen
@@ -2850,7 +2859,7 @@ describe('ReplicationPipeline & helpers', () => {
           return { code: 0, stdout: '{}', stderr: '' };
         },
       });
-      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
       expect(describeHasKey).toBe(false);
       expect(existsSync(join(h.workDir, 'ref/.describe-key'))).toBe(false);
       expect(h.db.getJob('job-test')?.errorMessage).toContain('语音转写失败');
@@ -2869,7 +2878,7 @@ describe('ReplicationPipeline & helpers', () => {
         runner: async () => ({ code: 0, stdout: '', stderr: '' }),
       });
       h.db.updateJob('job-test', { status: 'queued', errorMessage: null });
-      await brokenPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      await brokenPipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
       expect(h.db.getJob('job-test')?.status).toBe('failed');
       expect(h.db.getJob('job-test')?.errorMessage).toContain('wrapper exploded');
     } finally {
@@ -2910,7 +2919,7 @@ describe('ReplicationPipeline & helpers', () => {
           return { code: 0, stdout: '{}', stderr: '' };
         },
       });
-      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
       expect(existsSync(join(h.workDir, 'ref/.describe-key'))).toBe(false);
       expect(h.db.getJob('job-test')?.status).toBe('failed');
       expect(h.db.getJob('job-test')?.errorMessage).toContain('语音转写失败');
@@ -2920,7 +2929,7 @@ describe('ReplicationPipeline & helpers', () => {
       h.db.updateJob('job-test', { status: 'queued', errorMessage: null });
       describeStdout =
         'warn: unclosed { "err\n{"speechKind":{"status":"failed","kinds":"unconfirmed","phrases":0},"soundReading":{"analysis":"failed","why":"bad \\"fmt\\""},"pictures":{"shots":1,"transitions":[],"note":"open"},"leftOut":[]}';
-      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
       expect(existsSync(join(h.workDir, 'ref/.describe-key'))).toBe(false);
       expect(h.db.getJob('job-test')?.status).toBe('failed');
       expect(h.db.getJob('job-test')?.errorMessage).toContain('语音转写失败');
@@ -3011,7 +3020,9 @@ describe('ReplicationPipeline & helpers', () => {
         return { code: 0, stdout: '{}', stderr: '' };
       },
     });
-    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
+    expect(anchorGenCalls).toBe(0);
+    await pipe.generateAnchorImage('job-test');
     expect(anchorGenCalls).toBe(1);
     expect(h.db.getAssetByRole('job-test', 'anchor_image')?.relPath).toBe('project/assets/host-anchor.png');
 
@@ -3020,7 +3031,7 @@ describe('ReplicationPipeline & helpers', () => {
     const cur = h.db.getJob('job-test')!;
     h.db.updateJob('job-test', { result: { ...(cur.result ?? {}), anchorImageUrl: undefined } });
 
-    await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+    await pipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
     expect(anchorGenCalls).toBe(1);
     const backfilled = h.db.getAssetByRole('job-test', 'anchor_image');
     expect(backfilled?.relPath).toBe('project/assets/host-anchor.png');
@@ -3276,21 +3287,21 @@ describe('ReplicationPipeline & helpers', () => {
       });
 
       // 1) Truncated stdout + ref/speech.json status='failed' must NOT cache ref/.describe-key
-      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
       expect(existsSync(join(h.workDir, 'ref/.describe-key'))).toBe(false);
       expect(h.db.getJob('job-test')?.errorMessage).toContain('asr timeout on disk');
 
       // 2) Truncated stdout + missing ref/speech.json must NOT cache ref/.describe-key
       describeMode = 'missing-and-corrupt';
       h.db.updateJob('job-test', { status: 'queued', errorMessage: null });
-      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
       expect(existsSync(join(h.workDir, 'ref/.describe-key'))).toBe(false);
       expect(h.db.getJob('job-test')?.errorMessage).toContain('缺少 ref/speech.json');
 
       // 3) Seed a real matching ref/.describe-key via a valid describe run, verify cache hit, then poison ref/speech.json
       describeMode = 'recover';
       h.db.updateJob('job-test', { status: 'queued', errorMessage: null });
-      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
       const markerPath = join(h.workDir, 'ref/.describe-key');
       expect(existsSync(markerPath)).toBe(true);
       const realKey = readFileSync(markerPath, 'utf8');
@@ -3298,7 +3309,7 @@ describe('ReplicationPipeline & helpers', () => {
 
       // Healthy cache hit keeps describeRuns unchanged
       h.db.updateJob('job-test', { status: 'queued', errorMessage: null });
-      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
       expect(describeRuns).toBe(runsAfterSeed);
 
       // Now keep the exact matching ref/.describe-key while poisoning ref/speech.json on disk
@@ -3308,7 +3319,7 @@ describe('ReplicationPipeline & helpers', () => {
         'utf8',
       );
       h.db.updateJob('job-test', { status: 'queued', errorMessage: null });
-      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal);
+      await asrPipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
       expect(describeRuns).toBe(runsAfterSeed + 1);
       expect(readFileSync(markerPath, 'utf8')).toBe(realKey);
     } finally {
@@ -3352,7 +3363,7 @@ describe('ReplicationPipeline & helpers', () => {
           return { code: 1, stdout: '', stderr: 'Duration: 00:00:06.00' };
         },
       });
-      await pipe.runAnalyzeStage('job-test', new AbortController().signal);
+      await pipe.runAnalyzeStage('job-test', new AbortController().signal, 'demo-llm');
       const trimCall = seenRedacts.find((c) => c.cmd === 'ffmpeg' && c.args.includes('ref-clip.mp4.tmp'));
       expect(trimCall?.redact).toBe(secret);
       expect(h.db.getJob('job-test')?.errorMessage).toContain('[REDACTED]');

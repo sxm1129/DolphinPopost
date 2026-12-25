@@ -149,6 +149,16 @@ function normalizeRefList(list) {
     .filter(Boolean);
 }
 
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function validVideoQuote(quote) {
+  return typeof quote?.id === 'string' && quote.id.trim() !== '' && quote.id === quote.id.trim() &&
+    typeof quote.expiresAt === 'string' && Number.isFinite(Date.parse(quote.expiresAt)) &&
+    typeof quote.bodyHash === 'string' && SHA256_HEX.test(quote.bodyHash) &&
+    typeof quote.key === 'string' && UUID.test(quote.key);
+}
+
 function isAmbiguousSubmitStatus(status) {
   return status === 408 || (status >= 500 && status <= 599);
 }
@@ -260,6 +270,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       deadline: opts.deadline,
       nowImpl,
       isDownload: Boolean(opts.isDownload),
+      maxRedirects: opts.maxRedirects,
     });
 
   const downloadTo = async (rawUrl, target, mediaKind, deadline) => {
@@ -797,6 +808,13 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
     }
 
     // kind === 'video'
+    const quote = req.maasQuote;
+    if (quote !== undefined && !validVideoQuote(quote)) {
+      return errorResult('VIDEO_QUOTE_INVALID', 'Invalid video quote or idempotency key', false, apiKey);
+    }
+    // Keep the receipt resumable without the quote, but never substitute another paid intent.
+    const quoteHash = quote && createHash('sha256')
+      .update(JSON.stringify([quote.id, quote.key, quote.bodyHash, quote.expiresAt])).digest('hex');
     const videoModel = String(env.MAAS_VIDEO_MODEL || '').trim();
     if (!videoModel) {
       return errorResult('BAD_CONFIG', 'MAAS_VIDEO_MODEL is not set', false, apiKey);
@@ -883,7 +901,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       try {
         saved = JSON.parse(readFileSync(jobFile, 'utf8'));
       } catch (err) {
-        if (err && typeof err === 'object' && err.code === 'EISDIR') {
+        if (!quote && req.resumeOnly !== true && err && typeof err === 'object' && err.code === 'EISDIR') {
           skipNonFileSidecar = true;
         } else {
           return errorResult(
@@ -911,6 +929,11 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
             apiKey,
           );
         }
+        if ((saved.quoteHash !== undefined && (typeof saved.quoteHash !== 'string' || !SHA256_HEX.test(saved.quoteHash))) ||
+            (quote && saved.quoteHash !== quoteHash) ||
+            (saved.quoteHash && saved.reqHash !== reqHash)) {
+          return errorResult('OUTCOME_UNKNOWN', 'Existing video receipt does not match this quote or input', false, apiKey);
+        }
         if (saved.reqHash === reqHash) {
           jobId = savedJobId;
           const savedCreatedAtMs = Date.parse(saved.createdAt);
@@ -918,6 +941,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
           jobState = {
             jobId,
             reqHash,
+            ...(saved.quoteHash ? { quoteHash: saved.quoteHash } : {}),
             model: typeof saved.model === 'string' && saved.model ? saved.model : videoModel,
             createdAt: Number.isFinite(savedCreatedAtMs) ? saved.createdAt : new Date(nowImpl()).toISOString(),
             hasSeenJob: Boolean(saved.hasSeenJob),
@@ -944,6 +968,9 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
     let freshSubmit = false;
     let initialState = null;
     if (!jobId) {
+      if (req.resumeOnly === true) {
+        return errorResult('JOB_NOT_FOUND', 'No matching video receipt to resume', false, apiKey);
+      }
       const body = {
         model: videoModel,
         prompt: req.prompt,
@@ -974,16 +1001,26 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         body[refAudiosField] = refAudios.map(encodeRefWithTotalCap);
       }
 
-      const submitHeaders = sendIdempotencyKey
-        ? { ...jsonHeaders, 'Idempotency-Key': reqHash }
+      if (quote) {
+        if (createHash('sha256').update(JSON.stringify(body)).digest('hex') !== quote.bodyHash) {
+          return errorResult('VIDEO_QUOTE_CHANGED', 'Video inputs differ from the confirmed quote', false, apiKey);
+        }
+        body.quote_id = quote.id;
+      }
+      const submitBody = JSON.stringify(body);
+      if (quote && Date.parse(quote.expiresAt) <= nowImpl()) {
+        return errorResult('VIDEO_QUOTE_EXPIRED', 'Video quote expired before submission', false, apiKey);
+      }
+      const submitHeaders = quote || sendIdempotencyKey
+        ? { ...jsonHeaders, 'Idempotency-Key': quote?.key ?? reqHash }
         : jsonHeaders;
       let res;
       try {
-        res = await fetchSafe(`${baseUrl}/v1/videos/generations`, {
+        res = await fetchSafe(`${baseUrl}/v1/${quote ? 'video' : 'videos'}/generations`, {
           method: 'POST',
           headers: submitHeaders,
-          body: JSON.stringify(body),
-        });
+          body: submitBody,
+        }, quote ? { maxRedirects: 0 } : {});
       } catch (err) {
         if (err && typeof err === 'object' && err.retryable === false) {
           throw err;
@@ -992,7 +1029,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
           return errorResult(
             err?.code || 'CONNECT_FAILED',
             `Video submit could not connect: ${err instanceof Error ? err.message : String(err)}`,
-            true,
+            !quote,
             apiKey,
           );
         }
@@ -1016,7 +1053,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         return errorResult(
           `HTTP_${res.status}`,
           `Video submit failed (${res.status}): ${safeSnippet(errText, 300, apiKey)}`,
-          res.status === 429,
+          !quote && res.status === 429,
           apiKey,
         );
       }
@@ -1051,6 +1088,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       jobState = {
         jobId,
         reqHash,
+        ...(quoteHash ? { quoteHash } : {}),
         model: videoModel,
         createdAt: new Date(nowImpl()).toISOString(),
         hasSeenJob: false,
@@ -1061,11 +1099,13 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       initialState = created;
     }
 
+    const quoted = Boolean(jobState.quoteHash);
+    const jobUrl = `${baseUrl}/v1/${quoted ? 'video/jobs' : 'videos/generations'}/${encodeURIComponent(jobId)}`;
     const pollOnce = async (deadline) =>
       withTransientRetry(
         async () => {
           const res = await fetchSafe(
-            `${baseUrl}/v1/videos/generations/${encodeURIComponent(jobId)}`,
+            jobUrl,
             {
               method: 'GET',
               headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
@@ -1172,7 +1212,8 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
           result: errorResult(code, `Video job ${jobId} failed: ${safeSnippet(errPayload, 300, apiKey)}`, false, apiKey),
         };
       }
-      const videoUrl = extractMediaUrl(state, 'video_url');
+      const videoUrl = extractMediaUrl(state, 'video_url') ||
+        (quoted && TERMINAL_SUCCESS_STATES.has(rawStatus) ? `${jobUrl}/result` : '');
       if (videoUrl && (TERMINAL_SUCCESS_STATES.has(rawStatus) || rawStatus === '')) {
         try {
           await downloadTo(videoUrl, outFile, 'video', deadline);
@@ -1193,7 +1234,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
           done: true,
           result: {
             exitCode: 0,
-            stdout: JSON.stringify({ ...(credits !== undefined ? { credits } : {}), task: jobId }),
+            stdout: JSON.stringify({ ...(credits !== undefined ? { credits } : {}), task: jobId, ...(quoted ? { quoted } : {}) }),
             stderr: '',
           },
         };

@@ -93,3 +93,19 @@
 .wb-edit-actions > :first-child {
   margin-right: auto;
 }
+
+.wb-edit-marks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-1);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-edit-marks [aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text-0);
+}

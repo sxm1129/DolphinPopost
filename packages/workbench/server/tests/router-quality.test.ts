@@ -9,11 +9,11 @@ import { productionQuoteKey, QUALITY_POLICY_VERSION, selectionContext, type JobP
 import { ConfigStore } from '../config.ts';
 import { WorkbenchDb } from '../db.ts';
 import { JobEventHub } from '../event-hub.ts';
-import { ReplicationPipeline } from '../pipeline.ts';
+import { QUALITY_DELIVERY_BLOCK, ReplicationPipeline } from '../pipeline.ts';
 import { JobQueue } from '../queue.ts';
 import { mapReferenceShots } from '../reference-shots.ts';
 import { createRequestHandler } from '../router.ts';
-import { sourceEditPlan, sourceEditRequest } from '../source-edit.ts';
+import { reusablePortrait, sourceEditPlan, sourceEditRequest } from '../source-edit.ts';
 import { visualStamp } from '../vision.ts';
 import { StudioProcessPool } from '../studio-pool.ts';
 
@@ -53,7 +53,21 @@ async function setup(composite = 0.8, vision = { reverse: false }) {
   const queue = new JobQueue(1);
   const server = createServer(createRequestHandler({
     db, hub, configStore, pipeline, queue, studioPool: new StudioProcessPool(60000, 5000),
-    fetchImpl: async () => Response.json({ data: {} }),
+    fetchImpl: async url => {
+      const path = String(url);
+      const model = db.listJobs(1,0)[0]?.models.video;
+      if (path.endsWith('/models')) return Response.json({ data: [
+        { id: 'vision-test', input_modalities: ['text','image'], output_modality:'text', supports_json_mode:true, available:true },
+      ] });
+      if (path.endsWith('/integration-profile')) return Response.json({ data: {
+        model_name: model, profile_revision: 'v1', scenarios: [], parameters: {}, media_limits: {},
+      } });
+      if (path.endsWith('/generations/preflight')) return Response.json({ data: {
+        model_name: model, profile_revision: 'v1', quote_id: 'private-quote', currency: 'CNY',
+        estimated_cost_amount: '2', reserve_amount: '3', expires_at: new Date(Date.now()+60_000).toISOString(),
+      } });
+      return Response.json({ data: {} });
+    },
   }));
   cleanups.push(async () => {
     hub.close();
@@ -163,6 +177,28 @@ it('binds a user box to one uploaded source and expires the old analysis when it
   expect(db.getJob(job.id)?.editBox).toBeUndefined();
 });
 
+it('persists same-subject marks together, rejects stale or invalid extra frames, and invalidates old quotes', async () => {
+  const { call, db, job } = await setupEdit();
+  const a = { assetId: 'ref_video', atSec: 1, x: .15, y: .2, w: .25, h: .5 };
+  const b = { ...a, atSec: 4, x: .55 };
+  const patch = (additional: unknown, context = selectionContext(db.getJob(job.id)!)) =>
+    call('', { editTarget: 'person', editBox: { ...a, additional }, selectionContext: context }, 'PATCH');
+  const old = selectionContext(db.getJob(job.id)!);
+  for (const bad of [null, [a], [{ ...b, assetId: 'old' }], [{ ...b, atSec: 6 }], [{ ...b, x: .99 }],
+    [{ ...b, additional: [a] }], Array.from({ length: 12 }, (_, i) => ({ ...b, atSec: 2+i*.2 }))]) {
+    expect((await patch(bad)).status).toBe(400);
+  }
+  expect((await patch([b])).status).toBe(200);
+  const saved = db.getJob(job.id)!;
+  expect(saved.editBox).toEqual({ ...a, additional: [b] });
+  expect((await patch([], old)).status).toBe(409);
+  const changed = { ...b, x: .4 };
+  expect((await patch([changed])).status).toBe(200);
+  expect(productionQuoteKey(db.getJob(job.id)!)).not.toEqual(productionQuoteKey(saved));
+  expect((await patch([])).status).toBe(200);
+  expect(db.getJob(job.id)?.editBox).toEqual(a);
+});
+
 it('binds generation, confirmation and conflict handling to the explicit edit scope', async () => {
   const { db, job, call, plan: auto, configStore } = await setupEdit();
   const chosen = db.updateJob(job.id, { editTarget: 'object', topic: '镜头中央的车，亮绿色' })!;
@@ -248,8 +284,9 @@ it('preserves the bound source edit inputs and measured shot count when editing 
   expect(saved.estimate?.omittedCosts?.join('')).not.toMatch(/LLM|定妆/);
   const confirmedQuote = productionQuoteKey(saved, configStore.getResolved());
   expect((await call('produce', { ...confirmation, confirmedQuote })).status).toBe(409);
-  expect((await call('produce', { ...confirmation, confirmedQuote, confirmedPlan: saved.plan,
-    planVersion: saved.plan!.planVersion })).status).toBe(202);
+  const fresh = { ...confirmation, confirmedQuote, confirmedPlan: saved.plan, planVersion: saved.plan!.planVersion };
+  const { preflight } = await (await call('edit-preflight', fresh)).json() as { preflight: { ticket: string } };
+  expect((await call('produce', { ...fresh, editTicket: preflight.ticket })).status).toBe(202);
 });
 
 it('checks every source edit confirmation and binds the queued job to the confirmed plan and quote', async () => {
@@ -259,7 +296,14 @@ it('checks every source edit confirmation and binds the queued job to the confir
   }
   expect((await call('produce', { ...confirmation, confirmedPlan: { ...plan, editInputKey: 'b'.repeat(64) } })).status).toBe(409);
   expect(produce).not.toHaveBeenCalled();
-  expect((await call('produce', confirmation)).status).toBe(202);
+  expect((await call('produce', confirmation)).status).toBe(409);
+  const response = await call('edit-preflight', confirmation);
+  expect(response.status).toBe(200);
+  const { preflight } = await response.json() as { preflight: { ticket: string } };
+  expect(preflight).toMatchObject({ mode: 'quoted', estimated: '2', reserve: '3' });
+  expect(JSON.stringify(preflight)).not.toContain('private-quote');
+  expect((await call('produce', { ...confirmation, editTicket: 'wrong' })).status).toBe(409);
+  expect((await call('produce', { ...confirmation, editTicket: preflight.ticket })).status).toBe(202);
   expect(produce).toHaveBeenCalledTimes(1);
   const confirmed = produce.mock.calls[0]![3]!;
   const queued = db.getJob(job.id)!;
@@ -280,7 +324,8 @@ it('keeps a reviewed edit for a repeated selection and accepts a newly confirmed
   ], totalCny: 100000 } })!;
   expect((await call('produce', confirmation)).status).toBe(409);
   const confirmedQuote = productionQuoteKey(expensive, configStore.getResolved());
-  expect((await call('produce', { ...confirmation, confirmedQuote })).status).toBe(202);
+  const { preflight } = await (await call('edit-preflight', { ...confirmation, confirmedQuote })).json() as { preflight: { ticket:string } };
+  expect((await call('produce', { ...confirmation, confirmedQuote, editTicket:preflight.ticket })).status).toBe(202);
 });
 
 it('invalidates edits on a missing or replaced target and on changing back to replication', async () => {
@@ -377,11 +422,13 @@ it('blocks an opposite direction on list, detail and approval, then remeasures o
     expect(q.issues[0]?.repairs?.['host-seg-02']).toContain('向右');
     expect(q.canApprove).toBeFalsy();
   }
+  expect(db.getJob(job.id)?.result?.limitations).toContain(QUALITY_DELIVERY_BLOCK);
   expect((await call('quality/approve', failed)).status).toBe(409);
   writeFileSync(out, 'corrected');
   vision.reverse = false;
   expect((await call('quality/recheck')).status).toBe(200);
   expect(db.getJob(job.id)!.result!.quality).toMatchObject({ status: 'accepted', issues: [] });
+  expect(db.getJob(job.id)?.result?.limitations ?? []).not.toContain(QUALITY_DELIVERY_BLOCK);
   expect(produce).not.toHaveBeenCalled();
 });
 
@@ -583,4 +630,91 @@ it('invalidates the old acceptance and reviews the actual Studio export on sync'
   expect(quality.manual).toBeUndefined();
   expect((await call('quality/approve', receipt)).status).toBe(409);
   expect(produce).not.toHaveBeenCalled();
+});
+
+it('allows a portrait analysis only for people, without enabling paid generation', async () => {
+  const { call, pipeline, plan } = await setupEdit();
+  const analyze = vi.spyOn(pipeline, 'runAnalyzeStage').mockResolvedValue();
+  const produce = vi.spyOn(pipeline, 'runProduceStage').mockResolvedValue();
+  expect((await call('plan', { plan: { ...plan, portraitEdit: true } }, 'PATCH')).status).toBe(409);
+  expect((await call('analyze', { portraitEdit: true })).status).toBe(400);
+  expect((await call('', { editTarget: 'person' }, 'PATCH')).status).toBe(200);
+  expect((await call('analyze', { portraitEdit: 'yes' })).status).toBe(400);
+  expect(analyze).not.toHaveBeenCalled();
+  expect((await call('analyze', { portraitEdit: true })).status).toBe(202);
+  expect(analyze).toHaveBeenCalledWith(expect.any(String), expect.any(AbortSignal), '', true);
+  expect(produce).not.toHaveBeenCalled();
+});
+
+
+it('binds visual director consent to the provider, uploaded video, exact trim and vision catalog', async () => {
+  const { call, pipeline, jobs, db, job, configStore } = await setupEdit();
+  const analyze = vi.spyOn(pipeline, 'runAnalyzeStage').mockResolvedValue();
+  await call('', { editTarget: 'person' }, 'PATCH');
+  const { directorScope } = await (await fetch(jobs.replace('/jobs','/maas/models'))).json() as {directorScope?:string};
+  expect(directorScope).toBeTruthy();
+  const confirmVision = { model: 'vision-test', scope: directorScope, asset: 'ref_video', start: 0, end: 6,
+    updatedAt: db.getJob(job.id)!.updatedAt };
+  const run = (vision: unknown) => call('analyze', { portraitEdit:true, director:true, confirmVision:vision });
+  expect((await call('analyze',{ confirmVision })).status).toBe(400);
+  for (const bad of [{ asset:'other' },{ start:1 },{ end:5 },{ scope:'other' },{ model:'other' },{ updatedAt:'stale' }]) {
+    expect((await run({ ...confirmVision, ...bad })).status).toBe(409);
+  }
+  expect(analyze).not.toHaveBeenCalled();
+  expect((await run(confirmVision)).status).toBe(202);
+  expect(analyze).toHaveBeenCalledWith(job.id, expect.any(AbortSignal), '', true,
+    expect.objectContaining({ model:'vision-test' }));
+  const verify = analyze.mock.calls[0]![4]!.verifyConsent!;
+  const original = configStore.getResolved();
+  expect(verify(original)).toBe(true);
+  configStore.update({ baseUrl:'https://other.example.invalid', apiKey:'other' });
+  const captured = configStore.getResolved();
+  expect(verify(original)).toBe(false);
+  configStore.update({ baseUrl:original.baseUrl, apiKey:original.apiKey });
+  expect(verify(captured)).toBe(false);
+  expect((await run(confirmVision)).ok).toBe(false);
+});
+
+it('keeps local direction independent of paid analysis and automatic production', async () => {
+  const { call, pipeline, job, produce } = await setupEdit();
+  const analyze = vi.spyOn(pipeline, 'runAnalyzeStage').mockResolvedValue();
+  await call('', { editTarget:'person' }, 'PATCH');
+  expect((await call('analyze', { portraitEdit:true, director:true })).status).toBe(202);
+  expect(analyze).toHaveBeenCalledWith(job.id, expect.any(AbortSignal), '', true, {});
+  expect(produce).not.toHaveBeenCalled();
+});
+
+it('reuses a portrait track only for the same verified clip bytes, trim, portrait and selection', async () => {
+  const { db, job } = await setupEdit();
+  const box = {assetId:'ref_video',atSec:1,x:.1,y:.1,w:.8,h:.8};
+  const current = db.updateJob(job.id, { editTarget:'person', editBox:box })!;
+  const run = (n:number) => [...Array(Math.floor(n/255)).fill(255), n%255];
+  const mask = Buffer.from([...run(384*100+120),100,...run(384*116-220)]).toString('base64');
+  const track = { label:0, segmentation:'sam2' as const, points:Array.from({length:48},(_,i)=>({
+    t:i/8,box:[.1,.1,.8,.8] as [number,number,number,number], others:[], mask,
+  })) };
+  const plan = sourceEditPlan(current,6,2,1080,1920,'9:16',track,undefined,true);
+  const prior = { ...current,plan };
+  expect(reusablePortrait(prior)?.track).toBe(track);
+  expect(reusablePortrait({ ...prior,trimEndSec:5 })).toBeUndefined();
+  expect(reusablePortrait({ ...prior,editBox:{...box,atSec:2} })).toBeUndefined();
+  writeFileSync(join(job.workDir,'inputs/ref-clip.mp4'),'different');
+  expect(reusablePortrait(prior)).toBeUndefined();
+  writeFileSync(join(job.workDir,'inputs/ref-clip.mp4'),'input');
+  writeFileSync(join(job.workDir,'inputs/person_image.png'),'different');
+  expect(reusablePortrait(prior)).toBeUndefined();
+});
+
+
+it('refuses stale director mode switches and uploads before destroying another window’s plan', async () => {
+  const { call, job, db, jobs } = await setupEdit();
+  const old = db.getJob(job.id)!;
+  const current = db.updateJob(job.id, { editTarget:'object', topic:'new' })!;
+  expect((await call('', { editTarget:'person', anchorStrategy:'source_edit',
+    selectionContext:selectionContext(old) },'PATCH')).status).toBe(409);
+  const upload = await fetch(jobs + '/' + job.id + '/upload?role=person_image&filename=target.png',
+    { method:'POST',headers:{'X-Workbench-Revision':'stale'},body:'different' });
+  expect(upload.status).toBe(409);
+  expect(db.getJob(job.id)?.plan).toEqual(current.plan);
+  expect(db.getJob(job.id)?.editTarget).toBe('object');
 });

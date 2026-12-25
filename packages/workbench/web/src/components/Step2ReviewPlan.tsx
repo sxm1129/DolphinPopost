@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { EDIT_RULE, MAX_PLANNED_CLIPS, productionQuoteKey } from '../../../shared/types.ts';
+import { defaultVideoModel, pickSupportedVideoResolution, resolveVideoModel } from '../../../shared/portrait-model.ts';
 import type {
   AnchorStrategy,
   GroupedModels,
+  JobModels,
   JobPlan,
   JobRecord,
   PlannedShot,
@@ -15,11 +17,15 @@ import {
   formatEstimatePrice,
   type BeatWithMeta,
   type PlanWithMeta,
+  type TicketedEdit,
   withCacheBuster,
 } from '../api.ts';
 import { getAnchorStrategyBoundaryConfirmMessage } from '../hooks/useJobDraft.ts';
+import { PortraitModel, portraitChoice } from './PortraitModel.tsx';
 import { ModelPicker } from './SettingsDrawer.tsx';
 import { ClipCostReview, ClipReference, SourceEditCostReview, isActiveClip } from './ClipReview.tsx';
+import { DirectorReview } from './DirectorPlan.tsx';
+import { EditPreflightReview } from './EditPreflightReview.tsx';
 import { TrackReview } from './EditSelection.tsx';
 
 export const MAX_ANCHOR_PROMPT_LEN = 2000;
@@ -98,6 +104,7 @@ export interface ConfirmBlockersInput {
   rewriteWarningAcked: boolean;
   config?: WorkbenchPublicConfig | null;
   videoModel: string;
+  fallbackVideoModel?: string;
   ttsModel: string;
   studioModifiedAt?: string | null;
   anchorPromptStale?: boolean;
@@ -108,9 +115,7 @@ export const MAX_HOST_SEGMENTS = 6;
 export const MAX_BROLL_CLIPS = 5;
 
 export function requiresMultiShotCostConfirm(plan: JobPlan): boolean {
-  return Boolean(plan.editInputKey || plan.referenceShots?.length) ||
-    plan.shots.filter((s) => s.kind === 'host_talk').length > 1 ||
-    plan.shots.some((s) => s.kind !== 'host_talk' && isActiveClip(plan, s));
+  return plan.shots.some((s) => s.kind === 'host_talk' || isActiveClip(plan, s));
 }
 
 export function computeSecondaryShotDuration(startSec: number, endSec: number, maxClipSec = 15): number {
@@ -232,13 +237,13 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
     }
   }
   if (missingAnchor) {
-    blockers.push('请先重新生成定妆照，或将定妆策略切换为原图直出');
+    blockers.push('请先生成定妆照，或选择原图直出');
   }
   if (anchorPromptStale) {
     blockers.push('定妆提示词已修改，请先点击「重新生成定妆照」或恢复原提示词');
   }
   if (input.plan.rewriteWarning && !input.rewriteWarningAcked) {
-    blockers.push('请先勾选确认已检查回退/拼凑文案');
+    blockers.push('请先确认已核对脚本和画面');
   }
   if (input.plan.anchorPrompt.length > MAX_ANCHOR_PROMPT_LEN) {
     blockers.push(
@@ -246,7 +251,11 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
     );
   }
   if (input.config) {
-    const effectiveVideo = input.videoModel.trim() || input.config.defaults.video.trim();
+    const effectiveVideo =
+      input.videoModel.trim() ||
+      input.config.defaults.video.trim() ||
+      input.fallbackVideoModel?.trim() ||
+      '';
     const effectiveTts = input.ttsModel.trim() || input.config.defaults.tts.trim();
     if (!input.config.baseUrl.trim() || !input.config.hasApiKey) {
       blockers.push('尚未配置 MaaS Base URL 或 API Key，请先在右上角完成设置');
@@ -368,11 +377,14 @@ export function Step2ReviewPlan({
   const [voiceMode, setVoiceMode] = useState<VoiceMode>(job.voiceMode);
   const [anchorStrategy, setAnchorStrategy] = useState<AnchorStrategy>(job.anchorStrategy);
   const [imageModel, setImageModel] = useState(job.models.image);
+  const [videoModel, setVideoModel] = useState(job.models.video);
+  const [videoResolution, setVideoResolution] = useState<JobModels['videoResolution']>(job.models.videoResolution);
   const [rewriteWarningAcked, setRewriteWarningAcked] = useState(false);
   const [saving, setSaving] = useState(false);
   const [regenLoading, setRegenLoading] = useState(false);
   const [producing, setProducing] = useState(false);
   const [showCostConfirm, setShowCostConfirm] = useState(false);
+  const [gapsAccepted, setGapsAccepted] = useState(false);
   const [redoSelection, setRedoSelection] = useState<string[]>([]);
   const costDialogRef = useRef<HTMLDivElement>(null);
   const costPrevFocusRef = useRef<HTMLElement | null>(null);
@@ -391,6 +403,8 @@ export function Step2ReviewPlan({
   const anchorStrategyDirtyRef = useRef(false);
   const confirmedAnchorStrategyCrossRef = useRef<AnchorStrategy | null>(null);
   const imageModelDirtyRef = useRef(false);
+  const videoModelDirtyRef = useRef(false);
+  const videoResolutionDirtyRef = useRef(false);
   const voiceModeDirtyRef = useRef(false);
   const lastSavedVoiceModeRef = useRef<VoiceMode>(job.voiceMode);
   const pendingSaveCountRef = useRef(0);
@@ -401,6 +415,11 @@ export function Step2ReviewPlan({
   const voiceModeRef = useRef<VoiceMode>(voiceMode);
   const anchorStrategyRef = useRef<AnchorStrategy>(anchorStrategy);
   const imageModelRef = useRef<string>(imageModel);
+  const videoModelRef = useRef<string>(videoModel);
+  const videoResolutionRef = useRef<JobModels['videoResolution']>(videoResolution);
+  const recommendedVideo = defaultVideoModel(models) ?? '';
+  const recommendedVideoRef = useRef(recommendedVideo);
+  const modelsMetaRef = useRef(models.meta);
   const isLockedRef = useRef(isLocked);
   const prevIsLockedRef = useRef(isLocked);
   const regenLoadingRef = useRef(regenLoading);
@@ -416,6 +435,10 @@ export function Step2ReviewPlan({
   voiceModeRef.current = voiceMode;
   anchorStrategyRef.current = anchorStrategy;
   imageModelRef.current = imageModel;
+  videoModelRef.current = videoModel;
+  videoResolutionRef.current = videoResolution;
+  recommendedVideoRef.current = recommendedVideo;
+  modelsMetaRef.current = models.meta;
   isLockedRef.current = isLocked;
   regenLoadingRef.current = regenLoading;
   producingRef.current = producing;
@@ -433,7 +456,12 @@ export function Step2ReviewPlan({
 
   const syncMetaDirty = useCallback(() => {
     if (!mountedRef.current) return;
-    setMetaDirty(anchorStrategyDirtyRef.current || imageModelDirtyRef.current);
+    setMetaDirty(
+      anchorStrategyDirtyRef.current ||
+        imageModelDirtyRef.current ||
+        videoModelDirtyRef.current ||
+        videoResolutionDirtyRef.current,
+    );
   }, []);
 
   // Reset dirty flags when job transitions into locked running status
@@ -446,6 +474,8 @@ export function Step2ReviewPlan({
       anchorStrategyDirtyRef.current = false;
       confirmedAnchorStrategyCrossRef.current = null;
       imageModelDirtyRef.current = false;
+      videoModelDirtyRef.current = false;
+      videoResolutionDirtyRef.current = false;
       voiceModeDirtyRef.current = false;
       setMetaDirty(false);
       setVoiceModeDirty(false);
@@ -465,13 +495,17 @@ export function Step2ReviewPlan({
         onErrorRef.current('编辑指令已在其他窗口更新。请复制保留本地修改，刷新后重新核对。');
         return;
       }
+      // The plan event can beat the PATCH response. Keep a matching prompt in review.
+      const ownSave = pendingSaveCountRef.current > 0 && serverPlan?.editInputKey &&
+        serverPlan.editInputKey === planRef.current?.editInputKey &&
+        serverPlan.shots[0]?.prompt === planRef.current.shots[0]?.prompt;
       lastServerFpRef.current = nextFp;
       planRef.current = serverPlan;
       setPlan(serverPlan);
       isDirtyRef.current = false;
       setIsDirty(false);
       setRewriteWarningAcked(false);
-      setShowCostConfirm(false);
+      if (!ownSave) setShowCostConfirm(false);
       setRedoSelection([]);
     }
   }, [serverPlan]);
@@ -544,6 +578,18 @@ export function Step2ReviewPlan({
     }
   }, [job.models.image]);
 
+  useEffect(() => {
+    if (!videoModelDirtyRef.current) {
+      setVideoModel(job.models.video);
+    }
+  }, [job.models.video]);
+
+  useEffect(() => {
+    if (!videoResolutionDirtyRef.current) {
+      setVideoResolution(job.models.videoResolution);
+    }
+  }, [job.models.videoResolution]);
+
   const anyDirty = isDirty || metaDirty || voiceModeDirty;
 
   useEffect(() => {
@@ -578,8 +624,18 @@ export function Step2ReviewPlan({
           const isVoiceModeSave = overrideVoiceMode !== undefined;
           let sendAnchorStrategy = anchorStrategyDirtyRef.current;
           const sendImageModel = imageModelDirtyRef.current;
+          const sendVideoModel = videoModelDirtyRef.current;
+          const sendVideoResolution = videoResolutionDirtyRef.current;
           const submittedStrategy = anchorStrategyRef.current;
           const submittedImageModel = imageModelRef.current;
+          const submittedVideoModel = videoModelRef.current;
+          const submittedVideoResolution = videoResolutionRef.current;
+          const fallbackVideo = recommendedVideoRef.current;
+          const autoBindVideo =
+            Boolean(opts?.allowDuringProduce) &&
+            !submittedVideoModel.trim() &&
+            !config?.defaults.video.trim() &&
+            Boolean(fallbackVideo);
 
           let strategyCrossCancelled = false;
           if (sendAnchorStrategy) {
@@ -607,7 +663,14 @@ export function Step2ReviewPlan({
             if (opts?.allowDuringProduce) {
               return false;
             }
-            if (overrideVoiceMode === undefined && !isDirtyRef.current && !sendImageModel && !voiceModeDirtyRef.current) {
+            if (
+              overrideVoiceMode === undefined &&
+              !isDirtyRef.current &&
+              !sendImageModel &&
+              !sendVideoModel &&
+              !sendVideoResolution &&
+              !voiceModeDirtyRef.current
+            ) {
               return true;
             }
           }
@@ -618,11 +681,27 @@ export function Step2ReviewPlan({
           if (mountedRef.current && jobIdRef.current === jobIdAtStart) onErrorRef.current('');
           let metaCommitted = false;
           try {
-            // Persist anchorStrategy / imageModel edits via updateJob so they are never silently dropped
-            if (sendAnchorStrategy || sendImageModel) {
+            // Persist anchorStrategy / model edits via updateJob so they are never silently dropped
+            if (sendAnchorStrategy || sendImageModel || sendVideoModel || sendVideoResolution || autoBindVideo) {
               const metaPatch: Parameters<typeof api.updateJob>[1] = {};
               if (sendAnchorStrategy) metaPatch.anchorStrategy = submittedStrategy;
-              if (sendImageModel) metaPatch.models = { image: submittedImageModel };
+              const modelsPatch: Partial<JobModels> = {};
+              if (sendImageModel) modelsPatch.image = submittedImageModel;
+              if (sendVideoModel) {
+                modelsPatch.video = submittedVideoModel;
+              } else if (autoBindVideo) {
+                modelsPatch.video = fallbackVideo;
+              }
+              if (sendVideoResolution) {
+                modelsPatch.videoResolution = submittedVideoResolution;
+              } else if (autoBindVideo) {
+                const autoRes = pickSupportedVideoResolution(
+                  modelsMetaRef.current?.[fallbackVideo],
+                  submittedVideoResolution,
+                );
+                if (autoRes !== submittedVideoResolution) modelsPatch.videoResolution = autoRes;
+              }
+              if (Object.keys(modelsPatch).length > 0) metaPatch.models = modelsPatch;
               const metaRes = await api.updateJob(jobIdAtStart, metaPatch);
               if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return false;
               metaCommitted = true;
@@ -632,6 +711,12 @@ export function Step2ReviewPlan({
               }
               if (sendImageModel && imageModelRef.current === submittedImageModel) {
                 imageModelDirtyRef.current = false;
+              }
+              if (sendVideoModel && videoModelRef.current === submittedVideoModel) {
+                videoModelDirtyRef.current = false;
+              }
+              if (sendVideoResolution && videoResolutionRef.current === submittedVideoResolution) {
+                videoResolutionDirtyRef.current = false;
               }
               syncMetaDirty();
               if (metaRes.job) onJobUpdatedRef.current(metaRes.job);
@@ -681,7 +766,11 @@ export function Step2ReviewPlan({
       inFlightRef.current = next;
       const ok = await next;
       const stillDirty =
-        isDirtyRef.current || anchorStrategyDirtyRef.current || imageModelDirtyRef.current;
+        isDirtyRef.current ||
+        anchorStrategyDirtyRef.current ||
+        imageModelDirtyRef.current ||
+        videoModelDirtyRef.current ||
+        videoResolutionDirtyRef.current;
       if (overrideVoiceMode === undefined && ok && pass < 2 && mountedRef.current && stillDirty && !isLockedRef.current) {
         return savePlanInternal(undefined, pass + 1, opts);
       }
@@ -702,7 +791,11 @@ export function Step2ReviewPlan({
         onErrorRef.current('正在重抽定妆照或提交生成，请稍后再切换步骤');
         return 'busy';
       }
-      const hasMetaDirty = anchorStrategyDirtyRef.current || imageModelDirtyRef.current;
+      const hasMetaDirty =
+        anchorStrategyDirtyRef.current ||
+        imageModelDirtyRef.current ||
+        videoModelDirtyRef.current ||
+        videoResolutionDirtyRef.current;
       if (
         !isDirtyRef.current &&
         !voiceModeDirtyRef.current &&
@@ -733,6 +826,10 @@ export function Step2ReviewPlan({
       setAnchorStrategy(latestJob.anchorStrategy);
       imageModelRef.current = latestJob.models.image;
       setImageModel(latestJob.models.image);
+      videoModelRef.current = latestJob.models.video;
+      setVideoModel(latestJob.models.video);
+      videoResolutionRef.current = latestJob.models.videoResolution;
+      setVideoResolution(latestJob.models.videoResolution);
       voiceModeRef.current = latestJob.voiceMode;
       setVoiceMode(latestJob.voiceMode);
       lastSavedVoiceModeRef.current = latestJob.voiceMode;
@@ -741,6 +838,8 @@ export function Step2ReviewPlan({
       anchorStrategyDirtyRef.current = false;
       confirmedAnchorStrategyCrossRef.current = null;
       imageModelDirtyRef.current = false;
+      videoModelDirtyRef.current = false;
+      videoResolutionDirtyRef.current = false;
       voiceModeDirtyRef.current = false;
       setMetaDirty(false);
       setVoiceModeDirty(false);
@@ -820,7 +919,19 @@ export function Step2ReviewPlan({
     }
     const jobIdAtStart = job.id;
     const submittedStrategy = anchorStrategy;
-    const submittedImageModel = imageModel;
+    const submittedImageModel = imageModel.trim() || config?.defaults.image || '';
+    const confirmImage = submittedStrategy !== 'raw_original';
+    if (confirmImage) {
+      if (!submittedImageModel) {
+        onError('请先选择生图模型，或切换为原图直出。');
+        return;
+      }
+      const item = job.estimate?.items.find(i => i.label === '人物定妆照' && i.model === submittedImageModel);
+      const cost = item?.estimatedCny != null
+        ? '预估 ' + formatEstimatePrice(item.estimatedCny, job.estimate?.currency) : '单价未知，按服务商实际用量计费';
+      if (!window.confirm('将人物图与提示词发送给 ' + submittedImageModel + '，生成 1 张定妆照。' +
+        cost + '。每次重新生成都可能收费，本次不生成视频。确认继续？')) return;
+    }
     regenLoadingRef.current = true;
     setRegenLoading(true);
     onError('');
@@ -829,13 +940,14 @@ export function Step2ReviewPlan({
         prompt: currentPlan.anchorPrompt,
         strategy: submittedStrategy,
         imageModel: submittedImageModel,
+        confirmImage,
       });
       if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
       if (anchorStrategyRef.current === submittedStrategy) {
         anchorStrategyDirtyRef.current = false;
         confirmedAnchorStrategyCrossRef.current = null;
       }
-      if (imageModelRef.current === submittedImageModel) {
+      if (imageModelRef.current === imageModel) {
         imageModelDirtyRef.current = false;
       }
       syncMetaDirty();
@@ -878,16 +990,61 @@ export function Step2ReviewPlan({
     plan,
     rewriteWarningAcked,
     config,
-    videoModel: job.models.video,
+    videoModel,
+    fallbackVideoModel: recommendedVideo,
     ttsModel: job.models.tts,
     studioModifiedAt: job.result?.studioModifiedAt,
     anchorPromptStale,
   });
+  const editModel = resolveVideoModel(videoModel, config?.defaults.video, models);
+  const portrait = plan.portraitEdit ? portraitChoice(models, editModel,
+    videoResolution, Math.ceil(plan.referenceDurationSec), plan.aspect) : null;
+  const gaps: string[] = [];
+  let missingSince: number | undefined;
+  for (const point of plan.editTrack?.points ?? []) {
+    if (!point.box) missingSince ??= point.t;
+    else if (missingSince !== undefined) {
+      gaps.push(missingSince.toFixed(2) + '–' + point.t.toFixed(2) + ' 秒');
+      missingSince = undefined;
+    }
+  }
+  if (missingSince !== undefined) gaps.push(missingSince.toFixed(2) + '–' + plan.referenceDurationSec.toFixed(2) + ' 秒');
+  const gapWarning = gaps.length > 0 && (
+    <div className="wb-alert-warn" role="alert">
+      <strong>部分区间未跟踪到目标</strong>
+      <div>选段内约 {gaps.join('、')} 会保留原画面，模型仍按整段计费。如果目标仍在画面中，请返回第 1 步重新框选或缩短选段。</div>
+    </div>
+  );
   const confirmBlocked = gate.blockers.length > 0;
   const confirmBlockedTitle = gate.blockers[0];
+  const reviewDisabled = producing || saving || regenLoading || isLocked || confirmBlocked || (gaps.length > 0 && !gapsAccepted);
   const editableShots = plan.shots;
 
-  const executeProduce = async () => {
+  const prepareConfirmation = async () => {
+    const confirmedQuote = productionQuoteKey({ ...job, voiceMode }, config);
+    const saved = await savePlanInternal(undefined, 0, { allowDuringProduce: true, confirmedQuote });
+    if (!mountedRef.current || jobIdRef.current !== job.id || isLockedRef.current) return null;
+    if (!saved) {
+      setShowCostConfirm(false);
+      return null;
+    }
+    const planVersion = planRef.current?.planVersion;
+    return {
+      planVersion,
+      confirmClips: true as const,
+      confirmedPlan: sourceEdit ? { ...plan, planVersion } : plan,
+      confirmedQuote,
+      ...(redoClipIds.length ? { redoClipIds } : {}),
+    };
+  };
+
+  const executeProduce = async (edit?: TicketedEdit) => {
+    if (sourceEdit !== Boolean(edit)) return;
+    if (edit && (edit.planVersion !== planRef.current?.planVersion || edit.confirmedQuote !== editQuote)) {
+      setShowCostConfirm(false);
+      onError('编辑方案或费用已变化，请重新预检。');
+      return;
+    }
     if (confirmBlocked || isLockedRef.current || saving || regenLoadingRef.current || producingRef.current) return;
     const jobIdAtStart = job.id;
     setShowCostConfirm(false);
@@ -895,23 +1052,8 @@ export function Step2ReviewPlan({
     setProducing(true);
     onError('');
     try {
-      const confirmedQuote = productionQuoteKey({ ...job, voiceMode }, config);
-      const saved = await savePlanInternal(undefined, 0, {
-        allowDuringProduce: true,
-        confirmedQuote: needsCostConfirmModal ? confirmedQuote : undefined,
-      });
-      if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
-      if (!saved || isLockedRef.current) return;
-      const confirmation = sourceEdit || plan.referenceShots?.length || redoClipIds.length
-        ? {
-            planVersion: planRef.current?.planVersion,
-            confirmClips: true as const,
-            ...(sourceEdit ? { confirmSourceEdit: true as const } : {}),
-            confirmedPlan: sourceEdit ? { ...plan, planVersion: planRef.current?.planVersion } : plan,
-            confirmedQuote,
-            ...(redoClipIds.length ? { redoClipIds } : {}),
-          }
-        : undefined;
+      const confirmation = edit ?? await prepareConfirmation();
+      if (!confirmation) return;
       const res = await api.startProduce(jobIdAtStart, confirmation);
       if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
       if (res.job) onJobUpdatedRef.current(res.job);
@@ -936,6 +1078,7 @@ export function Step2ReviewPlan({
       if (!ok) return;
     }
     if (needsCostConfirmModal) {
+      setGapsAccepted(false);
       setShowCostConfirm(true);
       return;
     }
@@ -947,7 +1090,7 @@ export function Step2ReviewPlan({
       {plan.rewriteWarning && (
         <div className="wb-alert-warn" role="alert">
           <div style={{ marginBottom: 8 }}>
-            <strong>文案自动改编回退提示{plan.partialRewrite ? '（部分句回退拼凑）' : ''}：</strong>
+            <strong>生成前请核对{plan.partialRewrite ? '（部分句子沿用原文）' : ''} · </strong>
             {plan.rewriteWarning}
           </div>
           <label className="wb-row" style={{ cursor: editDisabled ? 'not-allowed' : 'pointer' }}>
@@ -960,7 +1103,7 @@ export function Step2ReviewPlan({
                 setRewriteWarningAcked(e.target.checked);
               }}
             />
-            <span>我已检查回退/拼凑文案，确认继续付费生成</span>
+            <span>我已核对脚本和画面，继续查看费用</span>
           </label>
         </div>
       )}
@@ -988,7 +1131,14 @@ export function Step2ReviewPlan({
               {saving ? '保存中...' : '保存修改'}
             </button>
           </div>
+          {plan.director && <DirectorReview key={plan.planVersion} plan={plan.director} track={plan.editTrack} clip={refClip} />}
+          {gapWarning}
+          <details className="dir-plan" open={!plan.director || undefined}>
+          <summary>查看跟踪视频与编辑指令</summary>
+          <div className="wb-field">
           <div className="wb-muted">{EDIT_RULE[job.editTarget ?? 'auto'] || '按指令识别替换对象。'} 如需更改替换对象，请返回步骤①。</div>
+          {plan.portraitEdit && <strong>一键换人 · 请核对各镜中的目标。确认后自动修整头部轮廓、保留原服装并逐镜质检。</strong>}
+          {plan.editReference && <span className="wb-muted">模型输入 {plan.editReference.width}×{plan.editReference.height} · 本地合成 {plan.canvasWidth}×{plan.canvasHeight}</span>}
           {plan.editTrack && refClip && <TrackReview key={refClip.id} asset={refClip}
             track={plan.editTrack} duration={plan.referenceDurationSec} />}
           <label className="wb-label" htmlFor="step2-edit-prompt">整段编辑指令</label>
@@ -999,6 +1149,8 @@ export function Step2ReviewPlan({
             disabled={editDisabled} maxLength={MAX_ANCHOR_PROMPT_LEN}
             onEdit={(prompt) => updateShotPrompt(hostShot.id, prompt)} />}
           <span className="wb-muted">保留原声和台词，全部镜头一次编辑。如需切换模式或更换目标图，请回到步骤①重新分析。</span>
+          </div>
+          </details>
         </div>
       ) : <>
       <div className="wb-card">
@@ -1259,7 +1411,7 @@ export function Step2ReviewPlan({
 
       <div className="wb-card">
         <div className="wb-card-title">
-          <span>人物定妆照核对与重抽（确认满意后再生成视频）</span>
+          <span>人物首帧 · 核对定妆照</span>
           {!hasPersonImage && <span className="wb-badge wb-badge-muted">未上传人物图</span>}
           {gate.missingAnchor && <span className="wb-badge wb-badge-err">待生成定妆照</span>}
           {gate.anchorPromptStale && <span className="wb-badge wb-badge-warn">定妆提示词已修改，待重抽</span>}
@@ -1360,7 +1512,8 @@ export function Step2ReviewPlan({
         <div className="wb-row" style={{ justifyContent: 'space-between' }}>
           <span className="wb-muted">
             {hasPersonImage
-              ? '可在右侧预览面板实时放大查看当前定妆照效果'
+              ? anchorStrategy === 'raw_original' ? '直接使用上传的原图，不调用生图模型。'
+                : '定妆照单独计费，生成后请核对人物，再确认视频费用。'
               : '未上传人物参考图，无法重抽定妆照（请先在步骤①上传人物图）'}
           </span>
           <button
@@ -1370,7 +1523,8 @@ export function Step2ReviewPlan({
             disabled={!hasPersonImage || regenLoading || saving || producing || isLocked}
             title={!hasPersonImage ? '请先在第一步上传人物参考图后再生成定妆照' : undefined}
           >
-            {regenLoading ? '重抽定妆照中...' : '重新生成定妆照'}
+            {regenLoading ? '处理中…' : anchorStrategy === 'raw_original' ? '使用原图（本地）'
+              : gate.missingAnchor ? '生成定妆照（需确认费用）' : '重新生成定妆照'}
           </button>
         </div>
       </div>
@@ -1387,6 +1541,123 @@ export function Step2ReviewPlan({
             </span>
           )}
         </div>
+
+        {!sourceEdit && <div className="wb-grid-2">
+          <div className="wb-field">
+            <label className="wb-label" htmlFor="step2-model-video">
+              视频生成模型
+            </label>
+            <ModelPicker
+              id="step2-model-video"
+              value={videoModel}
+              primaryOptions={portrait ? portrait.candidates.map((row) => row.id) : models.video}
+              primaryLabel={portrait ? '换人候选' : undefined}
+              allOptions={portrait ? [...models.video, ...models.all] : models.all}
+              meta={models.meta}
+              capabilityKind="video"
+              placeholder={
+                config?.defaults.video.trim()
+                  ? `沿用默认 (${config.defaults.video.trim()})`
+                  : recommendedVideo
+                    ? `默认普通版 HappyWan (${recommendedVideo})`
+                    : '-- 请选择模型 --'
+              }
+              disabled={editDisabled}
+              onChange={(nextValue) => {
+                if (isLockedRef.current || producingRef.current) return;
+                videoModelDirtyRef.current = true;
+                videoModelRef.current = nextValue;
+                setVideoModel(nextValue);
+                syncMetaDirty();
+              }}
+            />
+            {!videoModel.trim() && !config?.defaults.video.trim() && recommendedVideo && (
+              <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
+                <span className="wb-muted" style={{ fontSize: 11 }}>
+                  未显式配置视频模型，确认生成将默认使用 {recommendedVideo}。
+                </span>
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-sm"
+                  disabled={editDisabled || saving}
+                  onClick={() => {
+                    if (isLockedRef.current || producingRef.current) return;
+                    const nextRes = pickSupportedVideoResolution(
+                      models.meta?.[recommendedVideo],
+                      videoResolution,
+                    );
+                    videoModelDirtyRef.current = true;
+                    videoModelRef.current = recommendedVideo;
+                    setVideoModel(recommendedVideo);
+                    if (nextRes !== videoResolution) {
+                      videoResolutionDirtyRef.current = true;
+                      videoResolutionRef.current = nextRes;
+                      setVideoResolution(nextRes);
+                    }
+                    syncMetaDirty();
+                    void savePlanInternal();
+                  }}
+                >
+                  应用 {recommendedVideo} 并刷新报价
+                </button>
+              </div>
+            )}
+          </div>
+          <div className="wb-field">
+            <label className="wb-label" htmlFor="step2-video-resolution">
+              视频分辨率
+            </label>
+            <select
+              id="step2-video-resolution"
+              className="wb-select"
+              value={videoResolution}
+              disabled={editDisabled}
+              onChange={(e) => {
+                if (isLockedRef.current || producingRef.current) return;
+                const nextRes = e.target.value as JobModels['videoResolution'];
+                videoResolutionDirtyRef.current = true;
+                videoResolutionRef.current = nextRes;
+                setVideoResolution(nextRes);
+                syncMetaDirty();
+              }}
+            >
+              <option value="480P">480P（快速低成本）</option>
+              <option value="720P">720P（标准高清）</option>
+              <option value="1080P">1080P（超清）</option>
+            </select>
+            {(() => {
+              const meta = models.meta?.[editModel];
+              const tiers = meta?.supportedResolutions?.length ? meta.supportedResolutions : meta?.resolutions;
+              if (!tiers || tiers.length === 0) return null;
+              const matched = tiers.some((t) => t.toUpperCase() === videoResolution.toUpperCase());
+              if (matched) return null;
+              const suggested = pickSupportedVideoResolution(meta, videoResolution);
+              return (
+                <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                  <span className="wb-muted" style={{ fontSize: 11, color: 'var(--warn)' }}>
+                    当前模型仅声明支持：{tiers.join(' / ')}，所选 {videoResolution} 可能不被接受。
+                  </span>
+                  {suggested !== videoResolution && (
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-sm"
+                      disabled={editDisabled}
+                      onClick={() => {
+                        if (isLockedRef.current || producingRef.current) return;
+                        videoResolutionDirtyRef.current = true;
+                        videoResolutionRef.current = suggested;
+                        setVideoResolution(suggested);
+                        syncMetaDirty();
+                      }}
+                    >
+                      切换为 {suggested}
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
+          </div>
+        </div>}
 
         {!sourceEdit && <div className="wb-radio-group">
           <label className={`wb-radio-card ${voiceMode === 'native_host' ? 'active' : ''}`}>
@@ -1425,6 +1696,7 @@ export function Step2ReviewPlan({
               <div key={i} className="wb-row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
                 <span>
                   {item.label} · {item.model} ({item.detail})
+                  {item.label === '人物定妆照' && (gate.missingAnchor ? ' · 单独确认' : ' · 已有首帧，本次不重复生成')}
                 </span>
                 <span>{formatEstimatePrice(item.estimatedCny, job.estimate?.currency, '待计费')}</span>
               </div>
@@ -1458,7 +1730,7 @@ export function Step2ReviewPlan({
             disabled={producing || saving || regenLoading || isLocked || confirmBlocked}
             title={confirmBlockedTitle}
           >
-            {producing ? '提交中...' : sourceEdit ? '确认整段编辑与费用' : redoClipIds.length ? `重做所选 ${redoClipIds.length} 段并生成成片` : '确认脚本与定妆照，一键生成成片'}
+            {producing ? '提交中...' : plan.portraitEdit ? '核对换人费用' : sourceEdit ? '确认整段编辑与费用' : redoClipIds.length ? `重做所选 ${redoClipIds.length} 段并生成成片` : '确认脚本与定妆照，一键生成成片'}
           </button>
         </div>
       </div>
@@ -1474,12 +1746,12 @@ export function Step2ReviewPlan({
             className="wb-drawer"
             role="dialog"
             aria-modal="true"
-            aria-label={sourceEdit ? '原视频编辑费用确认' : redoClipIds.length ? '指定重做费用确认' : '多段/多镜生成费用确认'}
+            aria-label={sourceEdit ? '原视频编辑费用确认' : redoClipIds.length ? '指定重做费用确认' : '生成费用确认'}
             style={{ maxWidth: 520, margin: 'auto', height: 'auto', maxHeight: '80vh', borderRadius: 12 }}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="wb-card-title">
-              <span>{sourceEdit ? '原视频编辑费用确认' : redoClipIds.length ? '指定重做费用确认' : '多段 / 多镜生成费用确认'}</span>
+              <span>{sourceEdit ? '原视频编辑费用确认' : redoClipIds.length ? '指定重做费用确认' : '生成费用确认'}</span>
               <button type="button" className="wb-btn wb-btn-sm" onClick={() => setShowCostConfirm(false)}>
                 取消
               </button>
@@ -1489,22 +1761,46 @@ export function Step2ReviewPlan({
                 当前有未保存的修改，下方预估为保存前报价。若保存后报价变化，需要再次确认。
               </div>
             )}
-            {sourceEdit
-              ? <SourceEditCostReview job={job} plan={plan} model={job.models.video || config?.defaults.video || ''} />
-              : <ClipCostReview plan={plan} activeClips={activeClips} estimate={job.estimate} redoClipIds={redoClipIds} />}
-            <div className="wb-row" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
-              <button type="button" className="wb-btn" onClick={() => setShowCostConfirm(false)}>
-                返回修改
-              </button>
-              <button
-                type="button"
-                className="wb-btn wb-btn-primary"
-                disabled={producing || saving || regenLoading || isLocked || confirmBlocked}
-                onClick={() => void executeProduce()}
+            {gapWarning}
+            {gapWarning && <label className="wb-row">
+              <input type="checkbox" checked={gapsAccepted} onChange={e => setGapsAccepted(e.target.checked)} />
+              我已检查未跟踪区间，接受这些位置保留原画面
+            </label>}
+            {portrait && <PortraitModel choice={portrait} />}
+            {sourceEdit ? (
+              <EditPreflightReview
+                key={JSON.stringify([job.id, editQuote, job.trimStartSec, job.trimEndSec, models.meta?.[editModel]])}
+                jobId={job.id}
+                portrait={Boolean(plan.portraitEdit)}
+                disabled={reviewDisabled}
+                cancel={() => setShowCostConfirm(false)}
+                prepare={async () => {
+                  onError('');
+                  const confirmation = await prepareConfirmation();
+                  return confirmation && { ...confirmation, confirmSourceEdit: true };
+                }}
+                submit={edit => void executeProduce(edit)}
               >
-                确认并开始付费生成
-              </button>
-            </div>
+                <SourceEditCostReview job={job} plan={plan} model={editModel} />
+              </EditPreflightReview>
+            ) : (
+              <>
+                <ClipCostReview plan={plan} activeClips={activeClips} estimate={job.estimate} redoClipIds={redoClipIds} />
+                <div className="wb-row" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
+                  <button type="button" className="wb-btn" onClick={() => setShowCostConfirm(false)}>
+                    返回修改
+                  </button>
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-primary"
+                    disabled={reviewDisabled}
+                    onClick={() => void executeProduce()}
+                  >
+                    确认并开始付费生成
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

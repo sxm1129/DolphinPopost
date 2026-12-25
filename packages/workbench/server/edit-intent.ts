@@ -24,6 +24,8 @@ function collectProtected(clause: string, excluded: Set<'person' | 'object'>) {
   for (const part of protectedText.split(/和|与|及|、|\band\b/i)) {
     const phrase = part.split(/\b(?:on|riding|holding)\b/i)[0]!.trim();
     const endsWith = (rx: RegExp) => [...phrase.matchAll(rx)].some(m => m.index! + m[0].length === phrase.length);
+    // A bystander is not the selected person, even when both share a category.
+    if (/^(?:其他|其余|其它)(?:人物|人|行人|演员|骑手)$/.test(phrase)) continue;
     if (endsWith(person)) excluded.add('person');
     if (endsWith(vehicle) || endsWith(item)) excluded.add('object');
   }
@@ -31,7 +33,7 @@ function collectProtected(clause: string, excluded: Set<'person' | 'object'>) {
 
 // Resolve only the edited plan's instruction. The boilerplate mentions both
 // roles, and the original topic may no longer agree with the reviewed prompt.
-export function editIntent(job: JobRecord): EditIntent {
+export function editIntent(job: Pick<JobRecord, 'plan' | 'topic' | 'editTarget'>): EditIntent {
   const prompt = (job.plan?.shots.find(s => s.id === 'source-edit')?.prompt ?? job.topic)
     .replace('编辑视频1，将指定人物或物品替换成图片1中的主体。', '')
     .replace('各镜保持目标外观一致，保留原视频的构图、切点、运镜、动作方向、遮挡关系和时长。只改变指定主体，不添加字幕或水印。', '');
@@ -78,7 +80,7 @@ export function editIntent(job: JobRecord): EditIntent {
   return { target, category: vehicles ? 'vehicle' : prompt.match(item) ? 'item' : 'any', protect };
 }
 
-export function editConflict(job: JobRecord): string | undefined {
+export function editConflict(job: Pick<JobRecord, 'plan' | 'topic' | 'editTarget'>): string | undefined {
   if (job.editTarget && job.editTarget !== 'auto' && editIntent(job).target === 'unknown') {
     return '指令与所选替换对象冲突或包含多个目标，请修改指令或回步骤①调整替换对象。';
   }
