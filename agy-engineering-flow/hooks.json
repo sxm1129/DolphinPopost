@@ -1,0 +1,27 @@
+{
+  "agy-global-context-guard": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/context-guard-hook.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "agy-large-file-pretool-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/large-file-guard-hook.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

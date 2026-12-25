@@ -1,0 +1,16 @@
+{
+  "name": "agy-engineering-flow",
+  "displayName": "Antigravity Engineering Flow",
+  "version": "2.10.0",
+  "description": "Repo-agnostic v2.10.0 9-skill engineering suite + progressive-disclosure /agy-plus Mode E: <=3.2KB lean always-on router, PreToolUse >500KB any-text edit / >150KB <=300-line window / references/ mechanical blocker, BullMQ/NestJS @OnEvent/i18n dotted-key + OpenAPI/Prisma/BFF symbol tracing, Historical-Doc dirty_code_count & Docs/archive/** exclusion, <=650L/<=36KB single-page shards, mirror dedup + drift alerts, --live-smoke benchmark, and strict 3-harness SSOT parity.",
+  "author": {
+    "name": "HS Engineering"
+  },
+  "suggestedPrompts": [
+    "/agy-codereview",
+    "/agy-plus",
+    "/agy-bugfix",
+    "/agy-dev",
+    "/agy-test"
+  ]
+}
