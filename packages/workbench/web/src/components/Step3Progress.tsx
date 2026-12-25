@@ -391,6 +391,8 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
       const latestConfirmMsg = getStep3ActionConfirmMessage('reanalyze', latest);
       if (
         (latestConfirmMsg && latestConfirmMsg !== confirmMsg) ||
+        Boolean(latest.plan?.director) !== Boolean(startJob.plan?.director) ||
+        Boolean(latest.plan?.portraitEdit) !== Boolean(startJob.plan?.portraitEdit) ||
         (latest.plan?.director && contextAtStart !== undefined && selectionContext(latest) !== contextAtStart)
       ) {
         onErrorRef.current('任务状态已变更，请核对最新状态后重新发起拆解。');

@@ -184,6 +184,7 @@ export function Step4Deliver({
     closingStudioRef.current = false;
     approveConfirmOpenRef.current = false;
     externalTabOpenedRef.current = false;
+    setOpeningStudio(false);
     setStudio(null);
     setEmbedStudio(false);
     setBlockedStudioUrl(null);
@@ -195,6 +196,8 @@ export function Step4Deliver({
   useEffect(() => {
     if (isLocked) {
       openSeqRef.current += 1;
+      openingStudioRef.current = false;
+      setOpeningStudio(false);
       externalTabOpenedRef.current = false;
       setStudio(null);
       setEmbedStudio(false);
@@ -209,6 +212,8 @@ export function Step4Deliver({
     prevStudioSessionActiveRef.current = studioSessionActive;
     if (wasActive === true && studioSessionActive === false) {
       openSeqRef.current += 1;
+      openingStudioRef.current = false;
+      setOpeningStudio(false);
       externalTabOpenedRef.current = false;
       setStudio(null);
       setEmbedStudio(false);
@@ -552,6 +557,8 @@ export function Step4Deliver({
       return;
     }
     openSeqRef.current += 1;
+    openingStudioRef.current = false;
+    setOpeningStudio(false);
     externalTabOpenedRef.current = false;
     studioRef.current = null;
     setEmbedStudio(false);

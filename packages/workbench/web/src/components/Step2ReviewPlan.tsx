@@ -687,6 +687,10 @@ export function Step2ReviewPlan({
                 onErrorRef.current('正在重抽定妆照或提交生成，请稍后再保存');
                 return false;
               }
+              if (planRef.current !== currentPlan) {
+                onErrorRef.current('规划方案已更新，请核对后重新保存');
+                return false;
+              }
               if (!ok) {
                 const latestServerJob = jobRef.current;
                 anchorStrategyDirtyRef.current = false;
