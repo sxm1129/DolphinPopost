@@ -62,7 +62,9 @@ const materialPanel = (ctx: Sidebar): HTMLElement => {
  const { store } = ctx; const state = store.get().state;
  const file = h('input', { attrs: { type: 'file', accept: 'image/png,image/jpeg,image/webp,video/mp4,video/webm,video/quicktime,audio/*', hidden: '' } });
  file.addEventListener('change', () => {
-  const chosen = file.files?.[0]; if (!chosen) return;
+  const chosen = file.files?.[0];
+  file.value = '';
+  if (!chosen) return;
   if (chosen.size > 12 * 1024 * 1024) { notify(store, copy(store, 'importHint')); return; }
   const reader = new FileReader(); reader.onload = () => void mutate(store, '/api/studio/import', { name: chosen.name, data: String(reader.result).split(',')[1] }); reader.readAsDataURL(chosen);
  });
@@ -94,7 +96,11 @@ export const scriptPanel = (ctx: Sidebar): HTMLElement => {
    card.addEventListener('click',reveal);list.append(card);
   });
  });
- return h('div', { class: 'studio-side-body' }, [title(copy(store, 'script')), note(copy(store, 'scriptHint'), 'notice'), list, note(copy(store, 'narrationUnavailable')), button(copy(store, 'copyScript'), () => { void navigator.clipboard.writeText(lines.join('\n')).then(() => notify(store, copy(store, 'sourceChanged'))); })]);
+ return h('div', { class: 'studio-side-body' }, [title(copy(store, 'script')), note(copy(store, 'scriptHint'), 'notice'), list, note(copy(store, 'narrationUnavailable')), button(copy(store, 'copyScript'), () => {
+  const write = navigator.clipboard?.writeText?.(lines.join('\n'));
+  if (!write) { notify(store, copy(store, 'error')); return; }
+  void write.then(() => notify(store, copy(store, 'scriptCopied')), () => notify(store, copy(store, 'error')));
+ })]);
 };
 export const elementsPanel = (ctx: Sidebar): HTMLElement => {
  const { store, edit } = ctx; const state = store.get().state; const seg = current(ctx);

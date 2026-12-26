@@ -128,7 +128,7 @@ export function Stage({ comparing, references, controller, snap, zoom, gestures,
             style={{ width: page.width, height: page.height, transform: `scale(${scale})` }}
           />
           <Overlay controller={controller} snap={snap} scale={scale} width={width} gestures={gestures} view={view} actions={actions} />
-          {resize && <PageResize key={resize.pageId} request={resize} controller={controller} scale={scale} onClose={onEndResize} />}
+          {resize && <PageResize key={`${resize.pageId}:${resize.width}x${resize.height}`} request={resize} controller={controller} scale={scale} onClose={onEndResize} />}
           {!resize && cropId !== null && onExitCrop && <CropLayer controller={controller} snap={snap} id={cropId} scale={scale} onExit={onExitCrop} />}
         </div>
       </div>

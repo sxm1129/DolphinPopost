@@ -2,7 +2,7 @@ import type { Store, Actions } from '../app';
 import type { EditActions } from '../edit/controller';
 import { h, icon, type IconName } from '../dom';
 import { copy, type CopyKey } from './copy';
-import { button, iconButton, title, notify } from './ui';
+import { applySavedLayout, button, iconButton, persistLayout, readStorage, title, notify, writeStorage } from './ui';
 import { checksPanel, elementsPanel, loadMetadata, mediaPanel, scriptPanel, shotPanel, versionsPanel, type Panel, type Sidebar } from './sidebar';
 import { createCodeEditor } from './code';
 import { rememberCompare } from './compare';
@@ -59,7 +59,7 @@ export const mountWorkspace = (root: HTMLElement, store: Store, actions: Actions
   active = panel; open = narrow.matches; if (open) inspector = false; draw();
   if (open) closeButton.focus({ preventScroll: true });
  };
- narrow.addEventListener('change', () => { open = false; draw(); });
+ narrow.addEventListener('change', () => { open = false; applySavedLayout(narrow.matches); draw(); });
  tight.addEventListener('change', () => { inspector = false; overlays(); });
  // Before the edit keys (capture): Escape closes the drawer first, and only then clears a selection.
  document.addEventListener('keydown', e => {
@@ -93,12 +93,12 @@ export const mountWorkspace = (root: HTMLElement, store: Store, actions: Actions
  });
  compare.id='studio-compare';
  const layout = iconButton(copy(store, 'layout'), 'layout', () => { const focused = document.body.classList.toggle('focus-preview'); layout.setAttribute('aria-pressed', String(focused)); }); layout.setAttribute('aria-pressed', 'false'); layout.id = 'studio-layout';
- const theme = iconButton(copy(store, 'theme'), 'theme', () => { const dark = document.documentElement.classList.toggle('dark'); theme.setAttribute('aria-pressed', String(dark)); localStorage.setItem('popost-studio-theme', dark ? 'dark' : 'light'); }); theme.setAttribute('aria-pressed', String(localStorage.getItem('popost-studio-theme') === 'dark'));
- const lang = iconButton(store.get().lang === 'zh' ? 'English' : '中文', 'language', () => { const next = store.get().lang === 'zh' ? 'en' : 'zh'; localStorage.setItem('popost-studio-language', next); actions.setLang(next); location.reload(); }); lang.id = 'lang-toggle';
+ const theme = iconButton(copy(store, 'theme'), 'theme', () => { const dark = document.documentElement.classList.toggle('dark'); theme.setAttribute('aria-pressed', String(dark)); writeStorage('popost-studio-theme', dark ? 'dark' : 'light'); }); theme.setAttribute('aria-pressed', String(readStorage('popost-studio-theme') === 'dark'));
+ const lang = iconButton(store.get().lang === 'zh' ? 'English' : '中文', 'language', () => { const next = store.get().lang === 'zh' ? 'en' : 'zh'; void codeEditor.flush().then(() => edit.flush()).finally(() => { writeStorage('popost-studio-language', next); actions.setLang(next); location.reload(); }); }); lang.id = 'lang-toggle';
  const version = iconButton(copy(store, 'versions'), 'history', () => choose('versions'));
  const exportButton = iconButton(copy(store, 'export'), 'download', () => openExport(store, edit)); exportButton.id = 'studio-export-open';
  toolbar.append(compare, layout, version, theme, lang); mountCloud(toolbar,store, async () => { if (!await edit.flush()) return false; return await codeEditor.flush() && await edit.flush(); }); toolbar.append(exportButton); top.append(brand, project, saved, toolbar);
- document.documentElement.classList.toggle('dark', localStorage.getItem('popost-studio-theme') === 'dark');
+ document.documentElement.classList.toggle('dark', readStorage('popost-studio-theme') === 'dark');
  document.addEventListener('studio:export', () => openExport(store, edit));
  const stageBar = document.getElementById('studio-stage-heading')!;
  const playAudio = h('input', { attrs: { type: 'checkbox', 'aria-label': copy(store, 'audio') } }); playAudio.checked = true;
@@ -141,7 +141,7 @@ export const resizeHandle = (target: HTMLElement, axis: 'left' | 'right' | 'time
  if (!horizontal) el.style.left = axis === 'left' ? 'calc(64px + var(--left-width) - 2px)' : 'calc(100% - var(--right-width) - 2px)';
  const variable = horizontal ? '--timeline-height' : axis === 'left' ? '--left-width' : '--right-width';
  const clamp = (value: number): number => Math.min(horizontal ? innerHeight * .65 : innerWidth * .4, Math.max(horizontal ? 150 : 210, value));
- const persist = (): void => localStorage.setItem('popost-studio-layout', document.documentElement.style.cssText);
+ const persist = (): void => persistLayout();
  el.addEventListener('pointerdown', e => {
   el.setPointerCapture(e.pointerId); const start = horizontal ? e.clientY : e.clientX;
   const size = parseFloat(getComputedStyle(document.documentElement).getPropertyValue(variable));

@@ -18,7 +18,7 @@ export const openExport = (store: Store, edit: EditActions): void => {
  const state=store.get().state; if (!state?.resolved || !state.edit) return;
  const r=state.resolved, zh=store.get().lang==='zh';
  const text=(cn:string,en:string):string=>zh?cn:en;
- let tab='video', target='jianying', resolution='1080', fps='', bitrate='', drafting=false;
+ let tab='video', target='jianying', resolution='1080', fps='', bitrate='', drafting=false, submitting=false;
  let requestedAt: number | undefined, downloaded = false;
  let applications: (DraftApplication & { error?: string })[] | undefined, draftRequestId: string | undefined;
  const result=h('div',{class:'studio-export-result',attrs:{role:'status'}});
@@ -28,7 +28,7 @@ export const openExport = (store: Store, edit: EditActions): void => {
  const body=h('fieldset',{class:'studio-export-fields'});
  const tabs=h('div',{class:'studio-segments export-tabs',attrs:{role:'tablist'}});
  const dialog=h('aside',{id:'studio-export',class:'studio-export',attrs:{role:'dialog','aria-modal':'true','aria-label':text('导出设置','Export settings')}});
- const close=():void=>{if(drafting)return;document.removeEventListener('keydown',keys,true);unsubscribe();paid.dispose();scrim.remove();dialog.remove();document.getElementById('studio-export-open')?.focus();};
+ const close=():void=>{if(drafting||submitting)return;document.removeEventListener('keydown',keys,true);unsubscribe();paid.dispose();scrim.remove();dialog.remove();document.getElementById('studio-export-open')?.focus();};
  const keys=(e:KeyboardEvent):void=>{if(e.key==='Escape'){e.preventDefault();e.stopPropagation();close();}};
  const scrim=h('div',{class:'studio-scrim',on:{click:close}});
  const choose=(values:[string,string][],value:string,change:(value:string)=>void):HTMLElement=>h('div',{class:'studio-segments'},values.map(([id,label])=>{
@@ -60,7 +60,9 @@ export const openExport = (store: Store, edit: EditActions): void => {
   body.replaceChildren(groupField(copy(store,'dynamicRange'),h('div',{class:'studio-segments'},[button('SDR',()=>undefined,'selected'),hdr])),groupField(copy(store,'resolution'),res),paid.element,field(copy(store,'fps'),select([['',copy(store,'match')+' ('+r.canvas.fps+' fps)'],...[24,25,30,50,60].map(n=>[String(n),n+' fps'] as [string,string])],fps,copy(store,'fps'),v=>{fps=v;})),field(text('视频码率','Video bitrate'),select([['',copy(store,'recommended')],...[2,5,8,12,20,40].map(n=>[String(n),n+' Mbps'] as [string,string])],bitrate,copy(store,'bitrate'),v=>{bitrate=v;})));
   if(paid.locked())res.querySelectorAll<HTMLButtonElement>('button').forEach((b,i)=>{if(PAID_RESOLUTIONS.has(RESOLUTIONS[i]?.[0]??''))b.append(paidMark(store));});
  };
- const submit=button(text('导出','Export'),()=>{void (async()=>{
+ const submit=button(text('导出','Export'),()=>{
+  if(drafting||submitting)return;
+  void (async()=>{
   try{
    if(tab==='draft'){
     drafting=true;draw();
@@ -68,25 +70,30 @@ export const openExport = (store: Store, edit: EditActions): void => {
     const answer=await request<{result:NativeDraftResult}>('/api/studio/draft',{target,requestId:draftRequestId});
     drafting=false;close();showDraftImported(store,answer.result);
    }else{
-    requestedAt=undefined;downloaded=false;
-    const answer=await request<{render:RenderInfo}>('/api/render',{name:'Popost-video',resolution,dynamicRange:'sdr',fps:fps?Number(fps):null,bitrate:bitrate?Number(bitrate):null,audio:true});requestedAt=answer.render.state==='running'?answer.render.started:answer.render.state==='done'||answer.render.state==='failed'?answer.render.finished:undefined;edit.setRender(answer.render);
+    submitting=true;requestedAt=undefined;downloaded=false;draw();
+    const answer=await request<{render:RenderInfo}>('/api/render',{name:'Popost-video',resolution,dynamicRange:'sdr',fps:fps?Number(fps):null,bitrate:bitrate?Number(bitrate):null,audio:true});
+    requestedAt=answer.render.state==='running'?answer.render.started:answer.render.state==='done'||answer.render.state==='failed'?answer.render.finished:undefined;
+    edit.setRender(answer.render);
    }
-  }catch(e){result.replaceChildren(note(String(e),'bad'));}
-  finally{drafting=false;draw();}
+  }catch(e){result.replaceChildren(note(e instanceof Error?e.message:String(e),'bad'));}
+  finally{drafting=false;submitting=false;draw();}
  })();},'primary');
  const draw=():void=>{
-  const job=store.get().edit.render, busy=drafting||(tab==='video'&&job?.state==='running');body.disabled=busy;submit.disabled=busy||(tab==='video'&&PAID_RESOLUTIONS.has(resolution)&&paid.locked())||(tab==='draft'&&!applications?.find(app=>app.target===target)?.usable);closeButton.disabled=drafting;
+  const job=store.get().edit.render, busy=drafting||submitting||(tab==='video'&&job?.state==='running');body.disabled=busy;submit.disabled=busy||(tab==='video'&&PAID_RESOLUTIONS.has(resolution)&&paid.locked())||(tab==='draft'&&!applications?.find(app=>app.target===target)?.usable);closeButton.disabled=drafting||submitting;
   tabs.querySelectorAll<HTMLButtonElement>('button').forEach(b=>{b.disabled=busy;});
   progress.hidden=!busy;submit.textContent=busy?text('正在导出…','Exporting…'):text('导出','Export');
   if(tab==='draft'){if(drafting)progress.removeAttribute('value');return;}
+  if(submitting&&job?.state!=='running'){progress.removeAttribute('value');}
   if(job?.state==='running'){progress.value=job.total?job.frame/job.total:0;result.replaceChildren();}
   if(job?.state==='failed')result.replaceChildren(note(job.message,'bad'));
   if(job?.state==='done'&&requestedAt!==undefined&&job.finished>=requestedAt){
-   if(requestedAt!==undefined&&job.finished>=requestedAt&&!downloaded){downloaded=true;const link=h('a',{attrs:{href:job.url,download:'Popost-video.mp4'}});link.click();}
+   if(!downloaded){downloaded=true;const link=h('a',{attrs:{href:job.url,download:'Popost-video.mp4'}});link.click();}
    result.replaceChildren(note(text('导出完成，视频已保存并开始下载。','Export complete. The video is saved and downloading.')));
   }
  };
  const closeButton=button('×',close);
+ closeButton.setAttribute('aria-label',copy(store,'closePanel'));
+ closeButton.title=copy(store,'closePanel');
  dialog.append(h('div',{class:'studio-export-header'},[title(text('导出设置','Export settings')),closeButton]),tabs,body,progress,submit,result);
  document.body.append(scrim,dialog);drawBody();draw();
  void request<{result:{applications:(DraftApplication & {error?:string})[]}}>('/api/studio/draft-targets',{}).then(a=>{applications=a.result.applications;drawBody();draw();}).catch(error=>{applications=[];result.replaceChildren(note(String(error),'bad'));drawBody();draw();});

@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from 'react';
+import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEditorController } from '../app';
@@ -7,8 +7,11 @@ import { FakeFrame, FakeStore, flush } from '../app/fakes';
 import type { HostParams } from '../contracts';
 import { dismissTop, hasDismissable } from './dismiss';
 import { FormatToolbar } from './FormatToolbar';
+import { specifiedBoxLayout } from './frame-dom';
 import { I18nProvider } from './i18n';
+import { parseColorWithAlpha, toHexWithAlpha } from './logic/colors';
 import { preservedBackground } from './PageResize';
+import { ColorSwatches } from './panels/ColorSwatches';
 import { Topbar } from './Topbar';
 import { ToastProvider } from './toasts';
 
@@ -211,6 +214,151 @@ describe('Canvas Editor UX P2 regressions', () => {
     } finally {
       vi.stubGlobal('Image', OriginalImage);
       el.remove();
+    }
+  });
+
+  it('Topbar hides save-state dot on load error, and ColorSwatches parses rgba and emits live on slider drag', async () => {
+    const controller = createEditorController({ store: new FakeStore(), frame: new FakeFrame(), params: PARAMS });
+    await controller.start();
+    await flush();
+    const errorSnap = { ...controller.getSnapshot(), docState: 'error' as const, error: 'boom' };
+    const noop = () => undefined;
+    await act(async () => {
+      root.render(
+        <I18nProvider lang="en">
+          <ToastProvider>
+            <Topbar controller={controller} snap={errorSnap} onSize={noop} comparing={false} onCompare={noop} local />
+          </ToastProvider>
+        </I18nProvider>,
+      );
+    });
+    expect(container.querySelector('.save-state')).toBeNull();
+
+    expect(parseColorWithAlpha('rgba(255, 0, 0, 0.5)')).toEqual({ hex: '#ff0000', alpha: 0.5 });
+    const picks: Array<[string, string]> = [];
+    await act(async () => {
+      root.render(
+        <I18nProvider lang="en">
+          <ColorSwatches expanded docColors={[]} current="rgba(255, 0, 0, 0.5)" onPick={(c, phase) => picks.push([c, phase])} />
+        </I18nProvider>,
+      );
+    });
+    const hexInput = container.querySelector<HTMLInputElement>('input[aria-label="HEX"]')!;
+    expect(hexInput.value).toBe('#FF0000');
+    const hueSlider = container.querySelector<HTMLInputElement>('.color-hue')!;
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setter.call(hueSlider, '120');
+      hueSlider.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(picks.at(-1)?.[1]).toBe('live');
+    await act(async () => {
+      hueSlider.dispatchEvent(new Event('pointerup', { bubbles: true }));
+    });
+    expect(picks.at(-1)?.[1]).toBe('commit');
+  });
+
+  it('ColorSwatches preserves RGB across live opacity drag to 0%, pins hue on gray field drag, and resets on external current change', async () => {
+    expect(toHexWithAlpha('rgba(255, 0, 0, 0.5)')).toBe('#ff000080');
+    expect(toHexWithAlpha('rgb(255, 0, 0)')).toBe('#ff0000');
+
+    const picks: Array<[string, string]> = [];
+    // Use a stateful wrapper so every onPick echoes back through controlled `current`
+    const Controlled = ({ initial, onUpdate }: { initial: string; onUpdate(c: string, p: string): void }) => {
+      const [cur, setCur] = useState<string | null>(initial);
+      (Controlled as unknown as { setExternal?: (v: string | null) => void }).setExternal = setCur;
+      return (
+        <I18nProvider lang="en">
+          <ColorSwatches
+            expanded
+            allowNone
+            docColors={[]}
+            current={cur}
+            onPick={(c, phase) => {
+              onUpdate(c, phase);
+              setCur(c.length === 9 && c.endsWith('00') ? 'transparent' : toHexWithAlpha(c));
+            }}
+          />
+        </I18nProvider>
+      );
+    };
+
+    await act(async () => {
+      root.render(<Controlled initial="#ff0000" onUpdate={(c, p) => picks.push([c, p])} />);
+    });
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+    const alphaSlider = container.querySelector<HTMLInputElement>('.color-alpha')!;
+    await act(async () => {
+      setter.call(alphaSlider, '90');
+      alphaSlider.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      setter.call(alphaSlider, '0');
+      alphaSlider.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      setter.call(alphaSlider, '50');
+      alphaSlider.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(picks.map((p) => p[0])).toEqual(['#ff0000e6', '#ff000000', '#ff000080']);
+
+    // External selection switch to blue (#0000ff): hue must be 240, and dragging to gray (s=0, v=0.5) must keep hue=240
+    await act(async () => {
+      (Controlled as unknown as { setExternal: (v: string | null) => void }).setExternal('#0000ff');
+    });
+    const hueSlider = container.querySelector<HTMLInputElement>('.color-hue')!;
+    expect(Number(hueSlider.value)).toBe(240);
+    const field = container.querySelector<HTMLDivElement>('.color-field')!;
+    vi.spyOn(field, 'getBoundingClientRect').mockReturnValue({
+      left: 0, top: 0, width: 100, height: 100, right: 100, bottom: 100, x: 0, y: 0, toJSON: () => ({}),
+    });
+    field.setPointerCapture = vi.fn();
+    field.hasPointerCapture = vi.fn(() => true);
+    await act(async () => {
+      field.dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true, clientX: 0, clientY: 50, pointerId: 1 }));
+    });
+    expect(Number(container.querySelector<HTMLInputElement>('.color-hue')!.value)).toBe(240);
+    // Dragging right from gray must stay blue (#404080), not snap to red!
+    await act(async () => {
+      field.dispatchEvent(new window.PointerEvent('pointermove', { bubbles: true, clientX: 50, clientY: 50, pointerId: 1 }));
+    });
+    expect(picks.at(-1)?.[0]).toBe('#404080');
+  });
+
+  it('specifiedBoxLayout respects declaration order (right:auto after inset-inline-end) and ignores non-matching @media rules', () => {
+    const iframe = document.createElement('iframe');
+    iframe.id = 'frame';
+    document.body.appendChild(iframe);
+    try {
+      const idoc = iframe.contentDocument!;
+      idoc.open();
+      idoc.write(`<!doctype html><html><head><style>
+        .badge { position: absolute; left: 40px; top: 40px; }
+        @media print { .badge { right: 0; bottom: 0; } }
+      </style></head><body>
+        <div class="badge" data-pp-id="n-media"></div>
+        <div data-pp-id="n-logical" style="position: absolute; inset-inline-end: 24px; left: 801px; right: auto; top: 20px;"></div>
+      </body></html>`);
+      idoc.close();
+
+      expect(specifiedBoxLayout('n-media')).toEqual({
+        left: true,
+        right: false,
+        top: true,
+        bottom: false,
+        width: false,
+        height: false,
+      });
+      expect(specifiedBoxLayout('n-logical')).toEqual({
+        left: true,
+        right: false,
+        top: true,
+        bottom: false,
+        width: false,
+        height: false,
+      });
+    } finally {
+      iframe.remove();
     }
   });
 });

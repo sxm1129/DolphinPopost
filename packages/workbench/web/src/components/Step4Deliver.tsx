@@ -219,6 +219,7 @@ export function Step4Deliver({
     const wasActive = prevStudioSessionActiveRef.current;
     prevStudioSessionActiveRef.current = studioSessionActive;
     if (wasActive === true && studioSessionActive === false) {
+      const targetJobId = jobIdRef.current;
       externalTabOpenedRef.current = false;
       studioRef.current = null;
       setStudio(null);
@@ -227,6 +228,15 @@ export function Step4Deliver({
       if (!openingStudioRef.current) {
         openSeqRef.current += 1;
         setOpeningStudio(false);
+      }
+      if (!isLockedRef.current) {
+        void api
+          .getJob(targetJobId)
+          .then((detail) => {
+            if (!mountedRef.current || jobIdRef.current !== targetJobId) return;
+            onJobUpdatedRef.current?.(detail.job);
+          })
+          .catch(() => undefined);
       }
     }
   }, [studioSessionActive]);
@@ -595,11 +605,19 @@ export function Step4Deliver({
     setStudio(null);
     setBlockedStudioUrl(null);
     onStudioSessionChangeRef.current?.(targetJobId, false);
-    void api.closeStudio(targetJobId).catch((e) => {
-      if (mountedRef.current && jobIdRef.current === targetJobId) {
-        onErrorRef.current(e instanceof Error ? e.message : String(e));
-      }
-    });
+    void api
+      .closeStudio(targetJobId)
+      .then(() => api.getJob(targetJobId))
+      .then((detail) => {
+        if (mountedRef.current && jobIdRef.current === targetJobId) {
+          onJobUpdatedRef.current?.(detail.job);
+        }
+      })
+      .catch((e) => {
+        if (mountedRef.current && jobIdRef.current === targetJobId) {
+          onErrorRef.current(e instanceof Error ? e.message : String(e));
+        }
+      });
   };
 
   const handleSyncStudioExport = async () => {
@@ -772,7 +790,7 @@ export function Step4Deliver({
   );
   const download = outputDownloadHref ? (
     <a
-      className={director ? 'wb-btn wb-btn-primary' : 'wb-btn'}
+      className={director || accepted ? 'wb-btn wb-btn-primary' : 'wb-btn'}
       href={outputDownloadHref}
       download={accepted ? 'remake-final.mp4' : 'remake-review.mp4'}
       style={{ textDecoration: 'none' }}
@@ -800,6 +818,7 @@ export function Step4Deliver({
       </span>
     </div>
   );
+  const showStudioNotice = Boolean(safeStudioUrl || studioSessionActive || studioExportAvailable);
   const comparison = (
     <>
       <div className="wb-card-title">
@@ -815,7 +834,7 @@ export function Step4Deliver({
           )}
           <button
             type="button"
-            className="wb-btn wb-btn-sm wb-btn-primary"
+            className="wb-btn wb-btn-sm"
             disabled={!hasAnyVideo}
             onClick={syncPlay}
           >
@@ -863,7 +882,7 @@ export function Step4Deliver({
           </>}
         </div>
       </div>
-      {!director && hasOutput && studioNotice}
+      {!director && hasOutput && showStudioNotice && studioNotice}
       {voiceModeMismatchNotice && (
         <div className="wb-alert-warn" role="status">
           {voiceModeMismatchNotice}
@@ -962,7 +981,7 @@ export function Step4Deliver({
       </div>
     </>
   );
-  const emptyDraftDelivery = !hasOutput && !hasAnyVideo;
+  const emptyDraftDelivery = !hasAnyVideo;
   const tools = emptyDraftDelivery ? (
     <div className="wb-card wb-empty-state">
       <strong className="wb-empty-title">尚未生成复刻成片</strong>
@@ -1027,7 +1046,7 @@ export function Step4Deliver({
       )}
       {quality}
       <div className="wb-card">
-        {director ? studioNotice : comparison}
+        {director ? (showStudioNotice ? studioNotice : null) : comparison}
         <div className="wb-row" style={{ justifyContent: 'space-between', marginTop: 6 }}>
           <div className="wb-row">
             {!director && download}
@@ -1060,13 +1079,15 @@ export function Step4Deliver({
               type="button"
               className={`wb-btn ${studioExportAvailable ? 'wb-btn-primary' : ''}`}
               onClick={() => void handleSyncStudioExport()}
-              disabled={isLocked || Boolean(checking) || syncingStudio || !hasOutput}
+              disabled={isLocked || Boolean(checking) || syncingStudio || !hasOutput || (!studioExportAvailable && !hasStudioSession)}
               title={
                 isLocked
                   ? '任务运行中，暂不可同步 Studio 导出'
                   : !hasOutput
                     ? '请先完成成片渲染'
-                    : '将 Popost Studio 最新导出的 MP4 同步为当前交付成片'
+                    : !studioExportAvailable && !hasStudioSession
+                      ? '请先打开 Popost Studio 并完成一次导出后再同步'
+                      : '将 Popost Studio 最新导出的 MP4 同步为当前交付成片'
               }
             >
               {syncingStudio
@@ -1107,7 +1128,7 @@ export function Step4Deliver({
             )}
             <button
               type="button"
-              className="wb-btn wb-btn-primary"
+              className="wb-btn"
               onClick={() => void handleOpenStudio(false)}
               disabled={isLocked || syncingStudio || Boolean(checking) || openingStudio || !hasOutput}
               title={

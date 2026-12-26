@@ -9,7 +9,7 @@ import { Icon } from './icons';
 import type { IconName } from './icons';
 import { useT } from './i18n';
 import type { MessageKey } from './i18n';
-import { toHex } from './logic/colors';
+import { toHexWithAlpha } from './logic/colors';
 import { activeFromStyles, alignOf, firstFamily, fontSizeOf, letterSpacingEm, lineHeightRatio, opacityOf, STATE_PROPS } from './logic/format-state';
 import type { Align } from './logic/format-state';
 import { ColorSwatches } from './panels/ColorSwatches';
@@ -73,7 +73,7 @@ export function FormatToolbar({ controller, actions, onOpenBlock, crop }: Props)
   const active = activeFromStyles(styles, snap.editingTextId ? snap.textState?.active : null);
   const size = fontSizeOf(styles);
   const align = alignOf(styles['text-align']);
-  const colorHex = toHex(styles.color) ?? '#000000';
+  const colorHex = toHexWithAlpha(styles.color) ?? '#000000';
   const docColors = useDocColors(controller, snap.sourceVersion);
   const rangeEditing = snap.editingTextId !== null && snap.textState?.range === true;
 

@@ -210,4 +210,58 @@ describe('credentials', () => {
     expect(r.code).toBe(1);
     expect(r.data.error).toContain('MY_KEY');
   });
+
+  it('refuses file://, non-mock mock:// URLs, and path traversal in materialize before polling', async () => {
+    let polls = 0;
+    const t = await setup(openai, {
+      handler: () => async (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === '/v1/models') return new Response(JSON.stringify({ data: [{ id: 'img-1', price: 1 }] }), { headers: { 'content-type': 'application/json' } });
+        if (url.pathname === '/v1/images/generations') {
+          return new Response(JSON.stringify({ data: [{ url: 'file:///etc/passwd' }] }), { headers: { 'content-type': 'application/json' } });
+        }
+        return new Response('{}', { status: 404 });
+      },
+    });
+    const provider = new CustomHttpProvider(t.rt, { config: openai });
+    const submitted = await provider.submit('test', { model: 'img-1' });
+    await expect(provider.materialize(String(submitted.taskId), '/work/out')).rejects.toThrow(/file/);
+    await expect(provider.materialize(String(submitted.taskId), '/work/out', '../escape.png')).rejects.toThrow(/unsafe output file name/);
+
+    // Non-mock remote provider returning mock://.env must also be rejected (no local cwd file read).
+    const mockSpoof = await setup(openai, {
+      handler: () => async (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === '/v1/images/generations') {
+          return new Response(JSON.stringify({ data: [{ url: 'mock://.env' }] }), { headers: { 'content-type': 'application/json' } });
+        }
+        return new Response('{}', { status: 404 });
+      },
+    });
+    const pSpoof = new CustomHttpProvider(mockSpoof.rt, { config: openai });
+    const s2 = await pSpoof.submit('test', { model: 'img-1' });
+    await expect(pSpoof.materialize(String(s2.taskId), '/work/out')).rejects.toThrow(/mock/);
+
+    const httpCfg = {
+      mode: 'http',
+      baseUrl: HOST,
+      model: 'tpl',
+      creditsPerRequest: 1,
+      auth: { envVar: 'MY_KEY' },
+      http: {
+        submit: { method: 'POST', url: '{baseUrl}/api/tasks', body: {}, taskIdPath: 'data.task_id' },
+        poll: { method: 'GET', url: '{baseUrl}/api/tasks/{taskId}', statusPath: 'data.status', doneValues: ['done'] },
+        download: { urlPath: 'data.result_url' },
+      },
+    };
+    const traversal = await setup(httpCfg, {
+      handler: () => async () => {
+        polls += 1;
+        return new Response(JSON.stringify({ data: { status: 'done', result_url: `${HOST}/out.png` } }), { headers: { 'content-type': 'application/json' } });
+      },
+    });
+    const p2 = new CustomHttpProvider(traversal.rt, { config: httpCfg });
+    await expect(p2.materialize('../../evil', '/work/out')).rejects.toThrow(/unsafe output file name/);
+    expect(polls).toBe(0);
+  });
 });

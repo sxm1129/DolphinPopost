@@ -12,18 +12,18 @@ import { clampFrame, timelineFrames } from './model';
 import { mountPanel } from './panel';
 import { mountStage } from './stage';
 import { mountTransport } from './transport';
-import { mountWorkspace, mountTimelineTools, resizeHandle } from './studio/workspace';
+import { mountWorkspace, mountTimelineTools, NARROW, resizeHandle } from './studio/workspace';
+import { applySavedLayout, readStorage } from './studio/ui';
 import { mountProjectAudio, type ProjectAudio } from './studio/audio';
 import { initialCompare } from './studio/compare';
 import { bootReadonly } from './readonly';
 
 const boot = (): void => {
- const preference = localStorage.getItem('popost-studio-language');
+ const preference = readStorage('popost-studio-language');
  const lang = preference === 'zh' || preference === 'en' ? preference : defaultLang(navigator.language);
  document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
  document.body.classList.add('studio');
- const savedLayout = localStorage.getItem('popost-studio-layout');
- if (savedLayout && /^[-a-z0-9:;. %px]+$/i.test(savedLayout)) document.documentElement.style.cssText = savedLayout;
+ applySavedLayout(matchMedia(NARROW).matches);
  const store = createStore({ state: null, frame: 0, playing: false, speed: 1, lang, pinned: null, compare: false, muted: false, timeline: { layers: false, snapping: true },
   overlays: { boxes: false, events: false, safe: false }, connected: true, pageError: null, edit: NO_EDIT });
  // The player is mounted after the transport that the actions drive; play asks it then.

@@ -177,6 +177,9 @@ export function RightPreviewPanel({ job, events, trimming, step, collapsed = fal
   const otherLimitations = limitations.filter((note) => !zeroCaptionNotes.includes(note));
   const showRefAndAnchorTabs = Boolean(refVideoUrl && (anchorUrl || outputUrl));
   const activeTab = showRefAndAnchorTabs ? (mediaTab === 'anchor' && !anchorUrl ? 'ref' : mediaTab) : 'anchor';
+  const referenceUrl = reference ? withCacheBuster(reference.url, reference.createdAt) : undefined;
+  const hasPreviewMedia = Boolean(outputUrl || anchorUrl || refVideoUrl || reviewSheetUrl || (trimming && referenceUrl));
+  const expandLogs = collapseMediaForDelivery || !hasPreviewMedia;
 
   return (
     <aside className="wb-right" aria-label="预览与执行日志">
@@ -202,7 +205,7 @@ export function RightPreviewPanel({ job, events, trimming, step, collapsed = fal
           <span className="wb-muted">成片对比、质检与下载操作已在左侧主视图展开，此处保留运行日志便于排查。</span>
         </div>
       ) : (
-        <div className="wb-preview-stage">
+        <div className={`wb-preview-stage${!hasPreviewMedia ? ' wb-preview-stage-compact' : ''}`}>
           <div className="wb-card-title">
             <span>{trimming ? '素材核对' : '预览与对照'}</span>
             <div className="wb-row" style={{ gap: 6 }}>
@@ -223,9 +226,18 @@ export function RightPreviewPanel({ job, events, trimming, step, collapsed = fal
 
           {trimming && !outputUrl && !anchorUrl && (
             <div className="wb-field">
-              {reference ? <>
+              {referenceUrl ? <>
                 <span className="wb-label">{job.anchorStrategy === 'source_edit' ? '替换目标图' : '人物参考图'}</span>
-                <img className="wb-media-frame" src={withCacheBuster(reference.url, reference.createdAt)} alt="上传的参考图" />
+                {failedUrls[referenceUrl] ? (
+                  renderMediaError(referenceUrl, '参考图')
+                ) : (
+                  <img
+                    className="wb-media-frame"
+                    src={referenceUrl}
+                    alt="上传的参考图"
+                    onError={() => markMediaFailed(referenceUrl)}
+                  />
+                )}
               </> : <span className="wb-muted">上传参考图后，可以在这里与选段对照。</span>}
               {refVideo && <span className="wb-muted">请在选段预览中核对起止时间。{job.anchorStrategy === 'source_edit' &&
                 '多人同框时请只框选一个人，切镜和遮挡之后要再次核对。'}</span>}
@@ -363,7 +375,7 @@ export function RightPreviewPanel({ job, events, trimming, step, collapsed = fal
         </div>
       )}
 
-      <div className={`wb-logs${collapseMediaForDelivery ? ' wb-logs-expanded' : ''}`}>
+      <div className={`wb-logs${expandLogs ? ' wb-logs-expanded' : ''}`}>
         <button
           type="button"
           className="wb-logs-head"

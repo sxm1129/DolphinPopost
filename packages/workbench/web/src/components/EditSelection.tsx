@@ -309,7 +309,7 @@ function EditVideo({ asset, start, end, editor, track }: VideoProps) {
         if (el.currentTime >= last) seek(start);
         void el.play().catch(() => setError('播放失败，请重试或拖动进度条查看。'));
       }}>{playing ? '暂停' : '播放'}</button>
-      <input type="range" aria-label={editor ? '选择框选时间' : '查看跟踪时间'} min={start} max={last} step={.01}
+      <input id="edit-selection-time" name="editSelectionTime" type="range" aria-label={editor ? '选择框选时间' : '查看跟踪时间'} min={start} max={last} step={.01}
         value={time} disabled={!ratio || editor?.disabled} onChange={e => seek(e.target.valueAsNumber)} />
       <span>{time.toFixed(2)} / {end.toFixed(2)}s</span>
     </div>
@@ -363,6 +363,8 @@ function EditVideo({ asset, start, end, editor, track }: VideoProps) {
                 <label key={field} className="wb-edit-coord-field">
                   <span>{label}</span>
                   <input
+                    id={`edit-coord-${field}`}
+                    name={`editCoord_${field}`}
                     type="number"
                     className="wb-input wb-trim-num"
                     aria-label={`选框 ${label}`}
@@ -394,11 +396,11 @@ function EditVideo({ asset, start, end, editor, track }: VideoProps) {
       <span role="status" className="wb-label">{small ? '选框过小，请重新框选，宽高至少各占画面的 3%。'
         : playing ? '请暂停后框选。' : full ? '已达到上限，可点时间修改或移除已有框。'
           : draft ? '当前框还没记下，切换画面前请先记下，或直接保存所有框。'
-            : recorded ? '当前帧已记下。可直接重画，或拖动时间轴继续补框。'
+            : recorded ? '当前帧已记下。在画面上拖动可重新框选，或拖动时间轴继续补框。'
               : ready ? '在画面上拖动框选。' : '正在读取画面…'}</span>
       <div className="wb-row wb-edit-actions">
         <button type="button" className="wb-btn" onClick={reset} disabled={!draft || !paused}>重画</button>
-        {recorded && <button type="button" className="wb-btn" disabled={!paused || drawing}
+        {recorded && <button type="button" className="wb-btn wb-btn-danger" disabled={!paused || drawing}
           onClick={() => { setMarks(marks.filter(m => m !== recorded)); reset(); }}>移除此框</button>}
         <button type="button" className="wb-btn" disabled={!draft || !paused || small || drawing || full}
           onClick={() => { setMarks(pending); reset(); }}>{recorded ? '更新此框' : '记下此框'}</button>

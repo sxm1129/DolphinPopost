@@ -147,10 +147,14 @@ export class CustomHttpProvider extends BaseImageProvider {
   // ---------- HTTP ----------
   /** A 4xx is a refusal (no order made); a 5xx, a network error or a timeout leaves the order's state unknown. */
   private async call(method: string, url: string, body?: unknown, headers?: Record<string, unknown>, timeoutSec = 120): Promise<JsonRecord> {
+    let parsedUrl: URL;
     try {
-      new URL(url);
+      parsedUrl = new URL(url);
     } catch {
       throw new ImageProviderError(msg(`invalid request URL (a local config error; nothing was sent): ${url}`, `请求 URL 非法（本地配置错误，未发请求）: ${url}`));
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new ImageProviderError(msg(`unsupported request URL scheme ${parsedUrl.protocol} (only http/https allowed)`, `不支持的请求 URL 协议 ${parsedUrl.protocol}（仅允许 http/https）`));
     }
     let response: Response;
     try {
@@ -309,7 +313,7 @@ export class CustomHttpProvider extends BaseImageProvider {
     if (cached) return { ...cached };
     const cfg = this.section('http').poll;
     if (!isRecord(cfg)) throw new ImageProviderError(msg('custom has no poll config (required unless the mode is synchronous)', 'custom 未配置 poll（非同步模式必须配置）'));
-    const data = await this.call((cfg.method as string) || 'GET', String(fillTemplate(cfg.url, { taskId, baseUrl: this.baseUrl })), undefined, cfg.headers as Record<string, unknown>, 60);
+    const data = await this.call((cfg.method as string) || 'GET', String(fillTemplate(cfg.url, { taskId: encodeURIComponent(taskId), baseUrl: this.baseUrl })), undefined, cfg.headers as Record<string, unknown>, 60);
     const value = String(getPath(data, (cfg.statusPath as string) || 'data.status') || '').toLowerCase();
     const listed = (key: string, fallback: string[]) => (Array.isArray(cfg[key]) ? (cfg[key] as unknown[]) : fallback).map((x) => String(x).toLowerCase());
     if (listed('doneValues', ['succeeded', 'completed']).includes(value)) return { taskId, status: 'completed', raw: data };
@@ -343,18 +347,40 @@ export class CustomHttpProvider extends BaseImageProvider {
     return urls;
   }
 
+  private safeOutputPath(outDir: string, name: string): string {
+    if (!name || name === '.' || name === '..' || /[\\/\0]/.test(name) || this.rt.path.basename(name) !== name) {
+      throw new ImageProviderError(msg(`unsafe output file name: ${name}`, `不安全的输出文件名: ${name}`));
+    }
+    const base = this.rt.path.resolve(this.rt.cwd, outDir);
+    const dest = this.rt.path.resolve(base, name);
+    const rel = this.rt.path.relative(base, dest);
+    if (!rel || rel === '..' || rel.startsWith('..' + this.rt.path.sep) || this.rt.path.isAbsolute(rel)) {
+      throw new ImageProviderError(msg(`output file escapes destination directory: ${name}`, `输出路径越界: ${name}`));
+    }
+    return this.rt.path.join(outDir, name);
+  }
+
   override async materialize(taskId: string, outDir: string, filename?: string): Promise<JsonRecord[]> {
+    const target = (i: number) => this.safeOutputPath(outDir, filename ?? `${taskId}_${i}.png`);
+    // Validate taskId / filename containment BEFORE making upstream poll calls or creating outDir.
+    target(0);
     const data = await this.status(taskId);
     await this.rt.fs.mkdir(outDir);
-    const target = (i: number) => this.rt.path.join(outDir, filename ?? `${taskId}_${i}.png`);
     const out: JsonRecord[] = [];
     for (const [i, payload] of (Array.isArray(data.b64) ? (data.b64 as string[]) : []).entries()) {
       await this.rt.fs.writeFile(target(i), new Uint8Array(Buffer.from(payload, 'base64')));
       out.push({ url: `b64://${taskId}`, localPath: target(i), sha256: await sha256File(this.rt, target(i)) });
     }
     for (const [i, url] of (await this.result(taskId)).entries()) {
-      if (url.startsWith('mock://')) await this.rt.fs.writeFile(target(i), await this.rt.fs.readFile(this.rt.path.join(this.mockDir ?? '', this.rt.path.basename(url))));
-      else await downloadUrl(this.rt, url, target(i));
+      if (this.mock && this.mockDir && url.startsWith('mock://')) {
+        const mockName = this.rt.path.basename(url.slice('mock://'.length));
+        if (!mockName || mockName === '.' || mockName === '..') {
+          throw new ImageProviderError(msg(`unsafe mock asset URL: ${url}`, `不安全的模拟素材地址: ${url}`));
+        }
+        await this.rt.fs.writeFile(target(i), await this.rt.fs.readFile(this.rt.path.join(this.mockDir, mockName)));
+      } else {
+        await downloadUrl(this.rt, url, target(i));
+      }
       out.push({ url, localPath: target(i), sha256: await sha256File(this.rt, target(i)) });
     }
     return out;

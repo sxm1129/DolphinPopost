@@ -76,17 +76,51 @@ export const normalizeRefs = (refs: readonly unknown[] | null | undefined): Ref[
     throw new ImageProviderError(msg(`invalid reference image entry: ${JSON.stringify(ref)}`, `非法参考图条目: ${JSON.stringify(ref)}`));
   });
 
-/** Python `urllib.request.url2pathname` on a posix `file://` URL tail. */
-const fileUrlPath = (url: string): string => decodeURIComponent(url.slice(7));
+const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024;
 
-/** http(s) download; `file://` only copies a local file (self tests, no network); other schemes are refused. */
-export const downloadUrl = async (rt: Runtime, url: string, dest: string, timeoutSec = 120): Promise<void> => {
-  if (url.startsWith('file://')) {
-    await rt.fs.writeFile(dest, await rt.fs.readFile(fileUrlPath(url)));
-    return;
+const readCappedBytes = async (response: Response, limit: number): Promise<Uint8Array> => {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > limit) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new ImageProviderError(msg(`download exceeds ${limit} byte limit`, `下载文件超过 ${limit} 字节上限`));
   }
-  if (!isUrl(url)) {
-    const scheme = url.split('://')[0];
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const buf = new Uint8Array(await response.arrayBuffer());
+    if (buf.byteLength > limit) throw new ImageProviderError(msg(`download exceeds ${limit} byte limit`, `下载文件超过 ${limit} 字节上限`));
+    return buf;
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel().catch(() => undefined);
+      throw new ImageProviderError(msg(`download exceeds ${limit} byte limit`, `下载文件超过 ${limit} 字节上限`));
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+};
+
+/** http(s) download with response size cap; non-http(s) schemes (including file://) are refused. */
+export const downloadUrl = async (rt: Runtime, url: string, dest: string, timeoutSec = 120): Promise<void> => {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new ImageProviderError(msg(`invalid download URL: ${url}`, `下载链接无效: ${url}`));
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    const scheme = parsed.protocol.replace(/:$/, '');
     throw new ImageProviderError(msg(`references with the scheme ${scheme} cannot be downloaded directly`, `不支持直接下载的引用协议: ${scheme}`));
   }
   const signal = timeoutSignal(rt, timeoutSec * 1000);
@@ -97,8 +131,19 @@ export const downloadUrl = async (rt: Runtime, url: string, dest: string, timeou
     const reason = networkReason(error, url);
     throw new ImageProviderError(msg(`download failed: ${reason}`, `下载失败：${reason}`));
   }
-  if (!response.ok) throw new ImageProviderError(msg(`download failed: HTTP ${response.status}`, `下载失败 HTTP ${response.status}`));
-  await rt.fs.writeFile(dest, new Uint8Array(await response.arrayBuffer()));
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new ImageProviderError(msg(`download failed: HTTP ${response.status}`, `下载失败 HTTP ${response.status}`));
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = await readCappedBytes(response, MAX_DOWNLOAD_BYTES);
+  } catch (error) {
+    if (error instanceof ImageProviderError) throw error;
+    const reason = networkReason(error, url);
+    throw new ImageProviderError(msg(`download failed: ${reason}`, `下载失败：${reason}`));
+  }
+  await rt.fs.writeFile(dest, bytes);
 };
 
 export { sha256File };

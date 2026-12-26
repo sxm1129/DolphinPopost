@@ -228,7 +228,7 @@ def track(request, detect=None):
             return {"error": "duplicate"}
         indices = {round(k*fps/8) for k in range(math.ceil(count*8/fps))}
         indices = {i for i in indices if i < count} | set(selected) | {count-1}
-        measured = set()
+        applied_measured = set()
         if automatic or extra:
             measured = boundaries(count, fps)
             # Sample both sides, so interpolation never crosses a cut.
@@ -236,6 +236,7 @@ def track(request, detect=None):
                 if len(indices) + 2 > 160:
                     break
                 indices.update((boundary-1, boundary))
+                applied_measured.add(boundary)
         frames, cuts = sample(capture, indices, detect)
     finally:
         capture.release()
@@ -250,7 +251,7 @@ def track(request, detect=None):
         seeds[index] = subject
     if automatic or extra:
         pixel_cuts = bool(cuts)
-        cuts.update(bisect_left(order, boundary) for boundary in measured)
+        cuts.update(bisect_left(order, boundary) for boundary in applied_measured)
         try:
             if automatic:
                 from portrait_selection import continuous, primary

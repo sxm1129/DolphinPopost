@@ -1,5 +1,6 @@
 /* Popost canvas editor — base styles. Variables are --pc-*; dark theme = html.dark. */
 :root {
+  color-scheme: light;
   --pc-bg: #f4f4f2;
   --pc-surface: #ffffff;
   --pc-surface-2: #f8f8f7;
@@ -26,6 +27,7 @@
 }
 
 html.dark {
+  color-scheme: dark;
   --pc-bg: #000000;
   --pc-surface: #1a1a1a;
   --pc-surface-2: #141414;
@@ -205,7 +207,7 @@ a.tb-btn.cloud-off:hover { color: var(--pc-text); }
   .comparison-caption > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 }
 /* The editor may occupy a narrow pane inside a wide desktop window. Respond to its own width. */
-@container (max-width: 1450px) {
+@container (max-width: 1080px) {
   .topbar .tb-label, .topbar .tb-text, .topbar .save-text, .topbar .tb-caret { display: none; }
   .topbar .tb-btn { padding-inline: 6px; }
   .topbar .btn-save { min-width: 46px; padding-inline: 10px; }
@@ -226,6 +228,7 @@ a.tb-btn.cloud-off:hover { color: var(--pc-text); }
 .format-slot { min-height: 40px; }
 .fmt-row { display: flex; align-items: center; gap: 3px; height: 40px; padding: 0 12px; overflow-x: auto; overflow-y: hidden; white-space: nowrap; scrollbar-width: thin; }
 .fmt-row[data-has-target='0'] { opacity: 0.55; }
+html.dark .fmt-row[data-has-target='0'] { opacity: 0.68; }
 .fmt-row .tb-sep { flex: none; }
 .fmt-spacer { flex: 1; min-width: 8px; }
 .tb-btn.fmt { flex: none; font-size: 13px; }
@@ -322,10 +325,22 @@ a.tb-btn.cloud-off:hover { color: var(--pc-text); }
 html.dark .cm-s-default .cm-tag { color: #6cb6ff; }
 html.dark .cm-s-default .cm-attribute { color: #e3b341; }
 html.dark .cm-s-default .cm-string { color: #ff9b8a; }
+html.dark .cm-s-default .cm-string-2 { color: #ffa657; }
 html.dark .cm-s-default .cm-comment { color: #8fa38f; }
 html.dark .cm-s-default .cm-keyword { color: #c9a0ee; }
 html.dark .cm-s-default .cm-number { color: #7ee2a8; }
 html.dark .cm-s-default .cm-bracket { color: #aaa; }
+html.dark .cm-s-default .cm-atom { color: #a5d6ff; }
+html.dark .cm-s-default .cm-meta { color: #a1a8b3; }
+html.dark .cm-s-default .cm-qualifier { color: #d2a8ff; }
+html.dark .cm-s-default .cm-builtin { color: #d2a8ff; }
+html.dark .cm-s-default .cm-def { color: #79c0ff; }
+html.dark .cm-s-default .cm-property { color: #9ecbff; }
+html.dark .cm-s-default .cm-variable-2 { color: #79c0ff; }
+html.dark .cm-s-default .cm-variable-3,
+html.dark .cm-s-default .cm-type { color: #7ee2a8; }
+html.dark .cm-s-default .cm-link { color: #79c0ff; }
+html.dark .cm-s-default .cm-operator { color: #e6edf3; }
 
 /* ---- image picker and crop ---- */
 .image-picker { display: flex; flex-direction: column; }
@@ -352,13 +367,16 @@ html.dark .cm-s-default .cm-bracket { color: #aaa; }
 .code-host .cm-attribute { color: light-dark(#17619b, #8ecbf8); }
 .code-host .cm-string { color: light-dark(#28753e, #a5d99d); }
 .code-host .cm-comment { color: var(--pc-muted); }
+.code-discard-bar { display: flex; flex-direction: column; gap: 6px; padding: 8px; margin-bottom: 6px; border: 1px solid var(--pc-danger); border-radius: 8px; background: color-mix(in srgb, var(--pc-danger) 10%, var(--pc-surface)); font-size: 12px; }
+.code-discard-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.code-discard-actions .btn.danger { color: #fff; background: var(--pc-danger); border-color: var(--pc-danger); }
 
 .page-design, .rail-add { position: relative; }
 .rail-add > .rail-item { width: 100%; }
 .page-design { padding-left: 6px; }
-.background-sample { width: 17px; height: 17px; border-radius: 50%; border: 1px solid var(--pc-border); }
+.background-sample { width: 17px; height: 17px; border-radius: 50%; border: 1px solid var(--pc-border); box-shadow: inset 0 0 0 1px rgba(128, 128, 128, 0.35); }
 .page-design-pop { position: absolute; top: calc(100% + 7px); left: 0; width: min(455px, 75vw); z-index: 62; border-radius: 16px; padding: 7px; }
-.page-design-pop.color { width: min(234px, calc(100vw - 24px)); padding: 8px; max-height: min(432px, calc(100vh - 64px)); overflow: auto; }
+.page-design-pop.color { width: min(234px, calc(100vw - 24px)); padding: 8px; max-height: min(500px, calc(100vh - 64px)); overflow: auto; }
 .page-design-pop.color .color-field { height: min(105px, 22vh); }
 .page-design-pop.color .color-picker { gap: 5px; margin: 2px 0 7px; }
 .page-design-pop.color .color-picker input[type=range] { height: 11px; }

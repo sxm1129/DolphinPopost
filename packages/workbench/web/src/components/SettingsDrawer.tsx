@@ -54,8 +54,9 @@ function ModelCapabilityHints({
         : { label: '未开放真人资产库', tone: 'wb-badge-muted' },
     );
   }
-  if (kind === 'video' && cap.resolutions && cap.resolutions.length > 0) {
-    pills.push({ label: `档位: ${cap.resolutions.join('/')}`, tone: 'wb-badge-muted' });
+  const tiers = cap.supportedResolutions?.length ? cap.supportedResolutions : cap.resolutions;
+  if (kind === 'video' && tiers && tiers.length > 0) {
+    pills.push({ label: `档位: ${tiers.join('/')}`, tone: 'wb-badge-muted' });
   }
   if (cap.pricingUnit) {
     pills.push({ label: `计价: ${cap.pricingUnit}`, tone: 'wb-badge-muted' });
@@ -158,6 +159,7 @@ export function ModelPicker({
       )}
       <select
         id={id}
+        name={id}
         className="wb-select"
         value={selectValue}
         disabled={disabled}
@@ -261,6 +263,9 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   const dirtyDefaultsRef = useRef<Set<keyof JobModels>>(new Set());
   const videoExplicitlyClearedRef = useRef(false);
   const drawerRef = useRef<HTMLDivElement>(null);
+  const keepEditingBtnRef = useRef<HTMLButtonElement>(null);
+  const discardReturnFocusRef = useRef<HTMLElement | null>(null);
+  const prevConfirmDiscardRef = useRef(false);
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const busy = saving || clearingKey || refreshing;
@@ -268,11 +273,15 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   const baseUrlChanged = configLoadFailed
     ? baseUrlDirtyRef.current && baseUrl.trim() !== baselineBaseUrlRef.current.trim()
     : baseUrl.trim() !== baselineBaseUrlRef.current.trim();
-  const isDirty = baseUrlChanged || apiKey.trim().length > 0 || dirtyDefaultsCount > 0;
+  const gatewayDirty = baseUrlChanged || apiKey.trim().length > 0;
+  const isDirty = gatewayDirty || dirtyDefaultsCount > 0;
 
   const requestClose = useCallback(() => {
     if (closeLocked) return;
     if (isDirty) {
+      const active = document.activeElement;
+      discardReturnFocusRef.current =
+        active instanceof HTMLElement && drawerRef.current?.contains(active) ? active : null;
       setConfirmDiscardClose(true);
       return;
     }
@@ -321,6 +330,21 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   useEffect(() => {
     if (!isDirty) setConfirmDiscardClose(false);
   }, [isDirty]);
+
+  useEffect(() => {
+    const wasOpen = prevConfirmDiscardRef.current;
+    prevConfirmDiscardRef.current = confirmDiscardClose;
+    if (confirmDiscardClose) {
+      keepEditingBtnRef.current?.focus();
+    } else if (wasOpen && !drawerRef.current?.contains(document.activeElement)) {
+      const target = discardReturnFocusRef.current;
+      if (target && drawerRef.current?.contains(target)) {
+        target.focus();
+      } else {
+        drawerRef.current?.focus();
+      }
+    }
+  }, [confirmDiscardClose]);
 
   useEffect(() => {
     setCatalog(models);
@@ -375,7 +399,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
     }
   };
 
-  const handleSave = async () => {
+  const handleSave = async (options: { keepOpen?: boolean } = {}) => {
     if (busy) return;
     const seq = ++actionSeqRef.current;
     setSaving(true);
@@ -473,6 +497,14 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
             );
             return;
           }
+          if (options.keepOpen) {
+            setNotice(
+              autoSelectedVideo
+                ? `已保存连接并刷新模型列表（共 ${nextModels.all.length} 个），自动设为默认视频模型 ${autoSelectedVideo}。`
+                : `已保存连接并刷新模型列表（共 ${nextModels.all.length} 个可用模型）。`,
+            );
+            return;
+          }
           onClose();
           return;
         } catch (modelErr) {
@@ -491,6 +523,10 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
         setNotice('已切换或清空 MaaS 网关并出于安全考虑自动清除旧 API Key，请填写新网关的 API Key 后再次保存。');
         return;
       }
+      if (options.keepOpen) {
+        setErr('请先填写 MaaS Base URL 与 API Key，再刷新模型列表。');
+        return;
+      }
       onClose();
     } catch (e) {
       if (seq !== actionSeqRef.current) return;
@@ -502,6 +538,10 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
 
   const handleRefreshModels = async () => {
     if (busy) return;
+    if (gatewayDirty) {
+      await handleSave({ keepOpen: true });
+      return;
+    }
     const seq = ++actionSeqRef.current;
     setRefreshing(true);
     setErr('');
@@ -679,6 +719,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
               </label>
               <input
                 id="settings-base-url"
+                name="baseUrl"
                 className="wb-input"
                 value={baseUrl}
                 disabled={busy}
@@ -741,6 +782,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
               <div className="wb-password-row">
                 <input
                   id="settings-api-key"
+                  name="apiKey"
                   className="wb-input"
                   type={showApiKey ? 'text' : 'password'}
                   autoComplete="off"
@@ -773,7 +815,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
                 onClick={() => void handleRefreshModels()}
                 disabled={busy}
               >
-                {refreshing ? '拉取中...' : '刷新模型列表'}
+                {refreshing || saving ? '拉取中...' : gatewayDirty ? '保存并刷新模型列表' : '刷新模型列表'}
               </button>
             </div>
 
@@ -790,6 +832,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
               </label>
               <select
                 id="settings-video-resolution"
+                name="videoResolution"
                 className="wb-select"
                 value={defaults.videoResolution}
                 disabled={busy}
@@ -902,14 +945,6 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
                 <div className="wb-row" style={{ gap: 6 }}>
                   <button
                     type="button"
-                    className="wb-btn wb-btn-sm"
-                    disabled={closeLocked}
-                    onClick={() => setConfirmDiscardClose(false)}
-                  >
-                    继续编辑
-                  </button>
-                  <button
-                    type="button"
                     className="wb-btn wb-btn-danger wb-btn-sm"
                     disabled={closeLocked}
                     onClick={() => {
@@ -917,6 +952,15 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
                     }}
                   >
                     放弃并关闭
+                  </button>
+                  <button
+                    ref={keepEditingBtnRef}
+                    type="button"
+                    className="wb-btn wb-btn-primary wb-btn-sm"
+                    disabled={closeLocked}
+                    onClick={() => setConfirmDiscardClose(false)}
+                  >
+                    继续编辑
                   </button>
                 </div>
               </div>

@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { EditorController } from '../../contracts';
 import { useT } from '../i18n';
 import type { MessageKey } from '../i18n';
-import { toHex } from '../logic/colors';
+import { toHexWithAlpha } from '../logic/colors';
 import { newBlockHTML } from '../logic/insert';
 import type { NewBlockKind } from '../logic/insert';
 import { useSnapshot } from '../use-snapshot';
@@ -54,7 +54,7 @@ export function TextPanel({ controller }: { controller: EditorController }) {
       </section>
       <section className="p-section">
         <h3>{t('text.color')}</h3>
-        <ColorSwatches docColors={docColors} current={toHex(styles.color) ?? toHex(newColor)} onPick={pick} />
+        <ColorSwatches docColors={docColors} current={toHexWithAlpha(styles.color) ?? toHexWithAlpha(newColor)} onPick={pick} />
       </section>
     </div>
   );

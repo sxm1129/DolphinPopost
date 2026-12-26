@@ -10,13 +10,69 @@ export const fileUrl = (file: string): string => '/project/' + file.replace(/^\.
 export const download = (text: string, name: string): void => { const url = URL.createObjectURL(new Blob([text], { type: 'application/json' })); const a = h('a', { attrs: { href: url, download: name } }); a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); };
 let notifyTimer: ReturnType<typeof setTimeout> | undefined;
 export const notify = (store: Store, message: string): void => { const root = document.getElementById('studio-message'); if (root) { root.textContent = message; root.classList.add('visible'); if (notifyTimer) clearTimeout(notifyTimer); notifyTimer = setTimeout(() => { root.classList.remove('visible'); notifyTimer = undefined; }, 6000); } else store.set({ pageError: message }); };
+const LAYOUT_VARS = ['--left-width', '--right-width', '--timeline-height'] as const;
+
+export const readStorage = (key: string): string | null => {
+ try { return window.localStorage.getItem(key); } catch { return null; }
+};
+export const writeStorage = (key: string, value: string): void => {
+ try { window.localStorage.setItem(key, value); } catch { /* sandboxed iframe or disabled storage */ }
+};
+const parseSavedLayout = (raw: string | null): Map<string, string> => {
+ const map = new Map<string, string>();
+ if (!raw) return map;
+ for (const part of raw.split(';')) {
+  const idx = part.indexOf(':');
+  if (idx < 0) continue;
+  const name = part.slice(0, idx).trim();
+  const val = part.slice(idx + 1).trim();
+  if ((LAYOUT_VARS as readonly string[]).includes(name) && /^\d+(?:\.\d+)?px$/.test(val)) {
+   map.set(name, val);
+  }
+ }
+ return map;
+};
+export const persistLayout = (): void => {
+ const style = document.documentElement.style;
+ const merged = parseSavedLayout(readStorage('popost-studio-layout'));
+ for (const name of LAYOUT_VARS) {
+  const val = style.getPropertyValue(name).trim();
+  if (/^\d+(?:\.\d+)?px$/.test(val)) merged.set(name, val);
+ }
+ writeStorage('popost-studio-layout', [...merged.entries()].map(([k, v]) => `${k}: ${v}`).join('; '));
+};
+export const applySavedLayout = (narrow: boolean): void => {
+ const style = document.documentElement.style;
+ const saved = parseSavedLayout(readStorage('popost-studio-layout'));
+ const timelineHeight = saved.get('--timeline-height');
+ if (timelineHeight) style.setProperty('--timeline-height', timelineHeight);
+ if (narrow) {
+  style.removeProperty('--left-width');
+  style.removeProperty('--right-width');
+  return;
+ }
+ for (const name of ['--left-width', '--right-width'] as const) {
+  const val = saved.get(name);
+  if (val) style.setProperty(name, val);
+ }
+};
+
 export const request = async <T>(url: string, body?: unknown): Promise<T> => {
  const r = await fetch(url, { ...(body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }), cache: 'no-store' });
- const result = await r.json() as T & { ok?: boolean; code?: string; error?: string | { code?: string; message?: string }; problems?: { message: string }[] };
- if (!r.ok || result.ok === false) {
-  const code = typeof result.code === 'string' && result.code ? result.code : typeof result.error === 'object' && typeof result.error?.code === 'string' && result.error.code ? result.error.code : undefined;
-  const errMsg = typeof result.error === 'string' ? result.error : typeof result.error === 'object' && typeof result.error?.message === 'string' ? result.error.message : undefined;
-  const err = new Error(result.problems?.[0]?.message ?? errMsg ?? 'Request failed: ' + r.status);
+ const raw = await r.text();
+ let result: (T & { ok?: boolean; code?: string; error?: string | { code?: string; message?: string }; problems?: { message: string }[] }) | undefined;
+ if (raw.trim()) {
+  try {
+   result = JSON.parse(raw) as T & { ok?: boolean; code?: string; error?: string | { code?: string; message?: string }; problems?: { message: string }[] };
+  } catch {
+   if (!r.ok) throw new Error('Request failed: ' + r.status);
+   throw new Error('Invalid JSON response (' + r.status + ')');
+  }
+ }
+ if (!r.ok || !result || result.ok === false) {
+  const code = typeof result?.code === 'string' && result.code ? result.code : typeof result?.error === 'object' && typeof result.error?.code === 'string' && result.error.code ? result.error.code : undefined;
+  const errMsg = typeof result?.error === 'string' ? result.error : typeof result?.error === 'object' && typeof result.error?.message === 'string' ? result.error.message : undefined;
+  const err = new Error(result?.problems?.[0]?.message ?? errMsg ?? 'Request failed: ' + r.status);
   throw code ? Object.assign(err, { code }) : err;
  }
  return result;

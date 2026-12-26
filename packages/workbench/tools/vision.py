@@ -102,7 +102,7 @@ def video_windows(file, windows, key, track=None, probes=None, clock=None, portr
                 if not ok:
                     raise ValueError("bad frame")
                 h, w = frame.shape[:2]
-                sample = (t, cv2.resize(frame, (round(320*w/max(w, h)), round(320*h/max(w, h))),
+                sample = (t, cv2.resize(frame, (max(1, round(320*w/max(w, h))), max(1, round(320*h/max(w, h)))),
                                         interpolation=cv2.INTER_AREA))
                 if regular:
                     frames.append(sample)

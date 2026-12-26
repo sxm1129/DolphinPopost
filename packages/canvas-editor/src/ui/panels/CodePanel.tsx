@@ -9,6 +9,7 @@ import 'codemirror/mode/javascript/javascript';
 import 'codemirror/mode/css/css';
 import 'codemirror/mode/htmlmixed/htmlmixed';
 import type { EditorController } from '../../contracts';
+import { useDismissable } from '../dismiss';
 import { useT } from '../i18n';
 import type { MessageKey } from '../i18n';
 import { readableCode } from '../logic/readable-code';
@@ -31,11 +32,26 @@ const ERROR_KEYS: Record<string, MessageKey> = {
  * Source editor (CodeMirror 5 on `#canvas-code-source`). Long base64 payloads are shown as placeholders and restored on
  * save. The editor reloads when the document changes elsewhere, unless there are unsaved code edits.
  */
-export function CodePanel({ controller, onClose }: { controller: EditorController; onClose(): void }) {
+export function CodePanel({
+  controller,
+  onClose,
+  onDirtyChange,
+  pendingDiscard = false,
+  onConfirmDiscard,
+  onCancelDiscard,
+}: {
+  controller: EditorController;
+  onClose(): void;
+  onDirtyChange?(dirty: boolean): void;
+  pendingDiscard?: boolean;
+  onConfirmDiscard?(): void;
+  onCancelDiscard?(): void;
+}) {
   const t = useT();
   const snap = useSnapshot(controller);
   const areaRef = useRef<HTMLTextAreaElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const stayBtnRef = useRef<HTMLButtonElement | null>(null);
   const cm = useRef<Editor | null>(null);
   const base = useRef<MaskedSource | null>(null);
   const loading = useRef(false);
@@ -48,7 +64,23 @@ export function CodePanel({ controller, onClose }: { controller: EditorControlle
   const setDirty = useCallback((v: boolean) => {
     dirtyRef.current = v;
     setDirtyState(v);
-  }, []);
+    onDirtyChange?.(v);
+  }, [onDirtyChange]);
+
+  const prevPendingDiscardRef = useRef(false);
+  useDismissable(Boolean(pendingDiscard), () => onCancelDiscard?.());
+
+  useEffect(() => {
+    const wasPending = prevPendingDiscardRef.current;
+    prevPendingDiscardRef.current = Boolean(pendingDiscard);
+    if (pendingDiscard) {
+      stayBtnRef.current?.focus();
+    } else if (wasPending) {
+      cm.current?.focus();
+    }
+  }, [pendingDiscard]);
+
+  useEffect(() => () => { onDirtyChange?.(false); }, [onDirtyChange]);
 
   /** Show the current document source (masked) in the editor. */
   const load = useCallback(() => {
@@ -163,6 +195,19 @@ export function CodePanel({ controller, onClose }: { controller: EditorControlle
         <div id="code-status" className={`code-status${status.error ? ' error' : ''}`} role="status">
           {statusText}
         </div>
+        {pendingDiscard && (
+          <div className="code-discard-bar" role="alert">
+            <span>{t('code.discardPrompt')}</span>
+            <div className="code-discard-actions">
+              <button type="button" ref={stayBtnRef} className="btn" onClick={onCancelDiscard}>
+                {t('code.discardStay')}
+              </button>
+              <button type="button" className="btn danger" onClick={onConfirmDiscard}>
+                {t('code.discardConfirm')}
+              </button>
+            </div>
+          </div>
+        )}
         <div className="code-actions">
           <button type="button" id="code-save" className="btn primary" disabled={!dirty || busy} onClick={() => void saveCode()}>
             {busy ? t('code.saving') : t('code.save')}

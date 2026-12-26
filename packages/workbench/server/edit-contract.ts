@@ -108,13 +108,23 @@ export function editWireBody(model: string, resolution: string, edit: Edit) {
     reference_images: edit.images.map(encode), reference_videos: edit.videos.map(encode) };
 }
 
-export function checkEditProfile(profile: RecordValue, body: ReturnType<typeof editWireBody>, imageBytes: number) {
+export function checkEditProfile(
+  profile: RecordValue,
+  body: ReturnType<typeof editWireBody>,
+  imageBytes: number,
+  videoBytes?: number,
+) {
   if (profile.model_name !== body.model || !Array.isArray(profile.scenarios) ||
       typeof profile.profile_revision !== 'string' || !profile.profile_revision) throw new Error('模型能力契约缺失或型号不一致。');
   const limits = fieldMap(profile.media_limits);
   const parameters = fieldMap(profile.parameters);
-  for (const [name, actual] of Object.entries({ max_images: 1, max_videos: 1, max_video_seconds: body.duration,
-    max_image_bytes: imageBytes })) {
+  for (const [name, actual] of Object.entries({
+    max_images: 1,
+    max_videos: 1,
+    max_video_seconds: body.duration,
+    max_image_bytes: imageBytes,
+    ...(typeof videoBytes === 'number' ? { max_video_bytes: videoBytes } : {}),
+  })) {
     const max = limits[name];
     if (typeof max === 'number' && actual > max) throw new Error('参考素材超过模型限制 ' + name + '，上限 ' + max);
   }
@@ -238,8 +248,21 @@ export class EditTickets {
       if (assessment.direct) throw new Error('直传需要服务商预检，此接口未开放。');
       return issue({ mode:'legacy', warning: withStaleNotice('该服务未提供能力契约，无法取得实时预检报价。继续将按旧接口计费。') });
     }
-    const body = editWireBody(model,resolution,sourceEditRequest(job,plan));
-    const warning = withStaleNotice(checkEditProfile(profile,body,statSync(edit.images[0]!).size));
+    const editInput = sourceEditRequest(job, plan);
+    const imageBytes = statSync(editInput.images[0]!).size;
+    const videoBytes = statSync(editInput.videos[0]!).size;
+    const previewShape: ReturnType<typeof editWireBody> = {
+      model,
+      prompt: editInput.prompt,
+      duration: editInput.seconds,
+      resolution,
+      generate_audio: false,
+      ...(editInput.aspect && editInput.aspect !== 'adaptive' ? { ratio: editInput.aspect } : {}),
+      reference_images: [],
+      reference_videos: [],
+    };
+    const warning = withStaleNotice(checkEditProfile(profile, previewShape, imageBytes, videoBytes));
+    const body = editWireBody(model, resolution, editInput);
     const q = await request(config,'generations/preflight',body,signal,send);
     const reserve = money(q?.reserve_amount);
     const estimated = money(q?.estimated_cost_amount);

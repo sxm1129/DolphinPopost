@@ -108,8 +108,8 @@ const MAX_RENDER_PIXELS = 64_000_000;
 
 export type ExportProgress = (completed: number, total: number, fraction: number) => void;
 
-const dataFromUrl = async (url: string): Promise<string> => {
-  const response = await fetch(url);
+const dataFromUrl = async (url: string, fetcher: typeof fetch = fetch): Promise<string> => {
+  const response = await fetcher(url);
   if (!response.ok) throw new Error('Export resource unavailable');
   const blob = await response.blob();
   return new Promise((resolve, reject) => {
@@ -120,12 +120,136 @@ const dataFromUrl = async (url: string): Promise<string> => {
   });
 };
 
-const standaloneHtml = async (source: string, local: boolean): Promise<string> => {
-  const resources = local ? /(?:\.\.\/|\/)(?:assets|fonts|css)\/[^"'()\s<>,]+/g : /\/(?:api\/assets|fonts)\/[^"'()\s<>]+/g;
-  const paths = [...new Set(source.match(resources) ?? [])];
-  const assets = await Promise.all(paths.map(async (url) => [url, await dataFromUrl(local ? new URL(url, location.origin + '/pages/').href : url)] as const));
-  const map = new Map(assets);
-  return source.replace(resources, (url) => map.get(url) ?? url);
+const isLocalResourceRef = (raw: string, local: boolean): boolean => {
+  const value = raw.trim();
+  if (!value || /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(value)) return false;
+  return local ? /^(?:\.\.\/|\/)(?:assets|fonts|css)\//.test(value) : /^\/(?:api\/assets|fonts)\//.test(value);
+};
+
+const CSS_URL_RE = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
+
+const resolveSameOriginAsset = (raw: string, baseHref: string, local: boolean): string | null => {
+  const value = raw.trim();
+  if (!value || /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(value)) return null;
+  let resolved: URL;
+  let base: URL;
+  try {
+    base = new URL(baseHref);
+    resolved = new URL(value, base);
+  } catch {
+    return null;
+  }
+  if (resolved.origin !== base.origin) return null;
+  const allowedPath = local ? /^\/(?:assets|fonts|css)\// : /^\/(?:api\/assets|fonts)\//;
+  return allowedPath.test(resolved.pathname) ? resolved.href : null;
+};
+
+const inlineCssUrls = async (
+  cssText: string,
+  baseHref: string,
+  local: boolean,
+  dataCache: Map<string, Promise<string>>,
+  fetcher: typeof fetch,
+): Promise<string> => {
+  const matches = [...cssText.matchAll(CSS_URL_RE)];
+  if (!matches.length) return cssText;
+  const replacements = await Promise.all(
+    matches.map(async (m) => {
+      const rawUrl = m[2] ?? '';
+      const resolvedHref = resolveSameOriginAsset(rawUrl, baseHref, local);
+      if (!resolvedHref) return m[0];
+      let pending = dataCache.get(resolvedHref);
+      if (!pending) {
+        pending = dataFromUrl(resolvedHref, fetcher);
+        dataCache.set(resolvedHref, pending);
+      }
+      const dataUri = await pending;
+      return `url("${dataUri}")`;
+    }),
+  );
+  let out = '';
+  let lastIndex = 0;
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i]!;
+    const idx = m.index ?? 0;
+    out += cssText.slice(lastIndex, idx) + replacements[i]!;
+    lastIndex = idx + m[0].length;
+  }
+  return out + cssText.slice(lastIndex);
+};
+
+/** Inline local stylesheets as `<style>` (compatible with STATIC_CSP) and data-encode only relative/same-origin assets. */
+export const inlineStandaloneDocument = async (
+  clone: HTMLElement,
+  baseHref: string,
+  local: boolean,
+  fetcher: typeof fetch = fetch,
+): Promise<string> => {
+  const dataCache = new Map<string, Promise<string>>();
+  const getDataUri = (href: string): Promise<string> => {
+    let pending = dataCache.get(href);
+    if (!pending) {
+      pending = dataFromUrl(href, fetcher);
+      dataCache.set(href, pending);
+    }
+    return pending;
+  };
+
+  // Capture existing <style> elements before Step 1 replaces <link> tags with already-inlined <style> tags.
+  const existingStyleEls = [...clone.querySelectorAll<HTMLStyleElement>('style')];
+
+  // 1. Convert local <link rel="stylesheet"> to inline <style> so STATIC_CSP (`style-src 'unsafe-inline'`) allows them.
+  const links = [...clone.querySelectorAll<HTMLLinkElement>('link[rel~="stylesheet"][href]')];
+  await Promise.all(
+    links.map(async (link) => {
+      const rawHref = link.getAttribute('href') ?? '';
+      if (!isLocalResourceRef(rawHref, local)) return;
+      const resolvedHref = resolveSameOriginAsset(rawHref, baseHref, local);
+      if (!resolvedHref) return;
+      const response = await fetcher(resolvedHref);
+      if (!response.ok) throw new Error('Export resource unavailable');
+      const css = await inlineCssUrls(await response.text(), resolvedHref, local, dataCache, fetcher);
+      const styleEl = clone.ownerDocument.createElement('style');
+      const media = link.getAttribute('media');
+      if (media) styleEl.setAttribute('media', media);
+      styleEl.textContent = css.replace(/<\/style/gi, '<\\/style');
+      link.replaceWith(styleEl);
+    }),
+  );
+
+  // 2. Rewrite local url(...) inside pre-existing <style> blocks and inline style attributes.
+  await Promise.all(
+    existingStyleEls.map(async (styleEl) => {
+      if (!styleEl.textContent) return;
+      styleEl.textContent = (await inlineCssUrls(styleEl.textContent, baseHref, local, dataCache, fetcher)).replace(/<\/style/gi, '<\\/style');
+    }),
+  );
+  const inlineStyled = [...clone.querySelectorAll<HTMLElement>('[style]')];
+  await Promise.all(
+    inlineStyled.map(async (el) => {
+      const value = el.getAttribute('style');
+      if (!value || !value.toLowerCase().includes('url(')) return;
+      el.setAttribute('style', await inlineCssUrls(value, baseHref, local, dataCache, fetcher));
+    }),
+  );
+
+  // 3. Rewrite local asset attributes without ever touching absolute external URLs.
+  // Select `image` by tag name so SVG `<image xlink:href>` matches even when xlink:href is namespaced in HTML5 browsers.
+  const attrTargets = [...clone.querySelectorAll<Element>('[src], [poster], image')];
+  await Promise.all(
+    attrTargets.map(async (el) => {
+      for (const attr of ['src', 'poster', 'href', 'xlink:href'] as const) {
+        if (attr === 'href' && el.localName !== 'image') continue;
+        const raw = el.getAttribute(attr);
+        if (!raw || !isLocalResourceRef(raw, local)) continue;
+        const resolvedHref = resolveSameOriginAsset(raw, baseHref, local);
+        if (!resolvedHref) continue;
+        el.setAttribute(attr, await getDataUri(resolvedHref));
+      }
+    }),
+  );
+
+  return `<!doctype html>${clone.outerHTML}`;
 };
 
 export const exportDeck = async (options: ExportOptions, progress: ExportProgress = () => {}, local = false): Promise<void> => {
@@ -155,7 +279,8 @@ export const exportDeck = async (options: ExportOptions, progress: ExportProgres
         topLevelSlides(clone).forEach((page, at) => {
           if (index !== at) page.remove();
         });
-        zip.file(file, await standaloneHtml(`<!doctype html>${clone.outerHTML}`, local));
+        const baseHref = local ? `${location.origin}/pages/` : `${location.origin}/`;
+        zip.file(file, await inlineStandaloneDocument(clone, baseHref, local));
       } else {
         if (!width || !height || width * height * options.scale ** 2 > MAX_RENDER_PIXELS)
           throw new Error('Export dimensions exceed the browser limit');

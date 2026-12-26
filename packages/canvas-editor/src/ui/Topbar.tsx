@@ -64,10 +64,12 @@ export function Topbar({ controller, snap, onSize, comparing, onCompare, local =
       {canCompare && <button type="button" className={`tb-btn compare-toggle${comparing ? ' active' : ''}`} disabled={!ready} aria-pressed={comparing} aria-label={t(comparing ? 'compare.close' : 'compare.open')} title={t(comparing ? 'compare.closeHint' : 'compare.openHint')} onClick={onCompare}><Icon name="compare" /><span className="tb-text">{t(comparing ? 'compare.close' : 'compare.open')}</span></button>}
       <div className="tb-spacer" />
 
-      <span className={`save-state state-${snap.saveState}`} role="status">
-        <i className="state-dot" />
-        <span className="save-text">{t(SAVE_TEXT[snap.saveState])}</span>
-      </span>
+      {ready && (
+        <span className={`save-state state-${snap.saveState}`} role="status">
+          <i className="state-dot" />
+          <span className="save-text">{t(SAVE_TEXT[snap.saveState])}</span>
+        </span>
+      )}
 
       <div className="tb-menu">
         <button type="button" id="btn-export" className="tb-btn outlined" disabled={!ready} aria-haspopup={advancedExport ? "dialog" : "menu"} aria-expanded={exportOpen} title={t('topbar.export')} onClick={() => { if (!exportBusy) setExportOpen((o) => !o); }}>

@@ -20,26 +20,38 @@ export function isTransparentColor(value: string | undefined): boolean {
 
 const two = (n: number): string => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
 
-/** `#rrggbb` for an opaque CSS colour (hex, rgb(), rgba() with alpha 1), else null (named, transparent, translucent). */
-export function toHex(value: string | null | undefined): string | null {
+/** `#rrggbb` + alpha in `[0, 1]` for any hex / rgb() / rgba() colour, else null. */
+export function parseColorWithAlpha(value: string | null | undefined): { hex: string; alpha: number } | null {
   const v = (value ?? '').trim();
   const hex = HEX.exec(v);
   if (hex) {
     const h = (hex[1] as string).toLowerCase();
-    if (h.length === 3) return `#${h[0]}${h[0]}${h[1]}${h[1]}${h[2]}${h[2]}`;
-    if (h.length === 8) return h.slice(6) === 'ff' ? `#${h.slice(0, 6)}` : null;
-    return `#${h}`;
+    if (h.length === 3) return { hex: `#${h[0]}${h[0]}${h[1]}${h[1]}${h[2]}${h[2]}`, alpha: 1 };
+    if (h.length === 8) return { hex: `#${h.slice(0, 6)}`, alpha: parseInt(h.slice(6), 16) / 255 };
+    return { hex: `#${h}`, alpha: 1 };
   }
   const rgb = RGB.exec(v);
   if (rgb) {
     const a = rgb[4];
-    if (a !== undefined) {
-      const alpha = a.endsWith('%') ? Number.parseFloat(a) / 100 : Number.parseFloat(a);
-      if (!(alpha >= 1)) return null;
-    }
-    return `#${two(Number(rgb[1]))}${two(Number(rgb[2]))}${two(Number(rgb[3]))}`;
+    const parsedAlpha = a === undefined ? 1 : a.endsWith('%') ? Number.parseFloat(a) / 100 : Number.parseFloat(a);
+    if (!Number.isFinite(parsedAlpha)) return null;
+    const alpha = Math.max(0, Math.min(1, parsedAlpha));
+    return { hex: `#${two(Number(rgb[1]))}${two(Number(rgb[2]))}${two(Number(rgb[3]))}`, alpha };
   }
   return null;
+}
+
+/** `#rrggbb` (or `#rrggbbaa` when `alpha < 1`) for any hex / rgb() / rgba() colour, else null. */
+export function toHexWithAlpha(value: string | null | undefined): string | null {
+  const parsed = parseColorWithAlpha(value);
+  if (!parsed) return null;
+  return parsed.alpha >= 1 ? parsed.hex : `${parsed.hex}${two(parsed.alpha * 255)}`;
+}
+
+/** `#rrggbb` for an opaque CSS colour (hex, rgb(), rgba() with alpha 1), else null (named, transparent, translucent). */
+export function toHex(value: string | null | undefined): string | null {
+  const parsed = parseColorWithAlpha(value);
+  return parsed && parsed.alpha >= 1 ? parsed.hex : null;
 }
 
 const STYLE_ATTR = /\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;

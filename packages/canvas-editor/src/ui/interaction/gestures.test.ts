@@ -50,6 +50,26 @@ describe('Gestures', () => {
     expect(c.getSnapshot().canUndo).toBe(false);
   });
 
+  it('resets base style on livePreview and before finish so snapping back to dy=0 never leaks stale top', async () => {
+    const { c, frame, title, pointer } = await setup();
+    pointer('down', 200, 120, title);
+    pointer('move', 260, 160, title); // (dx=60, dy=40) writes left + top in preview
+    pointer('move', 280, 120, title); // snap back to (dx=80, dy=0) -> only left emitted
+    const lastLiveBeforeUp = frame.of('live').at(-1);
+    expect(lastLiveBeforeUp?.updates).toEqual([
+      { kind: 'attr', id: title, name: 'style', value: 'color:red' },
+      { kind: 'style', id: title, props: { left: '180px' } },
+    ]);
+    pointer('up', 280, 120, title);
+    const liveBatches = frame.of('live');
+    // Finish resets inline style to baseStyle right before applyBatch applies final left-only style
+    expect(liveBatches.at(-2)?.updates).toEqual([
+      { kind: 'attr', id: title, name: 'style', value: 'color:red' },
+    ]);
+    expect(style(c, title).replace(/\s+/g, '')).toContain('left:180px');
+    expect(style(c, title).replace(/\s+/g, '')).not.toContain('top:');
+  });
+
   it('snaps to another block edge unless Alt is held, and shows guides', async () => {
     const { c, title, pointer, views } = await setup();
     pointer('down', 200, 120, title);

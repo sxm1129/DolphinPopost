@@ -1668,11 +1668,14 @@ async function recomputeJobEstimate(
   }
 
   const spanSec = Math.max(4, Math.ceil(Math.max(1, job.trimEndSec - job.trimStartSec)));
-  const hostShotsCount = job.plan.shots.filter(isHostShot).length;
+  const activePlanShots = job.plan.shots.filter(
+    (s) => isHostShot(s) || isActiveSecondaryShot(s, job.plan!.hasSplitScreen),
+  );
+  const hostShotsCount = activePlanShots.filter(isHostShot).length;
   const shotsForEstimate =
     options.useTrimSpan && hostShotsCount === 1 && spanSec <= MAX_SINGLE_CLIP_SEC
-      ? job.plan.shots.map((s) => (s.kind === 'host_talk' ? { ...s, seconds: spanSec } : s))
-      : job.plan.shots;
+      ? activePlanShots.map((s) => (s.kind === 'host_talk' ? { ...s, seconds: spanSec } : s))
+      : activePlanShots;
   const totalChars = job.plan.beats.reduce((sum, b) => sum + countTtsChars(b.newText), 0);
   const personAsset = deps.db.getAssetByRole(job.id, 'person_image');
   const anchorSpanSec = Math.max(3, job.trimEndSec - job.trimStartSec);

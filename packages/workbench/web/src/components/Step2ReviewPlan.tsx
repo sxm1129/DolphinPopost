@@ -1122,6 +1122,22 @@ export function Step2ReviewPlan({
       if (imageModelRef.current === imageModel) {
         imageModelDirtyRef.current = false;
       }
+      if (res.job?.plan && planRef.current) {
+        const localPlan = planRef.current;
+        const nextServerPlan = res.job.plan;
+        const onlyPromptSynced =
+          localPlan.anchorPrompt === currentPlan.anchorPrompt &&
+          localPlan.anchorPrompt.trim() === nextServerPlan.anchorPrompt.trim() &&
+          localPlan.hasSplitScreen === nextServerPlan.hasSplitScreen &&
+          JSON.stringify(localPlan.beats) === JSON.stringify(nextServerPlan.beats) &&
+          JSON.stringify(localPlan.shots) === JSON.stringify(nextServerPlan.shots);
+        if (onlyPromptSynced) {
+          planRef.current = nextServerPlan;
+          setPlan(nextServerPlan);
+          isDirtyRef.current = false;
+          setIsDirty(false);
+        }
+      }
       syncMetaDirty();
       if (res.job) onJobUpdatedRef.current(res.job);
     } catch (e) {
@@ -1278,6 +1294,8 @@ export function Step2ReviewPlan({
           </div>
           <label className="wb-row" style={{ cursor: editDisabled ? 'not-allowed' : 'pointer' }}>
             <input
+              id="step2-rewrite-ack"
+              name="rewriteWarningAcked"
               type="checkbox"
               checked={rewriteWarningAcked}
               disabled={editDisabled}
@@ -1325,7 +1343,7 @@ export function Step2ReviewPlan({
           {plan.editTrack && refClip && <TrackReview key={refClip.id} asset={refClip}
             track={plan.editTrack} duration={plan.referenceDurationSec} />}
           <label className="wb-label" htmlFor="step2-edit-prompt">整段编辑指令</label>
-          {hostShot && <textarea id="step2-edit-prompt" className="wb-textarea" rows={5}
+          {hostShot && <textarea id="step2-edit-prompt" name="editPrompt" className="wb-textarea" rows={5}
             value={hostShot.prompt} maxLength={MAX_ANCHOR_PROMPT_LEN} disabled={editDisabled}
             onChange={(e) => updateShotPrompt(hostShot.id, e.target.value)} />}
           {hostShot && <ClipReference plan={plan} clip={hostShot} quality={job.result?.quality}
@@ -1416,6 +1434,8 @@ export function Step2ReviewPlan({
                   </span>
                   <div className="wb-beat-edit-col" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                     <textarea
+                      id={`step2-beat-${b.index}`}
+                      name={`beat_${b.index}`}
                       className={`wb-textarea wb-beat-textarea ${isOver ? 'wb-input-err' : ''}`}
                       aria-label={`第 ${b.index + 1} 句新文案（${b.startSec.toFixed(1)}-${b.endSec.toFixed(1)}s）`}
                       rows={2}
@@ -1495,6 +1515,8 @@ export function Step2ReviewPlan({
                 {canRedo && (!isSecondary || isActiveSecondary) && (
                   <label className="wb-row wb-label">
                     <input
+                      id={`step2-redo-${shot.id}`}
+                      name={`redo_${shot.id}`}
                       type="checkbox" aria-label={`重做 ${shot.id}`}
                       disabled={editDisabled}
                       checked={redoClipIds.includes(shot.id)}
@@ -1509,6 +1531,8 @@ export function Step2ReviewPlan({
                 {isSecondary && (
                   <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
                     <select
+                      id={`step2-mode-${shot.id}`}
+                      name={`mode_${shot.id}`}
                       className="wb-select"
                       aria-label={`${shot.id} 合成模式`}
                       style={{ width: 'auto' }}
@@ -1532,6 +1556,8 @@ export function Step2ReviewPlan({
                     <label className="wb-muted" style={{ fontSize: 12 }}>
                       开始(s)
                       <input
+                        id={`step2-start-${shot.id}`}
+                        name={`splitStart_${shot.id}`}
                         type="number"
                         step="0.1"
                         min={0}
@@ -1566,6 +1592,8 @@ export function Step2ReviewPlan({
                     <label className="wb-muted" style={{ fontSize: 12 }}>
                       结束(s)
                       <input
+                        id={`step2-end-${shot.id}`}
+                        name={`splitEnd_${shot.id}`}
                         type="number"
                         step="0.1"
                         min={0.1}
@@ -1601,6 +1629,7 @@ export function Step2ReviewPlan({
                 )}
                 <textarea
                   id={inputId}
+                  name={inputId}
                   className="wb-textarea"
                   value={shot.prompt}
                   maxLength={MAX_ANCHOR_PROMPT_LEN}
@@ -1647,6 +1676,7 @@ export function Step2ReviewPlan({
             </label>
             <select
               id="step2-anchor-strategy"
+              name="anchorStrategy"
               className="wb-select"
               value={anchorStrategy}
               disabled={editDisabled}
@@ -1710,6 +1740,7 @@ export function Step2ReviewPlan({
           </div>
           <textarea
             id="step2-anchor-prompt"
+            name="anchorPrompt"
             className={`wb-textarea ${plan.anchorPrompt.length > MAX_ANCHOR_PROMPT_LEN ? 'wb-input-err' : ''}`}
             maxLength={MAX_ANCHOR_PROMPT_LEN}
             value={plan.anchorPrompt}
@@ -1827,6 +1858,7 @@ export function Step2ReviewPlan({
             </label>
             <select
               id="step2-video-resolution"
+              name="videoResolution"
               className="wb-select"
               value={videoResolution}
               disabled={editDisabled}
@@ -1880,6 +1912,7 @@ export function Step2ReviewPlan({
         {!sourceEdit && <div className="wb-radio-group">
           <label className={`wb-radio-card ${voiceMode === 'native_host' ? 'active' : ''}`}>
             <input
+              id={`step2-voice-mode-native-${job.id}`}
               type="radio"
               name={`voice-mode-${job.id}`}
               value="native_host"
@@ -1891,6 +1924,7 @@ export function Step2ReviewPlan({
           </label>
           <label className={`wb-radio-card ${voiceMode === 'clone_narration' ? 'active' : ''}`}>
             <input
+              id={`step2-voice-mode-clone-${job.id}`}
               type="radio"
               name={`voice-mode-${job.id}`}
               value="clone_narration"
@@ -1963,7 +1997,7 @@ export function Step2ReviewPlan({
             )}
             {gapWarning}
             {gapWarning && <label className="wb-row">
-              <input type="checkbox" checked={gapsAccepted} onChange={e => setGapsAccepted(e.target.checked)} />
+              <input id="step2-gaps-accepted" name="gapsAccepted" type="checkbox" checked={gapsAccepted} onChange={e => setGapsAccepted(e.target.checked)} />
               我已检查未跟踪区间，接受这些位置保留原画面
             </label>}
             {portrait && (
@@ -1986,6 +2020,16 @@ export function Step2ReviewPlan({
             )}
           </>
         );
+        const isBackdropPointer = (e: React.MouseEvent<HTMLDialogElement> | React.PointerEvent<HTMLDialogElement>) => {
+          if (e.target !== e.currentTarget) return false;
+          const rect = e.currentTarget.getBoundingClientRect();
+          return (
+            e.clientX < rect.left ||
+            e.clientX > rect.right ||
+            e.clientY < rect.top ||
+            e.clientY > rect.bottom
+          );
+        };
         return (
           <dialog
             ref={costDialogRef}
@@ -1998,8 +2042,16 @@ export function Step2ReviewPlan({
               e.preventDefault();
               setShowCostConfirm(false);
             }}
+            onPointerDown={(e) => {
+              e.currentTarget.dataset.backdropDown = e.button === 0 && isBackdropPointer(e) ? '1' : '0';
+            }}
+            onPointerCancel={(e) => {
+              e.currentTarget.dataset.backdropDown = '0';
+            }}
             onClick={(e) => {
-              if (e.target === e.currentTarget) setShowCostConfirm(false);
+              const startedOnBackdrop = e.currentTarget.dataset.backdropDown === '1';
+              e.currentTarget.dataset.backdropDown = '0';
+              if (startedOnBackdrop && isBackdropPointer(e)) setShowCostConfirm(false);
             }}
           >
               <div className="wb-modal-head">

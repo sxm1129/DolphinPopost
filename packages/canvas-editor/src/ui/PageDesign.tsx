@@ -7,7 +7,7 @@ import { SizeChoices, type CanvasSize } from './SizeChoices';
 import { frameElement } from './frame-dom';
 import { ColorSwatches } from './panels/ColorSwatches';
 import { useDocColors } from './panels/hooks';
-import { isTransparentColor, toHex } from './logic/colors';
+import { isTransparentColor, toHexWithAlpha } from './logic/colors';
 import '../styles/size-choices.css';
 
 export type CropRequest = CanvasSize & { pageId: string };
@@ -35,7 +35,7 @@ export function PageDesign({ controller, snap, onSize }: {
             {open === 'size' ? <SizeChoices value={page} zh={lang === 'zh'} onChange={(size) => {
               setOpen(null);
               if (size.width !== page.width || size.height !== page.height) onSize({ ...size, pageId: page.id });
-            }} /> : <ColorSwatches expanded docColors={colors} current={noColor ? 'transparent' : toHex(bg)} allowNone onPick={(color, phase) => {
+            }} /> : <ColorSwatches expanded docColors={colors} current={noColor ? 'transparent' : toHexWithAlpha(bg)} allowNone onPick={(color, phase) => {
               controller.apply({ kind: 'setStyle', id: page.id, props: { 'background-color': color } }, { label: 'page background', coalesceKey: phase === 'live' ? 'page background' : undefined });
             }} />}
           </div>

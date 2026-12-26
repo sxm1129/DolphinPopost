@@ -79,7 +79,7 @@ export function DirectorStart({ job, models, blocked, errors, uploading, progres
         : <img alt="目标头像" src={url} /> : <span className="dir-add" aria-hidden>＋</span>}
       <strong>{label}</strong>
       <span className="wb-muted">{uploading === role ? '正在上传 ' + progress + '%' : asset?.filename || hint}</span>
-      <input aria-label={label} type="file" disabled={blocked}
+      <input id={`director-upload-${role}`} name={`director_${role}`} aria-label={label} type="file" disabled={blocked}
         accept={role === 'ref_video' ? '.mp4,.mov,.webm,.mkv,.m4v' : '.png,.jpg,.jpeg,.webp'}
         onChange={e => { onUpload(role, e.target.files?.[0]); e.target.value = ''; }} />
     </label>;
@@ -105,7 +105,7 @@ export function DirectorStart({ job, models, blocked, errors, uploading, progres
     {children}
     {clip && selected && <div className="dir-option">
       <label htmlFor="director-video">{video ? '生成模型' : '推荐生成模型'}</label>
-      <select className="wb-select" id="director-video" disabled={blocked} value={selected.id}
+      <select className="wb-select" id="director-video" name="directorVideo" disabled={blocked} value={selected.id}
         onChange={e => setVideo(e.target.value)}>
         {choices.map(c => <option value={c.id} key={c.id}>{c.id} · {c.size}</option>)}
       </select>
@@ -113,10 +113,10 @@ export function DirectorStart({ job, models, blocked, errors, uploading, progres
     </div>}
     {clip && !selected && <div className="wb-alert-warn">暂无可推荐的生成模型。可先在本机分析，再到专业模式配置生成模型。</div>}
     {clip && analyzer && scope && <div className="dir-option">
-      <label className="wb-row"><input id="director-vision" type="checkbox" disabled={blocked || trimPending}
+      <label className="wb-row"><input id="director-vision" name="directorVision" type="checkbox" disabled={blocked || trimPending}
         checked={enabled && !trimPending} onChange={e => setEnabled(e.target.checked)} />用视觉大模型解读动作与情节</label>
       {enabled && !trimPending && <>
-        <select aria-label="视觉导演模型" className="wb-select" value={analyzer} disabled={blocked}
+        <select id="director-vision-model" name="directorVisionModel" aria-label="视觉导演模型" className="wb-select" value={analyzer} disabled={blocked}
           onChange={e => setVision(e.target.value)}>
           {llms.map(id => <option key={id}>{id}</option>)}
         </select>

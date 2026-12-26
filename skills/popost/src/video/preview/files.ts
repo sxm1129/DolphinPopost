@@ -16,6 +16,7 @@ const CONTENT_TYPES: Readonly<Record<string, string>> = {
 
 /** What a scene's page may do (the same policy the renderer sends, render/session.ts SCENE_POLICY): no connection of any kind. */
 const SCENE_POLICY = "default-src 'self' data: blob: 'unsafe-inline'; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'";
+const SVG_POLICY = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 
 /** The extension of a file name, with its dot, as node:path's extname gives it ("" for ".hidden"). */
 const extensionOf = (file: string): string => {
@@ -79,7 +80,12 @@ export const sendFile = async (rt: Runtime, req: IncomingMessage, res: ServerRes
   const size = info.size;
   const range = parseRange(req.headers.range, size);
   const type = contentType(file);
-  const headers = { 'content-type': type, 'accept-ranges': 'bytes', ...NO_STORE, ...(type.startsWith('text/html') ? { 'content-security-policy': SCENE_POLICY } : {}) };
+  const cspHeaders = type.startsWith('text/html')
+    ? { 'content-security-policy': SCENE_POLICY }
+    : type === 'image/svg+xml'
+      ? { 'content-security-policy': SVG_POLICY }
+      : {};
+  const headers = { 'content-type': type, 'accept-ranges': 'bytes', 'x-content-type-options': 'nosniff', ...NO_STORE, ...cspHeaders };
   if (range === 'unsatisfiable') {
     res.writeHead(416, { ...headers, 'content-range': 'bytes */' + size }).end();
     return;

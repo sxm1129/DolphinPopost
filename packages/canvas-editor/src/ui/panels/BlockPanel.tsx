@@ -20,7 +20,7 @@ import {
   shadowPresetId,
   shadowProps,
 } from '../logic/block-style';
-import { toHex } from '../logic/colors';
+import { isTransparentColor, toHexWithAlpha } from '../logic/colors';
 import { opacityOf } from '../logic/format-state';
 import { isImgBlock } from '../ImageTools';
 import { useSnapshot } from '../use-snapshot';
@@ -88,7 +88,7 @@ export function BlockPanel({ controller }: { controller: EditorController }) {
   const preset = (n: number, items: readonly { id: string; px: number }[]): string | null => items.find((p) => p.px === Math.round(n))?.id ?? null;
   const tr = (prefix: string) => (id: string) => t(`${prefix}.${id}` as MessageKey);
 
-  const bg = toHex(styles['background-color']);
+  const bg = isTransparentColor(styles['background-color']) ? 'transparent' : toHexWithAlpha(styles['background-color']);
   const bgPhase = (c: string, phase: ColorPhase): void => setAll({ 'background-color': c }, 'background', phase === 'live' ? 'bg' : undefined);
   const borderColorPick = (c: string, phase: ColorPhase): void => setAll({ 'border-color': c }, 'border color', phase === 'live' ? 'bc' : undefined);
 
@@ -152,7 +152,7 @@ export function BlockPanel({ controller }: { controller: EditorController }) {
               </button>
             ))}
           </div>
-          <ColorSwatches docColors={docColors} current={toHex(styles['border-top-color'])} onPick={borderColorPick} />
+          <ColorSwatches docColors={docColors} current={toHexWithAlpha(styles['border-top-color'])} onPick={borderColorPick} />
         </>,
         'border',
       )}

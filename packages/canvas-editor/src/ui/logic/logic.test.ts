@@ -90,6 +90,25 @@ describe('placement', () => {
   it('absolute blocks move through left/top, others through translate', () => {
     const abs = readPlacement({ position: 'absolute', left: '80px', top: '120px', translate: 'none' });
     expect(moveProps(abs, 5.4, -10)).toEqual({ left: '85px', top: '110px' });
+    // Real browser CSSOM reports resolved right/bottom even on left-only elements; specifiedBoxLayout prevents false clearing.
+    const leftOnlyBrowser = readPlacement(
+      { position: 'absolute', left: '80px', top: '120px', right: '800px', bottom: '900px', width: '200px', height: '100px' },
+      { left: true, right: false, top: true, bottom: false, width: false, height: false },
+    );
+    expect(moveProps(leftOnlyBrowser, 5, -10)).toEqual({ left: '85px', top: '110px' });
+    // Right/bottom-anchored auto-sized badge clears right/bottom without locking width/height.
+    const rightAnchored = readPlacement(
+      { position: 'absolute', left: '800px', top: '900px', right: '24px', bottom: '24px', width: '256px', height: '426px' },
+      { left: false, right: true, top: false, bottom: true, width: false, height: false },
+    );
+    expect(moveProps(rightAnchored, 10, -5)).toEqual({ left: '810px', right: 'auto', top: '895px', bottom: 'auto' });
+    // Inset-stretched scrim (left+right+top+bottom, width/height auto) preserves resolved size on the moved axis only.
+    const insetScrim = readPlacement(
+      { position: 'absolute', left: '0px', top: '0px', right: '0px', bottom: '0px', width: '1080px', height: '1350px' },
+      { left: true, right: true, top: true, bottom: true, width: false, height: false },
+    );
+    expect(moveProps(insetScrim, 1, 0)).toEqual({ left: '1px', right: 'auto', width: '1080px' });
+    expect(moveProps(insetScrim, 0, -1)).toEqual({ top: '-1px', bottom: 'auto', height: '1350px' });
     const fixed = readPlacement({ position: 'fixed', left: '0px', top: '0px' });
     expect(fixed.mode).toBe('abs');
     const flow = readPlacement({ position: 'static', left: 'auto', top: 'auto', translate: '3px 4px' });
@@ -139,9 +158,14 @@ describe('resizeBlock', () => {
     expect(r.width).toBe(250);
   });
 
-  it('never collapses below the minimum size', () => {
+  it('never collapses below the minimum size or emits negative CSS dimensions with content-box padding', () => {
     const r = resizeBlock({ ...base, handle: 'e', kind: 'text', dx: -1000, dy: 0 });
     expect(r.props.width).toBe(`${MIN_SIZE}px`);
+    const padded = resizeBlock({ ...base, handle: 'se', kind: 'box', dx: -1000, dy: -1000, extra: { width: 40, height: 30 } });
+    expect(padded.props.width).toBe('0px');
+    expect(padded.props.height).toBe('0px');
+    expect(padded.width).toBe(40);
+    expect(padded.height).toBe(30);
   });
 });
 

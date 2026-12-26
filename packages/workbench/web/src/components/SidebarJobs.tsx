@@ -230,10 +230,12 @@ export function SidebarJobs({
           const isRunning = RUNNING_STATUSES.has(job.status);
           const isConfirming = confirmDeleteId === job.id;
           const isDeleting = Boolean(deletingIds[job.id]);
-          const label = job.topic || job.title;
+          const label = job.title || job.topic;
+          const shortTime = formatShortTime(job.createdAt);
+          const topicTip = job.topic && job.topic !== label ? job.topic : '';
+          const titleTooltip = [label, topicTip, shortTime ? `(${shortTime})` : ''].filter(Boolean).join(' · ');
           const compactLabel = label.replace(/\s+/g, ' ').trim();
           const confirmLabel = compactLabel.length > 24 ? `${compactLabel.slice(0, 24)}…` : compactLabel;
-          const shortTime = formatShortTime(job.createdAt);
           const modeTag =
             job.anchorStrategy === 'source_edit'
               ? job.editTarget === 'person'
@@ -253,7 +255,7 @@ export function SidebarJobs({
                   aria-current={job.id === activeJobId ? 'true' : undefined}
                   onClick={() => onSelect(job.id)}
                 >
-                  <div className="wb-job-title" title={shortTime ? `${label} (${shortTime})` : label}>
+                  <div className="wb-job-title" title={titleTooltip}>
                     {label}
                   </div>
                   <div className="wb-job-meta">

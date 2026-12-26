@@ -22,7 +22,7 @@ class Detector:
         h, w = frame.shape[:2]
         scale = 640 / max(h, w)
         canvas = np.full((640, 640, 3), 114, np.uint8)
-        resized = cv.resize(frame, (round(w*scale), round(h*scale)))
+        resized = cv.resize(frame, (max(1, round(w*scale)), max(1, round(h*scale))))
         canvas[:resized.shape[0], :resized.shape[1]] = resized
         self.net.setInput(cv.dnn.blobFromImage(canvas, swapRB=True))
         predictions = self.net.forward()[0]

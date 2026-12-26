@@ -6,6 +6,7 @@ import type { Gestures } from './interaction/gestures';
 import { reorderOp, topLevelIds } from './logic/blocks';
 import { pasteStyleOps, pickCopiedStyle, STYLE_COPY_PROPS } from './logic/style-copy';
 import type { CopiedStyle } from './logic/style-copy';
+import { specifiedBoxLayout } from './frame-dom';
 import { moveProps, NUDGE_STYLE_PROPS, readPlacement } from './logic/geometry';
 import type { KeyAction } from './logic/keymap';
 import type { MessageKey } from './i18n';
@@ -65,7 +66,11 @@ export function createActions(deps: ActionDeps): Actions {
   const nudgeSelection = (dx: number, dy: number): void => {
     const ids = selected();
     if (ids.length === 0) return;
-    const ops = ids.map((id): EditOp => ({ kind: 'setStyle', id, props: moveProps(readPlacement(c.styles(id, NUDGE_STYLE_PROPS)), dx, dy) }));
+    const ops = ids.map((id): EditOp => ({
+      kind: 'setStyle',
+      id,
+      props: moveProps(readPlacement(c.styles(id, NUDGE_STYLE_PROPS), specifiedBoxLayout(id)), dx, dy),
+    }));
     c.applyBatch(ops, 'nudge', { coalesceKey: `nudge:${ids.join(',')}` });
   };
 

@@ -564,7 +564,10 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
           aria-valuemin={0}
           aria-valuemax={100}
         >
-          <div className="wb-progress-fill" style={{ width: `${Math.max(isRunning ? 4 : 0, progressPct)}%` }} />
+          <div
+            className={`wb-progress-fill${isFailed ? ' failed' : isCancelled ? ' cancelled' : ''}`}
+            style={{ width: `${Math.max(isRunning ? 4 : 0, progressPct)}%` }}
+          />
         </div>
       </div>
 

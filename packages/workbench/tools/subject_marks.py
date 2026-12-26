@@ -1,5 +1,6 @@
 """Associate several user-selected views of one subject on the source clock."""
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -12,14 +13,25 @@ def boundaries(count, fps):
     path = Path("template/template.json")
     if not path.is_file():
         return set()
-    data = json.loads(path.read_text(encoding="utf-8"))
-    canvas = data.get("canvas") or {}
-    rate = canvas.get("fps")
-    lengths = [s.get("frames") for s in data.get("shots", [])]
-    if (data.get("frames") != count or not isinstance(rate, (int, float)) or abs(rate - fps) > .001 or
-            any(type(n) is not int or n < 1 for n in lengths) or sum(lengths) != count):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return set()
+        canvas = data.get("canvas")
+        if not isinstance(canvas, dict):
+            return set()
+        rate = canvas.get("fps")
+        shots = data.get("shots", [])
+        if not isinstance(shots, list) or any(not isinstance(s, dict) for s in shots):
+            return set()
+        lengths = [s.get("frames") for s in shots]
+        if (type(data.get("frames")) is not int or data.get("frames") != count or
+                type(rate) not in (int, float) or not math.isfinite(rate) or abs(rate - fps) > .001 or
+                any(type(n) is not int or n < 1 for n in lengths) or sum(lengths) != count):
+            return set()
+        return set(map(int, np.cumsum(lengths[:-1])))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return set()
-    return set(map(int, np.cumsum(lengths[:-1])))
 
 
 def compatible(rows, seeds, encode):

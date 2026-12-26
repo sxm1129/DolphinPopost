@@ -1,0 +1,431 @@
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { JobEvent, JobRecord, QualityReport } from '../../../shared/types.ts';
+import { EMPTY_MODELS, FALLBACK_CONFIG } from '../api.ts';
+import { ConfirmDialogProvider } from '../components/ConfirmDialog.tsx';
+import { QualityReview } from '../components/QualityReview.tsx';
+import { RightPreviewPanel } from '../components/RightPreviewPanel.tsx';
+import { SettingsDrawer } from '../components/SettingsDrawer.tsx';
+import { SidebarJobs } from '../components/SidebarJobs.tsx';
+import { Step1Inputs } from '../components/Step1Inputs.tsx';
+import { Step3Progress } from '../components/Step3Progress.tsx';
+import { Step4Deliver } from '../components/Step4Deliver.tsx';
+
+let root: Root;
+let container: HTMLElement;
+
+function makeJob(overrides: Partial<JobRecord> = {}): JobRecord {
+  const now = new Date().toISOString();
+  return {
+    id: 'job-b4',
+    title: '咖啡机卖点复刻',
+    status: 'draft',
+    stage: 'upload',
+    autoRun: false,
+    topic: '家用全自动意式咖啡机超长主题文案测试',
+    trimStartSec: 0,
+    trimEndSec: 11,
+    refVideoDurationSec: 15,
+    anchorStrategy: 'faithful_bg',
+    voiceMode: 'native_host',
+    refAudioText: '',
+    models: { llm: '', image: 'img-a', video: 'vid-a', videoResolution: '720P', tts: '' },
+    plan: null,
+    estimate: null,
+    result: null,
+    errorMessage: null,
+    workDir: '/tmp/job-b4',
+    createdAt: now,
+    updatedAt: now,
+    assets: [],
+    ...overrides,
+  };
+}
+
+function btn(text: string): HTMLButtonElement | undefined {
+  return Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes(text));
+}
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+});
+
+it('SettingsDrawer renders supportedResolutions capability pill, saves+refreshes on dirty gateway, and focuses safe button on discard confirm', async () => {
+  const onClose = vi.fn();
+  const onSaved = vi.fn();
+  const calls: Array<{ url: string; method: string }> = [];
+  const nextModels = {
+    ...EMPTY_MODELS,
+    all: ['llm-1', 'img-1', 'vid-hd', 'tts-1'],
+    llm: ['llm-1'],
+    image: ['img-1'],
+    video: ['vid-hd'],
+    tts: ['tts-1'],
+    meta: {
+      'vid-hd': {
+        available: true,
+        isDefault: true,
+        supportedResolutions: ['720P', '1080P'],
+        supportsRealPersonAssets: true,
+      },
+    },
+  };
+  const savedCfg = {
+    ...FALLBACK_CONFIG,
+    baseUrl: 'https://maas.example',
+    hasApiKey: true,
+    maskedApiKey: 'sk-***',
+    defaults: { llm: 'llm-1', image: 'img-1', video: 'vid-hd', videoResolution: '720P' as const, tts: 'tts-1' },
+  };
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, method: init?.method ?? 'GET' });
+      if (url === '/api/config' && init?.method === 'PUT') return Response.json(savedCfg);
+      if (url === '/api/maas/models') return Response.json(nextModels);
+      return Response.json({});
+    }),
+  );
+
+  act(() =>
+    root.render(
+      createElement(SettingsDrawer, {
+        config: { ...FALLBACK_CONFIG, baseUrl: '', hasApiKey: false, defaults: savedCfg.defaults },
+        models: EMPTY_MODELS,
+        onClose,
+        onSaved,
+      }),
+    ),
+  );
+
+  // Fill gateway URL & key -> refresh button updates to "保存并刷新模型列表"
+  const urlInput = container.querySelector<HTMLInputElement>('#settings-base-url')!;
+  const keyInput = container.querySelector<HTMLInputElement>('#settings-api-key')!;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  act(() => {
+    setter.call(urlInput, 'https://maas.example');
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    setter.call(keyInput, 'sk-live-secret');
+    keyInput.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+
+  const refreshBtn = btn('保存并刷新模型列表');
+  expect(refreshBtn).toBeTruthy();
+
+  await act(async () => {
+    refreshBtn!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  // Saves gateway first, fetches models, stays open (keepOpen), and renders supportedResolutions pill
+  expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(['PUT /api/config', 'GET /api/maas/models']);
+  expect(onClose).not.toHaveBeenCalled();
+  expect(container.textContent).toContain('档位: 720P/1080P');
+
+  // Make dirty again, press Escape -> opens discard alert and moves focus to safe "继续编辑" button
+  urlInput.focus();
+  act(() => {
+    setter.call(urlInput, 'https://changed.example');
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+
+  const keepBtn = btn('继续编辑');
+  const discardBtn = btn('放弃并关闭');
+  expect(keepBtn).toBeTruthy();
+  expect(discardBtn).toBeTruthy();
+  expect(document.activeElement).toBe(keepBtn);
+  expect(keepBtn!.className).toContain('wb-btn-primary');
+  expect(discardBtn!.className).toContain('wb-btn-danger');
+
+  // Canceling discard alert via Escape restores focus inside drawer (does not fall back to document.body)
+  act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+  expect(btn('继续编辑')).toBeUndefined();
+  expect(document.activeElement).toBe(urlInput);
+});
+
+it('QualityReview surfaces 1-click seek pills on needs_review while keeping technical metrics collapsed until needs_iteration', () => {
+  const onSeek = vi.fn();
+  const needsReviewReport: QualityReport = {
+    status: 'needs_review',
+    checkedAt: '2026-12-26T00:00:00Z',
+    reasons: ['1 处画面待复核'],
+    canApprove: true,
+    composite: 0.72,
+    issues: [],
+    shots: [
+      {
+        shot: 1,
+        fromSec: 0,
+        toSec: 4,
+        atSec: 1.5,
+        score: 0.72,
+        status: 'needs_review',
+        scores: { picture: 0.72, colour: 0.85, motion: 0.88, camera: 0.9, transition: 0.9 },
+      },
+    ],
+  };
+
+  act(() =>
+    root.render(
+      createElement(QualityReview, {
+        report: needsReviewReport,
+        disabled: false,
+        pending: null,
+        onCheck: vi.fn(),
+        onSeek,
+      }),
+    ),
+  );
+  const detailsReview = container.querySelector<HTMLDetailsElement>('.wb-quality-tech')!;
+  expect(detailsReview.open).toBe(false);
+  const jumpBtn = btn('定位镜头 1');
+  expect(jumpBtn).toBeTruthy();
+  expect(jumpBtn!.closest('.wb-quality-tech')).toBeNull();
+  act(() => jumpBtn!.click());
+  expect(onSeek).toHaveBeenCalledWith(1.5, undefined);
+
+  const needsIterReport: QualityReport = { ...needsReviewReport, status: 'needs_iteration' };
+  act(() =>
+    root.render(
+      createElement(QualityReview, {
+        report: needsIterReport,
+        disabled: false,
+        pending: null,
+        onCheck: vi.fn(),
+        onSeek,
+      }),
+    ),
+  );
+  const detailsIter = container.querySelector<HTMLDetailsElement>('.wb-quality-tech')!;
+  expect(detailsIter.open).toBe(true);
+});
+
+it('Step3Progress applies semantic failed/cancelled classes to progress fill', () => {
+  const failedJob = makeJob({ status: 'failed', stage: 'video_gen', errorMessage: '网络超时' });
+  act(() =>
+    root.render(
+      createElement(
+        ConfirmDialogProvider,
+        null,
+        createElement(Step3Progress, { job: failedJob, onJobUpdated: vi.fn(), onError: vi.fn() }),
+      ),
+    ),
+  );
+  expect(container.querySelector('.wb-progress-fill')?.className).toContain('failed');
+
+  const cancelledJob = makeJob({ status: 'cancelled', stage: 'video_gen' });
+  act(() =>
+    root.render(
+      createElement(
+        ConfirmDialogProvider,
+        null,
+        createElement(Step3Progress, { job: cancelledJob, onJobUpdated: vi.fn(), onError: vi.fn() }),
+      ),
+    ),
+  );
+  expect(container.querySelector('.wb-progress-fill')?.className).toContain('cancelled');
+});
+
+it('Step4Deliver handles missing output cleanly, elevates primary download on accepted, disables Studio sync when unavailable, and suppresses redundant notice', () => {
+  const emptyCompleted = makeJob({ status: 'completed', stage: 'done', result: null });
+  act(() =>
+    root.render(
+      createElement(
+        ConfirmDialogProvider,
+        null,
+        createElement(Step4Deliver, { job: emptyCompleted, onError: vi.fn(), onGoStep: vi.fn() }),
+      ),
+    ),
+  );
+  expect(container.textContent).toContain('尚未生成复刻成片');
+
+  const deliveredAccepted = makeJob({
+    status: 'completed',
+    stage: 'done',
+    assets: [
+      {
+        id: 'a-ref',
+        jobId: 'job-b4',
+        role: 'ref_video',
+        filename: 'ref.mp4',
+        relPath: 'inputs/ref.mp4',
+        sizeBytes: 1024,
+        mime: 'video/mp4',
+        url: '/api/jobs/job-b4/files/inputs/ref.mp4',
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    result: {
+      outputMp4Url: '/api/jobs/job-b4/files/final.mp4',
+      quality: {
+        status: 'accepted',
+        checkedAt: '2026-12-26T00:00:00Z',
+        reasons: [],
+        composite: 0.96,
+        issues: [],
+        shots: [],
+      },
+    },
+  });
+  act(() =>
+    root.render(
+      createElement(
+        ConfirmDialogProvider,
+        null,
+        createElement(Step4Deliver, { job: deliveredAccepted, onError: vi.fn(), onGoStep: vi.fn() }),
+      ),
+    ),
+  );
+  const downloadLink = Array.from(container.querySelectorAll('a')).find((a) => a.textContent?.includes('下载成片 MP4'));
+  expect(downloadLink?.className).toContain('wb-btn-primary');
+  expect(btn('同步从头播放')?.className).not.toContain('wb-btn-primary');
+  const syncBtn = btn('同步 Studio 最新导出为成片');
+  expect(syncBtn?.disabled).toBe(true);
+  // Blue studio notice must not render when Studio is inactive and no export is available
+  expect(container.querySelector('.wb-info-banner')).toBeNull();
+  expect(container.textContent).not.toContain('Studio 导出路径说明');
+
+  // When Studio session is active, banner renders exactly ONCE and sync button is enabled
+  act(() =>
+    root.render(
+      createElement(
+        ConfirmDialogProvider,
+        null,
+        createElement(Step4Deliver, {
+          job: deliveredAccepted,
+          studioSessionActive: true,
+          onError: vi.fn(),
+          onGoStep: vi.fn(),
+        }),
+      ),
+    ),
+  );
+  expect(container.querySelectorAll('.wb-info-banner').length).toBe(1);
+  expect(container.textContent).toContain('Studio 导出路径说明');
+  expect(btn('同步 Studio 最新导出为成片')?.disabled).toBe(false);
+});
+
+it('SidebarJobs prefers concise job.title over long topic and preserves full topic in tooltip', () => {
+  const job = makeJob({ title: '极简标题', topic: '这是一段很长的完整产品卖点文案用于悬浮提示展示' });
+  act(() =>
+    root.render(
+      createElement(SidebarJobs, {
+        jobs: [job],
+        activeJobId: job.id,
+        onSelect: vi.fn(),
+        onCreate: vi.fn(),
+        onDelete: vi.fn(),
+      }),
+    ),
+  );
+  const titleEl = container.querySelector('.wb-job-title')!;
+  expect(titleEl.textContent?.trim()).toBe('极简标题');
+  expect(titleEl.getAttribute('title')).toContain('这是一段很长的完整产品卖点文案');
+});
+
+it('RightPreviewPanel shows fallback when reference image fails to load and expands logs when media is absent', () => {
+  const events: JobEvent[] = [
+    { id: 1, jobId: 'job-b4', stage: 'video_gen', level: 'error', message: '生视频失败', createdAt: new Date().toISOString() },
+  ];
+  const noMediaJob = makeJob({ status: 'failed', stage: 'video_gen', assets: [] });
+  act(() =>
+    root.render(createElement(RightPreviewPanel, { job: noMediaJob, events, step: 3 })),
+  );
+  expect(container.querySelector('.wb-logs')?.className).toContain('wb-logs-expanded');
+
+  const withBrokenRef = makeJob({
+    assets: [
+      {
+        id: 'p-1',
+        jobId: 'job-b4',
+        role: 'person_image',
+        filename: 'host.png',
+        relPath: 'inputs/host.png',
+        sizeBytes: 100,
+        mime: 'image/png',
+        url: '/api/jobs/job-b4/files/inputs/host.png',
+        createdAt: new Date().toISOString(),
+      },
+    ],
+  });
+  act(() =>
+    root.render(createElement(RightPreviewPanel, { job: withBrokenRef, events: [], step: 1, trimming: true })),
+  );
+  const img = container.querySelector<HTMLImageElement>('img')!;
+  expect(img).toBeTruthy();
+  act(() => img.dispatchEvent(new Event('error')));
+  expect(container.textContent).toContain('参考图加载失败');
+});
+
+it('Step1Inputs preserves 3-mode group with roving keyboard focus, keeps trim video unmuted, and assigns id+name to all form controls', () => {
+  const job = makeJob({
+    assets: [
+      {
+        id: 'v-1',
+        jobId: 'job-b4',
+        role: 'ref_video',
+        filename: 'ref.mp4',
+        relPath: 'inputs/ref.mp4',
+        sizeBytes: 2048,
+        mime: 'video/mp4',
+        url: '/api/jobs/job-b4/files/inputs/ref.mp4',
+        createdAt: new Date().toISOString(),
+      },
+    ],
+  });
+  act(() =>
+    root.render(
+      createElement(
+        ConfirmDialogProvider,
+        null,
+        createElement(Step1Inputs, {
+          job,
+          config: FALLBACK_CONFIG,
+          models: EMPTY_MODELS,
+          onJobUpdated: vi.fn(),
+          onError: vi.fn(),
+        }),
+      ),
+    ),
+  );
+
+  const modeGroup = container.querySelector('[role="group"][aria-label="创作模式"]');
+  expect(modeGroup).toBeTruthy();
+  expect(modeGroup!.querySelectorAll('.wb-entry-card').length).toBe(3);
+
+  // Verify ArrowRight / ArrowLeft roving focus across all 3 mode cards
+  const remake = container.querySelector<HTMLInputElement>('#step1-remake')!;
+  remake.focus();
+  act(() => remake.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
+  expect(document.activeElement?.id).toBe('step1-portrait');
+  act(() => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
+  expect(document.activeElement?.id).toBe('step1-source-edit');
+  act(() => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
+  expect(document.activeElement?.id).toBe('step1-remake');
+  act(() => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })));
+  expect(document.activeElement?.id).toBe('step1-source-edit');
+
+  const video = container.querySelector<HTMLVideoElement>('video');
+  expect(video).toBeTruthy();
+  expect(video!.muted).toBe(false);
+
+  const controls = Array.from(container.querySelectorAll('input, select, textarea'));
+  expect(controls.length).toBeGreaterThan(0);
+  for (const el of controls) {
+    expect(el.getAttribute('id'), `missing id on ${el.outerHTML.slice(0, 80)}`).toBeTruthy();
+    expect(el.getAttribute('name'), `missing name on ${el.outerHTML.slice(0, 80)}`).toBeTruthy();
+  }
+});

@@ -61,7 +61,23 @@ export function Rail({ open, onToggle, onAddPage }: { open: PanelId | null; onTo
  * The single side panel (`#panel`) with its header; bodies come from `panels/`. The element is always present
  * (external tests read `#panel` + `.open` + `data-view`); it is hidden by CSS while no panel is open.
  */
-export function PanelHost({ open, controller, onClose }: { open: PanelId | null; controller: EditorController; onClose(): void }) {
+export function PanelHost({
+  open,
+  controller,
+  onClose,
+  onCodeDirtyChange,
+  codePendingDiscard = false,
+  onConfirmCodeDiscard,
+  onCancelCodeDiscard,
+}: {
+  open: PanelId | null;
+  controller: EditorController;
+  onClose(): void;
+  onCodeDirtyChange?(dirty: boolean): void;
+  codePendingDiscard?: boolean;
+  onConfirmCodeDiscard?(): void;
+  onCancelCodeDiscard?(): void;
+}) {
   const t = useT();
   if (!open) return <aside id="panel" className="panel" aria-hidden="true" />;
   const bodies: Record<Exclude<PanelId, 'code'>, ReactNode> = {
@@ -72,7 +88,16 @@ export function PanelHost({ open, controller, onClose }: { open: PanelId | null;
   };
   return (
     <aside id="panel" className="panel open" data-open={open} data-view={open}>
-      {open === 'code' ? <CodePanel controller={controller} onClose={onClose} /> : <>
+      {open === 'code' ? (
+        <CodePanel
+          controller={controller}
+          onClose={onClose}
+          onDirtyChange={onCodeDirtyChange}
+          pendingDiscard={codePendingDiscard}
+          onConfirmDiscard={onConfirmCodeDiscard}
+          onCancelDiscard={onCancelCodeDiscard}
+        />
+      ) : <>
       <div className="panel-head">
         <h2>{t(RAIL.find((r) => r.id === open)?.label ?? (open === 'images' ? 'panel.images' : 'panel.text'))}</h2>
         <button type="button" id="panel-close" className="tb-btn small" title={t('panel.close')} aria-label={t('panel.close')} onClick={onClose}>

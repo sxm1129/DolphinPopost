@@ -256,6 +256,7 @@ textarea:focus-visible,
 }
 
 .wb-job-item {
+  position: relative;
   padding: 10px 11px;
   border-radius: 8px;
   border: 1px solid transparent;
@@ -280,10 +281,20 @@ textarea:focus-visible,
   cursor: pointer;
 }
 
+.wb-job-select-btn:focus-visible {
+  outline: none;
+}
+
+.wb-job-item:has(.wb-job-select-btn:focus-visible) {
+  outline: 2px solid var(--accent-hover);
+  outline-offset: 2px;
+}
+
 .wb-job-delete-btn {
   flex-shrink: 0;
   min-height: 24px;
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.15s ease;
 }
 
@@ -296,11 +307,13 @@ textarea:focus-visible,
 .wb-job-item:focus-within .wb-job-delete-btn,
 .wb-job-item.active .wb-job-delete-btn {
   opacity: 1;
+  pointer-events: auto;
 }
 
 @media (hover: none) {
   .wb-job-delete-btn {
     opacity: 1;
+    pointer-events: auto;
   }
 }
 
@@ -404,7 +417,7 @@ textarea:focus-visible,
 }
 
 .wb-main:has(.wb-step-sticky-bar) {
-  padding-bottom: 0;
+  padding-bottom: 16px;
 }
 
 .wb-right {
@@ -516,16 +529,15 @@ textarea:focus-visible,
   position: sticky;
   bottom: 0;
   z-index: 10;
-  background: rgba(19, 21, 27, 0.96);
-  backdrop-filter: blur(8px);
+  margin-top: 8px;
+  background: var(--bg-1);
   border: 1px solid var(--border-strong);
-  border-bottom: none;
-  border-radius: var(--radius) var(--radius) 0 0;
-  padding: 12px 16px 16px;
+  border-radius: var(--radius);
+  padding: 12px 16px 14px;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  box-shadow: 0 -6px 20px rgba(0, 0, 0, 0.34);
+  box-shadow: 0 -10px 24px rgba(10, 11, 15, 0.72);
 }
 
 .wb-card.wb-empty-state {
@@ -955,6 +967,14 @@ textarea:focus-visible,
   height: 100%;
   background: linear-gradient(90deg, var(--accent), var(--ok));
   transition: width 0.12s ease-out;
+}
+
+.wb-progress-fill.failed {
+  background: linear-gradient(90deg, #ef4444, var(--err));
+}
+
+.wb-progress-fill.cancelled {
+  background: linear-gradient(90deg, #f59e0b, var(--warn));
 }
 
 .wb-media-tabs {
@@ -1767,7 +1787,7 @@ dialog.wb-modal::backdrop {
   }
 
   .wb-main:has(.wb-step-sticky-bar) {
-    padding-bottom: 0;
+    padding-bottom: 16px;
   }
 }
 
@@ -1807,6 +1827,19 @@ dialog.wb-modal::backdrop {
   min-height: 24px;
 }
 
+@media (min-width: 961px) and (max-width: 1280px) {
+  .wb-job-delete-btn {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    background: var(--bg-2);
+    z-index: 2;
+  }
+  .wb-job-title {
+    padding-right: 44px;
+  }
+}
+
 @media (min-width: 1081px) and (max-width: 1280px) {
   .wb-body {
     grid-template-columns: 192px minmax(0, 1fr) minmax(264px, 25vw);
@@ -1815,7 +1848,6 @@ dialog.wb-modal::backdrop {
     grid-template-columns: 192px minmax(0, 1fr) 44px;
   }
   .wb-main { padding: 14px; }
-  .wb-main:has(.wb-step-sticky-bar) { padding-bottom: 0; }
   .wb-step-pill { padding-inline: 4px; }
   .wb-right, .wb-sidebar { min-width: 0; overflow-wrap: anywhere; }
 }
@@ -1866,16 +1898,17 @@ dialog.wb-modal::backdrop {
   }
 
   .wb-sidebar {
+    position: sticky;
+    top: 52px;
+    max-height: calc(100vh - 52px);
+    align-self: start;
     min-height: auto;
+    z-index: 20;
   }
 
   .wb-main {
     overflow-y: visible;
     padding: 16px 18px 28px;
-  }
-
-  .wb-main:has(.wb-step-sticky-bar) {
-    padding-bottom: 0;
   }
 
   .wb-right {
@@ -1910,6 +1943,10 @@ dialog.wb-modal::backdrop {
   }
 
   .wb-sidebar {
+    position: static;
+    top: auto;
+    align-self: auto;
+    z-index: auto;
     border-right: none;
     border-bottom: 1px solid var(--border);
     max-height: 240px;

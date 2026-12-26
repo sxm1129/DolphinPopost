@@ -3,9 +3,11 @@
  * Input comes from the edit frame (document px) or from overlay elements (screen px, scaled by 1/zoom);
  * both are normalised to document-px deltas. Drags show live previews and commit as ONE undo step.
  */
-import type { EditOp, EditorController, FrameToShell, NodeId } from '../../contracts';
+import type { EditOp, EditorController, FrameToShell, LiveUpdate, NodeId } from '../../contracts';
 import { blockKind } from '../../core/pages';
+import { getAttr } from '../../core/source';
 import { isDescendant, topLevelIds } from '../logic/blocks';
+import { specifiedBoxLayout } from '../frame-dom';
 import { MIN_SIZE, moveProps, NUDGE_STYLE_PROPS, readPlacement, resizeBlock } from '../logic/geometry';
 import type { Placement, ResizeHandle } from '../logic/geometry';
 import { boxBetween, boxesIntersect, snapBox, unionBox } from '../logic/snap';
@@ -42,6 +44,7 @@ interface Origin {
 interface MoveItem {
   id: NodeId;
   place: Placement;
+  baseStyle: string | null;
 }
 
 type Gesture =
@@ -54,6 +57,7 @@ type Gesture =
       handle: ResizeHandle;
       start: Box;
       place: Placement;
+      baseStyle: string | null;
       fontSize: number;
       extra: { width: number; height: number };
       dx: number;
@@ -165,13 +169,15 @@ export class Gestures {
     if (!start) return;
     const style = c.styles(id, SIZE_PROPS);
     const borderBox = style['box-sizing'] === 'border-box';
+    const el = c.index().elements.get(id);
     this.g = {
       kind: 'resize',
       origin: { x: clientX, y: clientY, scale: 1 / this.deps.getZoom() },
       id,
       handle,
       start,
-      place: readPlacement(style),
+      place: readPlacement(style, specifiedBoxLayout(id)),
+      baseStyle: el ? getAttr(el, 'style') : null,
       fontSize: num(style['font-size']) || 16,
       extra: borderBox
         ? { width: 0, height: 0 }
@@ -258,7 +264,14 @@ export class Gestures {
     this.g = {
       kind: 'move',
       origin: g.origin,
-      items: ids.map((id) => ({ id, place: readPlacement(c.styles(id, NUDGE_STYLE_PROPS)) })),
+      items: ids.map((id) => {
+        const el = index.elements.get(id);
+        return {
+          id,
+          place: readPlacement(c.styles(id, NUDGE_STYLE_PROPS), specifiedBoxLayout(id)),
+          baseStyle: el ? getAttr(el, 'style') : null,
+        };
+      }),
       start,
       others,
       dx: 0,
@@ -267,8 +280,15 @@ export class Gestures {
     return true;
   }
 
-  private moveUpdates(g: Extract<Gesture, { kind: 'move' }>): Array<{ kind: 'style'; id: NodeId; props: Record<string, string> }> {
-    return g.items.map((i) => ({ kind: 'style', id: i.id, props: moveProps(i.place, g.dx, g.dy) }));
+  private moveUpdates(g: Extract<Gesture, { kind: 'move' }>): LiveUpdate[] {
+    const out: LiveUpdate[] = [];
+    for (const i of g.items) {
+      out.push({ kind: 'attr', id: i.id, name: 'style', value: i.baseStyle });
+      if (g.dx !== 0 || g.dy !== 0) {
+        out.push({ kind: 'style', id: i.id, props: moveProps(i.place, g.dx, g.dy) });
+      }
+    }
+    return out;
   }
 
   private updateMove(g: Extract<Gesture, { kind: 'move' }>, rawDx: number, rawDy: number, alt: boolean, zoom: number): void {
@@ -300,8 +320,10 @@ export class Gestures {
   private resizeProps(g: Extract<Gesture, { kind: 'resize' }>, dx: number, dy: number): { props: Record<string, string>; width: number; height: number } {
     const kind = blockKind(this.deps.controller.index(), g.id);
     const r = resizeBlock({ handle: g.handle, kind, start: g.start, dx, dy, fontSize: g.fontSize, extra: g.extra });
-    const props = { ...r.props };
-    if (r.shift.x !== 0 || r.shift.y !== 0) Object.assign(props, moveProps(g.place, r.shift.x, r.shift.y));
+    const props =
+      r.shift.x !== 0 || r.shift.y !== 0
+        ? { ...moveProps(g.place, r.shift.x, r.shift.y), ...r.props }
+        : { ...r.props };
     return { props, width: r.width, height: r.height };
   }
 
@@ -311,7 +333,10 @@ export class Gestures {
     g.dx = dx;
     g.dy = dy;
     const { props } = this.resizeProps(g, dx, dy);
-    c.livePreview([{ kind: 'style', id: g.id, props }]);
+    c.livePreview([
+      { kind: 'attr', id: g.id, name: 'style', value: g.baseStyle },
+      { kind: 'style', id: g.id, props },
+    ]);
     c.measure([g.id]);
     const r = c.getSnapshot().rects[g.id] ?? g.start;
     this.setView({
@@ -334,12 +359,17 @@ export class Gestures {
         break;
       case 'move': {
         const ops: EditOp[] = g.dx === 0 && g.dy === 0 ? [] : g.items.map((i) => ({ kind: 'setStyle', id: i.id, props: moveProps(i.place, g.dx, g.dy) }));
-        if (ops.length === 0) c.cancelLivePreview(g.items.map((i) => i.id));
-        else c.applyBatch(ops, 'move');
+        if (ops.length === 0) {
+          c.cancelLivePreview(g.items.map((i) => i.id));
+        } else {
+          c.livePreview(g.items.map((i) => ({ kind: 'attr', id: i.id, name: 'style', value: i.baseStyle })));
+          c.applyBatch(ops, 'move');
+        }
         break;
       }
       case 'resize':
         if (!g.changed) break;
+        c.livePreview([{ kind: 'attr', id: g.id, name: 'style', value: g.baseStyle }]);
         c.applyBatch([{ kind: 'setStyle', id: g.id, props: this.resizeProps(g, g.dx, g.dy).props }], 'resize');
         break;
       case 'marquee':

@@ -281,7 +281,7 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
     const unregisterActive = () => {
       activePipelineProcesses.delete(activeEntry);
     };
-    if (!useGroup) {
+    if (!useGroup && process.platform !== 'win32') {
       proc.once('exit', unregisterActive);
     }
 
@@ -316,12 +316,18 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
 
     const killTree = (sig: NodeJS.Signals) => {
       try {
-        if (process.platform === 'win32' && sig === 'SIGKILL' && proc.pid) {
+        if (process.platform === 'win32' && proc.pid) {
           const killer = spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
             stdio: 'ignore',
             windowsHide: true,
           });
-          killer.on('error', () => {});
+          killer.on('error', () => {
+            try {
+              proc.kill('SIGKILL');
+            } catch {
+              // already exited
+            }
+          });
           killer.unref();
           return;
         }
@@ -336,6 +342,19 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
     };
 
     const onAbort = () => {
+      if (process.platform === 'win32') {
+        // Never kill only the Win32 leader with SIGTERM first — it would orphan child trees before taskkill /T /F runs.
+        killTree('SIGKILL');
+        killTimer = setTimeout(() => {
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // already exited
+          }
+        }, 3_000);
+        killTimer.unref();
+        return;
+      }
       killTree('SIGTERM');
       killTimer = setTimeout(() => killTree('SIGKILL'), 3_000);
       killTimer.unref();
@@ -2244,11 +2263,14 @@ export class ReplicationPipeline {
       const totalChars = rewritten.beats.reduce((sum, b) => sum + countTtsChars(b.newText), 0);
       const includeAnchorImage =
         Boolean(personAsset) && job.anchorStrategy !== 'raw_original' && spanSec <= MAX_TOTAL_DURATION_SEC;
+      const activeEstimateShots = shots.filter(
+        (s) => isHostShot(s) || isActiveSecondaryShot(s, plan.hasSplitScreen),
+      );
       const estimate = await estimateProductionCost(
         resolved.baseUrl,
         resolved.apiKey,
         effectiveModels,
-        shots,
+        activeEstimateShots,
         job.voiceMode,
         totalChars,
         this.fetchImpl,

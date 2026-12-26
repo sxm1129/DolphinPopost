@@ -34,8 +34,7 @@ export function StatusBar({ snap, zoom, actions }: Props) {
       <div className="sb-spacer" />
 
       <div className="sb-group zoom-group">
-        <button type="button" className="tb-btn small" aria-label={t('zoom.out')} disabled={zoom.percent <= ZOOM_MIN} onClick={() => zoom.step(-1)}><Icon name="minus" size={15} /></button>
-        <button type="button" className="tb-btn small" aria-label={t('zoom.in')} disabled={zoom.percent >= ZOOM_MAX} onClick={() => zoom.step(1)}><Icon name="plus" size={15} /></button>
+        <button type="button" className="tb-btn small" title={t('zoom.out')} aria-label={t('zoom.out')} disabled={zoom.percent <= ZOOM_MIN} onClick={() => zoom.step(-1)}><Icon name="minus" size={15} /></button>
         <input
           id="zoom-slider"
           type="range"
@@ -46,6 +45,7 @@ export function StatusBar({ snap, zoom, actions }: Props) {
           aria-label={t('zoom.slider')}
           onChange={(e) => zoom.set(Number(e.currentTarget.value))}
         />
+        <button type="button" className="tb-btn small" title={t('zoom.in')} aria-label={t('zoom.in')} disabled={zoom.percent >= ZOOM_MAX} onClick={() => zoom.step(1)}><Icon name="plus" size={15} /></button>
         <button type="button" id="zoom-label" className="zoom-label" title={t('zoom.fit')} onClick={zoom.fit}>
           {Math.round(zoom.percent)}%
         </button>

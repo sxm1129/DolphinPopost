@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { makeStaticHtml, STATIC_CSP } from './app/static-html';
-import { prepareLocalStageHtml } from './export-deck';
+import { inlineStandaloneDocument, prepareLocalStageHtml } from './export-deck';
 
 describe('prepareLocalStageHtml', () => {
   it('replaces STATIC_CSP injected by makeStaticHtml with a single local export CSP allowing style-src self', () => {
@@ -27,5 +27,49 @@ describe('prepareLocalStageHtml', () => {
     expect(staged.startsWith('<!DOCTYPE html>\n<html><head>')).toBe(true);
     expect(staged).toContain('<base href="http://127.0.0.1:4173/pages/">');
     expect(staged).toContain('data-pp-export-csp="1"');
+  });
+});
+
+describe('inlineStandaloneDocument', () => {
+  it('inlines local stylesheets into <style> (CSP-safe) and never rewrites absolute external URLs', async () => {
+    const doc = new DOMParser().parseFromString(
+      `<!doctype html><html><head>
+        <meta http-equiv="Content-Security-Policy" content="${STATIC_CSP}">
+        <link rel="stylesheet" href="../css/theme.css">
+      </head><body>
+        <div class="slide" style="background-image:url('../assets/bg.png')">
+          <img id="local" src="../assets/hero.png">
+          <svg><image xlink:href="../assets/hero.png" width="10" height="10"></image></svg>
+          <img id="remote" src="https://cdn.example.com/assets/logo.png">
+        </div>
+      </body></html>`,
+      'text/html',
+    );
+    const requested: string[] = [];
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      requested.push(url);
+      if (url === 'http://127.0.0.1:4173/css/theme.css') {
+        return new Response("@font-face{src:url('../fonts/demo.woff2');}.slide{color:red}", {
+          headers: { 'content-type': 'text/css' },
+        });
+      }
+      if (url === 'http://127.0.0.1:4173/fonts/demo.woff2') {
+        return new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-type': 'font/woff2' } });
+      }
+      if (url === 'http://127.0.0.1:4173/assets/bg.png' || url === 'http://127.0.0.1:4173/assets/hero.png') {
+        return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), { headers: { 'content-type': 'image/png' } });
+      }
+      return new Response('Not found', { status: 404 });
+    };
+
+    const html = await inlineStandaloneDocument(doc.documentElement, 'http://127.0.0.1:4173/pages/', true, fakeFetch);
+    expect(html).not.toContain('<link');
+    expect(html).not.toContain('data:text/css');
+    expect(html).toContain('<style>');
+    expect(html).toContain('data:font/woff2;base64,');
+    expect(html).toContain('src="https://cdn.example.com/assets/logo.png"');
+    expect(html).not.toContain('../assets/hero.png');
+    expect(requested.some((u) => u.includes('logo.png'))).toBe(false);
   });
 });

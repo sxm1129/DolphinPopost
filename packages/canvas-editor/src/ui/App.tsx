@@ -60,6 +60,27 @@ function Shell({ controller, baseHref }: { controller: EditorHandle; baseHref: s
   const toast = useToast();
   const snap = useSnapshot(controller);
   const [panel, setPanel] = useState<PanelId | null>(null);
+  const [codeDirty, setCodeDirty] = useState(false);
+  const [pendingPanel, setPendingPanel] = useState<PanelId | null | undefined>(undefined);
+  const requestPanel = useCallback((next: PanelId | null) => {
+    if (panel === 'code' && next !== 'code' && codeDirty) {
+      setPendingPanel(next);
+      return;
+    }
+    setPendingPanel(undefined);
+    setPanel(next);
+  }, [panel, codeDirty]);
+  const handleCodeDirtyChange = useCallback((dirty: boolean) => {
+    setCodeDirty(dirty);
+    if (!dirty) setPendingPanel(undefined);
+  }, []);
+  const confirmCodeDiscard = useCallback(() => {
+    const target = pendingPanel === undefined ? null : pendingPanel;
+    setCodeDirty(false);
+    setPendingPanel(undefined);
+    setPanel(target);
+  }, [pendingPanel]);
+  const cancelCodeDiscard = useCallback(() => setPendingPanel(undefined), []);
   const [resize, setResize] = useState<CropRequest | null>(null);
   const [cropId, setCropId] = useState<string | null>(null);
   const crop = useMemo(() => ({ id: cropId, setId: setCropId }), [cropId]);
@@ -189,11 +210,19 @@ function Shell({ controller, baseHref }: { controller: EditorHandle; baseHref: s
     <div className="app" onMouseDownCapture={keepFocus}>
       <Topbar local={Boolean(local)} canCompare={Boolean(local) || Boolean(hostProject())} controller={controller} snap={snap} onSize={setResize} comparing={comparing} onCompare={toggleComparison} />
       <div id="format-toolbar" className="format-slot" role="toolbar" aria-label={t('toolbar.label')}>
-        <FormatToolbar controller={controller} actions={actions} onOpenBlock={() => setPanel('block')} crop={crop} />
+        <FormatToolbar controller={controller} actions={actions} onOpenBlock={() => requestPanel('block')} crop={crop} />
       </div>
       <div className="workspace">
-        <Rail open={panel} onAddPage={() => addPage(controller)} onToggle={(id) => setPanel((p) => (p === id ? null : id))} />
-        <PanelHost open={panel} controller={controller} onClose={() => setPanel(null)} />
+        <Rail open={panel} onAddPage={() => addPage(controller)} onToggle={(id) => requestPanel(panel === id ? null : id)} />
+        <PanelHost
+          open={panel}
+          controller={controller}
+          onClose={() => requestPanel(null)}
+          onCodeDirtyChange={handleCodeDirtyChange}
+          codePendingDiscard={pendingPanel !== undefined}
+          onConfirmCodeDiscard={confirmCodeDiscard}
+          onCancelCodeDiscard={cancelCodeDiscard}
+        />
         <div className="main">
           <Stage comparing={showReference} references={references} controller={controller} snap={snap} zoom={zoom} gestures={gestures} subscribeView={subscribeView} actions={actions} cropId={cropId} onExitCrop={exitCrop} resize={resize?.pageId === snap.currentPageId ? resize : null} onEndResize={() => setResize(null)} />
           <StatusBar snap={snap} zoom={zoom} actions={actions} />

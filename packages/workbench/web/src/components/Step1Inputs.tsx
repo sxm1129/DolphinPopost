@@ -1011,6 +1011,7 @@ export function Step1Inputs({
             </label>
             <input
               id="dir-trim-start"
+              name="dirTrimStartSec"
               type="range"
               min={0}
               max={startMax}
@@ -1041,6 +1042,7 @@ export function Step1Inputs({
             </label>
             <input
               id="dir-trim-end"
+              name="dirTrimEndSec"
               type="range"
               min={endMin}
               max={maxDur}
@@ -1134,6 +1136,8 @@ export function Step1Inputs({
         {config && (!config.hasApiKey || !config.baseUrl) &&
           <span className="wb-muted">可先本地拆解。生成前请在右上角配置模型与密钥。</span>}
         <input
+          id="step1-upload-video"
+          name="refVideoFile"
           ref={videoRef}
           type="file"
           accept={VIDEO_ACCEPT}
@@ -1185,7 +1189,7 @@ export function Step1Inputs({
 
         {refVideo && <>
           <div className="wb-trim-player">
-            <video key={refVideo.id} ref={trimPlayer} controls muted playsInline preload="metadata"
+            <video key={refVideo.id} ref={trimPlayer} controls playsInline preload="metadata"
               aria-label="裁切区间预览" src={withCacheBuster(refVideo.url, refVideo.createdAt)}
               onLoadedMetadata={e => { e.currentTarget.currentTime = clampedStart; }}
               onPlay={e => {
@@ -1222,6 +1226,8 @@ export function Step1Inputs({
                 起始时间（秒）
               </label>
               <input
+                id="step1-trim-start-num"
+                name="trimStartSecNum"
                 type="number"
                 className="wb-input wb-trim-num"
                 aria-label="起始时间数值"
@@ -1261,6 +1267,7 @@ export function Step1Inputs({
             </div>
             <input
               id="step1-trim-start"
+              name="trimStartSec"
               type="range"
               min={0}
               max={maxDur}
@@ -1292,6 +1299,8 @@ export function Step1Inputs({
                 结束时间（秒 · 片段 {clipSec.toFixed(1)}s）
               </label>
               <input
+                id="step1-trim-end-num"
+                name="trimEndSecNum"
                 type="number"
                 className="wb-input wb-trim-num"
                 aria-label="结束时间数值"
@@ -1330,6 +1339,7 @@ export function Step1Inputs({
             </div>
             <input
               id="step1-trim-end"
+              name="trimEndSec"
               type="range"
               min={0}
               max={maxDur}
@@ -1421,7 +1431,7 @@ export function Step1Inputs({
           <div className="wb-radio-group" role="radiogroup" aria-labelledby="step1-edit-target"
             style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 136px), 1fr))' }}>
             {EDIT_TARGETS.map(role => <label key={role} className={(job.editTarget ?? 'auto') === role ? 'wb-radio-card active' : 'wb-radio-card'}>
-              <input type="radio" name="edit-target" value={role} checked={(job.editTarget ?? 'auto') === role}
+              <input id={`step1-edit-target-${role}`} type="radio" name="edit-target" value={role} checked={(job.editTarget ?? 'auto') === role}
                 disabled={controlsDisabled} onChange={() => void changeTarget(role)} />
               {EDIT_LABEL[role]}
             </label>)}
@@ -1449,6 +1459,7 @@ export function Step1Inputs({
             </div>
             <textarea
               id="step1-topic"
+              name="topic"
               className={`wb-textarea wb-textarea-auto ${draft.topic.length > MAX_TOPIC_LEN ? 'wb-input-err' : ''}`}
               rows={2}
               maxLength={MAX_TOPIC_LEN}
@@ -1472,6 +1483,7 @@ export function Step1Inputs({
             </label>
             <select
               id="step1-language"
+              name="language"
               className="wb-select"
               value={draft.language}
               disabled={controlsDisabled}
@@ -1491,6 +1503,8 @@ export function Step1Inputs({
         <div className={sourceEdit ? 'wb-field' : 'wb-grid-2'}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <input
+              id="step1-upload-person"
+              name="personImageFile"
               ref={personRef}
               type="file"
               accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
@@ -1532,6 +1546,7 @@ export function Step1Inputs({
             </label>
             <select
               id="step1-anchor-strategy"
+              name="anchorStrategy"
               className="wb-select"
               value={job.anchorStrategy}
               disabled={controlsDisabled}
@@ -1578,6 +1593,8 @@ export function Step1Inputs({
         <div className="wb-grid-2">
           <div>
             <input
+              id="step1-upload-audio"
+              name="refAudioFile"
               ref={audioRef}
               type="file"
               accept={AUDIO_ACCEPT}
@@ -1614,6 +1631,7 @@ export function Step1Inputs({
             </label>
             <select
               id="step1-voice-mode"
+              name="voiceMode"
               className="wb-select"
               value={job.voiceMode}
               disabled={controlsDisabled}
@@ -1669,6 +1687,7 @@ export function Step1Inputs({
               </div>
               <input
                 id="step1-ref-audio-text"
+                name="refAudioText"
                 className={`wb-input ${draft.refAudioText.length > MAX_REF_AUDIO_TEXT_LEN ? 'wb-input-err' : ''}`}
                 maxLength={MAX_REF_AUDIO_TEXT_LEN}
                 value={draft.refAudioText}
@@ -1681,6 +1700,8 @@ export function Step1Inputs({
             </div>
             <div className="wb-row">
               <input
+                id="step1-clone-preview-text"
+                name="clonePreviewText"
                 className="wb-input"
                 aria-label="克隆试听文本"
                 style={{ flex: 1 }}
@@ -1769,6 +1790,7 @@ export function Step1Inputs({
                 </label>
                 <select
                   id="step1-video-resolution"
+                  name="videoResolution"
                   className="wb-select"
                   value={draft.models.videoResolution}
                   disabled={controlsDisabled}
@@ -1881,7 +1903,7 @@ export function Step1Inputs({
               <span className="wb-muted">本地拆解不会生成定妆照或视频。下一步可编辑脚本并确认费用。</span>
               {config?.hasApiKey && config.baseUrl && rewriteModel && (
                 <label className="wb-row">
-                  <input type="checkbox" disabled={controlsDisabled} checked={useRewrite}
+                  <input id="step1-use-rewrite" name="useRewrite" type="checkbox" disabled={controlsDisabled} checked={useRewrite}
                     onChange={e => setRewriteApproval(e.target.checked ? rewriteKey : '')} />
                   同意将主题和识别文案交给 {rewriteModel} 改写，按服务商规则计费
                 </label>

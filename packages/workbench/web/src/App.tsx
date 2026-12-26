@@ -169,6 +169,7 @@ function AppContent() {
   const prevStatusRef = useRef<JobRecord['status'] | null>(null);
   const activeJobRef = useRef<JobRecord | null>(null);
   const activeJobIdRef = useRef<string | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
   const jobsRef = useRef<JobRecord[]>([]);
   const beforeLeaveStepRef = useRef<(() => Promise<boolean | 'busy'>) | null>(null);
   const beforeLeaveDiscardRef = useRef<(() => void) | null>(null);
@@ -604,6 +605,10 @@ function AppContent() {
 
   const handleSelectJob = async (jobId: string, opts?: { preserveError?: boolean }) => {
     if (deletedJobIdsRef.current.has(jobId)) return;
+    if (jobId === activeJobIdRef.current && !opts?.preserveError) {
+      selectSeqRef.current += 1;
+      return;
+    }
     const seq = ++selectSeqRef.current;
     if (activeJobIdRef.current) {
       const canLeave = await confirmLeaveCurrentStep();
@@ -854,6 +859,15 @@ function AppContent() {
     setRightPanelPref('auto');
   }, [activeJob?.id]);
 
+  useEffect(() => {
+    if (mainRef.current) {
+      mainRef.current.scrollTop = 0;
+    }
+    if (typeof window !== 'undefined' && window.scrollY > 0) {
+      window.scrollTo?.(0, 0);
+    }
+  }, [activeJob?.id, step]);
+
   const rightPanelHasContent = Boolean(
     activeJob &&
       ((activeJob.assets?.length ?? 0) > 0 ||
@@ -866,7 +880,8 @@ function AppContent() {
   const rightPanelCollapsed = Boolean(
     activeJob &&
       (rightPanelPref === 'collapsed' ||
-        (rightPanelPref === 'auto' && step === 1 && !rightPanelHasContent)),
+        (rightPanelPref === 'auto' &&
+          ((step === 1 && !rightPanelHasContent) || (step === 4 && events.length === 0)))),
   );
 
   const activeIsLocked = activeJob ? RUNNING_STATUSES.has(activeJob.status) : false;
@@ -926,7 +941,7 @@ function AppContent() {
           onLoadMore={() => void handleLoadMoreJobs()}
         />
 
-        <main className="wb-main">
+        <main className="wb-main" ref={mainRef}>
           {sseDisconnected && activeJob && (
             <div className="wb-alert-warn wb-alert-dismissible" role="alert">
               <span>实时日志连接已断开（可能因服务限流 429/503、任务被删除或服务重启），可手动重新连接。</span>
@@ -992,7 +1007,7 @@ function AppContent() {
                   先在本机免费拆解镜头与字幕，确认方案与费用后再调用 MaaS 生成视频。
                 </p>
               </div>
-              <div className="wb-entry-cards" aria-label="爆款视频复刻主流程入口">
+              <div className="wb-entry-cards wb-entry-cards-3" aria-label="爆款视频复刻主流程入口">
                 <div className="wb-entry-card active">
                   <div className="wb-entry-card-head">
                     <strong>按镜头爆款复刻（改脚本/配音/分屏，最长 60s）</strong>
@@ -1023,6 +1038,22 @@ function AppContent() {
                     onClick={() => void handleCreateJob('portrait')}
                   >
                     + 新建一键换人任务
+                  </button>
+                </div>
+                <div className="wb-entry-card">
+                  <div className="wb-entry-card-head">
+                    <strong>原视频自由编辑（4–15s）</strong>
+                    <span className="wb-badge wb-badge-muted">专业编辑</span>
+                  </div>
+                  <p className="wb-muted">
+                    手动框选人物或商品目标、自定义编辑指令与模型参数，保留原声与背景并支持多帧补框追踪。
+                  </p>
+                  <button
+                    type="button"
+                    className="wb-btn"
+                    onClick={() => void handleCreateJob('source_edit')}
+                  >
+                    + 新建自由编辑任务
                   </button>
                 </div>
               </div>

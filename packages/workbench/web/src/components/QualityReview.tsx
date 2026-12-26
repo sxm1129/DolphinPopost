@@ -263,8 +263,28 @@ export function QualityReview({ report, sourceEdit, disabled, pending, onCheck, 
               ))}
             </div>
           )}
+          {report.status === 'needs_review' && flagged > 0 && (
+            <div className="wb-row wb-quality-flagged-jumps" style={{ gap: 6, flexWrap: 'wrap' }}>
+              <span className="wb-label">快速定位待复核镜头：</span>
+              {shots
+                .filter((shot) => shot.status !== 'accepted')
+                .map((shot) => (
+                  <button
+                    key={shot.shot}
+                    type="button"
+                    className="wb-btn wb-btn-sm"
+                    onClick={() => onSeek(shot.atSec, shot.outputAtSec)}
+                  >
+                    定位镜头 {shot.shot} · {seekLabel(shot.atSec, shot.outputAtSec)}
+                  </button>
+                ))}
+            </div>
+          )}
           {hasTechDetails && (
-            <details className="wb-quality-tech" open={report.status === 'needs_iteration'}>
+            <details
+              className="wb-quality-tech"
+              open={report.status === 'needs_iteration'}
+            >
               <summary>
                 技术指标与分镜诊断{shots.length > 0 ? `（${shots.length} 镜${flagged > 0 ? ` · ${flagged} 镜需检查` : ''}）` : ''}
               </summary>

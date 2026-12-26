@@ -60,7 +60,7 @@ class PortraitCheck:
         h,w = image.shape[:2]
         scale = min(1., (960 if point else 1440)/max(w,h))
         if scale < 1:
-            image = cv.resize(image, (round(w*scale), round(h*scale)), interpolation=cv.INTER_AREA)
+            image = cv.resize(image, (max(1, round(w*scale)), max(1, round(h*scale))), interpolation=cv.INTER_AREA)
         h,w = image.shape[:2]
         self.detector.setInputSize((w,h))
         rows = self.detector.detect(image)[1]

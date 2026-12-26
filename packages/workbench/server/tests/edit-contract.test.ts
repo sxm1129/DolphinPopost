@@ -15,9 +15,10 @@ it('checks exact model, ranges, accepted fields and media limits even on empty s
     { model_name:'other' }, { profile_revision:'' }, { scenarios:[{ required_fields:['first_frame_image'] }] },
     { parameters:{duration:{ maximum:14 }} }, { parameters:{resolution:{enum:['480P']}} },
     { media_limits:{max_video_seconds:14} }, { media_limits:{max_images:0} }, { media_limits:{max_image_bytes:24} },
-  ]) expect(() => checkEditProfile({...profile,...invalid},body,25)).toThrow();
+    { media_limits:{max_video_bytes:99} },
+  ]) expect(() => checkEditProfile({...profile,...invalid},body,25,100)).toThrow();
   const scenario = { required_fields:['reference_videos','reference_images'] };
-  expect(checkEditProfile({...profile,scenarios:[scenario]},body,25)).toBeUndefined();
+  expect(checkEditProfile({...profile,scenarios:[scenario]},body,25,100)).toBeUndefined();
 });
 
 it('encodes the exact image, video and audio choice and isolates confirmed successes by provider credentials', () => {

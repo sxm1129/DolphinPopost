@@ -117,6 +117,25 @@ export const createEditActions = (store: Store, actions: Actions): EditActions =
     const t0 = target();
     if (s && t0) await fn(s, t0);
   };
+  const setRender = (info: RenderInfo): void => {
+    const prev = store.get().edit.render;
+    if (
+      info.state === 'running' &&
+      prev &&
+      (prev.state === 'done' || prev.state === 'failed') &&
+      prev.finished >= info.started
+    ) {
+      return;
+    }
+    if (
+      info.state === 'running' &&
+      prev?.state === 'running' &&
+      (info.started < prev.started || (prev.started === info.started && info.frame < prev.frame))
+    ) {
+      return;
+    }
+    patch({ render: info });
+  };
   return {
     send,
     reveal: (sel, frame) => { actions.pause(); actions.seek(frame ?? selectionFrame(store.get().state, sel, store.get().frame)); select(sel); },
@@ -144,13 +163,13 @@ export const createEditActions = (store: Store, actions: Actions): EditActions =
     render: async () => {
       const res = await fetch('/api/render', { method: 'POST' }).catch(() => undefined);
       const body = (await res?.json().catch(() => undefined)) as { ok: boolean; render?: RenderInfo; problems?: Problem[] } | undefined;
-      if (body?.render) patch({ render: body.render });
+      if (body?.render) setRender(body.render);
       else if (body?.problems?.[0]) patch({ status: { kind: 'refused', problem: body.problems[0] } });
     },
     select,
     note: (key) => patch({ status: { kind: 'note', key } }),
     target,
-    setRender: (info) => patch({ render: info }),
+    setRender,
     togglePlayRender: () => patch({ playRender: !store.get().edit.playRender }),
   };
 };

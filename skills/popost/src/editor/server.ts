@@ -22,12 +22,20 @@ import {
   type ServiceState,
 } from './http-types';
 import { recordService } from './handoff';
-import { hostAllowed } from './request-security';
+import { hostAllowed, originAllowed } from './request-security';
 import { handleGet } from './routes-get';
 import { handlePost } from './routes-post';
 
 /** A project bundle may be large, but not unbounded. */
 export const MAX_BODY_BYTES = 256 * 1024 * 1024;
+const DEFAULT_POST_BODY_BYTES = 16 * 1024 * 1024;
+const IMAGE_POST_BODY_BYTES = 32 * 1024 * 1024;
+
+const bodyLimitFor = (pathname: string): number => {
+  if (pathname === '/api/import-project' || pathname === '/api/project') return MAX_BODY_BYTES;
+  if (pathname === '/api/import-image') return IMAGE_POST_BODY_BYTES;
+  return DEFAULT_POST_BODY_BYTES;
+};
 
 const encoder = new TextEncoder();
 
@@ -127,15 +135,29 @@ const handle = async (
   res: ServerResponse,
 ): Promise<void> => {
   try {
-    if (!hostAllowed(req.headers.host, port())) {
-      return send(res, jsonResponse(toRequest(req, new Uint8Array(), port()), 403, { ok: false, error: msg('host rejected', 'Host 被拒绝') }));
+    const currentPort = port();
+    if (!hostAllowed(req.headers.host, currentPort)) {
+      return send(res, jsonResponse(toRequest(req, new Uint8Array(), currentPort), 403, { ok: false, error: msg('host rejected', 'Host 被拒绝') }));
     }
-    const body = await readBody(req, MAX_BODY_BYTES);
+    const method = req.method ?? 'GET';
+    if (method === 'GET' || method === 'HEAD') {
+      send(res, await dispatch(rt, state, lock, toRequest(req, new Uint8Array(), currentPort)), method === 'HEAD');
+      return;
+    }
+    if (method !== 'POST') {
+      return send(res, jsonResponse(toRequest(req, new Uint8Array(), currentPort), 501, { ok: false, error: msg(`unsupported method ${method}`, `不支持的请求方法 ${method}`) }));
+    }
+    const headers = headersOf(req);
+    if (!originAllowed(headers, currentPort)) {
+      return send(res, jsonResponse(toRequest(req, new Uint8Array(), currentPort), 403, { ok: false, error: msg('origin/csrf rejected', '来源校验（origin/csrf）未通过') }));
+    }
+    const pathname = new URL(req.url ?? '/', `http://127.0.0.1:${currentPort}`).pathname;
+    const body = await readBody(req, bodyLimitFor(pathname));
     if (body === null) {
-      const stub = toRequest(req, new Uint8Array(), port());
+      const stub = toRequest(req, new Uint8Array(), currentPort);
       return send(res, jsonResponse(stub, 413, { ok: false, error: msg('request body is too large', '请求体过大') }));
     }
-    send(res, await dispatch(rt, state, lock, toRequest(req, body, port())), req.method === 'HEAD');
+    send(res, await dispatch(rt, state, lock, toRequest(req, body, currentPort)), false);
   } catch (error) {
     if (!res.headersSent) send(res, jsonResponse(toRequest(req, new Uint8Array(), port()), 500, { ok: false, error: errorMessage(error) }));
     else res.destroy();
