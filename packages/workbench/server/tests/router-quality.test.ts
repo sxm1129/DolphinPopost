@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { productionQuoteKey, QUALITY_POLICY_VERSION, selectionContext, type JobPlan, type JobRecord } from '../../shared/types.ts';
+import { createRecipeForPreset } from '../../shared/recipe.ts';
 import { ConfigStore } from '../config.ts';
 import { WorkbenchDb } from '../db.ts';
 import { JobEventHub } from '../event-hub.ts';
@@ -717,4 +718,34 @@ it('refuses stale director mode switches and uploads before destroying another w
   expect(upload.status).toBe(409);
   expect(db.getJob(job.id)?.plan).toEqual(current.plan);
   expect(db.getJob(job.id)?.editTarget).toBe('object');
+});
+
+it('requires the original selection for source-edit recipes with both null and populated boxes', async () => {
+  const { db, job, call } = await setupEdit();
+  const recipe = createRecipeForPreset('product_swap');
+  const current = selectionContext(db.getJob(job.id)!);
+  const patch = { recipe, anchorStrategy: 'source_edit', editTarget: 'object', voiceMode: 'native_host', editBox: null };
+  expect((await call('', patch, 'PATCH')).status).toBe(409);
+  expect((await call('', { ...patch, selectionContext: current }, 'PATCH')).status).toBe(200);
+  const editBox = { assetId: 'ref_video', atSec: 1, x: .15, y: .2, w: .25, h: .5 };
+  recipe.layers[0]!.editBox = editBox;
+  expect((await call('', { ...patch, editBox, selectionContext: current }, 'PATCH')).status).toBe(409);
+  expect((await call('', { ...patch, editBox, selectionContext: selectionContext(db.getJob(job.id)!) }, 'PATCH')).status).toBe(200);
+  expect(db.getJob(job.id)).toMatchObject({ editBox, recipe: { layers: [{ editBox }] } });
+});
+
+it('rejects changes to the unused whole-clip prompt for layered mux while permitting unchanged plans and joint edits', async () => {
+  const { db, job, call, plan } = await setupEdit();
+  const recipe = createRecipeForPreset('portrait_and_product');
+  plan.layerStrategyResolved = 'layered_mux';
+  plan.layerPrompts = { 'layer-person-1': 'person', 'layer-product-1': 'product' };
+  db.updateJob(job.id, { recipe, plan });
+  const patch = (prompt: string) => call('plan', { plan: { ...plan, shots: [{ ...plan.shots[0], prompt }] } }, 'PATCH');
+  expect((await patch(plan.shots[0]!.prompt)).status).toBe(200);
+  expect((await patch('unused edit')).status).toBe(409);
+  expect(db.getJob(job.id)?.plan).toEqual(plan);
+  plan.layerStrategyResolved = 'joint_single_call';
+  db.updateJob(job.id, { plan });
+  expect((await patch('joint edit')).status).toBe(200);
+  expect(db.getJob(job.id)?.plan?.shots[0]?.prompt).toBe('joint edit');
 });

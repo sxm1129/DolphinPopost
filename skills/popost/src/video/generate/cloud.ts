@@ -24,7 +24,7 @@
  *
  * A picture (a frame or a reference) whose shape or size the model does not take is fitted before it is uploaded
  * (picture-fit.ts): padded, never cut, to the model's limits from GET /videos/models, or the defaults. The request key
- * holds the user's picture and the plan of its fit, so a later call finds the task without fitting it again.
+ * holds the user's original picture. Its record keeps the fit and sound settings chosen for that attempt.
  */
 import { networkReason } from '../../core/error-text';
 import { sha256, writeAtomic } from '../../core/util';
@@ -273,6 +273,10 @@ interface Quote {
 /** The record of one request: its uploads by content, its quote, its task. */
 interface Sent {
   readonly key: string;
+  /** The model settings and submission key of this attempt, even if the model list subsequently changes. */
+  readonly plan?: { readonly limits: PictureLimits; readonly silent: boolean; readonly key: string };
+  /** A model that always produces audio shares the ordinary clip's task record. */
+  readonly sharedAudio?: true;
   /** 1, and one more for every task that failed or expired. */
   readonly attempt: number;
   readonly uploads: Readonly<Record<string, Upload>>;
@@ -303,7 +307,7 @@ const save = async (rt: Runtime, file: string, sent: Sent): Promise<Sent> => {
   return sent;
 };
 
-const keyOf = (sent: Sent): string => (sent.attempt > 1 ? sent.key + '.' + sent.attempt : sent.key);
+const keyOf = (sent: Sent): string => (sent.plan?.key ?? sent.key) + (sent.attempt > 1 ? '.' + sent.attempt : '');
 
 /** Whether a time the platform gave is still more than marginMs away. */
 const stillValid = (rt: Runtime, at: string | null | undefined, marginMs: number): boolean => typeof at === 'string' && Date.parse(at) - rt.now().getTime() > marginMs;
@@ -432,8 +436,6 @@ const submit = async (rt: Runtime, client: PopostClient, s: CloudSettings, job: 
     const body = specOf(s, job.request, job.seconds, refs, sent, job.silent);
     sent = await ensureQuote(rt, client, body, sent, job.file);
     const quote = sent.quote as Quote;
-    // Only the price was asked for (GenerateRequest.priceOnly): it is answered as a price to agree to, whatever the budget.
-    if (job.request.priceOnly) throw new ConfirmNeeded(quote.price, 'This costs ' + quote.price.credits + ' credits. Only its price was asked for: nothing was made or charged.');
     agreeToPrice(s, quote.price, job.unplanned);
     try {
       const task = await createTask(rt, client, { ...body, prompt: job.request.prompt, quoteId: quote.quoteId, idempotencyKey: keyOf(sent) });
@@ -520,15 +522,16 @@ const fetchClip = async (rt: Runtime, client: PopostClient, done: Task, out: str
   for (let tries = 1; ; tries++) {
     const url = task.video?.url;
     if (typeof url !== 'string') throw new GenerateError('popost.ai says the clip of task ' + task.id + ' is made but gives no link to it. Run the command again later.');
+    const tmp = rt.path.join(rt.path.dirname(out), '.clip-' + rt.randomUUID() + '.tmp');
     try {
-      const data = await downloadResult(rt, url, out, MAX_CLIP_BYTES, DOWNLOAD_TIMEOUT_SEC, labels);
+      const data = await downloadResult(rt, url, tmp, MAX_CLIP_BYTES, DOWNLOAD_TIMEOUT_SEC, labels);
       const bytes = task.video?.bytes;
-      if (typeof bytes === 'number' && data.length !== bytes) {
-        await rt.fs.rm(out);
+      if (typeof bytes === 'number' && data.length !== bytes)
         throw new PopostApiError('The clip arrived with ' + data.length + ' of its ' + bytes + ' bytes; ' + labels.retry, { code: 'DOWNLOAD_FAILED' });
-      }
+      await rt.fs.rename(tmp, out);
       return;
     } catch (error) {
+      await rt.fs.rm(tmp).catch(() => undefined);
       // A link that ran out: the task gives a new one.
       if (tries >= 2 || !(error instanceof PopostApiError) || error.code !== 'DOWNLOAD_FAILED') throw error;
       task = await getTask(client, task.id);
@@ -549,7 +552,7 @@ const gateOf = async (rt: Runtime, s: CloudSettings, out: string): Promise<ClipG
  * What the platform says of the model a clip is made with: whether it can leave the sound track out, what reference
  * sounds it takes, and the pictures it takes (the defaults where its entry does not say).
  */
-interface ModelFacts { audioOptional: boolean; maxReferenceAudios?: number; maxReferenceAudioSeconds?: number; pictures: PictureLimits }
+interface ModelFacts { audioOptional: boolean | undefined; maxReferenceAudios?: number; maxReferenceAudioSeconds?: number; pictures: PictureLimits }
 
 /** The model is the platform's default unless the user names one (references/video.md, "Model"). */
 const ASK_MODEL = 'set POPOST_VIDEO_MODEL only to a model the user names';
@@ -563,7 +566,7 @@ const modelFacts = async (client: PopostClient, id: string | undefined): Promise
   if (!model) return undefined;
   const count = (v: unknown): number | undefined => (typeof v === 'number' && v >= 0 ? v : undefined);
   const [sounds, seconds] = [count(model.maxReferenceAudios), count(model.maxReferenceAudioSeconds)];
-  return { audioOptional: model.audioOptional === true, ...(sounds !== undefined ? { maxReferenceAudios: sounds } : {}), ...(seconds !== undefined ? { maxReferenceAudioSeconds: seconds } : {}), pictures: pictureLimitsOf(model) };
+  return { audioOptional: typeof model.audioOptional === 'boolean' ? model.audioOptional : undefined, ...(sounds !== undefined ? { maxReferenceAudios: sounds } : {}), ...(seconds !== undefined ? { maxReferenceAudioSeconds: seconds } : {}), pictures: pictureLimitsOf(model) };
 };
 
 /** Seconds of a PCM WAV by its header; undefined for any other sound (its length is the platform's to check). */
@@ -591,31 +594,72 @@ const checkReferenceSounds = (refs: readonly Reference[], facts: ModelFacts | un
 export interface MadeClip { credits?: number; chargedCredits: number; key: string; task: string; fitted?: FittedPicture[] }
 
 /** A request read and checked against its model: its references (pictures with their fits), the limits, whether it is silent. */
-interface Prepared { refs: Reference[]; limits: PictureLimits; silent: boolean; seconds: number; fitted: FittedPicture[] }
+interface Prepared { refs: Reference[]; limits: PictureLimits; silent: boolean; seconds: number; alwaysAudio: boolean }
 
-const prepare = async (rt: Runtime, client: PopostClient, s: CloudSettings, request: GenerateRequest): Promise<Prepared> => {
-  const read = await readReferences(rt, request);
-  // The model's own facts are read only when the request needs them: reference sounds to hold to its limits, a clip
-  // without sound, or pictures to fit to what it takes.
+const prepare = async (client: PopostClient, s: CloudSettings, request: GenerateRequest, read: Reference[]): Promise<Prepared> => {
   const facts = request.audio === false || read.some((r) => r.kind === 'audio' || r.kind === 'image') ? await modelFacts(client, s.videoModel) : undefined;
   checkReferenceSounds(read, facts);
   const limits = facts?.pictures ?? DEFAULT_PICTURE_LIMITS;
   const refs = planFits(read, limits);
   // A model that always makes a sound track is asked as usual; materials takes the track out of the file.
   const silent = request.audio === false && facts?.audioOptional === true;
-  return { refs, limits, silent, seconds: request.seconds ?? DEFAULT_SECONDS, fitted: fittedOf(refs, limits) };
+  return { refs, limits, silent, seconds: request.seconds ?? DEFAULT_SECONDS, alwaysAudio: facts?.audioOptional === false };
+};
+
+const clipKey = (s: CloudSettings, request: GenerateRequest, refs: Reference[], silent: boolean): string => {
+  const byContent = Object.fromEntries(LISTS.map(([kind, list]) => [list, refs.filter((r) => r.kind === kind && !r.frame).map(identity)]));
+  const frames = Object.fromEntries(refs.flatMap((r) => (r.frame ? [[r.frame + 'Frame', identity(r)]] : [])));
+  return requestKey('video', { model: s.videoModel ?? null, resolution: s.resolution ?? null, prompt: request.prompt, seconds: request.seconds ?? DEFAULT_SECONDS, aspect: request.aspect ?? null, ...byContent, ...frames, ...(silent ? { generateAudio: false } : {}) });
+};
+
+type Planned = Sent & { readonly plan: NonNullable<Sent['plan']> };
+
+/** Look up the user's request before consulting the model list. A retry must find even a submission whose reply was lost. */
+const clipRecord = async (rt: Runtime, client: PopostClient, s: CloudSettings, request: GenerateRequest, read: Reference[], prepared?: Prepared): Promise<Planned> => {
+  const input = clipKey(s, request, read, request.audio === false);
+  const file = recordFile(rt, input);
+  const saved = await readRecord(rt, file, input);
+  if (saved.plan && (saved.taskId || saved.quote)) return { ...saved, plan: saved.plan };
+  // When the platform explicitly ruled out omitting audio, both calls used to share one key and one record.
+  // Keep that record shared in either order, without inferring this from a failed model lookup.
+  const ordinary = (known?: Prepared) => {
+    const { audio: _audio, ...plain } = request;
+    return clipRecord(rt, client, s, plain, read, known);
+  };
+  if (saved.sharedAudio && request.audio === false) return ordinary();
+  const current = prepared ?? await prepare(client, s, request, read);
+  const { limits, silent, refs, alwaysAudio } = current;
+  if (!saved.taskId && request.audio === false && alwaysAudio) {
+    await save(rt, file, { ...saved, sharedAudio: true });
+    return ordinary(current);
+  }
+  // The previous CLI could lose the response after a charge. Even a quote without a task ID needs the original key.
+  const legacy = clipKey(s, request, refs, silent);
+  if (!saved.taskId && legacy !== input) {
+    const prior = await readRecord(rt, recordFile(rt, legacy), legacy);
+    if (!prior.plan && (prior.taskId || prior.quote)) {
+      const migrated = { ...prior, key: input, plan: { limits, silent, key: legacy } };
+      await save(rt, file, migrated);
+      return migrated;
+    }
+  }
+  return { ...saved, plan: { limits, silent, key: input } };
 };
 
 /** Makes the clip a request asks for at out, on popost.ai; resolves with the credits it cost and was charged now. */
 export const makeClip = async (rt: Runtime, client: PopostClient, s: CloudSettings, request: GenerateRequest, out: string): Promise<MadeClip> => {
-  const { refs, limits, silent, seconds, fitted } = await prepare(rt, client, s, request);
+  if (request.priceOnly) {
+    const price = await priceClip(rt, client, s, request);
+    throw new ConfirmNeeded(price, 'This costs ' + price.credits + ' credits. Only its price was asked for: nothing was made or charged.');
+  }
+  const read = await readReferences(rt, request);
+  let sent = await clipRecord(rt, client, s, request, read);
+  const file = recordFile(rt, sent.key);
+  const { limits, silent, key } = sent.plan;
+  const refs = planFits(read, limits);
+  const seconds = request.seconds ?? DEFAULT_SECONDS;
+  const fitted = fittedOf(refs, limits);
   const told = fitted.length ? { fitted } : {};
-  const byContent = Object.fromEntries(LISTS.map(([kind, list]) => [list, refs.filter((r) => r.kind === kind && !r.frame).map(identity)]));
-  // The frames join the key only when there are any, so a request without them keeps the key it always had.
-  const frames = Object.fromEntries(refs.flatMap((r) => (r.frame ? [[r.frame + 'Frame', identity(r)]] : [])));
-  const key = requestKey('video', { model: s.videoModel ?? null, resolution: s.resolution ?? null, prompt: request.prompt, seconds, aspect: request.aspect ?? null, ...byContent, ...frames, ...(silent ? { generateAudio: false } : {}) });
-  const file = recordFile(rt, key);
-  let sent = await readRecord(rt, file, key);
   let task = sent.taskId ? await findTask(client, sent.taskId) : undefined;
   // A clip sent without waiting (noWait) that failed meanwhile is reported once, by the call that finds it out, as a
   // waiting call reports it; only the call after that makes a new attempt.
@@ -625,13 +669,13 @@ export const makeClip = async (rt: Runtime, client: PopostClient, s: CloudSettin
   }
   if (sent.taskId && (!task || task.status === 'failed' || task.status === 'expired')) {
     // That attempt is over and nothing more comes of it: the next one has a key of its own.
-    sent = { key, attempt: sent.attempt + 1, uploads: sent.uploads };
+    sent = { key: sent.key, plan: sent.plan, attempt: sent.attempt + 1, uploads: sent.uploads };
     task = undefined;
   }
   let charged = 0;
   if (!task) {
     // A new task is paid for: within a project's agreement only when the clip is one of the agreed clips.
-    const gate = request.priceOnly ? undefined : await gateOf(rt, s, out);
+    const gate = await gateOf(rt, s, out);
     const standing = gate ? await clipStanding(rt, gate, key) : undefined;
     const what = shortWhat(s.what ?? request.prompt);
     const unplanned = standing === 'unplanned' ? { key, ...(gate?.file ? { file: gate.file } : {}), what, seconds, ...(request.aspect ? { aspect: request.aspect } : {}) } : undefined;
@@ -646,7 +690,7 @@ export const makeClip = async (rt: Runtime, client: PopostClient, s: CloudSettin
     throw new StillMaking({ task: task.id, state: task.status, chargedCredits: charged, ...told }, 'The clip is being made on popost.ai (task ' + task.id + ', ' + task.status + '); it takes a few minutes. Run the same command again later to pick it up: it is not paid twice.');
   const done = await waitFor(rt, client, task, s.waitMinutes);
   if (done.status !== 'succeeded') {
-    const record = await readRecord(rt, file, key);
+    const record = await readRecord(rt, file, sent.key);
     await save(rt, file, { ...record, told: done.id });
     throw ended(done, record, refs.some((r) => r.kind === 'audio'));
   }
@@ -659,7 +703,7 @@ export const makeClip = async (rt: Runtime, client: PopostClient, s: CloudSettin
  * (POST /videos/quote), no task is looked up, made or waited for, and nothing is charged whatever the settings say.
  */
 export const priceClip = async (rt: Runtime, client: PopostClient, s: CloudSettings, request: GenerateRequest): Promise<PriceToConfirm> => {
-  const { refs: planned, limits, silent, seconds } = await prepare(rt, client, s, request);
+  const { refs: planned, limits, silent, seconds } = await prepare(client, s, request, await readReferences(rt, request));
   // A record of its own: pricing never touches the record of the clip that is made later.
   const key = 'price-' + sha256(JSON.stringify([s.videoModel ?? null, s.resolution ?? null, seconds, request.aspect ?? null, silent, planned.map((r) => [r.kind, r.frame ?? '', identity(r)])]));
   const file = recordFile(rt, key);

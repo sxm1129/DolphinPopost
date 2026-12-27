@@ -5,7 +5,7 @@ import {
   legacyFieldsFromRecipe,
   type ReplicationRecipe,
 } from '../../../shared/recipe.ts';
-import type { EditBox, JobRecord } from '../../../shared/types.ts';
+import { selectionContext, type EditBox, type JobRecord } from '../../../shared/types.ts';
 import { api } from '../api.ts';
 import type { LauncherPresetId } from '../components/ScenarioLauncher.tsx';
 import { computeUploadPreflight, hasJobAnchorAsset, hasJobDeliverables } from './useJobDraft.ts';
@@ -68,40 +68,39 @@ export function useRecipeActions({
 
   const activeRecipe: ReplicationRecipe = deriveRecipeFromLegacyJob(job);
 
-  const enqueue = useCallback(<T,>(fn: () => Promise<T>): Promise<T> => {
-    const run = inFlightRef.current.then(fn, fn);
+  const enqueue = useCallback(async <T,>(
+    actionLabel: string,
+    fn: (current: JobRecord, context: string) => Promise<T>,
+  ): Promise<T | null> => {
+    const current = jobRef.current;
+    const context = selectionContext(current);
+    if (needsDestructiveConfirm(current) && confirmSwitch) {
+      const ok = await confirmSwitch(
+        `${actionLabel}会清空当前已有分析计划、成片或定妆照（并关闭已打开的 Studio），确定继续吗？`,
+      );
+      if (!ok) return null;
+    }
+    // A dialog or an earlier write may outlive the selection that initiated this action.
+    const run = inFlightRef.current.then(() => {
+      if (!mountedRef.current || current.id !== jobRef.current.id) return null;
+      if (context !== selectionContext(jobRef.current)) {
+        onErrorRef.current('任务已更新，请核对替换方案后重试。');
+        return null;
+      }
+      return fn(current, context);
+    });
     inFlightRef.current = run.then(
       () => undefined,
       () => undefined,
     );
     return run;
-  }, []);
-
-  const confirmDestructiveIfNeeded = useCallback(
-    async (actionLabel: string): Promise<boolean> => {
-      const current = jobRef.current;
-      if (!needsDestructiveConfirm(current) || !confirmSwitch) return true;
-      const startJobId = current.id;
-      const ok = await confirmSwitch(
-        `${actionLabel}会清空当前已有分析计划、成片或定妆照（并关闭已打开的 Studio），确定继续吗？`,
-      );
-      if (!ok || !mountedRef.current || jobRef.current.id !== startJobId) return false;
-      return true;
-    },
-    [confirmSwitch],
-  );
+  }, [confirmSwitch]);
 
   const persistRecipe = useCallback(
-    async (next: ReplicationRecipe, opts?: { skipConfirm?: boolean; actionLabel?: string }): Promise<JobRecord | null> => {
+    async (next: ReplicationRecipe, actionLabel = '修改替换方案'): Promise<JobRecord | null> => {
       if (disabled) return null;
-      if (!opts?.skipConfirm) {
-        const ok = await confirmDestructiveIfNeeded(opts?.actionLabel ?? '修改替换方案');
-        if (!ok) return null;
-      }
-      return enqueue(async () => {
-        const current = jobRef.current;
+      return enqueue(actionLabel, async (current, context) => {
         const jobIdAtStart = current.id;
-        if (!mountedRef.current) return null;
         setSavingRecipe(true);
         onErrorRef.current('');
         try {
@@ -115,6 +114,7 @@ export function useRecipeActions({
                 editTarget: synced.editTarget,
                 voiceMode: 'native_host' as const,
                 editBox: synced.primaryLayer?.editBox ?? null,
+                selectionContext: context,
               }
             : {
                 recipe: clean,
@@ -135,7 +135,7 @@ export function useRecipeActions({
         }
       });
     },
-    [confirmDestructiveIfNeeded, disabled, enqueue],
+    [disabled, enqueue],
   );
 
   const selectScenarioPreset = useCallback(
@@ -143,22 +143,17 @@ export function useRecipeActions({
       if (disabled) return;
       const current = jobRef.current;
       if (current.recipe?.preset === preset) return;
-      if (needsDestructiveConfirm(current)) {
-        const ok = await confirmDestructiveIfNeeded('切换创作场景');
-        if (!ok) return;
-      }
-      const latest = jobRef.current;
       const next = createRecipeForPreset(preset);
-      const existingPerson = latest.assets?.find((a) => a.role === 'person_image');
+      const existingPerson = current.assets?.find((a) => a.role === 'person_image');
       if (existingPerson && (preset === 'portrait_swap' || preset === 'portrait_and_product') && next.layers[0]) {
         next.layers[0].refAssetIds = [existingPerson.id];
       }
-      const updated = await persistRecipe(next, { skipConfirm: true });
-      if (updated && mountedRef.current) {
+      const updated = await persistRecipe(next, '切换创作场景');
+      if (updated && mountedRef.current && current.id === jobRef.current.id) {
         onSimpleChange(preset === 'portrait_swap');
       }
     },
-    [confirmDestructiveIfNeeded, disabled, onSimpleChange, persistRecipe],
+    [disabled, onSimpleChange, persistRecipe],
   );
 
   const uploadLayerImage = useCallback(
@@ -169,12 +164,8 @@ export function useRecipeActions({
         onErrorRef.current(preflight.error);
         return;
       }
-      const ok = await confirmDestructiveIfNeeded('上传图层参考图');
-      if (!ok) return;
-      await enqueue(async () => {
-        const current = jobRef.current;
+      await enqueue('上传图层参考图', async (current) => {
         const jobIdAtStart = current.id;
-        if (!mountedRef.current) return;
         const ac = new AbortController();
         uploadAbortRef.current?.abort();
         uploadAbortRef.current = ac;
@@ -199,18 +190,14 @@ export function useRecipeActions({
         }
       });
     },
-    [confirmDestructiveIfNeeded, disabled, enqueue],
+    [disabled, enqueue],
   );
 
   const deleteLayerAsset = useCallback(
     async (assetId: string): Promise<void> => {
       if (disabled) return;
-      const ok = await confirmDestructiveIfNeeded('移除图层参考图');
-      if (!ok) return;
-      await enqueue(async () => {
-        const current = jobRef.current;
+      await enqueue('移除图层参考图', async (current) => {
         const jobIdAtStart = current.id;
-        if (!mountedRef.current) return;
         setSavingRecipe(true);
         onErrorRef.current('');
         try {
@@ -227,22 +214,20 @@ export function useRecipeActions({
         }
       });
     },
-    [confirmDestructiveIfNeeded, disabled, enqueue],
+    [disabled, enqueue],
   );
 
   const saveLayerBox = useCallback(
     async (layerId: string, box: EditBox | null): Promise<boolean> => {
-      const ok = await confirmDestructiveIfNeeded('更新多主体框选');
-      if (!ok) return false;
       const current = jobRef.current;
       const next = structuredClone(deriveRecipeFromLegacyJob(current));
       const target = next.layers.find((l) => l.id === layerId);
       if (!target) return false;
       if (box) target.editBox = box;
       else delete target.editBox;
-      return Boolean(await persistRecipe(next, { skipConfirm: true }));
+      return Boolean(await persistRecipe(next, '更新多主体框选'));
     },
-    [confirmDestructiveIfNeeded, persistRecipe],
+    [persistRecipe],
   );
 
   return {

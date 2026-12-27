@@ -51,6 +51,37 @@ describe('a silent clip on the platform', () => {
     expect(optional.key).not.toBe(plain.key);
   });
 
+  it.each([true, false])('reuses only the silent request when the model list changes availability (first available: %s)', async (available) => {
+    const { rt, stub, api } = await scene({ POPOST_GEN_MAX_CREDITS: '100' });
+    const ask = async (silent: boolean, online: boolean) => {
+      stub.set('GET', '/videos/models', () => online ? models({ audioOptional: true }) : err(503, 'SERVICE_UNAVAILABLE', 'down'));
+      await rt.fs.writeFile('/work/req.json', JSON.stringify({ prompt: 'a quiet street', ...(silent ? { audio: false } : {}) }));
+      return cli(rt, 'video', 'generate', 'video', '/work/req.json', '/work/out.mp4', '--no-wait');
+    };
+    expect((await ask(true, available)).data.pending).toMatchObject({ task: 'vt_1', chargedCredits: 25 });
+    expect((await ask(true, !available)).data.pending).toMatchObject({ task: 'vt_1', chargedCredits: 0 });
+    expect(stub.calls('POST', '/videos/generations')).toHaveLength(1);
+    expect(api.balance).toBe(475);
+    expect((await ask(false, true)).data.pending).toMatchObject({ task: 'vt_2', chargedCredits: 25 });
+    expect((await ask(true, available)).data).toMatchObject({ task: 'vt_1', chargedCredits: 0 });
+    expect(api.balance).toBe(450);
+  });
+
+  it.each([true, false])('shares one task if the model always produces audio (silent request first: %s)', async (firstSilent) => {
+    const { rt, stub, api } = await scene({ POPOST_GEN_MAX_CREDITS: '100' });
+    stub.set('GET', '/videos/models', () => models({ audioOptional: false }));
+    const ask = async (silent: boolean) => {
+      await rt.fs.writeFile('/work/req.json', JSON.stringify({ prompt: 'a quiet street', ...(silent ? { audio: false } : {}) }));
+      return cli(rt, 'video', 'generate', 'video', '/work/req.json', '/work/out.mp4', '--no-wait');
+    };
+    expect((await ask(firstSilent)).data.pending).toMatchObject({ task: 'vt_1', chargedCredits: 25 });
+    expect((await ask(!firstSilent)).data.pending).toMatchObject({ task: 'vt_1', chargedCredits: 0 });
+    stub.set('GET', '/videos/models', () => err(503, 'SERVICE_UNAVAILABLE', 'down'));
+    expect((await ask(true)).data).toMatchObject({ task: 'vt_1', chargedCredits: 0 });
+    expect(stub.calls('POST', '/videos/generations')).toHaveLength(1);
+    expect(api.balance).toBe(475);
+  });
+
   it('refuses reference sounds the model does not take before anything is uploaded or priced', async () => {
     const { rt, stub } = await scene({ POPOST_GEN_MAX_CREDITS: '100' });
     stub.set('GET', '/videos/models', () => models({ maxReferenceAudios: 0 }));

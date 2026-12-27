@@ -83,6 +83,41 @@ describe('popost video generate video', () => {
     expect([picture.code, oneLine(picture.stderr)]).toEqual([2, '"priceOnly" is for a clip; a picture is priced when it is made.']);
   });
 
+  it('only quotes even when a completed task exists, leaving the output and that task alone', async () => {
+    const { rt, stub, api } = await scene({ POPOST_GEN_MAX_CREDITS: '60' });
+    const body = { prompt: 'a desk', seconds: 5 };
+    const out = '/work/out.mp4';
+    expect((await generate(rt, 'video', await request(rt, body), out)).code).toBe(0);
+    const polls = stub.calls('GET', '/videos/generations').length;
+    await rt.fs.writeFile(out, 'my cut');
+    const r = await generate(rt, 'video', await request(rt, { ...body, priceOnly: true }), out, '--yes');
+    expect(r.code).toBe(3);
+    expect(r.data.confirm).toMatchObject({ credits: 25, balance: 475 });
+    expect(stub.calls('GET', '/videos/generations')).toHaveLength(polls);
+    expect(stub.calls('POST', '/videos/generations')).toHaveLength(1);
+    expect(api.balance).toBe(475);
+    expect(await rt.fs.readText(out)).toBe('my cut');
+  });
+
+  it('keeps the old file through two short downloads and replaces it on a complete retry', async () => {
+    const { rt, stub, api } = await scene({ POPOST_GEN_MAX_CREDITS: '60' });
+    const req = await request(rt, { prompt: 'a desk' });
+    const out = '/work/out.mp4';
+    await rt.fs.writeFile(out, 'my cut');
+    const before = await rt.fs.readdir('/work');
+    stub.files.set('clip.mp4', CLIP.slice(0, 12));
+    const failed = await generate(rt, 'video', req, out);
+    expect(failed.code).toBe(1);
+    expect(failed.stderr).toContain('12 of its 24 bytes');
+    expect(await rt.fs.readdir('/work')).toEqual(before);
+    expect(await rt.fs.readText(out)).toBe('my cut');
+    stub.files.set('clip.mp4', CLIP);
+    const retry = await generate(rt, 'video', req, out);
+    expect(retry.data).toMatchObject({ task: 'vt_1', chargedCredits: 0 });
+    expect(await rt.fs.readFile(out)).toEqual(CLIP);
+    expect(api.balance).toBe(475);
+  });
+
   it('sends a first and a last frame as frames, never as references, and refuses a request that has both', async () => {
     const { rt, stub } = await scene({ POPOST_GEN_MAX_CREDITS: '100' });
     await rt.fs.writeFile('/work/end.png', tinyPng([10, 200, 10], 320));

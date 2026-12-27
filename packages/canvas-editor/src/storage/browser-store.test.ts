@@ -150,6 +150,122 @@ describe('save', () => {
   });
 });
 
+async function otherTab(file = 'p1.html') {
+  vi.resetModules();
+  const db = await import('./browser-storage');
+  await db.initStorage();
+  const editor = (await import('./browser-store')).createBrowserStore({ file, name: null });
+  return { db, editor };
+}
+
+describe('browser transactions', () => {
+  it('does not let migration in an opening tab replace the first revision saved by another tab', async () => {
+    await setup({ state, decks: { p1: 'a' } });
+    localStorage.setItem('popost-product:revs', JSON.stringify({ p1: '77' }));
+    // Start a save while the opening tab scans IndexedDB for legacy keys.
+    const cursor = IDBObjectStore.prototype.openCursor;
+    let save!: Promise<{ rev: string }>;
+    const spy = vi.spyOn(IDBObjectStore.prototype, 'openCursor').mockImplementationOnce(function (this: IDBObjectStore) {
+      save = store.save('b', { rev: '1', force: true });
+      return cursor.call(this);
+    });
+    try {
+      const { editor } = await otherTab();
+      const { rev } = await save;
+      await expect(editor.load()).resolves.toMatchObject({ content: 'b', rev });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('allows one winner for concurrent edits based on the same revision', async () => {
+    await setup({ state, decks: { p1: 'v0' } });
+    const { editor } = await otherTab();
+    setParent({ postMessage: post });
+    const results = await Promise.allSettled([store.save('a', { rev: '1' }), editor.save('b', { rev: '1' })]);
+    expect(results.filter(r => r.status === 'rejected')).toMatchObject([{ reason: { status: 409 } }]);
+    expect(post).toHaveBeenCalledTimes(1);
+    const { db } = await otherTab();
+    expect(db.readStored('decks', {})).toEqual({ p1: results[0].status === 'fulfilled' ? 'a' : 'b' });
+    expect(db.readStored('deck-history', {})).toMatchObject({ p1: [{ content: 'v0' }] });
+  });
+
+  it('keeps both projects and their histories and initial records across simultaneous saves', async () => {
+    await setup({
+      state: { projects: [{ id: 'p1' }, { id: 'p2' }] }, decks: { p1: 'a', p2: 'b' },
+      'deck-history': { p1: [{ content: 'first' }], p2: [{ content: 'second' }] },
+    });
+    const { editor } = await otherTab('p2.html');
+    const [a, b] = await Promise.all([store.save('aa', { rev: '1' }), editor.save('bb', { rev: '1' })]);
+    const { db } = await otherTab();
+    expect(db.readStored('decks', {})).toEqual({ p1: 'aa', p2: 'bb' });
+    expect(db.readStored('revs', {})).toEqual({ p1: a.rev, p2: b.rev });
+    expect(db.readStored('deck-history', {})).toMatchObject({
+      p1: [{ content: 'a' }, { content: 'first' }], p2: [{ content: 'b' }, { content: 'second' }],
+    });
+    expect(db.readStored('initial-decks', {})).toMatchObject({ p1: { content: 'first' }, p2: { content: 'second' } });
+  });
+
+  it('loads the other tab’s matching revision and advances it within the same millisecond', async () => {
+    vi.setSystemTime(1000);
+    await setup({ state, decks: { p1: 'a' }, revs: { p1: '99' } });
+    const { editor } = await otherTab();
+    const { rev } = await editor.save('b', { rev: '99' });
+    await expect(store.load()).resolves.toMatchObject({ content: 'b', rev });
+    const next = await store.save('c', { rev });
+    expect(next.rev).not.toBe(rev);
+    await expect(editor.save('d', { rev })).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('rejects saves and initial seeding after project removal, even with force', async () => {
+    await setup({ state, decks: { p1: 'v0' } });
+    const { db } = await otherTab();
+    db.writeStored('state', { projects: [] });
+    await db.flushStorage();
+    await expect(store.save('x', { rev: '1', force: true })).rejects.toThrow('Project not found');
+    await expect(store.initial()).rejects.toThrow('Project not found');
+    expect(await db.refreshStored('decks', {})).toEqual({ p1: 'v0' });
+  });
+
+  it('seeds from fresh history and preserves a concurrent initial() for another project', async () => {
+    await setup({ state: { projects: [{ id: 'p1' }, { id: 'p2' }] } });
+    const { db, editor } = await otherTab('p2.html');
+    db.writeStored('deck-history', { p1: [{ content: 'a' }], p2: [{ content: 'b' }] });
+    await db.flushStorage();
+    await Promise.all([store.initial(), editor.initial()]);
+    await Promise.all([storage.flushStorage(), db.flushStorage()]);
+    expect(await db.refreshStored('initial-decks', {})).toMatchObject({ p1: { content: 'a' }, p2: { content: 'b' } });
+  });
+
+  it.each(['abort', 'throw'])('rolls back all keys and leaves cache and host untouched on %s', async (failure) => {
+    const seed = { state, decks: { p1: 'v1' }, revs: { p1: '99' }, 'deck-history': { p1: [{ content: 'v0' }] } };
+    await setup(seed);
+    setParent({ postMessage: post });
+    const error = vi.fn();
+    window.addEventListener('popost-storage-error', error);
+    const put = IDBObjectStore.prototype.put;
+    const spy = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+      if (key === 'decks' && failure === 'throw') throw new Error('quota exceeded');
+      const result = put.call(this, value, key);
+      if (key === 'decks') result.onsuccess = () => this.transaction.abort();
+      return result;
+    });
+    try {
+      await expect(store.save('lost', { rev: '99' })).rejects.toBeDefined();
+    } finally {
+      spy.mockRestore();
+      window.removeEventListener('popost-storage-error', error);
+    }
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(post).not.toHaveBeenCalled();
+    for (const db of [storage, (await otherTab()).db]) {
+      for (const [key, value] of Object.entries(seed)) expect(db.readStored(key, {})).toEqual(value);
+      expect(db.readStored('initial-decks', {})).toEqual({});
+    }
+    await expect(store.save('retry', { rev: '99' })).resolves.toBeDefined();
+  });
+});
+
 describe('initial', () => {
   it('maps record sources to available/reliable', async () => {
     await setup({ state, 'initial-decks': { p1: { content: 'orig', source: 'create', createdAt: 't' } } });

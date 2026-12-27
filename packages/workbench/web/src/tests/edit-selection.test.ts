@@ -3,9 +3,12 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { selectionContext, sourceEditPrompt, type JobRecord, type QualityReport } from '../../../shared/types.ts';
+import { createRecipeForPreset } from '../../../shared/recipe.ts';
+import { ConfirmDialogProvider } from '../components/ConfirmDialog.tsx';
 import { QualityReview } from '../components/QualityReview.tsx';
 import { Step1Inputs } from '../components/Step1Inputs.tsx';
 import { Step2ReviewPlan } from '../components/Step2ReviewPlan.tsx';
+import { useRecipeActions } from '../hooks/useRecipeActions.ts';
 import { EDIT_RESET_WARNING } from '../hooks/useJobDraft.ts';
 
 const props = { models: { llm: [], image: [], video: [], tts: [], all: [] }, onError: vi.fn(), onJobUpdated: vi.fn() };
@@ -402,4 +405,106 @@ it('allows correcting an explicitly unsupported output tier without forcing a mo
   expect(request).not.toHaveBeenCalled();
   await click('应用 v · 720P');
   expect(JSON.parse(request.mock.calls[0]![1].body)).toEqual({ models: { video: 'v', videoResolution: '720P' } });
+});
+
+it('sends the current selection context for presets that clear a box', async () => {
+  renderInputs();
+  await act(async () => container.querySelector<HTMLInputElement>('#step1-product-swap')!.click());
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(request.mock.calls[0]![0]).toBe('/api/jobs/j');
+  expect(request.mock.calls[0]![1].method).toBe('PATCH');
+  expect(JSON.parse(request.mock.calls[0]![1].body)).toMatchObject({
+    recipe: { preset: 'product_swap' }, editBox: null, editTarget: 'object', selectionContext: selectionContext(job),
+  });
+});
+
+it('sends the same primary box in the recipe and job with the original selection context', async () => {
+  job.recipe = createRecipeForPreset('product_swap');
+  job.editTarget = 'object';
+  renderInputs();
+  await click('框选物品');
+  loadVideo();
+  draw();
+  await click('保存框选');
+  const editBox = { assetId: 'a', atSec: 2, x: .1, y: .2, w: .65, h: .55 };
+  expect(JSON.parse(request.mock.calls[0]![1].body)).toMatchObject({
+    editBox, recipe: { layers: [{ editBox }] }, selectionContext: selectionContext(job),
+  });
+});
+
+it('discards a recipe box when the same job changes while awaiting confirmation', async () => {
+  trackedJob();
+  job.recipe = createRecipeForPreset('product_swap');
+  job.editTarget = 'object';
+  const render = () => act(() => root.render(createElement(ConfirmDialogProvider, null, createElement(Step1Inputs, { ...props, job }))));
+  render();
+  await click('清除框选');
+  job = { ...job, updatedAt: 'later' };
+  render();
+  await click('确认继续');
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('saves a layer instruction from step 1 with the selection it belongs to', async () => {
+  job.recipe = createRecipeForPreset('portrait_and_product');
+  renderInputs();
+  const input = container.querySelector<HTMLInputElement>('[name="layerInstruction_layer-product-1"]')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '保留瓶盖');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => input.dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
+  const patch = JSON.parse(request.mock.calls[0]![1].body);
+  expect(patch.recipe.layers[1].instruction).toBe('保留瓶盖');
+  expect(patch.selectionContext).toBe(selectionContext(job));
+});
+
+it('shows the actual read-only layer prompts in review and confirmation only for layered mux', async () => {
+  trackedJob();
+  job.recipe = createRecipeForPreset('portrait_and_product');
+  const plan = job.plan!;
+  plan.layerStrategyResolved = 'layered_mux';
+  plan.layerPrompts = { 'layer-person-1': '保持姿势', 'layer-product-1': '保留瓶盖' };
+  plan.layerTracks = { 'layer-person-1': plan.editTrack!, 'layer-product-1': plan.editTrack! };
+  job.result = { quality: { status: 'needs_review', checkedAt: job.createdAt, reasons: [], shots: [],
+    issues: [{ shot: 1, fromSec: 0, toSec: 6, reason: '边缘', repairs: { 'source-edit': '修复边缘' } }] } };
+  const render = () => act(() => root.render(createElement(Step2ReviewPlan, { ...props, job, key: job.plan!.planVersion })));
+  render();
+  expect(container.querySelector('#step2-edit-prompt')).toBeNull();
+  expect(button('应用修复建议')).toBeUndefined();
+  expect(container.textContent).toContain('该图层替换说明');
+  const check = (text: string) => {
+    expect(text).toContain(sourceEditPrompt('person', '保持姿势', plan.editTrack));
+    expect(text).toContain(sourceEditPrompt('object', '保留瓶盖', plan.editTrack));
+    expect(text).not.toContain(plan.shots[0]!.prompt);
+  };
+  check(container.textContent!);
+  await click('确认整段编辑与费用');
+  check(container.querySelector('[role=dialog]')!.textContent!);
+  job = { ...job, plan: { ...plan, planVersion: 'v2', layerStrategyResolved: 'joint_single_call' } };
+  render();
+  expect(container.querySelector<HTMLTextAreaElement>('#step2-edit-prompt')?.value).toBe(plan.shots[0]!.prompt);
+  expect(button('应用修复建议')).toBeTruthy();
+});
+
+it('never retargets queued recipe changes to a newly opened job', async () => {
+  let actions!: ReturnType<typeof useRecipeActions>;
+  function RecipeControls() {
+    actions = useRecipeActions({ ...props, job, disabled: false, onSimpleChange: vi.fn() });
+    return null;
+  }
+  let finish!: (response: Response) => void;
+  request.mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+  const original = job;
+  const render = () => act(() => root.render(createElement(RecipeControls)));
+  render();
+  await act(async () => {
+    void actions.selectScenarioPreset('product_swap');
+    void actions.selectScenarioPreset('portrait_and_product');
+  });
+  expect(request).toHaveBeenCalledTimes(1);
+  job = { ...job, id: 'next' };
+  render();
+  await act(async () => finish(Response.json({ job: original })));
+  expect(request).toHaveBeenCalledTimes(1);
 });

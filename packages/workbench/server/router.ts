@@ -1239,6 +1239,9 @@ function validateSourceEditPlan(raw: unknown, saved: JobPlan | null): JobPlan {
   if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > MAX_ANCHOR_PROMPT_LEN) {
     throw new HttpError(400, `请输入 1–${MAX_ANCHOR_PROMPT_LEN} 字的原视频编辑指令。`);
   }
+  if (saved.layerStrategyResolved === 'layered_mux' && prompt !== shot.prompt) {
+    throw new HttpError(409, '独立分层合成使用各图层的替换说明，请返回步骤①修改后重新分析。');
+  }
   // Only the prompt comes from the client. The input binding and measured timeline belong to the analysis.
   const updated = { ...saved, shots: [{ ...shot, prompt }] };
   if (!isDeepStrictEqual({ editInputKey: saved.editInputKey, ...raw }, updated)) {

@@ -1,7 +1,7 @@
 import { ConflictError } from '../contracts';
 import type { DocStore, HostParams, InitialDoc, LoadedDoc } from '../contracts';
 import { postToHost, requestImageDownload } from '../host';
-import { flushStorage, initStorage, readStored, refreshStored, writeStored } from './browser-storage';
+import { flushStorage, transactStored } from './browser-storage';
 import { blobPreview, createLibraryFonts } from './library';
 import type { LibraryOptions } from './library';
 
@@ -32,46 +32,45 @@ const HISTORY_LIMIT = 5;
 
 export type BrowserStoreOptions = LibraryOptions;
 
-const stamp = (): string => String(Date.now());
+function nextRevision(previous = '1'): string {
+  const last = Number(previous);
+  return String(Math.max(Date.now(), Number.isSafeInteger(last) ? last + 1 : 2));
+}
 
 export function projectIdFromFile(file: string | null): string {
   return String(file ?? '').replace(/\.html$/, '');
 }
 
-function validProject(id: string): ProjectRecord {
-  const project = readStored<WorkspaceState>('state', { projects: [] }).projects.find((p) => p.id === id);
+function validProject(id: string, state: WorkspaceState): ProjectRecord {
+  const project = state.projects.find((p) => p.id === id);
   if (!project) throw new Error('Project not found');
   return project;
+}
+
+function initialSnapshot() {
+  return {
+    state: { projects: [] } as WorkspaceState,
+    'initial-decks': {} as Dict<InitialRecord>,
+    'deck-history': {} as Dict<HistoryEntry[]>,
+  };
 }
 
 /**
  * Return the initial-layout record, seeding it from the OLDEST retained history entry when missing.
  * A record is written once and never overwritten; with no history nothing is stored.
  */
-export function ensureInitialDeck(id: string): InitialRecord {
-  const all = readStored<Dict<InitialRecord>>('initial-decks', {});
-  const existing = all[id];
-  if (existing) return existing;
-  const history = readStored<Dict<HistoryEntry[]>>('deck-history', {})[id] ?? [];
+function ensureInitialDeck(id: string, snapshot: ReturnType<typeof initialSnapshot>) {
+  const all = snapshot['initial-decks'];
+  if (all[id]) return { result: all[id] };
+  const history = snapshot['deck-history'][id] ?? [];
   const oldest = history[history.length - 1];
-  if (!oldest) return { content: '', source: 'current', createdAt: '' };
+  if (!oldest) return { result: { content: '', source: 'current', createdAt: '' } };
   const record: InitialRecord = { content: oldest.content || '', source: 'earliest-retained-history', createdAt: new Date().toISOString() };
-  writeStored('initial-decks', { ...all, [id]: record });
-  return record;
-}
-
-async function refreshKeys(keys: ReadonlyArray<readonly [string, unknown]>): Promise<void> {
-  for (const [key, fallback] of keys) await refreshStored(key, fallback);
+  return { result: record, writes: { 'initial-decks': { ...all, [id]: record } } };
 }
 
 function isStale(sent: string, stored: string | undefined, force: boolean | undefined): boolean {
   return Boolean(sent) && Boolean(stored) && sent !== stored && !force;
-}
-
-function pushHistory(id: string, previous: string): void {
-  const history = readStored<Dict<HistoryEntry[]>>('deck-history', {});
-  history[id] = [{ name: stamp(), content: previous }, ...(history[id] ?? [])].slice(0, HISTORY_LIMIT);
-  writeStored('deck-history', history);
 }
 
 /** Browser-mode DocStore: IndexedDB semantics of current-contracts.md §3. */
@@ -81,39 +80,47 @@ export function createBrowserStore(params: Pick<HostParams, 'file' | 'name'>, op
   const { fontPalette, fontCSS } = createLibraryFonts(options);
 
   async function load(): Promise<LoadedDoc> {
-    await initStorage();
-    await refreshKeys([['state', { projects: [] }], ['decks', {}]]);
-    const project = validProject(id);
-    const content = readStored<Dict<string>>('decks', {})[id];
-    if (!content) throw new Error('Project content missing');
-    return { content, rev: readStored<Dict<string>>('revs', {})[id] || '1', name: params.name || project.name || id, path };
+    await flushStorage();
+    const defaults = { state: { projects: [] } as WorkspaceState, decks: {} as Dict<string>, revs: {} as Dict<string> };
+    return transactStored(defaults, 'readonly', ({ state, decks, revs }) => {
+      const project = validProject(id, state);
+      const content = decks[id];
+      if (!content) throw new Error('Project content missing');
+      return { result: { content, rev: revs[id] || '1', name: params.name || project.name || id, path } };
+    });
   }
 
   async function save(content: string, opts: { rev: string; force?: boolean }): Promise<{ rev: string }> {
-    await initStorage();
-    await refreshKeys([['decks', {}], ['revs', {}], ['deck-history', {}], ['initial-decks', {}]]);
-    validProject(id);
-    ensureInitialDeck(id);
-    const decks = readStored<Dict<string>>('decks', {});
-    const revs = readStored<Dict<string>>('revs', {});
-    if (isStale(opts.rev, revs[id], opts.force)) throw new ConflictError('File changed');
-    pushHistory(id, decks[id] ?? '');
-    decks[id] = content;
-    writeStored('decks', decks);
-    const rev = stamp();
-    revs[id] = rev;
-    writeStored('revs', revs);
     await flushStorage();
-    // Only after the flush: the web app re-reads decks and revs when it receives this message.
+    const defaults = { ...initialSnapshot(), decks: {} as Dict<string>, revs: {} as Dict<string> };
+    const rev = await transactStored(defaults, 'readwrite', (snapshot) => {
+      const { state, decks, revs, 'deck-history': history } = snapshot;
+      validProject(id, state);
+      if (isStale(opts.rev, revs[id], opts.force)) throw new ConflictError('File changed');
+      const initial = ensureInitialDeck(id, snapshot);
+      const next = nextRevision(revs[id]);
+      const previous = { name: next, content: decks[id] ?? '' };
+      return {
+        result: next,
+        writes: {
+          ...initial.writes,
+          'deck-history': { ...history, [id]: [previous, ...(history[id] ?? [])].slice(0, HISTORY_LIMIT) },
+          decks: { ...decks, [id]: content },
+          revs: { ...revs, [id]: next },
+        },
+      };
+    });
+    // The host re-reads decks and revs as soon as it receives this message.
     postToHost({ source: 'popost-editor', type: 'saved', id });
     return { rev };
   }
 
   async function initial(): Promise<InitialDoc> {
-    await initStorage();
-    await refreshStored('initial-decks', {});
-    validProject(id);
-    const record = ensureInitialDeck(id);
+    await flushStorage();
+    const record = await transactStored(initialSnapshot(), 'readwrite', (snapshot) => {
+      validProject(id, snapshot.state);
+      return ensureInitialDeck(id, snapshot);
+    });
     return {
       content: record.content,
       available: !!record.content && (record.source === 'create' || record.source === 'earliest-retained-history'),

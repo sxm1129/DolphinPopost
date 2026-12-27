@@ -1,5 +1,6 @@
 import type { CostEstimate, JobPlan, JobRecord, PlannedShot, QualityReport } from '../../../shared/types.ts';
 import { formatEstimatePrice, withCacheBuster } from '../api.ts';
+import { isPersonLayerKind } from '../../../shared/recipe.ts';
 import { EDIT_LABEL, sourceEditPrompt } from '../../../shared/types.ts';
 
 export function isActiveClip(plan: JobPlan, clip: PlannedShot): boolean {
@@ -81,6 +82,27 @@ export function ClipReference({ plan, clip, quality, disabled, maxLength, onEdit
   );
 }
 
+export function LayerInstructions({ job, plan }: { job: JobRecord; plan: JobPlan }) {
+  return (
+    <div className="wb-field">
+      <strong>分层编辑指令（只读）</strong>
+      <span className="wb-muted">如需修改，请返回步骤①，在对应图层填写「该图层替换说明」后重新分析。</span>
+      {job.recipe?.layers.map((layer) => {
+        const prompt = plan.layerPrompts?.[layer.id];
+        const target = isPersonLayerKind(layer.kind) ? 'person' : 'object';
+        return (
+          <div key={layer.id}>
+            <strong>{layer.label}</strong>
+            <div className="wb-prompt-pre">
+              {prompt == null ? '未找到图层指令，请重新分析。' : sourceEditPrompt(target, prompt, plan.layerTracks?.[layer.id])}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function SourceEditCostReview({ job, plan, model, resolution }: { job: JobRecord; plan: JobPlan; model: string; resolution?: JobRecord['models']['videoResolution'] }) {
   const source = job.assets?.find(a => a.role === 'ref_clip');
   const target = job.assets?.find(a => a.role === 'person_image');
@@ -108,7 +130,8 @@ export function SourceEditCostReview({ job, plan, model, resolution }: { job: Jo
         保护其他检测到的主体。跟踪丢失时保留原画面。</span>}
       <details className="wb-modal-details">
         <summary>查看发送给模型的完整指令与坐标</summary>
-        <div className="wb-prompt-pre">{sourceEditPrompt(job.editTarget, plan.shots[0]?.prompt ?? '', plan.editTrack)}</div>
+        {plan.layerStrategyResolved === 'layered_mux' ? <LayerInstructions job={job} plan={plan} /> :
+          <div className="wb-prompt-pre">{sourceEditPrompt(job.editTarget, plan.shots[0]?.prompt ?? '', plan.editTrack)}</div>}
       </details>
       <div className="wb-row wb-price-num" style={{ justifyContent: 'space-between' }}>
         <strong>整段编辑 1 次 · {seconds(plan.shots[0]!.seconds)} · {resolution ?? job.models.videoResolution}</strong>

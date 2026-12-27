@@ -23,7 +23,7 @@ import {
 import { getAnchorStrategyBoundaryConfirmMessage } from '../hooks/useJobDraft.ts';
 import { PortraitModel, portraitChoice } from './PortraitModel.tsx';
 import { ModelPicker } from './SettingsDrawer.tsx';
-import { ClipCostReview, ClipReference, SourceEditCostReview, isActiveClip } from './ClipReview.tsx';
+import { ClipCostReview, ClipReference, LayerInstructions, SourceEditCostReview, isActiveClip } from './ClipReview.tsx';
 import { DirectorReview } from './DirectorPlan.tsx';
 import { EditPreflightReview } from './EditPreflightReview.tsx';
 import { useConfirmDialog } from './ConfirmDialog.tsx';
@@ -1167,6 +1167,7 @@ export function Step2ReviewPlan({
   const maxClipSec = plan.maxClipSec ?? 15;
   const hostShots = plan.shots.filter((s) => s.kind === 'host_talk');
   const hostShot = hostShots[0];
+  const layeredMux = plan.layerStrategyResolved === 'layered_mux';
   const canRedo = !sourceEdit && Boolean(job.result?.outputMp4Url);
   const activeClips = plan.shots.filter((s) => isActiveClip(plan, s));
   const redoClipIds = canRedo ? activeClips.filter((s) => redoSelection.includes(s.id)).map((s) => s.id) : [];
@@ -1339,17 +1340,17 @@ export function Step2ReviewPlan({
         <div className="wb-card">
           <div className="wb-card-title">
             <span>整段编辑 · 原片 {plan.shotCount} 镜 · {plan.referenceDurationSec.toFixed(1)}s</span>
-            <button type="button" className="wb-btn wb-btn-sm"
+            {(!layeredMux || metaDirty) && <button type="button" className="wb-btn wb-btn-sm"
               onClick={() => void savePlanInternal()} disabled={saving || editDisabled}>
               {saving ? '保存中...' : '保存修改'}
-            </button>
+            </button>}
           </div>
           {plan.director && <DirectorReview key={plan.planVersion} plan={plan.director} track={plan.editTrack} clip={refClip} />}
           {gapWarning}
           <details className="dir-plan" open={!plan.director || undefined}>
           <summary>查看跟踪视频与编辑指令</summary>
           <div className="wb-field">
-          <div className="wb-muted">{EDIT_RULE[job.editTarget ?? 'auto'] || '按指令识别替换对象。'} 如需更改替换对象，请返回步骤①。</div>
+          {!layeredMux && <div className="wb-muted">{EDIT_RULE[job.editTarget ?? 'auto'] || '按指令识别替换对象。'} 如需更改替换对象，请返回步骤①。</div>}
           {plan.portraitEdit && <strong>一键换人 · 请核对各镜中的目标。确认后自动修整头部轮廓、保留原服装并逐镜质检。</strong>}
           {plan.editReference && <span className="wb-muted">模型输入 {plan.editReference.width}×{plan.editReference.height} · 本地合成 {plan.canvasWidth}×{plan.canvasHeight}</span>}
           {job.recipe && job.recipe.layers.length > 1 ? (
@@ -1365,14 +1366,16 @@ export function Step2ReviewPlan({
             plan.editTrack && refClip && <TrackReview key={refClip.id} asset={refClip}
               track={plan.editTrack} duration={plan.referenceDurationSec} />
           )}
-          <label className="wb-label" htmlFor="step2-edit-prompt">整段编辑指令</label>
-          {hostShot && <textarea id="step2-edit-prompt" name="editPrompt" className="wb-textarea" rows={5}
-            value={hostShot.prompt} maxLength={MAX_ANCHOR_PROMPT_LEN} disabled={editDisabled}
-            onChange={(e) => updateShotPrompt(hostShot.id, e.target.value)} />}
-          {hostShot && <ClipReference plan={plan} clip={hostShot} quality={job.result?.quality}
-            disabled={editDisabled} maxLength={MAX_ANCHOR_PROMPT_LEN}
-            onEdit={(prompt) => updateShotPrompt(hostShot.id, prompt)} />}
-          <span className="wb-muted">保留原声和台词，全部镜头一次编辑。如需切换模式或更换目标图，请回到步骤①重新分析。</span>
+          {layeredMux ? <LayerInstructions job={job} plan={plan} /> : <>
+            <label className="wb-label" htmlFor="step2-edit-prompt">整段编辑指令</label>
+            {hostShot && <textarea id="step2-edit-prompt" name="editPrompt" className="wb-textarea" rows={5}
+              value={hostShot.prompt} maxLength={MAX_ANCHOR_PROMPT_LEN} disabled={editDisabled}
+              onChange={(e) => updateShotPrompt(hostShot.id, e.target.value)} />}
+            {hostShot && <ClipReference plan={plan} clip={hostShot} quality={job.result?.quality}
+              disabled={editDisabled} maxLength={MAX_ANCHOR_PROMPT_LEN}
+              onEdit={(prompt) => updateShotPrompt(hostShot.id, prompt)} />}
+            <span className="wb-muted">保留原声和台词，全部镜头一次编辑。如需切换模式或更换目标图，请回到步骤①重新分析。</span>
+          </>}
           </div>
           </details>
         </div>

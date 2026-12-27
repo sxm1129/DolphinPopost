@@ -6,6 +6,10 @@
 import { describe, expect, it } from 'vitest';
 import { sniffImage } from '../../src/core/image';
 import { sha256 } from '../../src/core/util';
+import { PopostClient } from '../../src/providers/api';
+import { defaultTaskDir } from '../../src/providers/paths';
+import { requestKey } from '../../src/video/generate/cloud';
+import { DEFAULT_PICTURE_LIMITS, fitKey, fitPlan } from '../../src/video/generate/picture-fit';
 import type { TestRuntime } from '../../src/testing/memory';
 import { cli, ok, tinyPng, type Json } from '../image-helpers';
 import { MODEL, scene } from './video-api-fake';
@@ -41,6 +45,35 @@ const request = async (rt: TestRuntime, body: Json): Promise<string> => {
 const generate = (rt: TestRuntime, ...args: string[]) => cli(rt, 'video', 'generate', ...args);
 
 describe('a picture the video model does not take', () => {
+  it.each([true, false])('retains the old fitted key when a charged task lost its reply (requested silence: %s)', async (silent) => {
+    const { rt: base, api, stub } = await scene();
+    if (silent) stub.set('GET', '/videos/models', () => ok({ models: [] }));
+    const rt = withFfmpeg(base, '362x1086', []);
+    await rt.fs.writeFile('/work/tall.png', TALL);
+    const prompt = 'old request';
+    const req = await request(rt, { prompt, images: ['/work/tall.png'], ...(silent ? { audio: false } : {}) });
+    expect((await generate(rt, 'video', req, '/work/out.mp4')).code).toBe(3);
+    const dir = rt.path.join(defaultTaskDir(rt), 'videos');
+    const file = rt.path.join(dir, (await rt.fs.readdir(dir))[0]!);
+    const record = JSON.parse(await rt.fs.readText(file)) as Json;
+    const key = requestKey('video', {
+      model: null, resolution: null, prompt, seconds: 5, aspect: null,
+      images: [sha256(TALL) + ':' + fitKey(fitPlan(362, 1086, DEFAULT_PICTURE_LIMITS)!)], videos: [], audios: [],
+    });
+    // A previous CLI left only its quote on disk, even though the server accepted attempt two.
+    const { quote, uploads } = record;
+    await rt.fs.writeFile(rt.path.join(dir, key + '.json'), JSON.stringify({ key, attempt: 2, quote, uploads }));
+    await rt.fs.rm(file);
+    await new PopostClient(rt).request('POST', '/videos/generations', {
+      body: { ...JSON.parse(quote.body), quoteId: quote.quoteId, prompt, idempotencyKey: key + '.2' },
+    });
+    expect(api.balance).toBe(475);
+    const retry = await generate(rt, 'video', req, '/work/out.mp4', '--yes');
+    expect(retry.data).toMatchObject({ task: 'vt_1', key });
+    expect(stub.calls('POST', '/videos/generations').map(call => call.json?.idempotencyKey)).toEqual([key + '.2', key + '.2']);
+    expect([api.tasks.size, api.balance]).toEqual([1, 475]);
+  });
+
   it('is padded before it is uploaded, the result says so, and the call that picks the clip up fits nothing again', async () => {
     const s = await scene({ POPOST_GEN_MAX_CREDITS: '60' });
     const runs: string[][] = [];
@@ -61,6 +94,20 @@ describe('a picture the video model does not take', () => {
     expect(done.code, done.stderr).toBe(0);
     expect(done.data).toMatchObject({ chargedCredits: 0, task: 'vt_1', fitted });
     expect([runs.length, s.stub.calls('POST', '/videos/generations').length]).toEqual([2, 1]);
+  });
+
+  it('picks up the original fit even when the model has different picture limits on retry', async () => {
+    const { rt: base, stub, api } = await scene({ POPOST_GEN_MAX_CREDITS: '60' });
+    const runs: string[][] = [];
+    const rt = withFfmpeg(base, '362x1086', runs);
+    await rt.fs.writeFile('/work/tall.png', TALL);
+    const req = await request(rt, { prompt: 'a bottle', firstFrame: '/work/tall.png' });
+    const sent = await generate(rt, 'video', req, '/work/out.mp4', '--no-wait');
+    expect(sent.data.pending).toMatchObject({ task: 'vt_1', fitted: [{ now: '435x1086' }] });
+    stub.set('GET', '/videos/models', () => ok({ models: [{ ...MODEL, pictureLimits: { minRatio: 0.5 } }], default: 'video-a' }));
+    const done = await generate(rt, 'video', req, '/work/out.mp4');
+    expect(done.data).toMatchObject({ task: 'vt_1', chargedCredits: 0, fitted: sent.data.pending.fitted });
+    expect([runs.length, api.tasks.size, api.balance]).toEqual([2, 1, 475]);
   });
 
   it('is held to the limits the models list gives the model, and a picture inside them goes as it is', async () => {

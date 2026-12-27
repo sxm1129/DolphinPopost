@@ -8,8 +8,6 @@ const DB_NAME = 'popost-workspace-v24';
 const STORE = 'records';
 const DEFAULT_WRITE_ERROR = '项目保存失败，请检查浏览器存储权限。';
 
-type Entry = readonly [key: string, value: unknown];
-
 const memory = new Map<string, unknown>();
 let database: IDBDatabase | undefined;
 let initialization: Promise<void> | undefined;
@@ -33,11 +31,10 @@ function requireDatabase(): IDBDatabase {
   return database;
 }
 
-function transactionWrite(entries: readonly Entry[]): Promise<void> {
+function transactionWrite(key: string, value: unknown): Promise<void> {
   return new Promise((resolve, reject) => {
     const tx = requireDatabase().transaction(STORE, 'readwrite');
-    const records = tx.objectStore(STORE);
-    for (const [key, value] of entries) records.put(value, key);
+    tx.objectStore(STORE).put(value, key);
     tx.oncomplete = () => resolve();
     tx.onabort = tx.onerror = () => reject(tx.error ?? new Error('项目存储写入失败'));
   });
@@ -45,44 +42,56 @@ function transactionWrite(entries: readonly Entry[]): Promise<void> {
 
 function loadAllRecords(): Promise<void> {
   return new Promise((resolve, reject) => {
-    const tx = requireDatabase().transaction(STORE, 'readonly');
-    const cursor = tx.objectStore(STORE).openCursor();
+    // Keep the scan and migration under one lock. Another tab may save while this one opens.
+    const tx = requireDatabase().transaction(STORE, 'readwrite');
+    const records = tx.objectStore(STORE);
+    const loaded = new Map<string, unknown>();
+    const cursor = records.openCursor();
     cursor.onsuccess = () => {
       const row = cursor.result;
-      if (!row) return;
-      memory.set(String(row.key), row.value);
-      row.continue();
+      if (row) {
+        loaded.set(String(row.key), row.value);
+        row.continue();
+        return;
+      }
+      try {
+        migrateLegacyRecords(records, loaded);
+      } catch (error) {
+        tx.abort();
+        reject(error);
+      }
     };
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    tx.oncomplete = () => {
+      // Preserve synchronous writeStored calls made while opening the database.
+      for (const [key, value] of loaded) if (!memory.has(key)) memory.set(key, value);
+      resolve();
+    };
+    tx.onabort = () => reject(tx.error ?? new Error('项目存储初始化失败'));
   });
 }
 
 /** Legacy localStorage records that IndexedDB does not know yet. Malformed JSON is skipped. */
-function collectLegacyRecords(): Entry[] {
-  const additions: Entry[] = [];
+function migrateLegacyRecords(records: IDBObjectStore, loaded: Map<string, unknown>): void {
   for (let i = 0; i < localStorage.length; i++) {
     const fullKey = localStorage.key(i);
     if (!fullKey?.startsWith(PREFIX)) continue;
     const key = fullKey.slice(PREFIX.length);
-    if (memory.has(key)) continue;
+    if (loaded.has(key) || memory.has(key)) continue;
+    let value: unknown;
     try {
-      const value: unknown = JSON.parse(localStorage.getItem(fullKey) ?? 'null');
-      memory.set(key, value);
-      additions.push([key, value]);
+      value = JSON.parse(localStorage.getItem(fullKey) ?? 'null');
     } catch {
-      /* preserve the malformed legacy record without overwriting it */
+      continue;
     }
+    records.add(value, key);
+    loaded.set(key, value);
   }
-  return additions;
 }
 
 export function initStorage(): Promise<void> {
   initialization ??= (async () => {
     database = await openDatabase();
     await loadAllRecords();
-    const additions = collectLegacyRecords();
-    if (additions.length) await transactionWrite(additions);
   })();
   return initialization;
 }
@@ -97,10 +106,14 @@ export function readStored<T>(key: string, fallback: T): T {
   }
 }
 
-function reportWriteFailure(error: unknown): never {
-  failure = error;
+function notifyWriteFailure(error: unknown): void {
   const detail = error instanceof Error && error.message ? error.message : DEFAULT_WRITE_ERROR;
   window.dispatchEvent(new CustomEvent('popost-storage-error', { detail }));
+}
+
+function reportWriteFailure(error: unknown): never {
+  failure = error;
+  notifyWriteFailure(error);
   throw error;
 }
 
@@ -112,7 +125,7 @@ export function writeStored(key: string, value: unknown): void {
     .catch(() => {})
     .then(async () => {
       await initStorage();
-      await transactionWrite([[key, snapshot]]);
+      await transactionWrite(key, snapshot);
       failure = undefined;
     })
     .catch(reportWriteFailure);
@@ -141,4 +154,63 @@ export async function refreshStored<T>(key: string, fallback: T): Promise<T> {
   const value = ((await readRecord(key)) ?? fallback) as T;
   memory.set(key, value);
   return value;
+}
+
+/**
+ * Read a consistent snapshot after flushStorage(). Run the edit synchronously in the
+ * last request handler so the transaction stays active through the final put().
+ */
+export function transactStored<T extends Record<string, unknown>, R>(
+  defaults: T,
+  mode: 'readonly' | 'readwrite',
+  edit: (snapshot: T) => { result: R; writes?: Partial<T> },
+): Promise<R> {
+  let validationFailed = false;
+  return new Promise<R>((resolve, reject) => {
+    const tx = requireDatabase().transaction(STORE, mode);
+    const records = tx.objectStore(STORE);
+    const snapshot = { ...defaults };
+    const keys = Object.keys(defaults) as (keyof T & string)[];
+    if (!keys.length) throw new Error('Missing storage keys');
+    let remaining = keys.length;
+    let result: R;
+    let writeError: unknown;
+    tx.oncomplete = () => {
+      for (const key of keys) memory.set(key, snapshot[key]);
+      resolve(result);
+    };
+    tx.onabort = () => {
+      reject(writeError ?? tx.error ?? new Error('项目存储事务中止'));
+    };
+    for (const key of keys) {
+      const request = records.get(key);
+      request.onsuccess = () => {
+        snapshot[key] = request.result ?? defaults[key];
+        if (--remaining) return;
+        let changes;
+        try {
+          changes = edit(snapshot);
+        } catch (error) {
+          // A validation error (including 409) is not a storage failure.
+          validationFailed = true;
+          tx.onabort = () => reject(error);
+          tx.abort();
+          return;
+        }
+        result = changes.result;
+        if (!changes.writes) return;
+        try {
+          for (const [name, value] of Object.entries(changes.writes)) records.put(value, name);
+          Object.assign(snapshot, changes.writes);
+        } catch (error) {
+          // Synchronous put failures do not automatically roll back earlier requests.
+          writeError = error;
+          try { tx.abort(); } catch { /* already aborted */ }
+        }
+      };
+    }
+  }).catch((error) => {
+    if (mode === 'readwrite' && !validationFailed) notifyWriteFailure(error);
+    throw error;
+  });
 }
