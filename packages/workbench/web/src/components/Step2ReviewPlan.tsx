@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { EDIT_RULE, MAX_PLANNED_CLIPS, productionQuoteKey } from '../../../shared/types.ts';
+import { EDIT_RULE, MAX_PLANNED_CLIPS, productionQuoteKey, sourceEditLayers } from '../../../shared/types.ts';
 import { defaultVideoModel, pickSupportedVideoResolution, resolveVideoModel } from '../../../shared/portrait-model.ts';
 import type {
   AnchorStrategy,
@@ -1168,6 +1168,8 @@ export function Step2ReviewPlan({
   const hostShots = plan.shots.filter((s) => s.kind === 'host_talk');
   const hostShot = hostShots[0];
   const layeredMux = plan.layerStrategyResolved === 'layered_mux';
+  const layerCount = sourceEditLayers(plan, job.recipe).length;
+  const staleLayerQuote = layerCount > 0 && job.estimate && job.estimate.items.length !== layerCount;
   const canRedo = !sourceEdit && Boolean(job.result?.outputMp4Url);
   const activeClips = plan.shots.filter((s) => isActiveClip(plan, s));
   const redoClipIds = canRedo ? activeClips.filter((s) => redoSelection.includes(s.id)).map((s) => s.id) : [];
@@ -1809,7 +1811,7 @@ export function Step2ReviewPlan({
       <div className="wb-card">
         <div className="wb-card-title">
           <span>{sourceEdit ? 'MaaS 整段编辑预估费用' : '配音模式 & MaaS 生视频预估费用'}</span>
-          {job.estimate && (
+          {job.estimate && !staleLayerQuote && (
             <span className="wb-badge wb-badge-warn">
               {job.estimate.totalCny !== null
                 ? `全案预估 ${formatEstimatePrice(job.estimate.totalCny, job.estimate.currency)}`
@@ -1968,7 +1970,8 @@ export function Step2ReviewPlan({
           </div>
         )}
 
-        {job.estimate && (
+        {staleLayerQuote && <div className="wb-muted">旧报价未覆盖当前图层，请以预检为准。</div>}
+        {job.estimate && !staleLayerQuote && (
           <>
             {job.estimate.items.map((item, i) => (
               <div key={i} className="wb-row" style={{ justifyContent: 'space-between', fontSize: 12 }}>

@@ -1434,7 +1434,7 @@ export function Step1Inputs({
 
         {!refVideo ? null : sourceEdit ? (
           <div className={editRangeInvalid ? 'wb-alert-err' : 'wb-muted'} role="status">
-            已选 {clipSec.toFixed(1)}s。{editRangeInvalid ? editError : '支持 4–15 秒，所有镜头合为一次编辑请求。'}
+            已选 {clipSec.toFixed(1)}s。{editRangeInvalid ? editError : '支持 4–15 秒，按整段编辑。独立分层时每层各发一次请求。'}
           </div>
         ) : exceedsMaxClip ? (
           <div className="wb-alert-err" role="alert">

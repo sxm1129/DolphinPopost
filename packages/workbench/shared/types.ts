@@ -219,6 +219,11 @@ export interface JobPlan {
   shots: PlannedShot[];
 }
 
+/** Only independent edits generate one full-length output per layer. */
+export function sourceEditLayers(plan: JobPlan, recipe?: ReplicationRecipe | null) {
+  return plan.layerStrategyResolved === 'layered_mux' && recipe && recipe.layers.length > 1 ? recipe.layers : [];
+}
+
 export interface CostEstimateItem {
   clipId?: string;
   label: string;

@@ -31,6 +31,7 @@ import {
   EDIT_TARGETS,
   type EditBox,
   type EditTarget,
+  sourceEditLayers,
   QUALITY_POLICY_VERSION,
   type AnchorStrategy,
   type AssetRole,
@@ -1737,7 +1738,9 @@ async function recomputeJobEstimate(
       totalChars,
       deps.fetchImpl,
       options.guard?.signal,
-      job.anchorStrategy === 'source_edit' ? { includeAnchorImage: false, sourceEdit: true } : { includeAnchorImage },
+      job.anchorStrategy === 'source_edit'
+        ? { sourceEdit: true, editLayers: sourceEditLayers(job.plan, job.recipe) }
+        : { includeAnchorImage },
     );
     const current = canApplySnapshot();
     if (!current) {

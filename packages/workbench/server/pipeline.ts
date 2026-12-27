@@ -32,6 +32,7 @@ import type {
   PlannedShot,
   ScriptBeat,
 } from '../shared/types.ts';
+import { sourceEditLayers } from '../shared/types.ts';
 import {
   assertSafeWinWrapperArgs,
   atomicWriteFsync,
@@ -2197,12 +2198,9 @@ export class ReplicationPipeline {
         }) : initial;
         assertNotAborted(signal);
         if (plan.director?.warning) this.log(jobId, 'warn', 'plan', plan.director.warning);
-        const estimateShots =
-          updatedRecipe && updatedRecipe.layers.length > 1 && resolvedMulti?.strategy === 'layered_mux' && plan.shots[0]
-            ? Array.from({ length: updatedRecipe.layers.length }, () => plan.shots[0]!)
-            : plan.shots;
+        const editLayers = sourceEditLayers(plan, jobForPlan.recipe);
         const estimate = await estimateProductionCost(resolved.baseUrl, resolved.apiKey, effectiveModels,
-          estimateShots, job.voiceMode, 0, this.fetchImpl, signal, { sourceEdit: true });
+          plan.shots, job.voiceMode, 0, this.fetchImpl, signal, { sourceEdit: true, editLayers });
         assertNotAborted(signal);
         this.db.updateJob(jobId, {
           models: effectiveModels,
@@ -2213,7 +2211,8 @@ export class ReplicationPipeline {
           result: { refClipMp4Url: clipAsset.url },
         });
         this.setStage(jobId, 'awaiting_confirm', 'plan', signal);
-        this.log(jobId, 'info', 'plan', `已拆解 ${plan.shotCount} 镜。确认后将发送裁切原片（含原声）和目标图，整段编辑一次。`);
+        const editScope = editLayers.length ? `按 ${editLayers.length} 个图层分别编辑` : '整段编辑一次';
+        this.log(jobId, 'info', 'plan', `已拆解 ${plan.shotCount} 镜。确认后将发送裁切原片（含原声）和目标图，${editScope}。`);
         return;
       }
       const personAsset = this.db.getAssetByRole(jobId, 'person_image');

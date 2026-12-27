@@ -1,7 +1,7 @@
 import type { CostEstimate, JobPlan, JobRecord, PlannedShot, QualityReport } from '../../../shared/types.ts';
 import { formatEstimatePrice, withCacheBuster } from '../api.ts';
 import { isPersonLayerKind } from '../../../shared/recipe.ts';
-import { EDIT_LABEL, sourceEditPrompt } from '../../../shared/types.ts';
+import { EDIT_LABEL, sourceEditLayers, sourceEditPrompt } from '../../../shared/types.ts';
 
 export function isActiveClip(plan: JobPlan, clip: PlannedShot): boolean {
   return clip.kind !== 'broll' || plan.hasSplitScreen || clip.mode !== undefined;
@@ -107,8 +107,11 @@ export function SourceEditCostReview({ job, plan, model, resolution }: { job: Jo
   const source = job.assets?.find(a => a.role === 'ref_clip');
   const target = job.assets?.find(a => a.role === 'person_image');
   const { estimate } = job;
-  const output = estimate?.items[0]?.estimatedCny;
-  const complete = typeof estimate?.totalCny === 'number';
+  const layerCount = sourceEditLayers(plan, job.recipe).length;
+  const complete = !layerCount && typeof estimate?.totalCny === 'number';
+  const items = estimate?.items ?? [];
+  const output = items.length === (layerCount || 1) && items.every(i => typeof i.estimatedCny === 'number')
+    ? items.reduce((sum, item) => sum + item.estimatedCny!, 0) : null;
   return (
     <div className="wb-field" style={{ overflowWrap: 'anywhere' }}>
       <strong>向 MaaS 视频模型 {model} 发送以下素材和编辑指令</strong>
@@ -134,12 +137,13 @@ export function SourceEditCostReview({ job, plan, model, resolution }: { job: Jo
           <div className="wb-prompt-pre">{sourceEditPrompt(job.editTarget, plan.shots[0]?.prompt ?? '', plan.editTrack)}</div>}
       </details>
       <div className="wb-row wb-price-num" style={{ justifyContent: 'space-between' }}>
-        <strong>整段编辑 1 次 · {seconds(plan.shots[0]!.seconds)} · {resolution ?? job.models.videoResolution}</strong>
-        <span>{complete ? '单次预估' : '单次视频输出预估'} · <strong>{formatEstimatePrice(
-          complete ? estimate.totalCny : output ?? null, estimate?.currency, '暂无报价',
+        <strong>{layerCount ? `分层编辑 ${layerCount} 层` : '整段编辑 1 次'} · {seconds(plan.shots[0]!.seconds)} · {resolution ?? job.models.videoResolution}</strong>
+        <span>{layerCount ? '全案视频输出预估' : complete ? '单次预估' : '单次视频输出预估'} · <strong>{formatEstimatePrice(
+          complete ? estimate.totalCny : output, estimate?.currency, '暂无报价',
         )}</strong></span>
       </div>
-      {estimate?.omittedCosts?.length ? <span className="wb-label">未计入项 · {estimate.omittedCosts.join('、')}</span> : null}
+      {layerCount > 0 && <span className="wb-label">按全部图层计算，未含原视频输入费用，未扣除缓存复用。本次新增请求以预检为准。</span>}
+      {!layerCount && estimate?.omittedCosts?.length ? <span className="wb-label">未计入项 · {estimate.omittedCosts.join('、')}</span> : null}
       {!complete && <div className="wb-alert-warn" role="status">报价不完整，实际费用以平台账单为准。</div>}
     </div>
   );

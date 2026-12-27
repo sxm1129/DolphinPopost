@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConfigStore } from '../config.ts';
+import { visionPy } from './vision-python.ts';
 import { WorkbenchDb } from '../db.ts';
 import { EditTickets, editFingerprint, editGeneratorReqHash, inspectEditSidecar } from '../edit-contract.ts';
 import { JobEventHub } from '../event-hub.ts';
@@ -21,8 +22,7 @@ afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
 });
 
-const hasPythonCv =
-  spawnSync('python3', ['-c', 'import cv2, numpy'], { encoding: 'utf8' }).status === 0;
+const hasPythonCv = Boolean(visionPy);
 const hasFfmpeg = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' }).status === 0;
 
 function makeTempDir(prefix: string): string {
@@ -502,7 +502,7 @@ describe('P1-4, P1-5, P1-6: Python CV hardening (non-ASCII/corrupt ONNX, null an
       frames: 10,
       track: { label: 0, fps: 30, segmentation: 'sam2', points: [{ t: 0, box: [0.1, 0.1, 0.4, 0.4], others: [] }] },
     });
-    const guardOut = execFileSync('python3', ['-I', join(toolsDir, 'adaptive_guard.py'), dir], {
+    const guardOut = execFileSync(visionPy, ['-I', join(toolsDir, 'adaptive_guard.py'), dir], {
       cwd: dir,
       env: { ...process.env, HOME: nonAsciiHome },
       input: payload,
@@ -526,7 +526,7 @@ except Exception as e:
     assert type(e).__name__ in ("error", "OSError"), type(e)
 print("OK")
 `;
-    const checkOut = execFileSync('python3', ['-I', '-c', checkScript], {
+    const checkOut = execFileSync(visionPy, ['-I', '-c', checkScript], {
       cwd: dir,
       env: { ...process.env, HOME: nonAsciiHome },
       encoding: 'utf8',
@@ -550,7 +550,7 @@ img = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
 assert img is None
 print("ANCHOR_OK")
 `;
-    const anchorOut = execFileSync('python3', ['-I', '-c', anchorCheck], { encoding: 'utf8' });
+    const anchorOut = execFileSync(visionPy, ['-I', '-c', anchorCheck], { encoding: 'utf8' });
     expect(anchorOut.trim()).toBe('ANCHOR_OK');
   });
 
@@ -578,7 +578,7 @@ res = track_edit.track(
 )
 print(json.dumps(res))
 `;
-    const out = execFileSync('python3', ['-I', '-c', runTrack], { encoding: 'utf8' });
+    const out = execFileSync(visionPy, ['-I', '-c', runTrack], { encoding: 'utf8' });
     const parsed = JSON.parse(out) as { error?: string; points?: unknown[] };
     expect(parsed.error).toBeUndefined();
     expect(Array.isArray(parsed.points) && parsed.points.length > 0).toBe(true);
@@ -591,7 +591,7 @@ print(json.dumps(res))
     ]);
     rmSync(clipPath);
     symlinkSync(outsideClip, clipPath);
-    const outSym = execFileSync('python3', ['-I', '-c', runTrack], { encoding: 'utf8' });
+    const outSym = execFileSync(visionPy, ['-I', '-c', runTrack], { encoding: 'utf8' });
     expect(JSON.parse(outSym)).toEqual({ error: 'unavailable' });
   });
 });

@@ -2,13 +2,13 @@
   "name": "popost-canvas-editor",
   "version": "4.1.3",
   "files": {
-    "THIRD_PARTY_LICENSES.txt": "e8ce43dcfb49481444e6bbb92c6c5cfed7bd5ee1adfcae3d7cfe6daa135d575e",
-    "assets/dist-BQxaIv9j.js": "1bb79e8cf75604e646925b276577b144ef51dd0ace278bc91453a2741c5e7d57",
-    "assets/es-B8vVEnbs.js": "f5adb42a206912abb5e194049aca37225223a0f08ce04773379b796b077d81e8",
+    "THIRD_PARTY_LICENSES.txt": "8e50f79d0b069e9f519ed624b8429defee5a1dd97d675ae130a0d1254b9172c2",
+    "assets/dist-CGHOaA5k.js": "5072ac040d65cc1d270db0b9eda4b45eb70262649ddf9f5b863416d918ec334c",
+    "assets/es-B4NdrXDG.js": "bdd627baa4fa2ad3a9e146799b85a3e7537cc0a2a4d7e74c57bc1b61471cc530",
     "assets/es-C_Ha8SM2.js": "e0cb5a04d9d1333b81d46388c7385553e994735cc75d0d532cc8c1d42b8ed448",
     "assets/index-B0sOm_Dz.css": "594408e327f758cfce400fe2b4b9430488bbd35b1cb526bb55b400fd170b4c4b",
-    "assets/index-C0ol6ulj.js": "94e23a87f8256fc000c5cca8d0586223ce14054328251c5d7666283211163802",
-    "assets/jszip.min-CIBZnKhb.js": "cda7357466eb507a04cafc02c270ce4737642e96b9fa8461a3512fb4e57c193c",
-    "index.html": "80894836eb844f173a868576f98a31fb0ffeb79e469818494f61115ac9ad475a"
+    "assets/index-aGv6dkBB.js": "f5fee16322c8cb5eb0852f552970e4094bb2e0cb9dbeb4db5172c7d6e57eced1",
+    "assets/jszip.min-atiTraJw.js": "03612f07067b2af07f3f64c4899d7a9f7e28c5dcf9008dceb75edb7093d75115",
+    "index.html": "c69316a6f38535957430682c1c75db176a935aa1fc1dbceb2d0fd534adc1a0ff"
   }
 }

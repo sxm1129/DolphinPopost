@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { ConfigStore } from '../config.ts';
+import { visionPy } from './vision-python.ts';
 import { WorkbenchDb } from '../db.ts';
 import { JobEventHub } from '../event-hub.ts';
 import { ReplicationPipeline } from '../pipeline.ts';
@@ -15,14 +16,7 @@ import { StudioProcessPool } from '../studio-pool.ts';
 
 const toolsDir = resolve(import.meta.dirname, '../../tools');
 
-const hasPythonCv = (() => {
-  try {
-    execFileSync('python3', ['-I', '-c', 'import cv2, numpy'], { stdio: 'ignore' });
-    return true;
-  } catch {
-    return false;
-  }
-})();
+const hasPythonCv = Boolean(visionPy);
 
 describe('Batch 2 backend & Python vision real-path hardening', () => {
   it.skipIf(!hasPythonCv)('subject_marks.boundaries safely ignores malformed JSON, non-dict shots, bool fps, and NaN fps', () => {
@@ -31,7 +25,7 @@ describe('Batch 2 backend & Python vision real-path hardening', () => {
       mkdirSync(join(dir, 'template'), { recursive: true });
       const check = () =>
         execFileSync(
-          'python3',
+          visionPy,
           ['-I', '-c', `import sys; sys.path.insert(0, ${JSON.stringify(toolsDir)}); import subject_marks; print(sorted(subject_marks.boundaries(30, 30.0)))`],
           { cwd: dir, encoding: 'utf8' },
         ).trim();
@@ -60,7 +54,7 @@ describe('Batch 2 backend & Python vision real-path hardening', () => {
 
   it.skipIf(!hasPythonCv)('portrait_check.feature and vision/edit_regions resize survive extreme 1x4000 & 2x1920 frames without cv2.error', () => {
     const out = execFileSync(
-      'python3',
+      visionPy,
       [
         '-I',
         '-c',
@@ -100,7 +94,7 @@ print("OK")
         JSON.stringify({ frames: 450, canvas: { fps: 30 }, shots: Array.from({ length: 25 }, () => ({ frames: 18 })) }),
       );
       const out = execFileSync(
-        'python3',
+        visionPy,
         [
           '-I',
           '-c',

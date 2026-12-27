@@ -15,10 +15,13 @@ import { decodePng, pixelsWhere, playedAndJumped, projectDir, type Rgb } from '.
 
 const W = 180;
 const H = 320;
-/** A monospaced font of the system, copied into the test project as a font material (skipped when absent). */
-const MONO = '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf';
-/** DejaVu Sans Mono advances every glyph by 1233 of 2048 units. */
-const MONO_ADVANCE = 1233 / 2048;
+/** Fixed advances from each font's hmtx table, independent of the browser's measured width. */
+const MONO = [
+  { path: '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf', advance: 1233 / 2048 },
+  { path: '/usr/share/fonts/dejavu/DejaVuSansMono.ttf', advance: 1233 / 2048 },
+  { path: '/System/Library/Fonts/SFNSMono.ttf', advance: 1266 / 2048 },
+  { path: path.join(process.env.WINDIR ?? 'C:\\Windows', 'Fonts', 'consola.ttf'), advance: 1126 / 2048 },
+].find(font => existsSync(font.path));
 
 const text = (id: string, words: string, box: TextTrack['box'], style: TextStyle, during: TextTrack['during'], more: Partial<TextTrack> = {}): TextTrack =>
   ({ id, type: 'text', text: words, box, style, during, ...more });
@@ -95,7 +98,7 @@ describe('text: format, check and resolve', () => {
 const rt = await createDiskRuntime();
 afterAll(async () => { await rt.cleanup(); });
 const ready = (await hasFfmpeg(rt)) && hasChrome();
-const hasMono = existsSync(MONO);
+const hasMono = Boolean(MONO);
 
 describe.skipIf(!ready)('text: render (Chrome + ffmpeg)', () => {
   let dir = '';
@@ -111,7 +114,7 @@ describe.skipIf(!ready)('text: render (Chrome + ffmpeg)', () => {
 
   beforeAll(async () => {
     dir = await projectDir('make-text-', project(hasMono));
-    if (hasMono) await copyFile(MONO, path.join(dir, 'assets', 'mono.ttf'));
+    if (MONO) await copyFile(MONO.path, path.join(dir, 'assets', 'mono.ttf'));
     renderer = await openRenderer(rt, dir);
   });
   afterAll(async () => {
@@ -159,7 +162,7 @@ describe.skipIf(!ready)('text: render (Chrome + ffmpeg)', () => {
     const session = await openSession(rt, dir, { scale: 1 });
     try {
       const fact = (await session.layout()).find((f) => f.id === 'mono');
-      const want = (10 * MONO_ADVANCE * 0.05 * H) / W;
+      const want = (10 * MONO!.advance * 0.05 * H) / W;
       console.log('monospaced line: ' + ((fact?.block[2] ?? 0) * W).toFixed(1) + ' px, expected ' + (want * W).toFixed(1));
       expect(fact?.block[2]).toBeCloseTo(want, 2);
     } finally {

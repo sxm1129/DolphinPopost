@@ -742,10 +742,14 @@ it('rejects changes to the unused whole-clip prompt for layered mux while permit
   db.updateJob(job.id, { recipe, plan });
   const patch = (prompt: string) => call('plan', { plan: { ...plan, shots: [{ ...plan.shots[0], prompt }] } }, 'PATCH');
   expect((await patch(plan.shots[0]!.prompt)).status).toBe(200);
+  expect(db.getJob(job.id)?.estimate?.items.map(item => item.label)).toEqual(
+    recipe.layers.map((layer, i) => `图层 ${i + 1} · ${layer.label} · 视频输出`),
+  );
   expect((await patch('unused edit')).status).toBe(409);
   expect(db.getJob(job.id)?.plan).toEqual(plan);
   plan.layerStrategyResolved = 'joint_single_call';
   db.updateJob(job.id, { plan });
   expect((await patch('joint edit')).status).toBe(200);
+  expect(db.getJob(job.id)?.estimate?.items).toMatchObject([{ label: '原视频编辑输出' }]);
   expect(db.getJob(job.id)?.plan?.shots[0]?.prompt).toBe('joint edit');
 });

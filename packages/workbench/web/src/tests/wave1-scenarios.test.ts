@@ -239,6 +239,7 @@ describe('S02 ScenarioLauncher & ReplacementSlotChecklist UI', () => {
     expect(redoButtons).toHaveLength(2);
     act(() => redoButtons[1]!.click());
     expect(container.textContent).toContain('仅重跑图层「手持商品」');
+    expect(container.textContent).toContain('无法复用时也会产生新请求');
 
     const preflightBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('同意上传并预检'),

@@ -254,7 +254,7 @@ export function LayerRedoPanel({
             >
               <div className="wb-field">
                 <span className="wb-muted">
-                  其余已完成图层将自动命中本地缓存（免费复用，不发起新的视频生成），仅对「{activeLayer.label}」重新预检并生成，完成后在本地无损重新合成成片。
+                  将重跑「{activeLayer.label}」。其余图层优先复用缓存或已有任务，无法复用时也会产生新请求。请在预检后核对本次费用。
                 </span>
               </div>
             </EditPreflightReview>

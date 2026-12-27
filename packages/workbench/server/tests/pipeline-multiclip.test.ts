@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { runGenerator } from '../../../../skills/popost/tools/video/gen-openai-compatible/gen.mjs';
 import type { JobPlan } from '../../shared/types.ts';
+import { createRecipeForPreset } from '../../shared/recipe.ts';
 import { ConfigStore } from '../config.ts';
 import { WorkbenchDb } from '../db.ts';
 import { JobEventHub } from '../event-hub.ts';
@@ -74,7 +75,8 @@ describe('pipeline multi-clip orchestration', () => {
       if (catalog && args[1]?.endsWith('track_edit.py')) {
         const mask = Buffer.from([0, ...Array<number>(325).fill(255), 69]).toString('base64');
         const points = Array.from({length:64}, (_,i) => ({ t:i/8, box:[0,0,1,1], mask, others:[] }));
-        return { code: 0, stdout: JSON.stringify({ points, fps: 8, segmentation: 'sam2', label: 0 }), stderr: '' };
+        const label = JSON.parse(args[2]!).target === 'object' ? 39 : 0;
+        return { code: 0, stdout: JSON.stringify({ points, fps: 8, segmentation: 'sam2', label }), stderr: '' };
       }
       if (cmd === 'ffmpeg' && source) return defaultChildRunner(cmd, args, opts);
       if (cmd === 'ffmpeg' && args.includes('-ss')) writeFileSync(args.at(-1)!, 'trim');
@@ -110,6 +112,29 @@ describe('pipeline multi-clip orchestration', () => {
     Object.assign(h.template, { format: 'popost-video-template', shots: [{ frames: 120 }, { frames: 120 }] });
     return { ...h, target };
   }
+
+  it.each(['layered_mux', 'joint_single_call'] as const)('estimates outputs during initial %s analysis independently of shot count', async strategy => {
+    const { db, job, pipeline, signal, paid } = editFixture(undefined, undefined,
+      async () => Response.json({ data: { currency: 'CNY', pricing_unit: 'video_second', unit_price: 2 } }));
+    const recipe = createRecipeForPreset('portrait_and_product');
+    recipe.multiLayerStrategy = strategy;
+    for (const layer of recipe.layers) {
+      const filename = `${layer.id}.png`;
+      writeFileSync(join(job.workDir, 'inputs', filename), layer.id);
+      db.upsertAsset({ id: layer.id, jobId: job.id, role: 'layer_ref_image', relPath: `inputs/${filename}`,
+        filename, mime: 'image/png', sizeBytes: layer.id.length });
+      layer.refAssetIds = [layer.id];
+      layer.editBox = { assetId: 'ref', atSec: 0, x: 0, y: 0, w: 1, h: 1 };
+    }
+    db.updateJob(job.id, { recipe });
+    await pipeline.runAnalyzeStage(job.id, signal);
+    const analyzed = db.getJob(job.id)!;
+    expect(analyzed.errorMessage).toBeNull();
+    expect(analyzed.plan).toMatchObject({ shotCount: 2, layerStrategyResolved: strategy });
+    expect(analyzed.estimate?.items.map(item => item.estimatedCny)).toEqual(strategy === 'layered_mux' ? [16, 16] : [16]);
+    expect(analyzed.estimate?.totalCny).toBeNull();
+    expect(paid).toEqual([]);
+  });
 
   it.each(['blocked', 'stale', 'changed', 'compatible'])('rechecks a %s portrait request before generation', async mode => {
     let checked = false;

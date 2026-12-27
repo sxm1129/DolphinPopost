@@ -620,6 +620,26 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
     ).rejects.toThrow(/HTTP 500: bad key \[REDACTED\]/);
   });
 
+  it.each([2, null])('prices one full clip per independent layer with one model lookup at %s', async (price) => {
+    const fetchPrice = vi.fn(async () => Response.json({ data: {
+      currency: 'CNY', pricing_unit: 'video_second', unit_price: price,
+    } }));
+    const estimate = await estimateProductionCost(
+      'https://example.invalid', 'fixture', { llm: 'l', image: 'i', video: 'v', videoResolution: '720P', tts: 't' },
+      ['old', 'source-edit', 'source-edit'].map(id => ({ id, kind: 'host_talk' as const, seconds: 6, aspect: '9:16', prompt: 'p' })),
+      'native_host', 0, fetchPrice, undefined, { sourceEdit: true, editLayers: [{ label: '人物' }, { label: '商品' }] },
+    );
+    expect(fetchPrice).toHaveBeenCalledTimes(1);
+    const estimatedCny = price === null ? null : 12;
+    expect(estimate.items).toMatchObject([
+      { clipId: 'source-edit', label: '图层 1 · 人物 · 视频输出', estimatedCny },
+      { clipId: 'source-edit', label: '图层 2 · 商品 · 视频输出', estimatedCny },
+    ]);
+    expect(estimate.omittedCosts).toEqual(price === null
+      ? ['原视频输入', '图层 1 · 人物 · 视频输出', '图层 2 · 商品 · 视频输出'] : ['原视频输入']);
+    expect(estimate.totalCny).toBeNull();
+  });
+
   it.each([9999, null, 'invalid'])('estimates only source edit output for price %s', async (price) => {
     const pricing = price === 'invalid' ? { pricing_unit: 42 } : { pricing_unit: 'video_second', unit_price: price };
     const fetchPrice = vi.fn(async () => Response.json({ data: { currency: 'CNY', ...pricing } }));

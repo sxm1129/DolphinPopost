@@ -51,6 +51,7 @@ interface ModelDetailResponse {
 export interface EstimateCostOptions {
   includeAnchorImage?: boolean;
   sourceEdit?: boolean;
+  editLayers?: readonly { label: string }[];
   ttsText?: string;
 }
 
@@ -1365,14 +1366,19 @@ export async function estimateProductionCost(
     });
   }
 
-  const videoShots = sourceEdit ? shots.filter(s => s.id === 'source-edit' && s.kind === 'host_talk').slice(0, 1) : shots;
+  const layers = sourceEdit ? options?.editLayers : undefined;
+  let videoShots = shots;
+  if (sourceEdit) {
+    const clip = shots.find(s => s.id === 'source-edit' && s.kind === 'host_talk');
+    videoShots = clip ? Array.from({ length: layers?.length || 1 }, () => clip) : [];
+  }
   const hostShotsCount = videoShots.filter((s) => s.kind === 'host_talk').length;
   let hostSeen = 0;
   let secondarySeen = 0;
-  for (const shot of videoShots) {
+  for (const [index, shot] of videoShots.entries()) {
     let label: string;
     if (sourceEdit) {
-      label = '原视频编辑输出';
+      label = layers?.length ? `图层 ${index + 1} · ${layers[index]!.label} · 视频输出` : '原视频编辑输出';
     } else if (shot.kind === 'host_talk') {
       hostSeen += 1;
       label = hostShotsCount > 1 ? `主口播 第 ${hostSeen} 段` : '主口播/主体视频';

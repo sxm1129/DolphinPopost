@@ -459,6 +459,26 @@ it('saves a layer instruction from step 1 with the selection it belongs to', asy
   expect(patch.selectionContext).toBe(selectionContext(job));
 });
 
+it.each([
+  { prices: [12, 12], expected: '¥24.00' },
+  { prices: [12, null], expected: '暂无报价' },
+  { prices: [12], expected: '暂无报价' },
+])('distinguishes the full layered output subtotal from a partial or legacy quote ($prices)', async ({ prices, expected }) => {
+  trackedJob();
+  job.recipe = createRecipeForPreset('portrait_and_product');
+  job.plan!.layerStrategyResolved = 'layered_mux';
+  job.estimate = { currency: 'CNY', totalCny: null, omittedCosts: ['原视频输入'],
+    items: prices.map(estimatedCny => ({ clipId: 'source-edit', label: '输出单项', model: 'v', detail: '6s', estimatedCny })) };
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, job })));
+  if (prices.length === 1) expect(container.textContent).not.toContain('输出单项');
+  await click('确认整段编辑与费用');
+  const text = container.querySelector('[role=dialog]')!.textContent!;
+  expect(text).toContain('分层编辑 2 层');
+  expect(text).toContain(`全案视频输出预估 · ${expected}`);
+  expect(text).not.toContain('整段编辑 1 次');
+  expect(text).toContain('未含原视频输入');
+});
+
 it('shows the actual read-only layer prompts in review and confirmation only for layered mux', async () => {
   trackedJob();
   job.recipe = createRecipeForPreset('portrait_and_product');
