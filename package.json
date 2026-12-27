@@ -52,10 +52,10 @@
     "eslint-plugin-react-hooks": "^7",
     "fake-indexeddb": "^6.2.7",
     "globals": "^17",
-    "happy-dom": "^18.0.1",
+    "happy-dom": "^21.0.4",
     "typescript": "~5.9",
-    "typescript-eslint": "^8",
-    "vite": "^8",
-    "vitest": "^3.2.7"
+    "typescript-eslint": "^8.77.0",
+    "vite": "^8.2.6",
+    "vitest": "^4.1.12"
   }
 }

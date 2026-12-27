@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { pageFingerprint, RENDER_SIGNATURE } from '../src/core/fingerprint';
 import { sha256 } from '../src/core/util';
+import * as deck from '../src/deck/export-deck';
 import { receiptPath } from '../src/render/png';
 import { cloudScene, type CloudScene } from './cloud-helpers';
 import { cli, err, KEY } from './image-helpers';
@@ -21,6 +22,8 @@ const fakePng = (width: number, height: number): Uint8Array => {
 
 const ME = { user: { id: 'u1', name: 'Tester' } };
 const MANAGE = 'https://stub.popost.test/account/api-keys';
+// A test may create several scenes. Capture the real exporter before any of them installs a spy.
+const { exportDeck } = deck;
 
 /**
  * The cloud scene's project `P`, reviewed and rendered: its one page has a PNG whose receipt matches (no browser is
@@ -35,8 +38,6 @@ const delivered = async (options: Parameters<typeof cloudScene>[0] = {}): Promis
   await rt.fs.writeFile(receiptPath(project, file), JSON.stringify({ fingerprint: await pageFingerprint(project, 'p1'), pngHash: sha256(png), renderer: RENDER_SIGNATURE }));
   const build = await import('../src/workflow/build');
   vi.spyOn(build, 'buildProject').mockResolvedValue({ readyToDeliver: true } as Awaited<ReturnType<typeof build.buildProject>>);
-  const deck = await import('../src/deck/export-deck');
-  const { exportDeck } = deck;
   vi.spyOn(deck, 'exportDeck').mockImplementation((runtime, dir, given) => exportDeck(runtime, dir, { ...given, session: scene.session }));
   scene.stub.me = { ...ME, cloudSync: { enabled: true } };
   return scene;

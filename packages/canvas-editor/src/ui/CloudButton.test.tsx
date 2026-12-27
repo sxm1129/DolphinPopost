@@ -141,23 +141,16 @@ describe('CloudView states', () => {
   });
 });
 
-interface Fake extends CloudAdapter {
-  statuses: CloudStatus[];
-  statusCalls: number;
-  start: ReturnType<typeof vi.fn>;
-  push: ReturnType<typeof vi.fn>;
-}
-
-const fake = (mode: CloudAdapter['mode'], statuses: CloudStatus[]): Fake => {
+const fake = (mode: CloudAdapter['mode'], statuses: CloudStatus[]) => {
   const adapter = {
     mode,
     statuses,
     statusCalls: 0,
-    status: async () => adapter.statuses[Math.min(adapter.statusCalls++, adapter.statuses.length - 1)]!,
-    start: vi.fn(async () => ({ connected: false, ...CONNECT })),
-    push: vi.fn(async () => statuses.at(-1)!),
+    status: async (): Promise<CloudStatus> => adapter.statuses[Math.min(adapter.statusCalls++, adapter.statuses.length - 1)]!,
+    start: vi.fn<CloudAdapter['start']>(async () => ({ connected: false, ...CONNECT })),
+    push: vi.fn<CloudAdapter['push']>(async () => statuses.at(-1)!),
   };
-  return adapter as Fake;
+  return adapter;
 };
 
 describe('CloudButton behaviour', () => {

@@ -328,19 +328,15 @@ describe('Canvas Editor UX P2 regressions', () => {
   it('specifiedBoxLayout respects declaration order (right:auto after inset-inline-end) and ignores non-matching @media rules', () => {
     const iframe = document.createElement('iframe');
     iframe.id = 'frame';
-    document.body.appendChild(iframe);
-    try {
-      const idoc = iframe.contentDocument!;
-      idoc.open();
-      idoc.write(`<!doctype html><html><head><style>
+    iframe.srcdoc = `<!doctype html><html><head><style>
         .badge { position: absolute; left: 40px; top: 40px; }
         @media print { .badge { right: 0; bottom: 0; } }
       </style></head><body>
         <div class="badge" data-pp-id="n-media"></div>
         <div data-pp-id="n-logical" style="position: absolute; inset-inline-end: 24px; left: 801px; right: auto; top: 20px;"></div>
-      </body></html>`);
-      idoc.close();
-
+      </body></html>`;
+    document.body.appendChild(iframe);
+    try {
       expect(specifiedBoxLayout('n-media')).toEqual({
         left: true,
         right: false,
