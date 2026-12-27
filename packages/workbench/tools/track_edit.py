@@ -243,13 +243,43 @@ def track(request, detect=None):
     order = sorted(indices)
     times = [i/fps for i in order]
     seeds = {}
+    box_prompted = False
+    segmenter = None
+    lost_seed = None
+    ambiguous_seed = None
     for frame, (at, u, v, a, b) in sorted(selected.items()):
         index = order.index(frame)
         subject = select(frames[index], request["target"] == "person", (u, v, a, b))
         if isinstance(subject, str):
-            return {"error": subject, **({"atSec": at} if extra else {})}
+            if subject == "ambiguous":
+                ambiguous_seed = (subject, at)
+                break
+            if lost_seed is None:
+                lost_seed = (subject, at)
+            continue
         seeds[index] = subject
-    if automatic or extra:
+    if ambiguous_seed is not None:
+        subject, at = ambiguous_seed
+        return {"error": subject, **({"atSec": at} if extra else {})}
+    if lost_seed is not None:
+        if local and request["target"] == "object" and not seeds:
+            from box_track import track_boxes
+            if extra:
+                cuts.update(bisect_left(order, boundary) for boundary in applied_measured)
+            segmenter = Segmenter()
+            chosen, box_seeds = track_boxes(path, order, times, cuts, selected, segmenter, Detection)
+            if chosen == "conflict":
+                return {"error": "conflict"}
+            if chosen is None or not box_seeds or sum(d is not None for d in chosen) < 3:
+                return {"error": "lost", **({"atSec": lost_seed[1]} if extra else {})}
+            seeds = box_seeds
+            linked = {}
+            recovered = set()
+            box_prompted = True
+        else:
+            subject, at = lost_seed
+            return {"error": subject, **({"atSec": at} if extra else {})}
+    if not box_prompted and (automatic or extra):
         pixel_cuts = bool(cuts)
         cuts.update(bisect_left(order, boundary) for boundary in applied_measured)
         try:
@@ -270,7 +300,7 @@ def track(request, detect=None):
         chosen, linked, recovered = merged
     start = next(iter(seeds))
     anchor = seeds[start]
-    if not (extra or automatic):
+    if not box_prompted and not (extra or automatic):
         chosen = propagate(frames, cuts, start, anchor, times, match)
         if sum(d is not None for d in chosen) < 3:
             return {"error": "lost"}
@@ -282,7 +312,8 @@ def track(request, detect=None):
         for t, d, rows in zip(times, chosen, frames)
     ]}
     if local:
-        segmenter = Segmenter()
+        if segmenter is None:
+            segmenter = Segmenter()
         result["segmentation"] = segmenter.kind
         capture = cv.VideoCapture(str(path))
         try:
@@ -315,7 +346,8 @@ def track(request, detect=None):
                         p.update(planes)
             if segmenter.kind == "sam2":
                 refine(result["points"], observations)
-                confirm(capture, result["points"], order, frames, chosen, recovered, segmenter, protected)
+                if anchor.label >= 0:
+                    confirm(capture, result["points"], order, frames, chosen, recovered, segmenter, protected)
         finally:
             capture.release()
         relink = linked.get(0)

@@ -41,7 +41,8 @@ export function validTrack(data: unknown, job: JobRecord): data is EditTrack {
   if (!Number.isFinite(fps) || fps < 1 || fps > 120) return false;
   const gap = Math.max(.26, 1 / fps + 1e-6);
   const span = job.trimEndSec - job.trimStartSec;
-  if (!Number.isInteger(label) || label < 0 || label > 79 || (label === 0) !== (job.editTarget === 'person') ||
+  if (!Number.isInteger(label) || label < (job.editTarget === 'object' ? -1 : 0) || label > 79 ||
+      (label === 0) !== (job.editTarget === 'person') ||
       !Array.isArray(points) || points.length < 3 || points.length > 160) return false;
   let previous = -1;
   for (const p of points) {

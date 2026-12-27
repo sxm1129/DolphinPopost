@@ -48,6 +48,7 @@ import type { UpdateJobPatch, WorkbenchDb } from './db.ts';
 import type { JobEventHub } from './event-hub.ts';
 import { countTtsChars, estimateProductionCost, listGroupedModels, redactSecret } from './maas-client.ts';
 import { resolveEditTargetAssets, validEditDuration } from './source-edit.ts';
+import { isPersonLayerKind } from '../shared/recipe.ts';
 import {
   assertLayerRefCapacity,
   attachUploadedLayerAsset,
@@ -2638,13 +2639,23 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                   }
                 }
               }
-              if (role === 'person_image' && prevAsset && currentJob.recipe) {
+              if (role === 'person_image' && currentJob.recipe) {
                 let recipePatched = false;
                 const nextRecipe = structuredClone(currentJob.recipe);
-                for (const layer of nextRecipe.layers) {
-                  const mapped = layer.refAssetIds.map((id) => (id === prevAsset.id ? asset.id : id));
-                  if (mapped.some((id, idx) => id !== layer.refAssetIds[idx])) {
-                    layer.refAssetIds = Array.from(new Set(mapped));
+                if (prevAsset) {
+                  for (const layer of nextRecipe.layers) {
+                    const mapped = layer.refAssetIds.map((id) => (id === prevAsset.id ? asset.id : id));
+                    if (mapped.some((id, idx) => id !== layer.refAssetIds[idx])) {
+                      layer.refAssetIds = Array.from(new Set(mapped));
+                      recipePatched = true;
+                    }
+                  }
+                } else {
+                  const targetPersonLayer = nextRecipe.layers.find(
+                    (layer) => isPersonLayerKind(layer.kind) && layer.refAssetIds.length === 0,
+                  );
+                  if (targetPersonLayer) {
+                    targetPersonLayer.refAssetIds = [asset.id];
                     recipePatched = true;
                   }
                 }

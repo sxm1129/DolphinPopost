@@ -257,3 +257,147 @@ print('ok')
 `, join(tools.repoRoot,'packages/workbench/tools')], {encoding:'utf8'});
   expect(result.trim()).toBe('ok');
 });
+
+it('allows label=-1 open-vocabulary tracks only for editTarget=object', async () => {
+  const { validTrack } = await import('../instance-track.ts');
+  const mask = Buffer.from([0, ...Array<number>(325).fill(255), 69]).toString('base64');
+  const points = Array.from({ length: 8 }, (_, i) => ({
+    t: i / 8,
+    box: [0, 0, 1, 1] as [number, number, number, number],
+    others: [],
+    mask,
+  }));
+  const baseJob = {
+    id: 'j-box',
+    title: 't',
+    status: 'draft' as const,
+    stage: 'upload' as const,
+    autoRun: false,
+    topic: '',
+    trimStartSec: 0,
+    trimEndSec: 1,
+    refVideoDurationSec: 5,
+    anchorStrategy: 'source_edit' as const,
+    voiceMode: 'native_host' as const,
+    refAudioText: '',
+    models: { llm: '', image: '', video: '', videoResolution: '720P' as const, tts: '' },
+    plan: null,
+    estimate: null,
+    result: null,
+    errorMessage: null,
+    workDir: '/tmp',
+    createdAt: '',
+    updatedAt: '',
+    assets: [{ id: 'movie', jobId: 'j-box', role: 'ref_video' as const, filename: 's.mp4', relPath: 'inputs/ref_video.mp4', mime: 'video/mp4', sizeBytes: 1, url: '', createdAt: '' }],
+    editBox: { assetId: 'movie', atSec: 0.125, x: 0.2, y: 0.3, w: 0.3, h: 0.4 },
+  };
+  expect(validTrack({ label: -1, fps: 8, segmentation: 'sam2', points }, { ...baseJob, editTarget: 'object' })).toBe(true);
+  expect(validTrack({ label: -1, fps: 8, segmentation: 'sam2', points }, { ...baseJob, editTarget: 'person' })).toBe(false);
+  expect(validTrack({ label: -2, fps: 8, segmentation: 'sam2', points }, { ...baseJob, editTarget: 'object' })).toBe(false);
+});
+
+it.runIf(tools.vision)('box_track tracks a non-COCO moving rectangle accurately between seeds without crossing a cut', () => {
+  const out = execFileSync(tools.vision!.python, ['-I', '-c', `
+import json, os, sys, tempfile
+import cv2 as cv, numpy as np
+sys.dont_write_bytecode=True
+sys.path.insert(0, sys.argv[1])
+from box_track import track_boxes
+from track_edit import Detection
+with tempfile.TemporaryDirectory() as d:
+    path = os.path.join(d, "clip.mp4")
+    writer = cv.VideoWriter(path, cv.VideoWriter_fourcc(*"mp4v"), 8, (320, 180))
+    assert writer.isOpened()
+    centers = []
+    for i in range(16):
+        frame = np.full((180, 320, 3), 240 if i >= 12 else 40, np.uint8)
+        # Non-linear rightward acceleration inside shot 1 (0..11)
+        x = int(40 + (i / 10.0) ** 2 * 140) if i < 12 else 20
+        y = 70
+        cv.rectangle(frame, (x, y), (x + 60, y + 50), (30, 110, 230), -1)
+        cv.circle(frame, (x + 20, y + 25), 8, (20, 220, 240), -1)
+        cv.circle(frame, (x + 42, y + 25), 8, (180, 240, 20), -1)
+        writer.write(frame)
+        centers.append((x + 30) / 320.0)
+    writer.release()
+    order = list(range(16))
+    times = [i / 8.0 for i in order]
+    selected = {
+        0: (0.0, 40/320, 70/180, 60/320, 50/180),
+        10: (1.25, 180/320, 70/180, 60/320, 50/180),
+    }
+    chosen, seeds = track_boxes(path, order, times, {12}, selected, None, Detection)
+    assert set(seeds.keys()) == {0, 10}
+    assert all(d is not None and d.label == -1 for d in chosen[:12])
+    assert all(d is None for d in chosen[12:])
+    # Midpoint i=7: accelerating x=40+0.49*140=108.6 -> center ~0.433 vs linear 0.431+lag
+    cx7 = chosen[7].box[0] + chosen[7].box[2] / 2
+    assert abs(cx7 - centers[7]) < 0.04, (cx7, centers[7])
+
+    # Fail closed: mismatched object colors across seeds return "conflict"
+    bad_path = os.path.join(d, "conflict.mp4")
+    w2 = cv.VideoWriter(bad_path, cv.VideoWriter_fourcc(*"mp4v"), 8, (320, 180))
+    for i in range(12):
+        f = np.full((180, 320, 3), 40, np.uint8)
+        color = (20, 40, 230) if i < 6 else (230, 60, 20)
+        cv.rectangle(f, (80, 60), (160, 120), color, -1)
+        w2.write(f)
+    w2.release()
+    res_c, seeds_c = track_boxes(bad_path, list(range(12)), [i / 8.0 for i in range(12)], set(), {
+        0: (0.0, 80/320, 60/180, 80/320, 60/180),
+        10: (1.25, 80/320, 60/180, 80/320, 60/180),
+    }, None, Detection)
+    assert res_c == "conflict" and seeds_c is None
+
+    # Fail closed: occlusion between seeds leaves chosen[j] as None instead of fabricating prior
+    occ_path = os.path.join(d, "occ.mp4")
+    w3 = cv.VideoWriter(occ_path, cv.VideoWriter_fourcc(*"mp4v"), 8, (320, 180))
+    for i in range(12):
+        f = np.full((180, 320, 3), 40, np.uint8)
+        if not (4 <= i <= 7):
+            cv.rectangle(f, (80, 60), (150, 120), (30, 110, 230), -1)
+            cv.circle(f, (105, 90), 9, (20, 220, 240), -1)
+            cv.circle(f, (130, 90), 9, (180, 240, 20), -1)
+        else:
+            cv.rectangle(f, (0, 0), (320, 180), (200, 200, 200), -1)
+        w3.write(f)
+    w3.release()
+    res_o, _ = track_boxes(occ_path, list(range(12)), [i / 8.0 for i in range(12)], set(), {
+        0: (0.0, 80/320, 60/180, 70/320, 60/180),
+        10: (1.25, 80/320, 60/180, 70/320, 60/180),
+    }, None, Detection)
+    assert res_o[5] is None and res_o[6] is None and res_o[8] is not None
+
+    # Textured occluder with low LAB distance (<65) must NOT poison prev_thumb on subsequent frames
+    tex_occ_path = os.path.join(d, "tex_occ.mp4")
+    w4 = cv.VideoWriter(tex_occ_path, cv.VideoWriter_fourcc(*"mp4v"), 8, (320, 180))
+    for i in range(12):
+        f = np.full((180, 320, 3), 40, np.uint8)
+        if not (4 <= i <= 7):
+            cv.rectangle(f, (80, 60), (150, 120), (60, 90, 110), -1)
+            cv.circle(f, (105, 90), 9, (20, 220, 240), -1)
+            cv.circle(f, (130, 90), 9, (180, 240, 20), -1)
+        else:
+            for yy in range(0, 180, 8):
+                cv.rectangle(f, (0, yy), (320, yy + 4), (90, 90, 90), -1)
+                cv.rectangle(f, (0, yy + 4), (320, yy + 8), (120, 120, 120), -1)
+        w4.write(f)
+    w4.release()
+    res_t, _ = track_boxes(tex_occ_path, list(range(12)), [i / 8.0 for i in range(12)], set(), {
+        0: (0.0, 80/320, 60/180, 70/320, 60/180),
+        10: (1.25, 80/320, 60/180, 70/320, 60/180),
+    }, None, Detection)
+    assert all(res_t[k] is None for k in (4, 5, 6, 7)) and res_t[8] is not None
+
+    # Small seed_tpl (<8px) on wide aspect ratio must not trigger negative slice
+    from box_track import _track_step
+    prev_th = np.zeros((204, 480, 3), np.uint8)
+    prev_th[80:96, 100:140] = (40, 180, 240)
+    cur_th = prev_th.copy()
+    tiny_seed = np.full((6, 18, 3), 200, np.uint8)
+    box_s, _ = _track_step(prev_th, cur_th, [100/480, 80/204, 40/480, 16/204], prior_box=None, seed_tpl=tiny_seed)
+    assert box_s is not None
+    print("ok")
+`, join(tools.repoRoot, 'packages/workbench/tools')], { encoding: 'utf8' });
+  expect(out.trim()).toBe('ok');
+});

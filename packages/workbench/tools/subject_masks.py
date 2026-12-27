@@ -114,7 +114,8 @@ class Segmenter:
         with torch.inference_mode():
             rgb = cv.cvtColor(cv.resize(frame, (1024, 1024)), cv.COLOR_BGR2RGB)
             image = (torch.from_numpy(rgb)/255 - torch.tensor([.485, .456, .406])) / torch.tensor([.229, .224, .225])
-            prompts = torch.tensor([[[x, y, x+w, y+h] for x, y, w, h in boxes]], device=self.device)*1024
+            prompts = torch.tensor([[[x, y, x+w, y+h] for x, y, w, h in boxes]],
+                                   dtype=torch.float32, device=self.device)*1024
             prediction = self.model(pixel_values=image.permute(2, 0, 1)[None].to(self.device),
                                     input_boxes=prompts, multimask_output=False)
             def logits(result):

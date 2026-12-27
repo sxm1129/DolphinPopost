@@ -2866,4 +2866,34 @@ describe('Workbench HTTP Router security & API invariants', () => {
       expect(badRes.status, JSON.stringify(badShot)).toBe(400);
     }
   });
+
+  it('auto-binds first-time person_image upload to the first empty person layer in recipe', async () => {
+    const { createRecipeForPreset } = await import('../../shared/recipe.ts');
+    const h = await startHarness();
+    const created = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Auto-bind person layer',
+          anchorStrategy: 'source_edit',
+          editTarget: 'person',
+          voiceMode: 'native_host',
+          recipe: createRecipeForPreset('portrait_and_product'),
+        }),
+      })
+    ).json()) as { job: { id: string } };
+
+    const up = (await (
+      await fetch(`${h.baseUrl}/api/jobs/${created.job.id}/upload?role=person_image&filename=face.png`, {
+        method: 'POST',
+        body: Buffer.from('PNG_DATA'),
+      })
+    ).json()) as {
+      asset: { id: string };
+      job: { recipe?: { layers: Array<{ id: string; refAssetIds: string[] }> } };
+    };
+    expect(up.job.recipe?.layers.find((l) => l.id === 'layer-person-1')?.refAssetIds).toEqual([up.asset.id]);
+    expect(up.job.recipe?.layers.find((l) => l.id === 'layer-product-1')?.refAssetIds).toEqual([]);
+  });
 });

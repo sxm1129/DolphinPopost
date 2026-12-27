@@ -244,7 +244,7 @@ def inspect_track(regions, track, window, reference, output, motion=None, *, det
         if exterior.any():
             outside = max(outside or 0., delta[exterior].mean())
 
-    if (motion is not None and segmented and len(samples) == len(points)
+    if (motion is not None and segmented and track["label"] >= 0 and len(samples) == len(points)
             and not any(p.get("cut") or "reidentified" in p for p in points)):
         directions = measured_directions(regions.detect, track["label"], samples)
         if directions:
