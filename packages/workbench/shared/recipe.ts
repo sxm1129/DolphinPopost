@@ -97,7 +97,7 @@ export interface ReplicationRecipe {
 }
 
 export interface ScenarioPresetMeta {
-  id: Exclude<ScenarioPreset, 'overseas_dub' | 'custom'>;
+  id: Exclude<ScenarioPreset, 'custom'>;
   title: string;
   shortTitle: string;
   badge: string;
@@ -109,8 +109,7 @@ export interface ScenarioPresetMeta {
 }
 
 /**
- * Wave 1 ships 4 focused entry cards across Welcome screen, Sidebar +New menu, and Step 1.
- * Wave 2 unlocks 'overseas_dub' as card #5 once audio separation + caption erasure land.
+ * Wave 2 unlocks all 5 core entry cards across Welcome screen, Sidebar +New menu, and Step 1.
  */
 export const SCENARIO_PRESETS: readonly ScenarioPresetMeta[] = [
   {
@@ -154,6 +153,17 @@ export const SCENARIO_PRESETS: readonly ScenarioPresetMeta[] = [
     description: '拆解原片镜头、字幕与节奏，改写新主题文案、克隆配音旁白、生成定妆首帧与 B-roll 分屏。',
     durationHint: '最长 60s',
     defaultTitle: '新爆款视频复刻',
+    anchorStrategy: 'faithful_bg',
+    editTarget: 'auto',
+  },
+  {
+    id: 'overseas_dub',
+    title: '出海翻译换声',
+    shortTitle: '出海换声',
+    badge: '保 BGM · 擦字幕',
+    description: '分离保留原片背景乐，自动擦除原硬字幕并叠新语种花字与克隆配音，当前仅叠加配音，不驱动口型。',
+    durationHint: '最长 60s',
+    defaultTitle: '出海翻译换声任务',
     anchorStrategy: 'faithful_bg',
     editTarget: 'auto',
   },
@@ -201,6 +211,16 @@ export function createLayerSpec(kind: LayerKind, index = 1, id?: string): Replac
   };
 }
 
+export function isSourceDub(strategy: AnchorStrategy, recipe?: ReplicationRecipe | null) {
+  return strategy !== 'source_edit' && recipe?.preset === 'overseas_dub' && recipe.layers.length === 0;
+}
+
+export function requiresNarration(strategy: AnchorStrategy, recipe?: ReplicationRecipe | null) {
+  const mode = recipe?.audioMix.mode;
+  return isSourceDub(strategy, recipe) || mode === 'replace_voice_keep_bgm' || mode === 'custom_bgm' ||
+    (mode === 'full_narration_replace' && (strategy === 'source_edit' || !!recipe?.audioMix.customBgmAssetId));
+}
+
 export function createRecipeForPreset(preset: ScenarioPreset): ReplicationRecipe {
   const base: ReplicationRecipe = {
     version: 1,
@@ -230,6 +250,11 @@ export function createRecipeForPreset(preset: ScenarioPreset): ReplicationRecipe
     ];
   } else if (preset === 'viral_remake') {
     base.audioMix.mode = 'full_narration_replace';
+  } else if (preset === 'overseas_dub') {
+    base.audioMix.mode = 'replace_voice_keep_bgm';
+    base.audioMix.separationEngine = 'auto';
+    base.audioMix.lipSyncMode = 'auto';
+    base.captionErase.enabled = true;
   }
   return base;
 }
@@ -458,7 +483,7 @@ export function normalizeRecipe(raw: unknown): ReplicationRecipe | null {
       : 'auto';
   const bgmGainDb =
     typeof rawAudio.bgmGainDb === 'number' && Number.isFinite(rawAudio.bgmGainDb)
-      ? Math.max(-36, Math.min(6, rawAudio.bgmGainDb))
+      ? Math.max(-24, Math.min(6, rawAudio.bgmGainDb))
       : -12;
   const lipSyncMode = rawAudio.lipSyncMode === 'off' ? 'off' : 'auto';
   const customBgmAssetId =
@@ -473,7 +498,6 @@ export function normalizeRecipe(raw: unknown): ReplicationRecipe | null {
   const boxes = Array.isArray(rawCaption.boxes)
     ? rawCaption.boxes
         .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === 'object' && !Array.isArray(b)))
-        .slice(0, 100)
         .map((b, idx) => ({
           id: typeof b.id === 'string' && b.id.trim() ? b.id.trim().slice(0, 48) : `cap-${idx + 1}`,
           role: typeof b.role === 'string' ? b.role.slice(0, 32) : 'caption',
@@ -491,21 +515,20 @@ export function normalizeRecipe(raw: unknown): ReplicationRecipe | null {
     rawCaption.endCardCta && typeof rawCaption.endCardCta === 'object' && !Array.isArray(rawCaption.endCardCta)
       ? (rawCaption.endCardCta as Record<string, unknown>)
       : null;
-  const endCardCta =
-    rawCta && typeof rawCta.title === 'string' && rawCta.title.trim()
-      ? {
-          enabled: rawCta.enabled === true,
-          title: rawCta.title.trim().slice(0, 80),
-          subtitle: typeof rawCta.subtitle === 'string' ? rawCta.subtitle.trim().slice(0, 120) : '',
-          ...(typeof rawCta.imageAssetId === 'string' && rawCta.imageAssetId.trim()
-            ? { imageAssetId: rawCta.imageAssetId.trim().slice(0, 80) }
-            : {}),
-          durationSec:
-            typeof rawCta.durationSec === 'number' && Number.isFinite(rawCta.durationSec)
-              ? Math.max(1, Math.min(10, Number(rawCta.durationSec.toFixed(1))))
-              : 3,
-        }
-      : undefined;
+  const endCardCta = rawCta
+    ? {
+        enabled: rawCta.enabled === true,
+        title: typeof rawCta.title === 'string' ? rawCta.title.trim().slice(0, 80) : '',
+        subtitle: typeof rawCta.subtitle === 'string' ? rawCta.subtitle.trim().slice(0, 120) : '',
+        ...(typeof rawCta.imageAssetId === 'string' && rawCta.imageAssetId.trim()
+          ? { imageAssetId: rawCta.imageAssetId.trim().slice(0, 80) }
+          : {}),
+        durationSec:
+          typeof rawCta.durationSec === 'number' && Number.isFinite(rawCta.durationSec)
+            ? Math.max(1, Math.min(5, Number(rawCta.durationSec.toFixed(1))))
+            : 2,
+      }
+    : undefined;
 
   const VALID_SHOT_POLICIES: ReadonlySet<string> = new Set<ShotPolicy>([
     'keep_original',
@@ -559,4 +582,29 @@ export function normalizeRecipe(raw: unknown): ReplicationRecipe | null {
     },
     ...(shotPolicies && shotPolicies.length > 0 ? { shotPolicies } : {}),
   };
+}
+
+/**
+ * Returns true only when recipe changes require re-analyzing the source video
+ * or discarding the current plan/result. Post-analysis tuning (caption boxes,
+ * end-card CTA, BGM gain, separation engine, lip-sync toggle, custom BGM file)
+ * stays intact without wiping ref/, template/, plan, or deliverables.
+ */
+export function hasStructuralRecipeChange(
+  prev: ReplicationRecipe | null | undefined,
+  next: ReplicationRecipe | null | undefined,
+): boolean {
+  if (!prev && !next) return false;
+  if (!prev || !next) return true;
+  const sig = (r: ReplicationRecipe) =>
+    JSON.stringify([
+      r.preset,
+      r.multiLayerStrategy,
+      r.conflictPolicy,
+      r.layers.map((l) => [l.id, l.kind, l.zOrder, l.refAssetIds, l.editBox ?? null, l.instruction, l.protectNote ?? null]),
+      r.audioMix.mode,
+      r.captionErase.enabled,
+      r.shotPolicies ?? null,
+    ]);
+  return sig(prev) !== sig(next);
 }

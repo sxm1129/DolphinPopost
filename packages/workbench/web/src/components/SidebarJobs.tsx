@@ -40,7 +40,8 @@ export type CreateJobEntry =
   | 'portrait_swap'
   | 'product_swap'
   | 'portrait_and_product'
-  | 'viral_remake';
+  | 'viral_remake'
+  | 'overseas_dub';
 
 interface Props {
   jobs: JobRecord[];
@@ -207,6 +208,11 @@ export function SidebarJobs({
                     desc: SCENARIO_PRESETS.find((p) => p.id === 'portrait_and_product')?.description ?? '多主体独立分层无损合成（4–15s）',
                   },
                   {
+                    entry: 'overseas_dub' as CreateJobEntry,
+                    title: SCENARIO_PRESETS.find((p) => p.id === 'overseas_dub')?.title ?? '出海翻译换声',
+                    desc: SCENARIO_PRESETS.find((p) => p.id === 'overseas_dub')?.description ?? '保 BGM · 擦字幕 · 克隆换声',
+                  },
+                  {
                     entry: 'source_edit' as CreateJobEntry,
                     title: '原视频自由编辑',
                     desc: '自定义指令与参数，保留原声（4–15s）',
@@ -262,7 +268,9 @@ export function SidebarJobs({
                   : job.editTarget === 'person'
                     ? '换人'
                     : '编辑'
-              : '复刻';
+              : job.recipe?.preset === 'overseas_dub'
+                ? '出海换声'
+                : '复刻';
 
           return (
             <div

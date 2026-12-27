@@ -32,6 +32,7 @@ import { sha256File } from './file-hash.ts';
 import { muxLayers } from './layer-edit.ts';
 import type { ChildRunner, ChildRunOptions } from './pipeline.ts';
 import { buildJointMultiLayerPrompt, buildLayerPrompt, prepareLayerReferenceImages } from './product-edit.ts';
+import { effectiveSourceClipRel } from './source-edit.ts';
 import { MAX_GEN_CONCURRENCY, runWithConcurrency } from './storyboard.ts';
 
 function rectOverlapArea(a: EditRect, b: EditRect): number {
@@ -232,7 +233,7 @@ export async function buildLayerExecutionSpecs(params: {
   const redoSet = new Set(redoLayerIds);
   const model = job.models.video || config.defaults.video;
   const resolution = job.models.videoResolution || config.defaults.videoResolution;
-  const videoRef = referencePath(join(job.workDir, 'inputs/ref-clip.mp4'), plan.editReference);
+  const videoRef = referencePath(join(job.workDir, effectiveSourceClipRel(job)), plan.editReference);
   const [shot] = plan.shots;
   const seconds = shot?.seconds ?? Math.ceil(plan.referenceDurationSec);
   const aspect = shot?.aspect ?? plan.aspect ?? '16:9';

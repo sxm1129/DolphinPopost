@@ -40,6 +40,7 @@ interface Input {
   portraitFrames?: NonNullable<QualityReport['basis']>['portraitFrames'];
   render?: Verdict & { gate?: { problem?: string }; qualityStatus?: string };
   studio?: boolean;
+  artifactRel?: string;
 }
 
 type Comparison = Verdict & FidelityComparison;
@@ -106,7 +107,8 @@ export async function artifactHash(file: string, signal?: AbortSignal): Promise<
 export async function assessQuality(input: Input): Promise<{ quality: QualityReport; lookStdout: string }> {
   const { job, signal, durationSec, render } = input;
   const { workDir, plan } = job;
-  const file = join(workDir, OUTPUT);
+  const outputRel = input.artifactRel || OUTPUT;
+  const file = join(workDir, outputRel);
   signal.throwIfAborted();
   const before = await artifactHash(file, signal);
   const env: NodeJS.ProcessEnv = { ...stripApiSecrets(input.env, { includePopostHome: true }), POPOST_HOME: join(workDir, '.popost-home') };
@@ -143,7 +145,7 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
   const marker = join(workDir, 'ref/.describe-key');
   const remeasure = existsSync(marker) ? !readFileSync(marker, 'utf8').startsWith(CUT_ANALYSIS_PREFIX)
     : existsSync(join(workDir, 'inputs/ref-clip.mp4'));
-  const comparison = await run<Comparison>('compare', remeasure ? 'inputs/ref-clip.mp4' : 'ref/measure.json', OUTPUT);
+  const comparison = await run<Comparison>('compare', remeasure ? 'inputs/ref-clip.mp4' : 'ref/measure.json', outputRel);
   const compared = comparison.ok && comparison.body && complete(comparison.body, basis.shotCount) ? comparison.body : null;
   if (compared) {
     const visual = await measureVisual(job, compared, input.vision, signal);
@@ -155,11 +157,11 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
     : '未取得完整的逐镜对比结果，请检查参考片测量文件后重新验收。');
 
   // Always keep the overview. Ask the CLI for extra samples only when the overview missed a required unit.
-  const look = await run<Verdict & { pictures?: unknown[] }>('look', OUTPUT, '--out', 'review/shots');
+  const look = await run<Verdict & { pictures?: unknown[] }>('look', outputRel, '--out', 'review/shots');
   let last: Verdict | null = look.ok ? look.body : null;
   if (!last) missing.push('复检图生成失败 (look exit ' + (look.code ?? 'unknown') + ')，请重新验收。');
   if (last?.review?.unseen?.length) {
-    const more = await run<Verdict>('look', OUTPUT, '--unseen', '--out', 'review/unseen');
+    const more = await run<Verdict>('look', outputRel, '--unseen', '--out', 'review/unseen');
     last = more.ok ? more.body : null;
   }
   const worst = last?.review?.worstUnseen;
@@ -169,7 +171,7 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
       return s?.change?.other?.from ?? s?.at?.other;
     }).filter(t => typeof t === 'number' && Number.isFinite(t) && t >= 0));
     if (seconds.size) {
-      const more = await run<Verdict>('look', OUTPUT, '--at', [...seconds].join(','), '--out', 'review/differences');
+      const more = await run<Verdict>('look', outputRel, '--at', [...seconds].join(','), '--out', 'review/differences');
       last = more.ok ? more.body : null;
     }
   }
@@ -200,7 +202,7 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
     const hasAsr = input.hasAudio === true && !!env.POPOST_ASR_CMD?.trim();
     if (env.POPOST_OCR_CMD?.trim()) {
       const read = await run<Verdict & { errors?: number; texts?: number; legible?: number; heard?: number; soundtrack?: unknown }>(
-        'readback', 'project', OUTPUT, ...(hasAsr ? [] : ['--no-speech']));
+        'readback', 'project', outputRel, ...(hasAsr ? [] : ['--no-speech']));
       if (read.body?.errors || read.body?.deliverable === false) failures.push('成片字幕或语音回读未通过，请检查可读性和配音。');
       else if (!read.ok || !read.body?.texts || read.body.legible === undefined || !score(read.body.legible)) missing.push('未取得有效字幕回读结果。');
       else {
@@ -212,7 +214,7 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
     } else {
       review.push('未配置本地 OCR，请人工核对字幕内容和可读性。');
       if (hasAsr) {
-        const speech = await run<{ errors?: number; lines?: number }>('speech-check', 'project', '--final', OUTPUT);
+        const speech = await run<{ errors?: number; lines?: number }>('speech-check', 'project', '--final', outputRel);
         if (speech.body?.errors) failures.push('成片口播与脚本不符，请检查缺词或重复。');
         else if (!speech.ok || !speech.body?.lines) missing.push('未取得成片语音核对结果。');
       }
@@ -222,7 +224,7 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
 
   if (basis.strict) {
     const strict = await run<{ requirementsMet?: boolean; qualityStatus?: string; artifact?: { fingerprint: string } }>(
-      'replication', 'check', 'project', '--reference', 'inputs/ref-clip.mp4', '--artifact', OUTPUT);
+      'replication', 'check', 'project', '--reference', 'inputs/ref-clip.mp4', '--artifact', outputRel);
     const status = strict.body?.qualityStatus;
     if (status === 'needs_iteration' || status === 'failed') failures.push('严格复刻验收未通过，请修复后重新验收。');
     else if (!strict.ok || status !== 'accepted' || strict.body?.requirementsMet !== true || strict.body?.artifact?.fingerprint !== before) {

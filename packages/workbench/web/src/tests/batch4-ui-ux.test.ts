@@ -404,9 +404,9 @@ it('Step1Inputs preserves 3-mode group with roving keyboard focus, keeps trim vi
 
   const modeGroup = container.querySelector('[role="group"][aria-label="创作模式"]');
   expect(modeGroup).toBeTruthy();
-  expect(modeGroup!.querySelectorAll('.wb-entry-card').length).toBe(4);
+  expect(modeGroup!.querySelectorAll('.wb-entry-card').length).toBe(5);
 
-  // Verify ArrowRight / ArrowLeft roving focus across all 4 scenario cards + free-edit radio
+  // Verify ArrowRight / ArrowLeft roving focus across all 5 scenario cards + free-edit radio
   const remake = container.querySelector<HTMLInputElement>('#step1-remake')!;
   remake.focus();
   act(() => remake.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
@@ -415,6 +415,8 @@ it('Step1Inputs preserves 3-mode group with roving keyboard focus, keeps trim vi
   expect(document.activeElement?.id).toBe('step1-product-swap');
   act(() => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
   expect(document.activeElement?.id).toBe('step1-portrait-and-product');
+  act(() => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
+  expect(document.activeElement?.id).toBe('step1-overseas-dub');
   act(() => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
   expect(document.activeElement?.id).toBe('step1-source-edit');
   act(() => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));

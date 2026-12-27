@@ -36,6 +36,8 @@ import { EditSelection } from './EditSelection.tsx';
 import { ScenarioLauncher } from './ScenarioLauncher.tsx';
 import { ReplacementSlotChecklist } from './ReplacementSlotChecklist.tsx';
 import { MultiTargetSelection } from './MultiTargetSelection.tsx';
+import { AudioMixCard } from './AudioMixCard.tsx';
+import { CaptionEraseControl } from './CaptionEraseControl.tsx';
 import { useRecipeActions } from '../hooks/useRecipeActions.ts';
 
 interface Props {
@@ -155,6 +157,7 @@ export function Step1Inputs({
   const onErrorRef = useRef(onError);
   const uploadingRef = useRef<string | null>(null);
   const uploadingLayerIdRef = useRef<string | null>(null);
+  const uploadingBgmRef = useRef(false);
   const cloningRef = useRef(false);
   const startingRef = useRef(false);
   const switchingModeRef = useRef(false);
@@ -168,6 +171,7 @@ export function Step1Inputs({
     Boolean(
       uploadingRef.current ||
         uploadingLayerIdRef.current ||
+        uploadingBgmRef.current ||
         cloningRef.current ||
         startingRef.current ||
         switchingModeRef.current,
@@ -254,7 +258,7 @@ export function Step1Inputs({
     registerBeforeLeave(async () => {
       if (isActionBusyRef()) {
         onErrorRef.current(
-          uploadingRef.current || uploadingLayerIdRef.current
+          uploadingRef.current || uploadingLayerIdRef.current || uploadingBgmRef.current
             ? '素材正在上传中，请等待上传完成或先点击「取消上传」后再离开当前步骤'
             : cloningRef.current
               ? '正在生成声音克隆试听，请稍后再离开当前步骤'
@@ -280,7 +284,7 @@ export function Step1Inputs({
           }
           if (isActionBusyRef()) {
             onErrorRef.current(
-              uploadingRef.current
+              uploadingRef.current || uploadingLayerIdRef.current || uploadingBgmRef.current
                 ? '素材正在上传中，请等待上传完成或先点击「取消上传」后再离开当前步骤'
                 : cloningRef.current
                   ? '正在生成声音克隆试听，请稍后再离开当前步骤'
@@ -345,7 +349,7 @@ export function Step1Inputs({
   const effectiveClonedAudioUrl = previewResultUrl ?? serverClonedAudioUrl ?? null;
 
   const handleUpload = async (role: 'ref_video' | 'person_image' | 'ref_audio', file: File | undefined) => {
-    if (!file || isLocked || cloningRef.current || startingRef.current || switchingModeRef.current) return;
+    if (!file || isLocked || uploadingLayerIdRef.current || uploadingBgmRef.current || cloningRef.current || startingRef.current || switchingModeRef.current) return;
     if (uploadingRef.current) {
       if (uploadingRef.current !== role) {
         pendingUploadRef.current = { role, file };
@@ -849,10 +853,12 @@ export function Step1Inputs({
   const {
     activeRecipe,
     uploadingLayerId,
+    uploadingBgm,
     savingRecipe,
     persistRecipe,
     selectScenarioPreset,
     uploadLayerImage,
+    uploadCustomBgm,
     deleteLayerAsset,
     saveLayerBox,
   } = useRecipeActions({
@@ -871,6 +877,7 @@ export function Step1Inputs({
       }),
   });
   uploadingLayerIdRef.current = uploadingLayerId;
+  uploadingBgmRef.current = uploadingBgm;
   const liveRefAssetIds = new Set(
     (job.assets ?? [])
       .filter((a) => a.role === 'layer_ref_image' || a.role === 'person_image')
@@ -901,7 +908,7 @@ export function Step1Inputs({
         ? '请上传人物或商品目标图'
         : null;
   const analyzeBlocked = preflightErrors.length > 0 || !refVideo || missingCloneAudio ||
-    exceedsMaxClip || controlsDisabled || savingRecipe || Boolean(uploadingLayerId) || Boolean(editError);
+    exceedsMaxClip || controlsDisabled || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm || Boolean(editError);
   const recommendedVideo = defaultVideoModel(models);
   const effectiveVideo = resolveVideoModel(draft.models.video, config?.defaults.video, models);
   const canPortrait =
@@ -946,7 +953,7 @@ export function Step1Inputs({
   }, [resolutionMismatch, effectiveVideo, portraitAttention]);
   const videoUploadDisabled = controlsDisabled;
   const personUploadDisabled = controlsDisabled;
-  const audioUploadDisabled = controlsDisabled;
+  const audioUploadDisabled = controlsDisabled || Boolean(uploadingLayerId) || uploadingBgm;
   const personThumbSrc = personImage ? withCacheBuster(personImage.url, personImage.createdAt) : undefined;
   const refAudioSrc = refAudio ? withCacheBuster(refAudio.url, refAudio.createdAt) : undefined;
   const uploadDropHandlers = (role: 'ref_video' | 'person_image' | 'ref_audio', disabled: boolean) => ({
@@ -991,7 +998,9 @@ export function Step1Inputs({
   const activeScenarioPreset = simple
     ? 'portrait_swap'
     : !sourceEdit
-      ? 'viral_remake'
+      ? job.recipe?.preset === 'overseas_dub'
+        ? 'overseas_dub'
+        : 'viral_remake'
       : job.recipe?.preset === 'product_swap' || job.recipe?.preset === 'portrait_and_product'
         ? job.recipe.preset
         : undefined;
@@ -1001,7 +1010,7 @@ export function Step1Inputs({
       variant="selector"
       activePreset={activeScenarioPreset}
       freeEditActive={freeEditActive}
-      disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId)}
+      disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm}
       onSelect={(preset) => {
         if (preset === 'viral_remake') {
           void selectEntryMode('remake');
@@ -1458,7 +1467,7 @@ export function Step1Inputs({
             recipe={activeRecipe}
             assets={job.assets ?? []}
             durationSec={clipSec}
-            disabled={controlsDisabled || savingDraft}
+            disabled={controlsDisabled || savingDraft || uploadingBgm}
             saving={savingRecipe}
             uploadingLayerId={uploadingLayerId}
             onChange={(next) => void persistRecipe(next)}
@@ -1472,7 +1481,7 @@ export function Step1Inputs({
               layers={activeRecipe.layers}
               start={job.trimStartSec}
               end={job.trimEndSec}
-              disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId)}
+              disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm}
               isLocked={isLocked}
               trimDirty={trimDirty}
               rangeInvalid={editRangeInvalid}
@@ -1486,6 +1495,24 @@ export function Step1Inputs({
           )}
         </>
       )}
+
+      <AudioMixCard
+        recipe={activeRecipe}
+        assets={job.assets ?? []}
+        config={config ?? null}
+        disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm}
+        uploadingBgm={uploadingBgm}
+        onChange={(next) => void persistRecipe(next)}
+        onUploadBgm={(file) => void uploadCustomBgm(file)}
+        onDeleteAsset={(assetId) => void deleteLayerAsset(assetId)}
+      />
+
+      <CaptionEraseControl
+        recipe={activeRecipe}
+        config={config ?? null}
+        disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm}
+        onChange={(next) => void persistRecipe(next)}
+      />
 
       <div className="wb-card">
         <div className="wb-card-title">
@@ -1667,7 +1694,7 @@ export function Step1Inputs({
         )}
       </div>
 
-      {!sourceEdit && <div className="wb-card">
+      {(!sourceEdit || activeRecipe.audioMix.mode !== 'keep_original') && <div className="wb-card">
         <div className="wb-card-title">
           <span>3. 参考声音上传 &amp; 实时克隆试听</span>
           {refAudio && <span className="wb-badge wb-badge-ok">已上传 · {refAudio.filename}</span>}

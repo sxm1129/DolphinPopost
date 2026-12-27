@@ -687,7 +687,15 @@ function AppContent() {
                   recipe: createRecipeForPreset('portrait_and_product'),
                   ...(modelPatch && { models: modelPatch }),
                 }
-              : mode === 'source_edit'
+              : mode === 'overseas_dub'
+                ? {
+                    title: '出海翻译换声任务',
+                    anchorStrategy: 'faithful_bg' as const,
+                    voiceMode: 'clone_narration' as const,
+                    recipe: createRecipeForPreset('overseas_dub'),
+                    ...(modelPatch && { models: modelPatch }),
+                  }
+                : mode === 'source_edit'
                 ? {
                     title: '原视频编辑任务',
                     anchorStrategy: 'source_edit' as const,

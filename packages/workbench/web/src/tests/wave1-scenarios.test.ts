@@ -29,17 +29,19 @@ afterEach(() => {
 });
 
 describe('S02 ScenarioLauncher & ReplacementSlotChecklist UI', () => {
-  it('renders 4 unified welcome scenario cards matching SCENARIO_PRESETS', () => {
+  it('renders 5 unified welcome scenario cards matching SCENARIO_PRESETS (incl. Wave 2 overseas_dub)', () => {
     const onSelect = vi.fn();
     act(() => {
       root.render(createElement(ScenarioLauncher, { variant: 'welcome', onSelect }));
     });
     const cards = container.querySelectorAll('.wb-entry-card');
     expect(cards).toHaveLength(SCENARIO_PRESETS.length);
+    expect(SCENARIO_PRESETS.length).toBe(5);
     expect(container.textContent).toContain('一键换人');
     expect(container.textContent).toContain('一键换品');
     expect(container.textContent).toContain('同片换人 + 换品');
     expect(container.textContent).toContain('按镜头爆款复刻');
+    expect(container.textContent).toContain('出海翻译换声');
 
     const productBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('新建一键换品任务'),

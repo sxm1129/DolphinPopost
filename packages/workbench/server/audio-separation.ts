@@ -1,0 +1,369 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import type { ReplicationRecipe } from '../shared/recipe.ts';
+import type { JobRecord, JobResult } from '../shared/types.ts';
+import type { ResolvedToolPaths } from './config.ts';
+import { parseLastJsonObject } from './child-output.ts';
+import type { ChildRunOptions, ChildRunner } from './pipeline.ts';
+
+export type ResolvedAudioEngine = NonNullable<JobResult['audioMixReport']>['engine'];
+
+export interface AudioMixPlan {
+  enabled: boolean;
+  engine: ResolvedAudioEngine;
+  bgmGainDb: number;
+  customBgmPath?: string;
+  fallbackReason?: string;
+}
+
+export interface AudioSeparationOutcome {
+  ok: boolean;
+  engine: ResolvedAudioEngine;
+  bgmPath?: string;
+  vocalsPath?: string;
+  fallbackReason?: string;
+}
+
+/**
+ * Resolves the effective audio separation / mix plan shared by UI diagnostics and pipeline.
+ */
+export function resolveEffectiveAudioMix(
+  recipe: ReplicationRecipe | null | undefined,
+  job: Pick<JobRecord, 'workDir' | 'assets' | 'voiceMode'>,
+  tools: Pick<ResolvedToolPaths, 'audioPython' | 'audioSepCmd'>,
+): AudioMixPlan {
+  if (!recipe || recipe.audioMix.mode === 'keep_original') {
+    return { enabled: false, engine: 'off', bgmGainDb: recipe?.audioMix.bgmGainDb ?? -12 };
+  }
+  const bgmGainDb = Math.max(-24, Math.min(6, Number.isFinite(recipe.audioMix.bgmGainDb) ? recipe.audioMix.bgmGainDb : -12));
+  if (recipe.audioMix.mode === 'full_narration_replace' && !recipe.audioMix.customBgmAssetId) {
+    return { enabled: false, engine: 'off', bgmGainDb };
+  }
+  if (recipe.audioMix.mode === 'custom_bgm' || recipe.audioMix.mode === 'full_narration_replace') {
+    if (recipe.audioMix.customBgmAssetId) {
+      const asset = (job.assets ?? []).find((a) => a.id === recipe.audioMix.customBgmAssetId && a.role === 'bgm_audio');
+      if (asset) {
+        const fullPath = join(job.workDir, asset.relPath);
+        if (existsSync(fullPath)) {
+          return { enabled: true, engine: 'custom_bgm', bgmGainDb, customBgmPath: fullPath };
+        }
+      }
+      return {
+        enabled: false,
+        engine: 'off',
+        bgmGainDb,
+        fallbackReason: '未找到已上传的自定义 BGM 文件，已回退纯配音。',
+      };
+    } else if (recipe.audioMix.mode === 'custom_bgm') {
+      return {
+        enabled: false,
+        engine: 'off',
+        bgmGainDb,
+        fallbackReason: '尚未上传自定义 BGM 文件，已回退纯配音。',
+      };
+    }
+  }
+  const preferred = recipe.audioMix.separationEngine;
+  if (preferred === 'off') {
+    return { enabled: false, engine: 'off', bgmGainDb };
+  }
+  if (preferred === 'ffmpeg_duck') {
+    return {
+      enabled: true,
+      engine: 'ffmpeg_duck',
+      bgmGainDb,
+      fallbackReason: '已按配置使用 FFmpeg 侧链闪避模式保留原底音。',
+    };
+  }
+  if (tools.audioPython) return { enabled: true, engine: 'local_demucs', bgmGainDb };
+  if (tools.audioSepCmd) return { enabled: true, engine: 'custom_cmd', bgmGainDb };
+  return {
+    enabled: true,
+    engine: 'ffmpeg_duck',
+    bgmGainDb,
+    fallbackReason: '未检测到本地音频分离环境（popost-audio venv / POPOST_AUDIO_SEP_CMD），已平滑降级为 FFmpeg 侧链闪避模式。',
+  };
+}
+
+// Optional local tools can disappear between discovery and spawn.
+export function optionalMediaRunner(run: ChildRunner): ChildRunner {
+  return async (cmd, args, options) => {
+    options?.signal?.throwIfAborted();
+    try {
+      const result = await run(cmd, args, options);
+      options?.signal?.throwIfAborted();
+      return result;
+    } catch {
+      options?.signal?.throwIfAborted();
+      return { code: 1, stdout: '', stderr: '本地媒体工具启动失败' };
+    }
+  };
+}
+
+function splitCommandString(cmd: string): string[] {
+  const parts: string[] = [];
+  const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(cmd)) !== null) {
+    if (m[1] !== undefined) parts.push(m[1].replace(/\\(.)/g, '$1'));
+    else if (m[2] !== undefined) parts.push(m[2]);
+    else if (m[3] !== undefined) parts.push(m[3]);
+  }
+  return parts;
+}
+
+async function hasAudioStream(
+  inputPath: string,
+  ffmpegBin: string,
+  runner: ChildRunner,
+  options: ChildRunOptions,
+): Promise<boolean> {
+  const ffprobeBin = ffmpegBin === 'ffmpeg' ? 'ffprobe' : ffmpegBin.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
+  const res = await runner(
+    ffprobeBin,
+    ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', inputPath],
+    options,
+  );
+  return res.code === 0 && res.stdout.includes('audio');
+}
+
+async function runFfmpegCenterAttenuation(
+  inputPath: string,
+  bgmOut: string,
+  ffmpegBin: string,
+  runner: ChildRunner,
+  options: ChildRunOptions,
+): Promise<boolean> {
+  mkdirSync(dirname(bgmOut), { recursive: true });
+  const tmpOut = `${bgmOut}.tmp-${randomUUID().slice(0, 8)}.wav`;
+  try {
+    // Stereo mid-cancel softly suppresses centered vocal while preserving stereo music bed.
+    // Apply a light lowpass + bed floor gain so mono-like clips never drop to harsh artifacts.
+    const res = await runner(
+      ffmpegBin,
+      [
+        '-y',
+        '-loglevel',
+        'error',
+        '-i',
+        inputPath,
+        '-vn',
+        '-af',
+        'stereotools=mlev=0.35:slev=1.15,loudnorm=I=-22:TP=-2:LRA=11',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-c:a',
+        'pcm_s16le',
+        tmpOut,
+      ],
+      options,
+    );
+    if (res.code === 0 && existsSync(tmpOut) && statSync(tmpOut).size > 44) {
+      renameSync(tmpOut, bgmOut);
+      return true;
+    }
+    rmSync(tmpOut, { force: true });
+    // Fallback for mono inputs where stereotools fails: extract clean attenuated bed.
+    const monoRes = await runner(
+      ffmpegBin,
+      [
+        '-y',
+        '-loglevel',
+        'error',
+        '-i',
+        inputPath,
+        '-vn',
+        '-af',
+        'volume=0.35,lowpass=f=4500',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-c:a',
+        'pcm_s16le',
+        tmpOut,
+      ],
+      options,
+    );
+    if (monoRes.code === 0 && existsSync(tmpOut) && statSync(tmpOut).size > 44) {
+      renameSync(tmpOut, bgmOut);
+      return true;
+    }
+    return false;
+  } finally {
+    rmSync(tmpOut, { force: true });
+  }
+}
+
+/**
+ * Tier 1 (local Demucs) -> Tier 2 (POPOST_AUDIO_SEP_CMD) -> Tier 3 (FFmpeg mid-cut + sidechain bed).
+ */
+export async function separateSourceAudio(params: {
+  inputClipAbs: string;
+  workDir: string;
+  plan: AudioMixPlan;
+  tools: ResolvedToolPaths;
+  runner: ChildRunner;
+  options: ChildRunOptions;
+}): Promise<AudioSeparationOutcome> {
+  const { inputClipAbs, workDir, plan, tools, options } = params;
+  const runner = optionalMediaRunner(params.runner);
+  if (!plan.enabled || plan.engine === 'off') {
+    return { ok: false, engine: 'off', fallbackReason: plan.fallbackReason };
+  }
+  if (plan.engine === 'custom_bgm' && plan.customBgmPath) {
+    return { ok: true, engine: 'custom_bgm', bgmPath: plan.customBgmPath };
+  }
+  if (!existsSync(inputClipAbs)) {
+    return { ok: false, engine: 'off', fallbackReason: '参考片段不存在，已跳过音频分离。' };
+  }
+  if (!(await hasAudioStream(inputClipAbs, tools.ffmpegBin, runner, options))) {
+    return { ok: false, engine: 'off', fallbackReason: '原视频无音轨，无需分离背景乐。' };
+  }
+
+  const vocalsOut = join(workDir, 'inputs/vocals.wav');
+  const bgmOut = join(workDir, 'inputs/bgm.wav');
+  mkdirSync(dirname(bgmOut), { recursive: true });
+
+  // Never treat stems left by a different engine or source as this run's output.
+  rmSync(bgmOut, { force: true });
+  rmSync(vocalsOut, { force: true });
+
+  // Tier 2: user-supplied custom separation command (env already secret-stripped)
+  if (plan.engine === 'custom_cmd' && tools.audioSepCmd) {
+    const argv = splitCommandString(tools.audioSepCmd);
+    if (argv.length > 0) {
+      const cmdRes = await runner(argv[0]!, [...argv.slice(1), inputClipAbs, vocalsOut, bgmOut], options);
+      if (cmdRes.code === 0 && existsSync(bgmOut) && statSync(bgmOut).size > 44) {
+        return {
+          ok: true,
+          engine: 'custom_cmd',
+          bgmPath: bgmOut,
+          ...(existsSync(vocalsOut) ? { vocalsPath: vocalsOut } : {}),
+        };
+      }
+    }
+    const okFallback = await runFfmpegCenterAttenuation(inputClipAbs, bgmOut, tools.ffmpegBin, runner, options);
+    return okFallback
+      ? { ok: true, engine: 'ffmpeg_duck', bgmPath: bgmOut, fallbackReason: '自定义音频分离命令失败，已降级为 FFmpeg 侧链闪避。' }
+      : { ok: false, engine: 'off', fallbackReason: '音频分离与 FFmpeg 降级均失败，已保留纯配音。' };
+  }
+
+  // Tier 1: offline Demucs venv
+  if (plan.engine === 'local_demucs' && tools.audioPython) {
+    const scriptPath = join(tools.repoRoot, 'packages/workbench/tools/separate_audio.py');
+    if (existsSync(scriptPath)) {
+      const pyRes = await runner(
+        tools.audioPython,
+        ['-I', scriptPath, JSON.stringify({ input: inputClipAbs, vocals: vocalsOut, bgm: bgmOut })],
+        options,
+      );
+      const parsed = parseLastJsonObject<{ ok?: boolean; error?: string }>(pyRes.stdout);
+      if (pyRes.code === 0 && parsed?.ok && existsSync(bgmOut) && statSync(bgmOut).size > 44) {
+        return {
+          ok: true,
+          engine: 'local_demucs',
+          bgmPath: bgmOut,
+          ...(existsSync(vocalsOut) ? { vocalsPath: vocalsOut } : {}),
+        };
+      }
+    }
+    if (tools.audioSepCmd) {
+      return separateSourceAudio({ ...params, plan: { ...plan, engine: 'custom_cmd' } });
+    }
+    const okFallback = await runFfmpegCenterAttenuation(inputClipAbs, bgmOut, tools.ffmpegBin, runner, options);
+    return okFallback
+      ? {
+          ok: true,
+          engine: 'ffmpeg_duck',
+          bgmPath: bgmOut,
+          fallbackReason: '本地 Demucs 分离不可用或未缓存权重，已平滑降级为 FFmpeg 侧链闪避模式。',
+        }
+      : { ok: false, engine: 'off', fallbackReason: '音频分离与 FFmpeg 降级均失败，已保留纯配音。' };
+  }
+
+  // Tier 3: zero-dependency FFmpeg bed extraction
+  const okFallback = await runFfmpegCenterAttenuation(inputClipAbs, bgmOut, tools.ffmpegBin, runner, options);
+  return okFallback
+    ? { ok: true, engine: 'ffmpeg_duck', bgmPath: bgmOut, fallbackReason: plan.fallbackReason }
+    : { ok: false, engine: 'off', fallbackReason: 'FFmpeg 闪避底音提取失败，已保留纯配音。' };
+}
+
+/**
+ * Lossless video (-c:v copy) post-render dual-track mux:
+ * voice (-16 LUFS) + BGM (bgmGainDb + gentle sidechain duck during speech) -> 48kHz stereo AAC.
+ */
+export async function mixNarrationWithBgm(params: {
+  videoAbs: string;
+  voiceAbs: string;
+  bgmAbs: string;
+  outAbs: string;
+  bgmGainDb: number;
+  duckRatio?: number;
+  ffmpegBin: string;
+  runner: ChildRunner;
+  options: ChildRunOptions;
+}): Promise<{ ok: boolean; duckApplied: boolean }> {
+  const { videoAbs, voiceAbs, bgmAbs, outAbs, bgmGainDb, duckRatio = 4, ffmpegBin, runner, options } = params;
+  if (!existsSync(videoAbs) || !existsSync(voiceAbs) || !existsSync(bgmAbs)) {
+    return { ok: false, duckApplied: false };
+  }
+  const safeGain = Math.max(-24, Math.min(6, Number.isFinite(bgmGainDb) ? bgmGainDb : -12));
+  const safeRatio = Math.max(1, Math.min(20, Number.isFinite(duckRatio) ? duckRatio : 4));
+  const tmpOut = `${outAbs}.mix-${randomUUID().slice(0, 8)}.mp4`;
+  // Pad narration with silence (apad) so amix duration=first + -shortest always stops at video end.
+  const filter = [
+    `[1:a]aformat=sample_rates=48000:channel_layouts=stereo,loudnorm=I=-16:TP=-1.5:LRA=11,apad,asplit=2[voice][sc]`,
+    `[2:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${safeGain}dB,aloop=loop=-1:size=2e+09[bgm]`,
+    `[bgm][sc]sidechaincompress=threshold=0.04:ratio=${safeRatio}:attack=25:release=250[ducked]`,
+    `[voice][ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]`,
+  ].join(';');
+
+  try {
+    const res = await runner(
+      ffmpegBin,
+      [
+        '-y',
+        '-loglevel',
+        'error',
+        '-i',
+        videoAbs,
+        '-i',
+        voiceAbs,
+        '-i',
+        bgmAbs,
+        '-filter_complex',
+        filter,
+        '-map',
+        '0:V:0',
+        '-map',
+        '[aout]',
+        '-c:v',
+        'copy',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-shortest',
+        '-movflags',
+        '+faststart',
+        tmpOut,
+      ],
+      options,
+    );
+    if (res.code === 0 && existsSync(tmpOut) && statSync(tmpOut).size > 0) {
+      renameSync(tmpOut, outAbs);
+      return { ok: true, duckApplied: true };
+    }
+    return { ok: false, duckApplied: false };
+  } finally {
+    rmSync(tmpOut, { force: true });
+  }
+}

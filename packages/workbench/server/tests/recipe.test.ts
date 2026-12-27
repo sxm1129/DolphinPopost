@@ -22,12 +22,13 @@ afterEach(() => {
 });
 
 describe('S01 ReplicationRecipe contract & SQLite v4 migration', () => {
-  it('exposes the 4 Wave 1 scenario presets with expected defaults and z-order hierarchy', () => {
+  it('exposes the 5 Wave 2 scenario presets with expected defaults and z-order hierarchy', () => {
     expect(SCENARIO_PRESETS.map((p) => p.id)).toEqual([
       'portrait_swap',
       'product_swap',
       'portrait_and_product',
       'viral_remake',
+      'overseas_dub',
     ]);
     expect(DEFAULT_LAYER_Z_ORDER.product_handheld).toBeGreaterThan(DEFAULT_LAYER_Z_ORDER.person_head);
     expect(DEFAULT_LAYER_Z_ORDER.person_head).toBeGreaterThan(DEFAULT_LAYER_Z_ORDER.product_static);

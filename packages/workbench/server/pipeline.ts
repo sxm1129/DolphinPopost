@@ -58,9 +58,10 @@ import {
 import { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
 import { addSingleShotCues, checkReferenceTiming, mapReferenceShots, type ShotTemplate } from './reference-shots.ts';
 import { selectSourceFrame, type WindowMeasure } from './shot-window.ts';
-import { assessQuality, CUT_ANALYSIS_PREFIX } from './quality.ts';
+import { appendWave2CtaPostQc, detectShotSpeakingOnCamera, mixWave2AudioPostRender, prepareWave2AnalyzeAssets, processReviewedDelivery } from './wave2-stage-hooks.ts';
+import { artifactHash, assessQuality, CUT_ANALYSIS_PREFIX } from './quality.ts';
 import { sha256File } from './file-hash.ts';
-import { checkEditInputs, reusablePortrait, sourceEditPlan, sourceEditRequest } from './source-edit.ts';
+import { checkEditInputs, effectiveSourceClipRel, reusablePortrait, sourceEditPlan, sourceEditRequest } from './source-edit.ts';
 import { prepareReference } from './edit-reference.ts';
 import { assessPortraitModel, defaultVideoModel, pickSupportedVideoResolution } from '../shared/portrait-model.ts';
 import { trackSelection } from './instance-track.ts';
@@ -73,7 +74,7 @@ import {
   resolveMultiLayerStrategy,
 } from './multi-layer-orchestrator.ts';
 import { prepareLayerReferenceImages } from './product-edit.ts';
-import { isPersonLayerKind } from '../shared/recipe.ts';
+import { isPersonLayerKind, isSourceDub, requiresNarration } from '../shared/recipe.ts';
 import { expireVisual, layoutStamp, localVision, stageSubjects, visualStamp } from './vision.ts';
 export { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
 import { composeMasterClip, normalizeClip, type HostClipInput, type SecondaryClipInput } from './composer.ts';
@@ -1818,7 +1819,8 @@ export class ReplicationPipeline {
       }
 
       const effectiveModels = resolveEffectiveModels(job, resolved.defaults);
-      if (!effectiveModels.video && resolved.baseUrl && resolved.apiKey) {
+      const dub = isSourceDub(job.anchorStrategy, job.recipe);
+      if (!dub && !effectiveModels.video && resolved.baseUrl && resolved.apiKey) {
         const catalog = await listGroupedModels(resolved.baseUrl, resolved.apiKey, this.fetchImpl, signal)
           .catch(() => undefined);
         assertNotAborted(signal);
@@ -2121,6 +2123,48 @@ export class ReplicationPipeline {
       }
       const targetAspect = nearestAspectRatio(canvasWidth, canvasHeight);
       const refDurationSec = Number((structured.durationSec ?? spanSec).toFixed(2));
+      assertNotAborted(signal);
+      const wave2Job = this.db.getJob(jobId);
+      const wave2Prep =
+        wave2Job?.recipe && (wave2Job.recipe.captionErase.enabled || wave2Job.recipe.audioMix.mode !== 'keep_original')
+          ? await prepareWave2AnalyzeAssets({
+              job: wave2Job,
+              recipe: wave2Job.recipe,
+              clipAbs,
+              tools: resolved.tools,
+              runner: this.runner,
+              options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
+              onLog: (level, stage, message) => this.log(jobId, level, stage, message),
+            })
+          : {};
+      assertNotAborted(signal);
+      const latestAfterWave2 = this.db.getJob(jobId);
+      if (!latestAfterWave2 || latestAfterWave2.status === 'cancelled') return;
+      if (wave2Prep.updatedRecipe || wave2Prep.captionEraseApplied) {
+        this.db.updateJob(jobId, {
+          ...(wave2Prep.updatedRecipe ? { recipe: wave2Prep.updatedRecipe } : {}),
+          ...(wave2Prep.captionEraseApplied
+            ? { result: { ...(latestAfterWave2.result ?? {}), captionEraseApplied: wave2Prep.captionEraseApplied } }
+            : {}),
+        });
+      }
+      const speakingRanges =
+        structured.shotRanges && structured.shotRanges.length > 0
+          ? structured.shotRanges.map((r) => ({ fromSec: r.startSec, toSec: r.endSec }))
+          : [{ fromSec: 0, toSec: refDurationSec }];
+      const speakingMap =
+        latestAfterWave2.recipe && latestAfterWave2.recipe.audioMix.mode !== 'keep_original'
+          ? await detectShotSpeakingOnCamera({
+              clipAbs,
+              workDir: job.workDir,
+              shotRanges: speakingRanges,
+              tools: resolved.tools,
+              runner: this.runner,
+              options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
+            })
+          : {};
+      assertNotAborted(signal);
+      const hasAnySpeaking = Object.values(speakingMap).some(Boolean);
       if (job.anchorStrategy === 'source_edit') {
         const current = this.db.getJob(jobId);
         if (!current) return;
@@ -2129,7 +2173,8 @@ export class ReplicationPipeline {
         if (portraitEdit && !current.editBox) this.log(jobId, 'info', 'plan', '正在跨镜头定位前景人物并提取轮廓。');
         const track = prior?.track ?? await trackSelection(current, resolved.tools, this.runner, signal, portraitEdit);
         assertNotAborted(signal);
-        const reference = await prepareReference(clipAbs, canvasWidth, canvasHeight, ffmpegBin, this.runner,
+        const editClipAbs = join(job.workDir, effectiveSourceClipRel(current));
+        const reference = await prepareReference(editClipAbs, canvasWidth, canvasHeight, ffmpegBin, this.runner,
           { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey });
         if (reference) this.log(jobId, 'info', 'plan',
           `模型输入已适配至 ${reference.width}×${reference.height}，本地合成保留 ${canvasWidth}×${canvasHeight}。`);
@@ -2179,7 +2224,22 @@ export class ReplicationPipeline {
           }
         }
         const jobForPlan: JobRecord = updatedRecipe ? { ...current, recipe: updatedRecipe } : current;
-        const initial = sourceEditPlan(jobForPlan, refDurationSec, structured.shotCount, canvasWidth, canvasHeight, targetAspect, track, reference, portraitEdit);
+        const allowVoiceReplace = Boolean(jobForPlan.recipe && jobForPlan.recipe.audioMix.mode !== 'keep_original');
+        const initial = sourceEditPlan(
+          jobForPlan,
+          refDurationSec,
+          structured.shotCount,
+          canvasWidth,
+          canvasHeight,
+          targetAspect,
+          track,
+          reference,
+          portraitEdit,
+          allowVoiceReplace ? structured.beats : undefined,
+        );
+        if (hasAnySpeaking && initial.shots[0]) {
+          initial.shots[0].speakingOnCamera = true;
+        }
         if (updatedRecipe && updatedRecipe.layers.length > 1 && resolvedMulti) {
           initial.layerTracks = layerTracks;
           initial.layerPrompts = resolvedMulti.layerPrompts;
@@ -2199,8 +2259,9 @@ export class ReplicationPipeline {
         assertNotAborted(signal);
         if (plan.director?.warning) this.log(jobId, 'warn', 'plan', plan.director.warning);
         const editLayers = sourceEditLayers(plan, jobForPlan.recipe);
+        const totalChars = plan.beats.reduce((sum, b) => sum + countTtsChars(b.newText), 0);
         const estimate = await estimateProductionCost(resolved.baseUrl, resolved.apiKey, effectiveModels,
-          plan.shots, job.voiceMode, 0, this.fetchImpl, signal, { sourceEdit: true, editLayers });
+          plan.shots, job.voiceMode, totalChars, this.fetchImpl, signal, { sourceEdit: true, editNarration: true, editLayers });
         assertNotAborted(signal);
         this.db.updateJob(jobId, {
           models: effectiveModels,
@@ -2208,14 +2269,17 @@ export class ReplicationPipeline {
           estimate,
           ...(updatedRecipe ? { recipe: updatedRecipe } : {}),
           ...(portraitEdit && current.editBox && { editBox: current.editBox }),
-          result: { refClipMp4Url: clipAsset.url },
+          result: {
+            refClipMp4Url: clipAsset.url,
+            ...(wave2Prep.captionEraseApplied ? { captionEraseApplied: wave2Prep.captionEraseApplied } : {}),
+          },
         });
         this.setStage(jobId, 'awaiting_confirm', 'plan', signal);
         const editScope = editLayers.length ? `按 ${editLayers.length} 个图层分别编辑` : '整段编辑一次';
         this.log(jobId, 'info', 'plan', `已拆解 ${plan.shotCount} 镜。确认后将发送裁切原片（含原声）和目标图，${editScope}。`);
         return;
       }
-      const personAsset = this.db.getAssetByRole(jobId, 'person_image');
+      const personAsset = dub ? null : this.db.getAssetByRole(jobId, 'person_image');
 
       this.log(
         jobId,
@@ -2288,6 +2352,14 @@ export class ReplicationPipeline {
       const measurement = readOptionalJson<RawMeasureJson>(measurePath);
       const mapping = mapReferenceShots(sourceTemplate, legacyShots, job.topic, targetAspect, measurement);
       const { shots } = mapping;
+      if (Object.keys(speakingMap).length > 0) {
+        for (const s of shots) {
+          const sStart = s.timelineStartSec ?? 0;
+          const sEnd = s.timelineEndSec ?? sStart + s.seconds;
+          const speaking = speakingRanges.some((r, idx) => Boolean(speakingMap[idx]) && r.toSec > sStart && r.fromSec < sEnd);
+          if (speaking) s.speakingOnCamera = true;
+        }
+      }
       const noScript = !rewritten.beats.some((beat) => unmarkCaptionText(beat.newText).trim());
       const rewriteWarning = noScript
         ? job.voiceMode === 'clone_narration'
@@ -2348,7 +2420,7 @@ export class ReplicationPipeline {
         totalChars,
         this.fetchImpl,
         signal,
-        { includeAnchorImage },
+        dub ? { reuseSourceVideo: true } : { includeAnchorImage },
       );
       assertNotAborted(signal);
 
@@ -2360,6 +2432,7 @@ export class ReplicationPipeline {
         refClipMp4Url: clipAsset.url,
         ...(preAnchor.result?.anchorImageUrl ? { anchorImageUrl: preAnchor.result.anchorImageUrl } : {}),
         ...(preAnchor.result?.previewWavUrl ? { previewWavUrl: preAnchor.result.previewWavUrl } : {}),
+        ...(wave2Prep.captionEraseApplied ? { captionEraseApplied: wave2Prep.captionEraseApplied } : {}),
       };
       const updatedAfterPlan = this.db.updateJob(jobId, {
         models: effectiveModels,
@@ -2489,10 +2562,10 @@ export class ReplicationPipeline {
 
   async reviewOutput(
     job: JobRecord, signal: AbortSignal,
-    options: Pick<Parameters<typeof assessQuality>[0], 'render' | 'speechShare' | 'studio' | 'basis' | 'portraitFrames'>,
+    options: Pick<Parameters<typeof assessQuality>[0], 'render' | 'speechShare' | 'studio' | 'basis' | 'portraitFrames' | 'artifactRel'>,
   ): Promise<Pick<JobResult, 'quality' | 'durationSec' | 'reviewSheetUrl'>> {
     const { tools } = this.configStore.getResolved();
-    const file = join(job.workDir, 'project/out/final.mp4');
+    const file = join(job.workDir, options.artifactRel || 'project/out/final.mp4');
     const stamp = () => {
       const stat = statSync(file);
       return [stat.size, stat.mtimeMs, stat.ctimeMs].join('/');
@@ -2509,7 +2582,7 @@ export class ReplicationPipeline {
     rmSync(join(job.workDir, reviewDir), { recursive: true, force: true });
     const { quality, lookStdout } = await assessQuality({
       job, signal, env, runner: this.runner, cliPath: tools.cliPath, durationSec, hasAudio, ...options,
-      vision: localVision(tools, job.workDir, this.runner, signal),
+      vision: localVision(tools, job.workDir, this.runner, signal, options.artifactRel === 'project/out/main.mp4'),
       templateFps: readOptionalJson<RawTemplateJson>(join(job.workDir, 'template/template.json'))?.canvas?.fps,
     });
     assertNotAborted(signal);
@@ -2541,6 +2614,10 @@ export class ReplicationPipeline {
       assertNotAborted(signal);
       if (!job.plan) throw new Error('请先完成拆解与脚本规划');
       const editing = job.anchorStrategy === 'source_edit';
+      const dub = isSourceDub(job.anchorStrategy, job.recipe);
+      if (requiresNarration(job.anchorStrategy, job.recipe) && job.voiceMode !== 'clone_narration') {
+        throw new Error('当前音轨策略需要克隆旁白。');
+      }
       if (editing !== !!job.plan.editInputKey) throw new Error('生成方式已变化，请重新拆解。');
       if (editing && !stillConfirmed) throw new Error('请先确认发送原片和目标图及本次生成费用。');
       if (stillConfirmed && !stillConfirmed(job, resolved)) {
@@ -2550,7 +2627,7 @@ export class ReplicationPipeline {
       }
       this.setStage(jobId, 'generating', 'video_gen', signal);
       const effectiveModels = resolveEffectiveModels(job, resolved.defaults);
-      if (!resolved.baseUrl || !resolved.apiKey || !effectiveModels.video) {
+      if (!resolved.baseUrl || !resolved.apiKey || (!dub && !effectiveModels.video)) {
         throw new Error('请先配置 MaaS 地址、API Key 与视频生成模型');
       }
 
@@ -2727,8 +2804,8 @@ export class ReplicationPipeline {
         });
         edit = { ...rawEdit, images: preparedRefs.images };
       }
-      const anchorAsset = editing ? null : this.db.getAssetByRole(jobId, 'anchor_image');
-      const personAsset = this.db.getAssetByRole(jobId, 'person_image');
+      const anchorAsset = editing || dub ? null : this.db.getAssetByRole(jobId, 'anchor_image');
+      const personAsset = dub ? null : this.db.getAssetByRole(jobId, 'person_image');
       if (!editing && personAsset && !anchorAsset && job.anchorStrategy !== 'raw_original') {
         throw new Error('定妆照缺失，请返回第 2 步重新生成定妆照，或将定妆策略切换为原图直出');
       }
@@ -2781,7 +2858,7 @@ export class ReplicationPipeline {
           ? join(job.workDir, personAsset.relPath)
           : undefined;
       const firstFrameSha256 = firstFramePath && existsSync(firstFramePath) ? sha256File(firstFramePath) : null;
-      const refClipAbs = join(job.workDir, 'inputs/ref-clip.mp4');
+      const refClipAbs = join(job.workDir, effectiveSourceClipRel(job));
       const refClipSha256 = existsSync(refClipAbs) ? sha256File(refClipAbs) : null;
 
       const explicitLang = normalizeLanguageTag(job.language);
@@ -2840,7 +2917,7 @@ export class ReplicationPipeline {
       let multiLayerArtifacts: NonNullable<JobRecord['result']>['layerArtifacts'];
       let multiLayerRisks: NonNullable<Parameters<typeof assessQuality>[0]['portraitFrames']>['risks'];
 
-      for (let idx = 0; !multiLayered && idx < hostOutPaths.length; idx++) {
+      for (let idx = 0; !dub && !multiLayered && idx < hostOutPaths.length; idx++) {
         const { shot, path: outPath } = hostOutPaths[idx]!;
         const segBeats = resolveSegmentBeats(job.plan.beats, shot, hostOutPaths.length);
         const segLines = segBeats.map((b) => unmarkCaptionText(b.newText)).filter(Boolean);
@@ -2903,7 +2980,7 @@ export class ReplicationPipeline {
         }
       }
 
-      for (let idx = 0; idx < secondaryOutPaths.length; idx++) {
+      for (let idx = 0; !dub && idx < secondaryOutPaths.length; idx++) {
         const { shot, path: outPath } = secondaryOutPaths[idx]!;
         const secPayload: Record<string, unknown> = {
           prompt: shot.prompt,
@@ -3060,8 +3137,13 @@ export class ReplicationPipeline {
       assertNotAborted(signal);
 
       // Stitch multiple host segments & composite secondary windows (split_screen / overlay / cutaway)
-      let activeClipRel = 'assets/host-talk.mp4';
+      let activeClipRel = dub ? 'assets/dub-source.mp4' : 'assets/host-talk.mp4';
       let activeClipAbs = hostOut;
+      if (dub) {
+        activeClipAbs = join(job.workDir, 'project', activeClipRel);
+        copyFileSync(refClipAbs, activeClipAbs);
+        this.log(jobId, 'info', 'fill', '出海换声沿用裁切原片画面，不生成付费视频。');
+      }
       let portraitFrames: Parameters<typeof assessQuality>[0]['portraitFrames'];
       if (edit && multiLayered && job.recipe) {
         if (approval) {
@@ -3248,7 +3330,7 @@ export class ReplicationPipeline {
       }
       // Independent materials stay editable. Native speech needs a continuous audio receipt,
       // and secondary windows or long shots need a master track on the template's exact clock.
-      const direct = plan.referenceShots?.every(ref => ref.clipIds.length === 1) &&
+      const direct = !dub && plan.referenceShots?.every(ref => ref.clipIds.length === 1) &&
         !(job.voiceMode === 'native_host' && hasSpokenBeats) && secondaryOutPaths.length === 0;
       const sourceFrames: number[] = [];
       if (direct && template?.canvas?.fps) {
@@ -3288,7 +3370,7 @@ export class ReplicationPipeline {
           item.path = destPath;
         }
       }
-      const needsCompose = !direct && (hostOutPaths.length > 1 || secondaryOutPaths.some((s) => existsSync(s.path)));
+      const needsCompose = !dub && !direct && (hostOutPaths.length > 1 || secondaryOutPaths.some((s) => existsSync(s.path)));
       if (needsCompose) {
         activeClipRel = 'assets/host-talk-composite.mp4';
         activeClipAbs = join(assetsDir, 'host-talk-composite.mp4');
@@ -3551,7 +3633,7 @@ export class ReplicationPipeline {
       }));
       const fillJson = {
         shots: fillShots,
-        ...(plan.referenceShots || edit ? { keepCuts: true } : {}),
+        ...(plan.referenceShots || edit || dub ? { keepCuts: true } : {}),
         // One continuous bed carries the speech receipt. Following each line separately
         // would shorten a shot with a quiet tail and shift the cuts that follow it.
         ...(plan.referenceShots && job.voiceMode === 'native_host' && hasSpokenBeats
@@ -3604,22 +3686,23 @@ export class ReplicationPipeline {
 
       // Register produced narration audio (project/assets/voice.m4a or fallbacks) under dedicated voice_track role
       let producedNarrationUrl: string | undefined;
-      if (job.voiceMode === 'clone_narration') {
-        const narration = findProducedNarrationFile(job.workDir);
-        if (narration) {
-          assertNotAborted(signal);
-          if (!this.db.getJob(jobId)) return;
-          const narAsset = this.db.upsertAsset({
-            id: randomUUID(),
-            jobId,
-            role: 'voice_track',
-            filename: narration.filename,
-            relPath: narration.relPath,
-            mime: narration.mime,
-            sizeBytes: statSync(join(job.workDir, narration.relPath)).size,
-          });
-          producedNarrationUrl = `${narAsset.url}?v=${Date.now()}`;
-        }
+      const producedNarration =
+        job.voiceMode === 'clone_narration'
+          ? findProducedNarrationFile(job.workDir)
+          : null;
+      if (job.voiceMode === 'clone_narration' && producedNarration) {
+        assertNotAborted(signal);
+        if (!this.db.getJob(jobId)) return;
+        const narAsset = this.db.upsertAsset({
+          id: randomUUID(),
+          jobId,
+          role: 'voice_track',
+          filename: producedNarration.filename,
+          relPath: producedNarration.relPath,
+          mime: producedNarration.mime,
+          sizeBytes: statSync(join(job.workDir, producedNarration.relPath)).size,
+        });
+        producedNarrationUrl = `${narAsset.url}?v=${Date.now()}`;
       }
 
       // Render final MP4 (always disable cloud sync and strip API secrets)
@@ -3651,8 +3734,66 @@ export class ReplicationPipeline {
           this.log(jobId, 'warn', 'render', p.message);
         }
       }
+      // CLI review records are keyed by exact render bytes, even for a stream-copy remux.
       this.log(jobId, 'info', 'render', '正在比对参考片、检查切点和复核成片…');
       const reviewed = await this.reviewOutput(job, signal, { render: parsedRender ?? undefined, speechShare, portraitFrames });
+      let wave2AudioReport: JobResult['audioMixReport'];
+      let ctaTailSec = 0;
+      const mayMix = producedNarration && job.recipe && job.recipe.audioMix.mode !== 'keep_original';
+      if (mayMix || job.recipe?.captionErase.endCardCta?.enabled) {
+        const quality = reviewed.quality;
+        const mainArtifactHash = quality?.artifactHash;
+        const delivery = await processReviewedDelivery(finalAbs, mainArtifactHash, signal, async staged => {
+          const mainAbs = join(job.workDir, 'project/out/main.mp4');
+          if (mayMix) copyFileSync(staged, mainAbs);
+          wave2AudioReport = await mixWave2AudioPostRender({
+            job,
+            recipe: job.recipe,
+            finalAbs: staged,
+            voiceAbs: producedNarration ? join(job.workDir, producedNarration.relPath) : null,
+            tools: resolved.tools,
+            runner: this.runner,
+            options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
+            onLog: (level, stage, message) => this.log(jobId, level, stage, message),
+          });
+          const mixed = Boolean(wave2AudioReport && wave2AudioReport.engine !== 'off');
+          if (wave2AudioReport?.fallbackReason) {
+            runLimitations.push(wave2AudioReport.fallbackReason);
+            this.log(jobId, 'warn', 'render', wave2AudioReport.fallbackReason);
+          }
+          if (mixed) {
+            const info = await probeMediaInfo(staged, this.runner, ffmpegBin, undefined, signal);
+            if (!info.hasAudio || !info.durationSec || (reviewed.durationSec && Math.abs(info.durationSec - reviewed.durationSec) > .25)) {
+              throw new Error('混音后音轨或时长异常，请检查配音和背景乐。');
+            }
+          }
+          const ctaOut = await appendWave2CtaPostQc({
+            preserveMain: mixed,
+            job,
+            plan,
+            recipe: job.recipe,
+            finalAbs: staged,
+            tools: resolved.tools,
+            runner: this.runner,
+            options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
+            onLog: (level, stage, message) => this.log(jobId, level, stage, message),
+          });
+          if ((mixed || ctaOut.ctaTailSec > 0) && await artifactHash(mainAbs, signal) !== reviewed.quality?.artifactHash) {
+            throw new Error('交付处理期间主片已更改，请重新生成。');
+          }
+          return ctaOut;
+        });
+        ctaTailSec = delivery.result.ctaTailSec;
+        if (quality && delivery.digest !== mainArtifactHash) {
+          quality.fileStamp = delivery.fileStamp;
+          quality.artifactHash = delivery.digest;
+          if (quality.basis) quality.basis = { ...quality.basis, ctaTailSec, mainArtifactHash };
+          reviewed.durationSec = delivery.result.finalDurationSec ??
+            (reviewed.durationSec !== undefined ? Number((reviewed.durationSec + ctaTailSec).toFixed(2)) : undefined);
+        }
+      } else {
+        rmSync(join(job.workDir, 'project/out/main.mp4'), { force: true });
+      }
       for (const reason of reviewed.quality?.reasons ?? []) {
         if (reason.includes('look exit')) runLimitations.push(reason);
         this.log(jobId, 'warn', 'render', reason);
@@ -3674,6 +3815,8 @@ export class ReplicationPipeline {
       assertNotAborted(signal);
 
       const prevResult: JobResult = { ...(latest.result ?? {}) };
+      delete prevResult.ctaTailSec;
+      delete prevResult.audioMixReport;
       delete prevResult.reviewSheetUrl;
       delete prevResult.limitations;
       delete prevResult.speechShare;
@@ -3690,6 +3833,8 @@ export class ReplicationPipeline {
         renderedLayout: layoutStamp(plan),
         ...(producedNarrationUrl ? { clonedWavUrl: producedNarrationUrl } : {}),
         ...(multiLayerArtifacts ? { layerArtifacts: multiLayerArtifacts } : {}),
+        ...(wave2AudioReport ? { audioMixReport: wave2AudioReport } : {}),
+        ...(ctaTailSec > 0 ? { ctaTailSec } : {}),
         ...reviewed,
         ...(speechShare !== undefined ? { speechShare } : {}),
         ...(runLimitations.length > 0 ? { limitations: runLimitations } : {}),

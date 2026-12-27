@@ -45,6 +45,7 @@ export function useRecipeActions({
   confirmSwitch,
 }: UseRecipeActionsParams) {
   const [uploadingLayerId, setUploadingLayerId] = useState<string | null>(null);
+  const [uploadingBgm, setUploadingBgm] = useState(false);
   const [savingRecipe, setSavingRecipe] = useState(false);
 
   const jobRef = useRef(job);
@@ -97,7 +98,11 @@ export function useRecipeActions({
   }, [confirmSwitch]);
 
   const persistRecipe = useCallback(
-    async (next: ReplicationRecipe, actionLabel = '修改替换方案'): Promise<JobRecord | null> => {
+    async (
+      next: ReplicationRecipe,
+      actionLabel = '修改替换方案',
+      overrideVoiceMode?: 'native_host' | 'clone_narration',
+    ): Promise<JobRecord | null> => {
       if (disabled) return null;
       return enqueue(actionLabel, async (current, context) => {
         const jobIdAtStart = current.id;
@@ -107,18 +112,21 @@ export function useRecipeActions({
           const clean = sanitizeRecipeRefs(next, current);
           const synced = legacyFieldsFromRecipe(clean);
           const isSourceEdit = synced.anchorStrategy === 'source_edit';
+          const forceNativeHost = isSourceEdit && clean.audioMix.mode === 'keep_original';
           const patch = isSourceEdit
             ? {
                 recipe: clean,
                 anchorStrategy: 'source_edit' as const,
                 editTarget: synced.editTarget,
-                voiceMode: 'native_host' as const,
+                ...(forceNativeHost ? { voiceMode: 'native_host' as const } : overrideVoiceMode ? { voiceMode: overrideVoiceMode } : {}),
                 editBox: synced.primaryLayer?.editBox ?? null,
                 selectionContext: context,
               }
             : {
                 recipe: clean,
-                anchorStrategy: synced.anchorStrategy,
+                selectionContext: context,
+                anchorStrategy: current.anchorStrategy !== 'source_edit' ? current.anchorStrategy : synced.anchorStrategy,
+                ...(overrideVoiceMode ? { voiceMode: overrideVoiceMode } : {}),
               };
           const { job: updated } = await api.updateJob(jobIdAtStart, patch);
           if (!mountedRef.current || jobRef.current.id !== jobIdAtStart) return null;
@@ -148,7 +156,11 @@ export function useRecipeActions({
       if (existingPerson && (preset === 'portrait_swap' || preset === 'portrait_and_product') && next.layers[0]) {
         next.layers[0].refAssetIds = [existingPerson.id];
       }
-      const updated = await persistRecipe(next, '切换创作场景');
+      const updated = await persistRecipe(
+        next,
+        '切换创作场景',
+        preset === 'overseas_dub' ? 'clone_narration' : undefined,
+      );
       if (updated && mountedRef.current && current.id === jobRef.current.id) {
         onSimpleChange(preset === 'portrait_swap');
       }
@@ -230,14 +242,70 @@ export function useRecipeActions({
     [persistRecipe],
   );
 
+  const uploadCustomBgm = useCallback(
+    async (file: File): Promise<void> => {
+      if (disabled) return;
+      const preflight = computeUploadPreflight('ref_audio', file);
+      if (preflight.error) {
+        onErrorRef.current(preflight.error);
+        return;
+      }
+      await enqueue('上传自定义 BGM', async (current) => {
+        const jobIdAtStart = current.id;
+        const ac = new AbortController();
+        uploadAbortRef.current?.abort();
+        uploadAbortRef.current = ac;
+        setUploadingBgm(true);
+        onErrorRef.current('');
+        let uploadedAssetId: string | null = null;
+        try {
+          const { asset, job: afterUpload } = await api.uploadAsset(jobIdAtStart, 'bgm_audio', file, {
+            revision: current.updatedAt,
+            signal: ac.signal,
+          });
+          uploadedAssetId = asset.id;
+          if (!mountedRef.current || ac.signal.aborted || jobRef.current.id !== jobIdAtStart) {
+            void api.deleteAsset(jobIdAtStart, asset.id).catch(() => undefined);
+            return;
+          }
+          const nextRecipe = structuredClone(deriveRecipeFromLegacyJob(afterUpload));
+          nextRecipe.audioMix.customBgmAssetId = asset.id;
+          nextRecipe.audioMix.mode = 'custom_bgm';
+          const { job: updated } = await api.updateJob(jobIdAtStart, {
+            recipe: nextRecipe,
+            selectionContext: selectionContext(afterUpload),
+            anchorStrategy: afterUpload.anchorStrategy,
+          });
+          if (!mountedRef.current || ac.signal.aborted || jobRef.current.id !== jobIdAtStart) return;
+          uploadedAssetId = null;
+          jobRef.current = updated;
+          onJobUpdatedRef.current(updated);
+        } catch (err) {
+          if (uploadedAssetId) {
+            void api.deleteAsset(jobIdAtStart, uploadedAssetId).catch(() => undefined);
+          }
+          if (!ac.signal.aborted && mountedRef.current && jobRef.current.id === jobIdAtStart) {
+            onErrorRef.current(err instanceof Error ? err.message : String(err));
+          }
+        } finally {
+          if (uploadAbortRef.current === ac) uploadAbortRef.current = null;
+          if (mountedRef.current) setUploadingBgm(false);
+        }
+      });
+    },
+    [disabled, enqueue],
+  );
+
   return {
     activeRecipe,
     uploadingLayerId,
+    uploadingBgm,
     savingRecipe,
-    isRecipeBusy: savingRecipe || Boolean(uploadingLayerId),
+    isRecipeBusy: savingRecipe || Boolean(uploadingLayerId) || uploadingBgm,
     persistRecipe,
     selectScenarioPreset,
     uploadLayerImage,
+    uploadCustomBgm,
     deleteLayerAsset,
     saveLayerBox,
   };

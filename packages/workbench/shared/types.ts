@@ -154,6 +154,7 @@ export interface PlannedShot {
   sourceClipId?: string;
   beatStartIndex?: number;
   beatEndIndex?: number;
+  speakingOnCamera?: boolean;
 }
 
 export interface ReferenceShot {
@@ -242,7 +243,7 @@ export interface CostEstimate {
 
 /** Include unpriced requests: switching models or voice mode also needs fresh confirmation. */
 export function productionQuoteKey(job: Pick<JobRecord, 'models' | 'voiceMode' | 'estimate'> &
-  Partial<Pick<JobRecord, 'anchorStrategy' | 'plan' | 'assets' | 'editTarget' | 'editBox' | 'recipe'>>,
+  Partial<Pick<JobRecord, 'anchorStrategy' | 'plan' | 'assets' | 'editTarget' | 'editBox' | 'recipe' | 'refAudioText'>>,
   config?: Pick<WorkbenchPublicConfig, 'defaults' | 'baseUrl'> | null): string {
   const { models, estimate, voiceMode } = job;
   const defaults = config?.defaults;
@@ -263,6 +264,7 @@ export function productionQuoteKey(job: Pick<JobRecord, 'models' | 'voiceMode' |
     config?.baseUrl,
     models.video || defaults?.video, models.videoResolution || defaults?.videoResolution,
     voiceMode, voiceMode === 'clone_narration' ? models.tts || defaults?.tts : null,
+    ...(voiceMode === 'clone_narration' ? [job.assets?.find(a => a.role === 'ref_audio')?.id, job.refAudioText] : []),
     estimate?.currency, estimate?.totalCny, estimate?.omittedCosts,
     estimate?.items.map(item => [item.clipId, item.model, item.detail, item.estimatedCny]),
   ]);
@@ -435,7 +437,15 @@ export interface QualityReport {
   policyVersion?: number;
   motionEvents?: EventCounts;
   shots?: ShotQuality[];
-  basis?: { shotCount: number; referenceDurationSec: number; spoken: boolean; strict: boolean; portraitFrames?: { adapted: number; total: number; fps?: number; artifactHash?: string; risks?: PortraitRisk[] } };
+  basis?: {
+    shotCount: number;
+    referenceDurationSec: number;
+    spoken: boolean;
+    strict: boolean;
+    ctaTailSec?: number;
+    mainArtifactHash?: string;
+    portraitFrames?: { adapted: number; total: number; fps?: number; artifactHash?: string; risks?: PortraitRisk[] };
+  };
   source?: 'render' | 'studio';
   fileStamp?: string;
   visualStamp?: string;
@@ -474,6 +484,20 @@ export interface JobResult {
   anchorPromptStale?: boolean;
   renderedVoiceMode?: VoiceMode;
   layerArtifacts?: Record<string, { label: string; clipUrl?: string; sha256?: string; status: 'done' | 'failed'; adapted?: number }>;
+  audioMixReport?: {
+    engine: 'local_demucs' | 'custom_cmd' | 'ffmpeg_duck' | 'custom_bgm' | 'off';
+    bgmGainDb: number;
+    duckApplied: boolean;
+    fallbackReason?: string;
+  };
+  captionEraseApplied?: {
+    engine: 'lama' | 'opencv_inpaint' | 'none';
+    erasedCount: number;
+    keyframesUsed: number;
+    elapsedSec: number;
+    fallbackReason?: string;
+  };
+  ctaTailSec?: number;
 }
 
 export interface JobAsset {
@@ -536,6 +560,8 @@ export interface WorkbenchPublicConfig {
     asr: boolean;
     ocr: boolean;
     vision?: boolean;
+    audioSep?: boolean;
+    lama?: boolean;
     genAdapter: boolean;
     ttsAdapter: boolean;
   };
@@ -569,6 +595,7 @@ export interface EditPreflightLayerItem {
 }
 
 export interface EditPreflight {
+  narrationModel?: string;
   ticket: string;
   mode: 'quoted' | 'legacy' | 'cached';
   strategy?: 'single' | 'layered_mux' | 'joint_single_call';
@@ -578,6 +605,7 @@ export interface EditPreflight {
   reserve?: string;
   expiresAt?: string;
   warning?: string;
+  supportsReferenceAudios?: boolean;
 }
 
 export interface EditSuccess {

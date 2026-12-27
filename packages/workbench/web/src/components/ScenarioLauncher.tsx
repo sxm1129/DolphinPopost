@@ -18,6 +18,7 @@ const WELCOME_CTA: Record<LauncherPresetId, string> = {
   product_swap: '+ 新建一键换品任务',
   portrait_and_product: '+ 新建换人+换品任务',
   viral_remake: '+ 新建爆款复刻任务',
+  overseas_dub: '+ 新建出海换声任务',
 };
 
 const DISPLAY_TITLE: Record<LauncherPresetId, string> = {
@@ -25,6 +26,7 @@ const DISPLAY_TITLE: Record<LauncherPresetId, string> = {
   product_swap: '一键换品（4–15s）',
   portrait_and_product: '同片换人 + 换品（4–15s）',
   viral_remake: '按镜头爆款复刻（改脚本/配音/分屏，最长 60s）',
+  overseas_dub: '出海翻译换声（保 BGM · 擦字幕）',
 };
 
 const SELECTOR_ORDER: readonly LauncherPresetId[] = [
@@ -32,6 +34,7 @@ const SELECTOR_ORDER: readonly LauncherPresetId[] = [
   'portrait_swap',
   'product_swap',
   'portrait_and_product',
+  'overseas_dub',
 ];
 
 const SELECTOR_IDS: Record<LauncherPresetId, string> = {
@@ -39,6 +42,7 @@ const SELECTOR_IDS: Record<LauncherPresetId, string> = {
   portrait_swap: 'step1-portrait',
   product_swap: 'step1-product-swap',
   portrait_and_product: 'step1-portrait-and-product',
+  overseas_dub: 'step1-overseas-dub',
 };
 
 export function ScenarioLauncher({

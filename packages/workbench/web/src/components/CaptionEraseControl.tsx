@@ -1,0 +1,234 @@
+import { useEffect, useId, useState } from 'react';
+import type { ReplicationRecipe } from '../../../shared/recipe.ts';
+import type { WorkbenchPublicConfig } from '../../../shared/types.ts';
+import './ScenarioLauncher.css';
+
+interface Props {
+  recipe: ReplicationRecipe;
+  config: WorkbenchPublicConfig | null;
+  disabled?: boolean;
+  onChange: (next: ReplicationRecipe) => void;
+}
+
+const ROLE_LABELS: Record<string, string> = {
+  caption: '字幕',
+  title: '标题',
+  label: '角标',
+  watermark: '水印',
+  'in-picture': '画面内原字',
+};
+
+export function CaptionEraseControl({ recipe, config, disabled = false, onChange }: Props) {
+  const baseId = useId();
+  const { captionErase } = recipe;
+  const cta = captionErase.endCardCta ?? { enabled: false, title: '', subtitle: '', durationSec: 2 };
+  const [titleDraft, setTitleDraft] = useState(cta.title);
+  const [subDraft, setSubDraft] = useState(cta.subtitle);
+
+  useEffect(() => {
+    setTitleDraft(cta.title);
+  }, [cta.title]);
+
+  useEffect(() => {
+    setSubDraft(cta.subtitle);
+  }, [cta.subtitle]);
+
+  const hasVision = config?.tools.vision;
+  const hasLama = Boolean(config?.tools.lama);
+  const badgeLabel =
+    config === null
+      ? '检测中…'
+      : hasVision === false
+        ? '视觉环境未就绪（跳过擦除）'
+        : hasLama
+          ? '本地 LaMa 关键帧可用'
+          : 'OpenCV 修复回退';
+  const updateCaption = (patch: Partial<ReplicationRecipe['captionErase']>) => {
+    const nextCta =
+      patch.endCardCta !== undefined
+        ? patch.endCardCta
+        : recipe.captionErase.endCardCta || titleDraft || subDraft
+          ? {
+              enabled: cta.enabled,
+              title: titleDraft,
+              subtitle: subDraft,
+              durationSec: cta.durationSec,
+              ...(cta.imageAssetId ? { imageAssetId: cta.imageAssetId } : {}),
+            }
+          : undefined;
+    onChange({
+      ...recipe,
+      captionErase: {
+        ...recipe.captionErase,
+        ...patch,
+        ...(nextCta ? { endCardCta: nextCta } : {}),
+      },
+    });
+  };
+
+  const updateCta = (patch: Partial<NonNullable<ReplicationRecipe['captionErase']['endCardCta']>>) => {
+    updateCaption({
+      endCardCta: {
+        enabled: cta.enabled,
+        title: titleDraft,
+        subtitle: subDraft,
+        durationSec: cta.durationSec,
+        ...(cta.imageAssetId ? { imageAssetId: cta.imageAssetId } : {}),
+        ...patch,
+      },
+    });
+  };
+
+  const toggleBox = (boxId: string, erase: boolean) => {
+    updateCaption({
+      boxes: captionErase.boxes.map((b) => (b.id === boxId ? { ...b, erase } : b)),
+    });
+  };
+
+  const activeEraseCount = captionErase.boxes.filter((b) => b.erase).length;
+
+  return (
+    <section className="wb-card" aria-label="硬字幕擦除与片尾 CTA" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div className="wb-row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <strong>硬字幕擦除与片尾 CTA</strong>
+        <span className={`wb-badge ${hasLama && hasVision !== false ? 'wb-badge-accent' : 'wb-badge-muted'}`}>
+          {badgeLabel}
+        </span>
+      </div>
+
+      <label className={`wb-slot-check${captionErase.enabled ? ' active' : ''}`} htmlFor={`${baseId}-erase-enabled`}>
+        <input
+          id={`${baseId}-erase-enabled`}
+          name="captionEraseEnabled"
+          type="checkbox"
+          checked={captionErase.enabled}
+          disabled={disabled}
+          onChange={(e) => updateCaption({ enabled: e.target.checked })}
+        />
+        <span>擦除原片烧录硬字幕 / 角标（免费本地 ROI 关键帧推理 ≤24 次 / ≤60s，默认保护画面内广告/包装字）</span>
+      </label>
+
+      {captionErase.enabled && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {captionErase.boxes.length === 0 ? (
+            <p className="wb-muted" style={{ margin: 0, fontSize: 12 }}>
+              拆解分析后将自动读取 ref/text.json 中的文字框与角色分类（caption / title / label / watermark / in-picture），届时可在此逐框微调。
+            </p>
+          ) : (
+            <>
+              <div className="wb-muted" style={{ fontSize: 12 }}>
+                已识别 {captionErase.boxes.length} 条文字框，当前勾选擦除 {activeEraseCount} 条：
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 200, overflowY: 'auto' }}>
+                {captionErase.boxes.map((box) => {
+                  const cid = `${baseId}-box-${box.id}`;
+                  return (
+                    <label key={box.id} htmlFor={cid} className="wb-row" style={{ gap: 8, alignItems: 'center', fontSize: 13 }}>
+                      <input
+                        id={cid}
+                        name={`eraseBox-${box.id}`}
+                        type="checkbox"
+                        checked={box.erase}
+                        disabled={disabled}
+                        onChange={(e) => toggleBox(box.id, e.target.checked)}
+                      />
+                      <span className={`wb-badge ${box.role === 'in-picture' ? 'wb-badge-muted' : 'wb-badge-accent'}`}>
+                        {ROLE_LABELS[box.role] ?? box.role}
+                      </span>
+                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {box.text || `帧 ${box.startFrame}–${box.endFrame}`}
+                      </span>
+                      <span className="wb-muted" style={{ fontSize: 11 }}>
+                        {box.startFrame}–{box.endFrame}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      <hr style={{ border: 0, borderTop: '1px solid var(--border)', margin: '2px 0' }} />
+
+      <label className={`wb-slot-check${cta.enabled ? ' active' : ''}`} htmlFor={`${baseId}-cta-enabled`}>
+        <input
+          id={`${baseId}-cta-enabled`}
+          name="endCardCtaEnabled"
+          type="checkbox"
+          checked={cta.enabled}
+          disabled={disabled}
+          onChange={(e) => updateCta({ enabled: e.target.checked })}
+        />
+        <span>在主片质检通过后无损拼接品牌尾帧 CTA 卡片（不干扰原片切点与时长质检）</span>
+      </label>
+
+      {cta.enabled && (
+        <div className="wb-grid-2" style={{ gap: 10 }}>
+          <div className="wb-field">
+            <label htmlFor={`${baseId}-cta-title`}>CTA 主标题</label>
+            <input
+              id={`${baseId}-cta-title`}
+              name="endCardCtaTitle"
+              type="text"
+              className="wb-input"
+              maxLength={60}
+              placeholder="例如：限时体验 · 点击下方链接"
+              value={titleDraft}
+              disabled={disabled}
+              onChange={(e) => setTitleDraft(e.target.value)}
+              onBlur={() => {
+                if (titleDraft !== cta.title) updateCta({ title: titleDraft });
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && titleDraft !== cta.title) updateCta({ title: titleDraft });
+              }}
+            />
+          </div>
+
+          <div className="wb-field">
+            <label htmlFor={`${baseId}-cta-sub`}>CTA 副标题</label>
+            <input
+              id={`${baseId}-cta-sub`}
+              name="endCardCtaSubtitle"
+              type="text"
+              className="wb-input"
+              maxLength={120}
+              placeholder="例如：官方正品保障 · 顺丰直发"
+              value={subDraft}
+              disabled={disabled}
+              onChange={(e) => setSubDraft(e.target.value)}
+              onBlur={() => {
+                if (subDraft !== cta.subtitle) updateCta({ subtitle: subDraft });
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && subDraft !== cta.subtitle) updateCta({ subtitle: subDraft });
+              }}
+            />
+          </div>
+
+          <div className="wb-field">
+            <label htmlFor={`${baseId}-cta-dur`}>尾帧时长：{cta.durationSec} 秒</label>
+            <input
+              id={`${baseId}-cta-dur`}
+              name="endCardCtaDurationSec"
+              type="range"
+              min={1}
+              max={5}
+              step={0.5}
+              value={cta.durationSec}
+              disabled={disabled}
+              onChange={(e) => updateCta({ durationSec: Number(e.target.value) })}
+            />
+          </div>
+          {!titleDraft.trim() && (
+            <span className="wb-muted" style={{ fontSize: 12, gridColumn: '1 / -1' }}>
+              主标题留空时渲染将默认使用「了解更多」，建议填写简短行动号召文案。
+            </span>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

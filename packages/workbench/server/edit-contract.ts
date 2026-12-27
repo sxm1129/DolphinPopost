@@ -6,10 +6,11 @@ import type { EditPreflight, EditPreflightLayerItem, JobRecord, JobPlan } from '
 import { assessDirectEdit } from '../shared/portrait-model.ts';
 import type { ResolvedWorkbenchConfig as Config } from './config.ts';
 import { listGroupedModels, normalizeMaasBaseUrl, readResponseTextLimited } from './maas-client.ts';
+import { supportsReferenceAudiosFromProfile } from './lip-sync-policy.ts';
 import { aggregateLayerPreflights, buildLayerExecutionSpecs } from './multi-layer-orchestrator.ts';
 import { defaultChildRunner, type ChildRunner } from './pipeline.ts';
 import { prepareLayerReferenceImages } from './product-edit.ts';
-import { sourceEditRequest } from './source-edit.ts';
+import { effectiveSourceClipRel, sourceEditRequest } from './source-edit.ts';
 import { sha256File } from './file-hash.ts';
 
 type RecordValue = Record<string, unknown>;
@@ -87,7 +88,7 @@ export function editFingerprint(job: JobRecord, plan: JobPlan, edit: Edit, confi
     prompt: edit.prompt, seconds: edit.seconds, aspect: edit.aspect, audio: generateAudio,
     editInputKey: plan.editInputKey, firstFrameSha256: null, refAudioSha256,
     images: edit.images.map(fingerprintLocalMedia),
-    refClipSha256: sha256File(join(job.workDir, 'inputs/ref-clip.mp4')),
+    refClipSha256: sha256File(join(job.workDir, effectiveSourceClipRel(job))),
   }).slice(0,16);
 }
 
@@ -267,7 +268,8 @@ export class EditTickets {
   private active = new Map<string, { view: EditPreflight; binding: string; approval: EditApproval }>();
 
   private binding(job: JobRecord, config: Config, redo: readonly string[], redoLayers: readonly string[] = []) {
-    return hash([job.id, job.plan, job.recipe, job.models, job.estimate, config.baseUrl, config.apiKey, config.defaults, redo, redoLayers]);
+    return hash([job.id, job.plan, job.recipe, job.models, job.estimate, job.voiceMode,
+      job.assets?.find(a => a.role === 'ref_audio')?.id, job.refAudioText, config.baseUrl, config.apiKey, config.defaults, redo, redoLayers]);
   }
 
   take(job: JobRecord, config: Config, redo: readonly string[], ticket: unknown, redoLayers: readonly string[] = []) {
@@ -303,7 +305,9 @@ export class EditTickets {
         approvalExtras?.expiresMs ??
         (approvalExtras?.quote ? Date.parse(approvalExtras.quote.expiresAt) : Date.now() + 120_000);
       if (!Number.isFinite(expires) || expires <= Date.now()) throw new Error('报价已过期，请重新预检。');
-      const view = { ...result, expiresAt: new Date(expires).toISOString(), ticket: randomUUID() };
+      const view = { ...result,
+        ...(job.voiceMode === 'clone_narration' ? { narrationModel: job.models.tts || config.defaults.tts } : {}),
+        expiresAt: new Date(expires).toISOString(), ticket: randomUUID() };
       const { expiresMs: _ignored, ...rest } = approvalExtras ?? {};
       this.active.set(job.id, { view, binding, approval: { mode: view.mode, expires, ...rest } });
       return view;
@@ -332,6 +336,7 @@ export class EditTickets {
       const profile = await request(config, 'integration-profile', { model }, signal, send);
       const rawMaxImages = fieldMap(profile?.media_limits).max_images;
       const maxGatewayImages = typeof rawMaxImages === 'number' && rawMaxImages >= 1 ? rawMaxImages : null;
+      const supportsReferenceAudios = supportsReferenceAudiosFromProfile(profile);
 
       const specs = await buildLayerExecutionSpecs({
         job,
@@ -396,15 +401,18 @@ export class EditTickets {
       }
 
       const agg = aggregateLayerPreflights(items, 'layered_mux');
-      return issue(agg, {
-        maxGatewayImages,
-        ...(agg.mode === 'quoted'
-          ? {
-              layerQuotes,
-              expiresMs: earliestExpiry,
-            }
-          : {}),
-      });
+      return issue(
+        { ...agg, supportsReferenceAudios },
+        {
+          maxGatewayImages,
+          ...(agg.mode === 'quoted'
+            ? {
+                layerQuotes,
+                expiresMs: earliestExpiry,
+              }
+            : {}),
+        },
+      );
     }
 
     const output = join(job.workDir,'project/assets/source-edit.mp4');
@@ -455,6 +463,7 @@ export class EditTickets {
     const profile = await request(config,'integration-profile',{model},signal,send);
     const rawMaxImages = fieldMap(profile?.media_limits).max_images;
     const maxGatewayImages = typeof rawMaxImages === 'number' && rawMaxImages >= 1 ? rawMaxImages : null;
+    const supportsReferenceAudios = supportsReferenceAudiosFromProfile(profile);
 
     // Normalize oversized (>2MB / >1536px) reference images and stitch multi-angle single-layer product refs if max_images===1.
     const editInputRaw = sourceEditRequest(job, plan);
@@ -519,6 +528,7 @@ export class EditTickets {
         estimated: validated.estimated,
         reserve: validated.reserve,
         warning,
+        supportsReferenceAudios,
       },
       {
         maxGatewayImages,

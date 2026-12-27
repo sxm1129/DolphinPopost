@@ -11,6 +11,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
@@ -48,6 +49,9 @@ export interface ResolvedToolPaths {
   asrCmd: string | null;
   ocrCmd: string | null;
   vision?: { python: string; model: string };
+  audioPython?: string | null;
+  audioSepCmd?: string | null;
+  lamaModelPath?: string | null;
   ffmpegBin: string;
   ffmpegAvailable: boolean;
 }
@@ -636,6 +640,8 @@ export function detectTools(
     env.POPOST_OCR_CMD ?? '',
     env.POPOST_VISION_PYTHON ?? '',
     env.POPOST_VISION_MODEL ?? '',
+    env.POPOST_AUDIO_PYTHON ?? '',
+    env.POPOST_AUDIO_SEP_CMD ?? '',
     env.CONDA_PREFIX ?? '',
     env.HF_HOME ?? '',
     env.HF_HUB_CACHE ?? '',
@@ -681,6 +687,18 @@ export function detectTools(
     ((model || cached) && existsSync(conda) ? conda : null);
   const ffmpegAvailable = detectCommand(ffmpegBin, ['-version']);
 
+  const audioPythonRaw = asTrimmedString(env.POPOST_AUDIO_PYTHON) || findVenvPython(home, 'popost-audio');
+  const audioPython = audioPythonRaw && /[\\/]/.test(audioPythonRaw) ? localPath(audioPythonRaw) : (audioPythonRaw || null);
+  const audioSepCmd = asTrimmedString(env.POPOST_AUDIO_SEP_CMD) || null;
+  const lamaCandidate = join(home, '.cache/popost/lama_fp32.onnx');
+  const lamaModelPath = (() => {
+    try {
+      return existsSync(lamaCandidate) && statSync(lamaCandidate).size === 208044816 ? lamaCandidate : null;
+    } catch {
+      return null;
+    }
+  })();
+
   const value: ResolvedToolPaths = {
     repoRoot,
     cliPath,
@@ -692,6 +710,9 @@ export function detectTools(
       python: /[\\/]/.test(python) ? localPath(python) : python,
       model: model ? localPath(model) : '',
     } } : {}),
+    audioPython,
+    audioSepCmd,
+    lamaModelPath,
     ffmpegBin,
     ffmpegAvailable,
   };
@@ -866,6 +887,8 @@ export class ConfigStore {
         asr: Boolean(resolved.tools.asrCmd),
         ocr: Boolean(resolved.tools.ocrCmd),
         vision: Boolean(resolved.tools.vision),
+        audioSep: Boolean(resolved.tools.audioSepCmd || resolved.tools.audioPython),
+        lama: Boolean(resolved.tools.lamaModelPath),
         genAdapter: existsSync(resolved.tools.genAdapterPath),
         ttsAdapter: existsSync(resolved.tools.ttsAdapterPath),
       },

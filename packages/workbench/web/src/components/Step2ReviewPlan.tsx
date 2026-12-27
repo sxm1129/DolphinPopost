@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { EDIT_RULE, MAX_PLANNED_CLIPS, productionQuoteKey, sourceEditLayers } from '../../../shared/types.ts';
+import { EDIT_RULE, MAX_PLANNED_CLIPS, productionQuoteKey, selectionContext, sourceEditLayers } from '../../../shared/types.ts';
+import { hasStructuralRecipeChange, isSourceDub, requiresNarration, type ReplicationRecipe } from '../../../shared/recipe.ts';
 import { defaultVideoModel, pickSupportedVideoResolution, resolveVideoModel } from '../../../shared/portrait-model.ts';
 import type {
   AnchorStrategy,
@@ -29,6 +30,7 @@ import { EditPreflightReview } from './EditPreflightReview.tsx';
 import { useConfirmDialog } from './ConfirmDialog.tsx';
 import { TrackReview } from './EditSelection.tsx';
 import { MultiLayerPlanReview } from './MultiLayerPlanReview.tsx';
+import { CaptionEraseControl } from './CaptionEraseControl.tsx';
 
 export const MAX_ANCHOR_PROMPT_LEN = 2000;
 
@@ -100,6 +102,7 @@ export interface ConfirmBlockersInput {
   hasAnchorAsset: boolean;
   anchorStrategy: AnchorStrategy;
   savedAnchorStrategy?: AnchorStrategy;
+  recipe?: ReplicationRecipe | null;
   voiceMode: VoiceMode;
   hasRefAudio: boolean;
   plan: PlanWithMeta;
@@ -188,6 +191,10 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
 } {
   const blockers: string[] = [];
   const sourceEdit = input.anchorStrategy === 'source_edit';
+  const dub = isSourceDub(input.anchorStrategy, input.recipe);
+  if (requiresNarration(input.anchorStrategy, input.recipe) && input.voiceMode !== 'clone_narration') {
+    blockers.push('当前音轨策略需要克隆旁白，请选择克隆旁白并上传参考声音');
+  }
   const maxClipSec = input.plan.maxClipSec ?? 15;
   const hostShots = input.plan.shots.filter((s) => s.kind === 'host_talk');
   const hostTotalSec = hostShots.reduce(
@@ -213,12 +220,12 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
   const switchingFromRawOriginal =
     input.savedAnchorStrategy === 'raw_original' && input.anchorStrategy !== 'raw_original';
   const missingAnchor =
-    !sourceEdit &&
+    !sourceEdit && !dub &&
     input.hasPersonImage &&
     input.anchorStrategy !== 'raw_original' &&
     (!input.hasAnchorAsset || switchingFromRawOriginal);
   const anchorPromptStale =
-    !sourceEdit &&
+    !sourceEdit && !dub &&
     input.hasPersonImage &&
     input.hasAnchorAsset &&
     !switchingFromRawOriginal &&
@@ -227,10 +234,11 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
 
   if (sourceEdit) {
     const shot = hostShots[0];
+    const allowVoiceReplace = Boolean(input.recipe && input.recipe.audioMix.mode !== 'keep_original');
     if (!input.hasPersonImage || !input.hasRefClip || !input.plan.editInputKey ||
-      !input.plan.planVersion || input.voiceMode !== 'native_host' ||
+      !input.plan.planVersion || (input.voiceMode !== 'native_host' && !allowVoiceReplace) ||
       input.plan.shots.length !== 1 || shot?.id !== 'source-edit' ||
-      input.plan.referenceShots || input.plan.hasSplitScreen || input.plan.beats.length ||
+      input.plan.referenceShots || input.plan.hasSplitScreen || (!allowVoiceReplace && input.plan.beats.length) ||
       shot.seconds !== Math.ceil(input.plan.referenceDurationSec) ||
       input.plan.referenceDurationSec < 4 || input.plan.referenceDurationSec > maxClipSec) {
       blockers.push('请返回步骤①检查原视频与目标图，重新分析后再编辑');
@@ -262,7 +270,7 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
     if (!input.config.baseUrl.trim() || !input.config.hasApiKey) {
       blockers.push('尚未配置 MaaS Base URL 或 API Key，请先在右上角完成设置');
     }
-    if (!effectiveVideo) {
+    if (!dub && !effectiveVideo) {
       blockers.push('尚未配置视频生成模型');
     }
     if (input.voiceMode === 'clone_narration' && !effectiveTts) {
@@ -371,6 +379,7 @@ export function Step2ReviewPlan({
 }: Props) {
   const serverPlan = job.plan as PlanWithMeta | null;
   const sourceEdit = job.anchorStrategy === 'source_edit';
+  const dub = isSourceDub(job.anchorStrategy, job.recipe);
   const refClip = job.assets?.find(a => a.role === 'ref_clip');
   const editQuote = sourceEdit ? productionQuoteKey(job, config) : null;
 
@@ -385,6 +394,7 @@ export function Step2ReviewPlan({
   const [videoResolution, setVideoResolution] = useState<JobModels['videoResolution']>(job.models.videoResolution);
   const [rewriteWarningAcked, setRewriteWarningAcked] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [savingCaptions, setSavingCaptions] = useState(false);
   const [regenLoading, setRegenLoading] = useState(false);
   const [producing, setProducing] = useState(false);
   const [showCostConfirm, setShowCostConfirm] = useState(false);
@@ -397,7 +407,7 @@ export function Step2ReviewPlan({
   const confirmDialog = useConfirmDialog();
 
   const isLocked = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
-  const editDisabled = isLocked || producing || showCostConfirm || (sourceEdit && saving);
+  const editDisabled = isLocked || savingCaptions || producing || showCostConfirm || (sourceEdit && saving);
   const hasPersonImage = Boolean(job.assets?.some((a) => a.role === 'person_image'));
   const liveRefIds = new Set(
     (job.assets ?? [])
@@ -631,6 +641,7 @@ export function Step2ReviewPlan({
   }, [job.models.videoResolution]);
 
   const anyDirty = isDirty || metaDirty || voiceModeDirty;
+  const pendingDraft = anyDirty || Object.keys(secondaryTimeDrafts).length > 0;
 
   useEffect(() => {
     if (!anyDirty || isLocked) return;
@@ -1169,8 +1180,8 @@ export function Step2ReviewPlan({
   const hostShot = hostShots[0];
   const layeredMux = plan.layerStrategyResolved === 'layered_mux';
   const layerCount = sourceEditLayers(plan, job.recipe).length;
-  const staleLayerQuote = layerCount > 0 && job.estimate && job.estimate.items.length !== layerCount;
-  const canRedo = !sourceEdit && Boolean(job.result?.outputMp4Url);
+  const staleLayerQuote = layerCount > 0 && job.estimate && job.estimate.items.filter(i => i.clipId === 'source-edit').length !== layerCount;
+  const canRedo = !dub && !sourceEdit && Boolean(job.result?.outputMp4Url);
   const activeClips = plan.shots.filter((s) => isActiveClip(plan, s));
   const redoClipIds = canRedo ? activeClips.filter((s) => redoSelection.includes(s.id)).map((s) => s.id) : [];
   const needsCostConfirmModal = sourceEdit || requiresMultiShotCostConfirm(plan) || redoClipIds.length > 0;
@@ -1192,6 +1203,7 @@ export function Step2ReviewPlan({
     hasAnchorAsset,
     anchorStrategy,
     savedAnchorStrategy: job.anchorStrategy,
+    recipe: job.recipe,
     voiceMode,
     hasRefAudio,
     plan,
@@ -1340,13 +1352,13 @@ export function Step2ReviewPlan({
 
       {sourceEdit ? (
         <div className="wb-card">
-          <div className="wb-card-title">
-            <span>整段编辑 · 原片 {plan.shotCount} 镜 · {plan.referenceDurationSec.toFixed(1)}s</span>
-            {(!layeredMux || metaDirty) && <button type="button" className="wb-btn wb-btn-sm"
-              onClick={() => void savePlanInternal()} disabled={saving || editDisabled}>
-              {saving ? '保存中...' : '保存修改'}
-            </button>}
-          </div>
+        <div className="wb-card-title">
+          <span>整段编辑 · 原片 {plan.shotCount} 镜 · {plan.referenceDurationSec.toFixed(1)}s</span>
+          {(!layeredMux || metaDirty) && <button type="button" className="wb-btn wb-btn-sm"
+            onClick={() => void savePlanInternal()} disabled={saving || editDisabled}>
+            {saving ? '保存中...' : '保存修改'}
+          </button>}
+        </div>
           {plan.director && <DirectorReview key={plan.planVersion} plan={plan.director} track={plan.editTrack} clip={refClip} />}
           {gapWarning}
           <details className="dir-plan" open={!plan.director || undefined}>
@@ -1808,9 +1820,78 @@ export function Step2ReviewPlan({
       </div>
       </>}
 
+      {job.recipe &&
+        (job.recipe.captionErase.enabled ||
+          job.recipe.captionErase.boxes.length > 0 ||
+          Boolean(job.recipe.captionErase.endCardCta?.enabled)) && (
+          <>
+          {pendingDraft && <div role="status" className="wb-muted">请先保存计划修改，再调整字幕和片尾设置。</div>}
+          <CaptionEraseControl
+            recipe={job.recipe}
+            config={config ?? null}
+            disabled={editDisabled || saving || pendingDraft}
+            onChange={(next) => {
+              const current = job;
+              const context = selectionContext(current);
+              const jobIdAtStart = current.id;
+              const run = inFlightRef.current.then(async () => {
+                if (!mountedRef.current || isLockedRef.current || producingRef.current) return false;
+                const structural = hasStructuralRecipeChange(current.recipe, next);
+                const hasArtifacts = Boolean(
+                  current.plan || current.result?.outputMp4Url || current.result?.anchorImageUrl,
+                );
+                if (structural && hasArtifacts) {
+                  const ok = await confirmDialog({
+                    title: '确认修改字幕擦除设置？',
+                    message: '修改硬字幕擦除开关会清空当前已有分析计划、定妆照或成片（并关闭已打开的 Studio），确定继续吗？',
+                    confirmLabel: '确认继续',
+                    cancelLabel: '取消',
+                    danger: true,
+                  });
+                  if (!ok || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current) {
+                    return false;
+                  }
+                }
+                if (isDirtyRef.current || context !== selectionContext(jobRef.current)) {
+                  onErrorRef.current('任务已更新，请核对字幕设置后重试。');
+                  return false;
+                }
+                pendingSaveCountRef.current += 1;
+                setSavingCaptions(true);
+                setSaving(true);
+                try {
+                  const { job: updated } = await api.updateJob(jobIdAtStart, {
+                    recipe: next,
+                    anchorStrategy: current.anchorStrategy,
+                    selectionContext: context,
+                  });
+                  if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
+                    jobRef.current = updated;
+                    onJobUpdatedRef.current(updated);
+                  }
+                  return true;
+                } catch (err) {
+                  if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
+                    onErrorRef.current(err instanceof Error ? err.message : String(err));
+                  }
+                  return false;
+                } finally {
+                  if (mountedRef.current) setSavingCaptions(false);
+                  pendingSaveCountRef.current = Math.max(0, pendingSaveCountRef.current - 1);
+                  if (mountedRef.current && pendingSaveCountRef.current === 0) {
+                    setSaving(false);
+                  }
+                }
+              });
+              inFlightRef.current = run;
+            }}
+          />
+          </>
+        )}
+
       <div className="wb-card">
         <div className="wb-card-title">
-          <span>{sourceEdit ? 'MaaS 整段编辑预估费用' : '配音模式 & MaaS 生视频预估费用'}</span>
+          <span>{dub ? '出海换声 · 配音预估费用' : sourceEdit ? 'MaaS 整段编辑预估费用' : '配音模式 & MaaS 生视频预估费用'}</span>
           {job.estimate && !staleLayerQuote && (
             <span className="wb-badge wb-badge-warn">
               {job.estimate.totalCny !== null
@@ -1820,7 +1901,7 @@ export function Step2ReviewPlan({
           )}
         </div>
 
-        <div className="wb-grid-2">
+        {dub ? <p>沿用裁切原片画面，不生成付费视频。配音单独计费，不驱动口型。</p> : <div className="wb-grid-2">
           <div className="wb-field">
             <label className="wb-label" htmlFor="step2-model-video">
               视频生成模型
@@ -1935,9 +2016,9 @@ export function Step2ReviewPlan({
               );
             })()}
           </div>
-        </div>
+        </div>}
 
-        {!sourceEdit && <div className="wb-radio-group">
+        {(!sourceEdit || Boolean(job.recipe && job.recipe.audioMix.mode !== 'keep_original')) && <div className="wb-radio-group">
           <label className={`wb-radio-card ${voiceMode === 'native_host' ? 'active' : ''}`}>
             <input
               id={`step2-voice-mode-native-${job.id}`}
@@ -1963,6 +2044,14 @@ export function Step2ReviewPlan({
             <span>克隆旁白模式（全程用克隆声音配音）</span>
           </label>
         </div>}
+
+        {job.recipe &&
+          job.recipe.audioMix.mode !== 'keep_original' &&
+          plan.shots.some((s) => s.speakingOnCamera) && (
+            <div className="wb-alert-warn" role="status">
+              检测到正面口播镜头。当前仅叠加新配音，即使模型支持音频参考也不会驱动口型，声音可能与画面不一致。
+            </div>
+          )}
 
         {gate.missingCloneAudio && (
           <div className="wb-alert-warn">
@@ -2111,7 +2200,7 @@ export function Step2ReviewPlan({
                 <>
                   <div className="wb-modal-body">
                     {modalNotices}
-                    <ClipCostReview plan={plan} activeClips={activeClips} estimate={job.estimate} redoClipIds={redoClipIds} />
+                    {dub ? <strong>沿用原片画面，仅合成付费旁白 · {job.models.tts || config?.defaults.tts}</strong> : <ClipCostReview plan={plan} activeClips={activeClips} estimate={job.estimate} redoClipIds={redoClipIds} />}
                   </div>
                   <div className="wb-modal-foot">
                     <div className="wb-row" style={{ justifyContent: 'flex-end', gap: 8 }}>

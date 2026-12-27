@@ -72,9 +72,17 @@ function Result({ result }: { result: EditPreflight }) {
       </div>
       <span className="wb-alert-warn">输入视频也可能按秒计费。预估和预留金额都不是扣费上限，实际费用以平台结算为准。</span>
     </> : result.mode === 'cached'
-      ? <strong>本地缓存或已有任务 · 不发起新的付费生成</strong>
+      ? <strong>本地缓存或已有任务 · {result.narrationModel ? '仅复用视频' : '不发起新的付费生成'}</strong>
       : <strong className="wb-alert-warn">兼容模式 · 无实时报价，实际费用以平台账单为准。</strong>}
+    {result.narrationModel && <strong className="wb-alert-warn">视频预检不含配音。将使用 {result.narrationModel} 合成旁白，配音未命中缓存时会单独计费。仅叠加声音，不驱动口型。</strong>}
     {result.expiresAt && <span className="wb-price-num wb-label">有效期至 <time dateTime={result.expiresAt}>{new Date(result.expiresAt).toLocaleString()}</time></span>}
+    {typeof result.supportsReferenceAudios === 'boolean' && (
+      <span className={result.supportsReferenceAudios ? 'wb-muted' : 'wb-alert-warn'} style={{ fontSize: 12 }}>
+        {result.supportsReferenceAudios
+          ? '口型能力：当前模型支持 reference_audios 音驱口型。'
+          : '口型能力：当前模型不支持 reference_audios 音驱口型；若原片含正面口播且需换声，请留意口型可能不贴合。'}
+      </span>
+    )}
     {result.warning && <span className="wb-alert-warn">{result.warning}</span>}
   </div>;
 }
@@ -180,7 +188,7 @@ export function EditPreflightReview({ jobId, portrait, disabled, topNotices, onB
             }
             submit({ ...review.confirmation, editTicket: review.result.ticket });
           }}>
-          {result?.mode === 'cached' ? '使用缓存继续' : portrait ? '确认费用并一键换人' : '确认并开始付费生成'}
+          {result?.narrationModel ? '确认视频和配音费用并继续' : result?.mode === 'cached' ? '使用缓存继续' : portrait ? '确认费用并一键换人' : '确认并开始付费生成'}
         </button>
       </div>
     </div>

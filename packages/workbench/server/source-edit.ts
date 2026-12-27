@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { isPersonLayerKind } from '../shared/recipe.ts';
 import { sourceEditPrompt, type EditTrack, type JobAsset, type JobPlan, type JobRecord } from '../shared/types.ts';
@@ -39,7 +39,10 @@ export function validEditDuration(seconds: number) {
 }
 
 export function checkEditInputs(job: JobRecord, seconds: number) {
-  if (job.voiceMode !== 'native_host') throw new Error('原视频编辑保留原声，请关闭克隆旁白。');
+  const allowVoiceReplace = Boolean(job.recipe && job.recipe.audioMix.mode !== 'keep_original');
+  if (job.voiceMode !== 'native_host' && !allowVoiceReplace) {
+    throw new Error('原视频编辑保留原声，请关闭克隆旁白。');
+  }
   if (!validEditDuration(seconds)) {
     throw new Error(`原视频编辑需要 4–${MAX_SINGLE_CLIP_SEC} 秒的连续片段，请调整裁切范围。`);
   }
@@ -53,6 +56,18 @@ export function checkEditInputs(job: JobRecord, seconds: number) {
   return images[0]!;
 }
 
+export function effectiveSourceClipRel(job: Pick<JobRecord, 'workDir' | 'recipe'>): string {
+  if (job.recipe?.captionErase.enabled) {
+    const cleanRel = 'inputs/ref-clip-clean.mp4';
+    const cleanAbs = join(job.workDir, cleanRel);
+    if (existsSync(cleanAbs)) {
+      const st = statSync(cleanAbs, { throwIfNoEntry: false });
+      if (st?.isFile() && st.size > 0) return cleanRel;
+    }
+  }
+  return 'inputs/ref-clip.mp4';
+}
+
 // Bind the reviewed trim (including its audio), target and time range to the
 // actual files. A retry must never send different bytes under an old approval.
 export function editInputKey(job: JobRecord, track?: EditTrack,
@@ -61,7 +76,8 @@ export function editInputKey(job: JobRecord, track?: EditTrack,
   const targetImages = resolveEditTargetAssets(job);
   const clip = job.assets?.find(a => a.role === 'ref_clip');
   if (clip?.relPath !== 'inputs/ref-clip.mp4') throw new Error('缺少裁切原片，请重新拆解。');
-  const inputs = [clip, ...targetImages].map(a => {
+  const activeClipRel = effectiveSourceClipRel(job);
+  const inputs = [{ ...clip, relPath: activeClipRel }, ...targetImages].map(a => {
     const file = join(job.workDir, a.relPath);
     const stat = statSync(file, { throwIfNoEntry: false });
     if (!stat?.isFile() || !stat.size) throw new Error('原片或目标图缺失，请重新上传并拆解。');
@@ -88,7 +104,7 @@ export function editInputKey(job: JobRecord, track?: EditTrack,
 
 export function sourceEditPlan(job: JobRecord, seconds: number, shotCount: number,
   canvasWidth: number, canvasHeight: number, aspect: string, track?: EditTrack,
-  editReference?: JobPlan['editReference'], portraitEdit = false): JobPlan {
+  editReference?: JobPlan['editReference'], portraitEdit = false, beats?: JobPlan['beats']): JobPlan {
   checkEditInputs(job, seconds);
   const singleLayer = job.recipe?.layers.length === 1 ? job.recipe.layers[0]! : null;
   const useLayerBuilder = Boolean(
@@ -110,7 +126,7 @@ export function sourceEditPlan(job: JobRecord, seconds: number, shotCount: numbe
     ...(editReference && { editReference }), ...(portraitEdit && { portraitEdit: true }),
     editInputKey: editInputKey(job, track, editReference, portraitEdit), ...(track && { editTrack: track }), planVersion: randomUUID(), referenceDurationSec: seconds,
     canvasWidth, canvasHeight, aspect, maxClipSec: MAX_SINGLE_CLIP_SEC,
-    shotCount, hasSplitScreen: false, beats: [], anchorPrompt: '',
+    shotCount, hasSplitScreen: false, beats: beats ?? [], anchorPrompt: '',
     shots: [{ id: 'source-edit', kind: 'host_talk', seconds: Math.ceil(seconds), aspect, prompt,
       timelineStartSec: 0, timelineEndSec: seconds }],
   };
@@ -122,9 +138,10 @@ export function sourceEditRequest(job: JobRecord, plan: JobPlan) {
   const conflict = editConflict({ ...job, plan });
   if (conflict) throw new Error(conflict);
   const [shot] = plan.shots;
+  const allowVoiceReplace = Boolean(job.recipe && job.recipe.audioMix.mode !== 'keep_original');
   if (plan.shots.length !== 1 || shot?.kind !== 'host_talk' || shot.id !== 'source-edit' ||
       shot.seconds !== Math.ceil(plan.referenceDurationSec) || !shot.prompt.trim() || plan.referenceShots ||
-      plan.beats.length || plan.hasSplitScreen || plan.editInputKey !== editInputKey(job, plan.editTrack, plan.editReference, plan.portraitEdit)) {
+      (!allowVoiceReplace && plan.beats.length) || plan.hasSplitScreen || plan.editInputKey !== editInputKey(job, plan.editTrack, plan.editReference, plan.portraitEdit)) {
     throw new Error('原片、目标图或编辑方案已变化，请重新拆解并确认。');
   }
   const isJointMultiLayer = Boolean(
@@ -133,7 +150,7 @@ export function sourceEditRequest(job: JobRecord, plan: JobPlan) {
   return {
     prompt: isJointMultiLayer ? shot.prompt : sourceEditPrompt(job.editTarget, shot.prompt, plan.editTrack),
     seconds: shot.seconds, aspect: shot.aspect, audio: false,
-    videos: [referencePath(join(job.workDir, 'inputs/ref-clip.mp4'), plan.editReference)],
+    videos: [referencePath(join(job.workDir, effectiveSourceClipRel(job)), plan.editReference)],
     images: targetImages.map((img) => join(job.workDir, img.relPath)),
   };
 }
