@@ -8,6 +8,7 @@ import { api } from '../api.ts';
 import { AudioMixCard } from '../components/AudioMixCard.tsx';
 import { CaptionEraseControl } from '../components/CaptionEraseControl.tsx';
 import { ScenarioLauncher } from '../components/ScenarioLauncher.tsx';
+import { ModelPicker } from '../components/SettingsDrawer.tsx';
 import { useRecipeActions } from '../hooks/useRecipeActions.ts';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -215,5 +216,61 @@ describe('Wave 2 UI: AudioMixCard, CaptionEraseControl & Card #5 overseas_dub', 
     const sentPatch = updateSpy.mock.calls[0]![1];
     expect(sentPatch.anchorStrategy).toBe('raw_original');
     expect('voiceMode' in sentPatch).toBe(false);
+  });
+
+  it('recovers ModelPicker from custom mode on async catalog load, uses uniform radios, and hides irrelevant separationEngine', () => {
+    // 1. ModelPicker async hydration recovery
+    act(() => {
+      root.render(
+        createElement(ModelPicker, {
+          id: 'test-model',
+          value: 'provider/video-a',
+          primaryOptions: [],
+          allOptions: [],
+          onChange: vi.fn(),
+        }),
+      );
+    });
+    expect(container.querySelector('#test-model-custom')).toBeTruthy();
+    act(() => {
+      root.render(
+        createElement(ModelPicker, {
+          id: 'test-model',
+          value: 'provider/video-a',
+          primaryOptions: ['provider/video-a'],
+          allOptions: ['provider/video-a', 'provider/video-b'],
+          onChange: vi.fn(),
+        }),
+      );
+    });
+    expect(container.querySelector('#test-model-custom')).toBeNull();
+    expect(container.querySelector<HTMLSelectElement>('#test-model')!.value).toBe('provider/video-a');
+
+    // 2. ScenarioLauncher uses uniform radio inputs for all 5 cards (no mixed button)
+    act(() => {
+      root.render(createElement(ScenarioLauncher, { variant: 'selector', activePreset: 'portrait_swap', onSelect: vi.fn() }));
+    });
+    const grid = container.querySelector('.wb-scenario-grid')!;
+    expect(grid.querySelectorAll('button').length).toBe(0);
+    expect(grid.querySelectorAll('input[type="radio"][name="replication-mode"]').length).toBe(5);
+    expect(container.querySelector<HTMLInputElement>('#step1-portrait')!.checked).toBe(true);
+
+    // 3. AudioMixCard hides separationEngine when mode is custom_bgm / full_narration_replace
+    const customRecipe = createRecipeForPreset('viral_remake');
+    customRecipe.audioMix.mode = 'custom_bgm';
+    act(() => {
+      root.render(createElement(AudioMixCard, { recipe: customRecipe, assets: [], config: baseConfig, onChange: vi.fn() }));
+    });
+    expect(container.querySelector('select[name="separationEngine"]')).toBeNull();
+    customRecipe.audioMix.mode = 'full_narration_replace';
+    act(() => {
+      root.render(createElement(AudioMixCard, { recipe: customRecipe, assets: [], config: baseConfig, onChange: vi.fn() }));
+    });
+    expect(container.querySelector('select[name="separationEngine"]')).toBeNull();
+    customRecipe.audioMix.mode = 'replace_voice_keep_bgm';
+    act(() => {
+      root.render(createElement(AudioMixCard, { recipe: customRecipe, assets: [], config: baseConfig, onChange: vi.fn() }));
+    });
+    expect(container.querySelector('select[name="separationEngine"]')).toBeTruthy();
   });
 });

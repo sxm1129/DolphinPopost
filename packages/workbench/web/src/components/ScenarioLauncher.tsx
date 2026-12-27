@@ -22,11 +22,11 @@ const WELCOME_CTA: Record<LauncherPresetId, string> = {
 };
 
 const DISPLAY_TITLE: Record<LauncherPresetId, string> = {
-  portrait_swap: '一键换人（4–15s）',
-  product_swap: '一键换品（4–15s）',
-  portrait_and_product: '同片换人 + 换品（4–15s）',
-  viral_remake: '按镜头爆款复刻（改脚本/配音/分屏，最长 60s）',
-  overseas_dub: '出海翻译换声（保 BGM · 擦字幕）',
+  portrait_swap: '一键换人',
+  product_swap: '一键换品',
+  portrait_and_product: '同片换人 + 换品',
+  viral_remake: '按镜头爆款复刻',
+  overseas_dub: '出海翻译换声',
 };
 
 const SELECTOR_ORDER: readonly LauncherPresetId[] = [
@@ -106,28 +106,6 @@ export function ScenarioLauncher({
           const preset = byId.get(presetId)!;
           const controlId = SELECTOR_IDS[presetId];
           const checked = !freeEditActive && activePreset === presetId;
-          if (presetId === 'portrait_swap') {
-            return (
-              <button
-                key={presetId}
-                id={controlId}
-                type="button"
-                aria-pressed={checked}
-                className={`wb-entry-card wb-entry-card-btn wb-scenario-card${checked ? ' active' : ''}${disabled ? ' disabled' : ''}`}
-                disabled={disabled}
-                onKeyDown={(e) => handleRovingKey(controlId, e)}
-                onClick={() => onSelect(presetId)}
-              >
-                <div className="wb-scenario-head">
-                  <strong>{DISPLAY_TITLE[presetId]}</strong>
-                  <span className={`wb-badge ${checked ? 'wb-badge-accent' : 'wb-badge-muted'}`}>
-                    {checked ? '当前模式' : preset.badge}
-                  </span>
-                </div>
-                <p className="wb-scenario-desc">{preset.description}</p>
-              </button>
-            );
-          }
           return (
             <label
               key={presetId}

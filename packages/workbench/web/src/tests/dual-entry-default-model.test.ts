@@ -108,8 +108,8 @@ describe('dual entry cards, metadata default video model & P2 UI regressions', (
     vi.stubGlobal('EventSource', class extends EventTarget { close() {} });
 
     await act(async () => root.render(createElement(App)));
-    expect(container.textContent).toContain('按镜头爆款复刻（改脚本/配音/分屏，最长 60s）');
-    expect(container.textContent).toContain('一键换人（4–15s）');
+    expect(container.textContent).toContain('按镜头爆款复刻');
+    expect(container.textContent).toContain('一键换人');
 
     // Primary entry: creates shot-by-shot remake task (not hijacked into DirectorStart)
     const remakeBtn = [...container.querySelectorAll('button')].find((b) =>
@@ -292,9 +292,7 @@ describe('dual entry cards, metadata default video model & P2 UI regressions', (
       models: { video: defaultVid },
     });
 
-    const portraitCard = [...container.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes('一键换人（4–15s）'),
-    );
+    const portraitCard = container.querySelector<HTMLInputElement>('#step1-portrait');
     await act(async () => portraitCard!.click());
     expect(request.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
       ['/api/jobs/job-1', 'PATCH'],
@@ -642,9 +640,7 @@ describe('dual entry cards, metadata default video model & P2 UI regressions', (
       ),
     );
 
-    const portraitCard = [...container.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes('一键换人（4–15s）'),
-    )!;
+    const portraitCard = container.querySelector<HTMLInputElement>('#step1-portrait')!;
     await act(async () => portraitCard.click());
     expect(confirmMock).not.toHaveBeenCalled();
     expect(request).not.toHaveBeenCalled();

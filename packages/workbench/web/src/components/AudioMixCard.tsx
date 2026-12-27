@@ -94,7 +94,7 @@ export function AudioMixCard({
           </span>
         </div>
 
-        {audioMix.mode !== 'keep_original' && (
+        {audioMix.mode === 'replace_voice_keep_bgm' && (
           <div className="wb-field">
             <label htmlFor={`${baseId}-engine`}>分离引擎</label>
             <select

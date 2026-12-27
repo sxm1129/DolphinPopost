@@ -99,7 +99,9 @@ export function ModelPicker({
   }, [dedupedPrimary, mergedOptions]);
 
   const normalized = normalizeModelPickerState(mergedOptions, value);
-  const [manualCustom, setManualCustom] = useState(normalized.isCustom);
+  // Only track explicit user opt-in to custom mode; async catalog hydration must
+  // return known values to the searchable dropdown automatically.
+  const [manualCustom, setManualCustom] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const showCustomInput = manualCustom || normalized.isCustom;
   const showSearch = mergedOptions.length >= 12 && !showCustomInput;

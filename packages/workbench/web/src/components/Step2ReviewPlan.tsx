@@ -1176,6 +1176,7 @@ export function Step2ReviewPlan({
   };
 
   const maxClipSec = plan.maxClipSec ?? 15;
+  const hasMultiLayers = Boolean(job.recipe && job.recipe.layers.length > 1);
   const hostShots = plan.shots.filter((s) => s.kind === 'host_talk');
   const hostShot = hostShots[0];
   const layeredMux = plan.layerStrategyResolved === 'layered_mux';
@@ -1365,7 +1366,13 @@ export function Step2ReviewPlan({
           <summary>查看跟踪视频与编辑指令</summary>
           <div className="wb-field">
           {!layeredMux && <div className="wb-muted">{EDIT_RULE[job.editTarget ?? 'auto'] || '按指令识别替换对象。'} 如需更改替换对象，请返回步骤①。</div>}
-          {plan.portraitEdit && <strong>一键换人 · 请核对各镜中的目标。确认后自动修整头部轮廓、保留原服装并逐镜质检。</strong>}
+          {plan.portraitEdit && (
+            <strong>
+              {hasMultiLayers
+                ? '多主体替换 · 请核对各图层跟踪区域。确认后将按各层策略编辑并逐镜质检。'
+                : '一键换人 · 请核对各镜中的目标。确认后自动修整头部轮廓、保留原服装并逐镜质检。'}
+            </strong>
+          )}
           {plan.editReference && <span className="wb-muted">模型输入 {plan.editReference.width}×{plan.editReference.height} · 本地合成 {plan.canvasWidth}×{plan.canvasHeight}</span>}
           {job.recipe && job.recipe.layers.length > 1 ? (
             <MultiLayerPlanReview
@@ -2100,7 +2107,7 @@ export function Step2ReviewPlan({
             disabled={producing || saving || regenLoading || isLocked || confirmBlocked}
             title={confirmBlockedTitle}
           >
-            {producing ? '提交中...' : plan.portraitEdit ? '核对换人费用' : sourceEdit ? '确认整段编辑与费用' : redoClipIds.length ? `重做所选 ${redoClipIds.length} 段并生成成片` : '确认脚本与定妆照，一键生成成片'}
+            {producing ? '提交中...' : plan.portraitEdit ? (hasMultiLayers ? '核对多主体编辑费用' : '核对换人费用') : sourceEdit ? '确认整段编辑与费用' : redoClipIds.length ? `重做所选 ${redoClipIds.length} 段并生成成片` : '确认脚本与定妆照，一键生成成片'}
           </button>
         </div>
       </div>
