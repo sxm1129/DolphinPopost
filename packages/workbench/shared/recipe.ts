@@ -604,7 +604,6 @@ export function hasStructuralRecipeChange(
       r.layers.map((l) => [l.id, l.kind, l.zOrder, l.refAssetIds, l.editBox ?? null, l.instruction, l.protectNote ?? null]),
       r.audioMix.mode,
       r.captionErase.enabled,
-      r.shotPolicies ?? null,
     ]);
   return sig(prev) !== sig(next);
 }

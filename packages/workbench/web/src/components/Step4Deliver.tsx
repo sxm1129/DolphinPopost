@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { JobRecord, StudioSessionInfo, VoiceMode, WorkbenchPublicConfig } from '../../../shared/types.ts';
 import { api, deliveryPreviewUrls, isSafeHttpUrl, withCacheBuster } from '../api.ts';
 import { DirectorDelivery } from './DirectorDelivery.tsx';
+import { JobRelayBar } from './JobRelayBar.tsx';
 import { LayerRedoPanel } from './LayerRedoPanel.tsx';
 import { QualityReview } from './QualityReview.tsx';
 import { useConfirmDialog } from './ConfirmDialog.tsx';
@@ -16,6 +17,7 @@ interface Props {
   studioSessionActive?: boolean;
   onStudioSessionChange?: (jobId: string, active: boolean) => void;
   onJobUpdated?: (job: JobRecord) => void;
+  onDerivedJob?: (job: JobRecord) => void;
   onGoStep?: (step: 1 | 2 | 3 | 4) => void;
   onError: (msg: string) => void;
 }
@@ -116,6 +118,7 @@ export function Step4Deliver({
   studioSessionActive,
   onStudioSessionChange,
   onJobUpdated,
+  onDerivedJob,
   onGoStep,
   onError,
 }: Props) {
@@ -1258,6 +1261,15 @@ export function Step4Deliver({
           {tools}
         </DirectorDelivery>
       ) : tools}
+
+      {job.result?.outputMp4Url && onDerivedJob && (
+        <JobRelayBar
+          jobId={job.id}
+          disabled={isLocked}
+          onDerivedJob={onDerivedJob}
+          onError={onError}
+        />
+      )}
 
       {embedStudio && safeStudioUrl && !isLocked && (
         <div className="wb-card">

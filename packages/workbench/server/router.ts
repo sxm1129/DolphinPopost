@@ -63,6 +63,7 @@ import {
   validateRecipeForJob,
 } from './replacement-slots.ts';
 import { editConflict } from './edit-intent.ts';
+import { deriveJobFromOutput, JobRelayError } from './job-relay.ts';
 import { selectedBox } from './instance-track.ts';
 import {
   MAX_SINGLE_CLIP_SEC,
@@ -3455,6 +3456,36 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             const enriched = enrichJobWithStudioState(updated, deps.db, () => deps.configStore.getResolved().defaults.image);
             deps.hub.emit(jobId, 'job', enriched);
             sendJson(res, 200, { job: enriched, syncedFrom: newest.relPath, updatedAt });
+          });
+          return;
+        }
+
+        if (method === 'POST' && sub === 'derive') {
+          await withJobOp(jobId, async (op) => {
+            const body = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
+            const currentJob = requireLiveEditableJob(jobId, op);
+            const resolved = deps.configStore.getResolved();
+            if (body.preset !== undefined && typeof body.preset !== 'string') {
+              throw new HttpError(400, 'Invalid preset (expected string)');
+            }
+            const preset = body.preset === undefined ? undefined : body.preset;
+            const title = validateOptionalBoundedString(body.title, 'title', MAX_TITLE_LEN);
+            try {
+              const { job: child, sourceSha256 } = deriveJobFromOutput({
+                parentJob: currentJob,
+                db: deps.db,
+                jobsDir: resolved.jobsDir,
+                preset,
+                title,
+                maxTitleLen: MAX_TITLE_LEN,
+              });
+              sendJson(res, 201, { job: child, sourceSha256 });
+            } catch (err) {
+              if (err instanceof JobRelayError) {
+                throw new HttpError(err.status, err.message);
+              }
+              throw err;
+            }
           });
           return;
         }

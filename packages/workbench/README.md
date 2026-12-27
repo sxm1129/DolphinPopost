@@ -52,10 +52,14 @@ You can also override ASR/OCR commands via `POPOST_ASR_CMD` and `POPOST_OCR_CMD`
 
 ## Workflows & Model Selection
 
-Workbench supports two entry workflows against any OpenAI-compatible MaaS gateway:
+Workbench supports 5 unified entry scenarios across the Welcome screen, sidebar `+ New` menu, and Step 1 selector against any OpenAI-compatible MaaS gateway:
 
 1. **Shot-by-shot Video Replication (up to 60s)**: Local trim, OCR/ASR breakdown, optional LLM script rewrite, anchor image, parallel video generation, optional voice cloning / split-screen B-roll, and Popost Studio refinement.
-2. **AI Director / Source Video Edit (4–15s)**: Preserves original audio and background while replacing a selected subject or portrait. Before paid video submission, Workbench queries `/v1/video/integration-profile` and `/v1/video/generations/preflight` (falling back to compatibility mode when a gateway omits those endpoints) and requires explicit user confirmation.
+2. **One-Click Portrait Swap / Product Swap / Multi-Subject Swap (4–15s)**: Preserves original audio and background while replacing a person, handheld product, static prop, or screen/billboard. Supports 1–3 product reference angles, `layered_mux` (with 2× feathered `muxLayers` and Z-Order conflict resolution) or `joint_single_call`, per-layer preflight quotes, and single-layer local redo.
+3. **Overseas Dubbing & Hard-Caption Erase (`overseas_dub`)**: Separates and preserves background music via optional local Demucs venv (`POPOST_AUDIO_PYTHON`), custom separator (`POPOST_AUDIO_SEP_CMD`), or automatic FFmpeg sidechain-duck fallback; imports `ref/text.json` roles to erase burned captions/watermarks while protecting `in-picture` signage (CPU-budgeted ROI LaMa/OpenCV); supports post-QC lossless end-card CTA append and 3-way lip-sync routing advisories.
+4. **Shot-Level Hybrid Planning & Deliverable Relay (Wave 3)**: `shared/hybrid-plan.ts` and `server/shot-hybrid-planner.ts` cluster consecutive `local_edit` shots into cut-aligned `WindowGroup`s (`4–15s`, up to `60s`), symmetrically context-padding isolated `<4s` shots and trimming them back before assembly; `ShotStrategyMatrix` persists per-shot strategies (`keep_original` / `local_edit` / `ai_reshoot` / `user_broll_replace`) and zero-fee `broll_video` uploads in Step 2 (automatic multi-window paid orchestration in `pipeline.ts` is staged behind live validation). Step 4 provides **`POST /api/jobs/:id/derive`** (`JobRelayBar`) to fork a new draft relay job from a completed `final.mp4` without modifying the parent job.
+
+Before paid video submission, Workbench queries `/v1/video/integration-profile` and `/v1/video/generations/preflight` (falling back to compatibility mode when a gateway omits those endpoints) and requires explicit user confirmation.
 
 Model groups (`llm`, `image`, `video`, `tts`) and optional default video model (`is_default` / `default` / `recommended`) are derived strictly from `/v1/models` metadata (with generic capability-keyword fallback when metadata is omitted).
 
@@ -67,7 +71,7 @@ Settings can be configured in the UI (`Settings` drawer) or via environment vari
 - `POPOST_LLM_MODEL`, `MAAS_IMAGE_MODEL`, `MAAS_VIDEO_MODEL`, `MAAS_VIDEO_RESOLUTION`, `MAAS_TTS_MODEL`
 - `POPOST_WORKBENCH_HOME` (defaults to `~/.popost/workbench`)
 - `WORKBENCH_PORT` (defaults to `4320`), `WORKBENCH_HOST` (defaults to `127.0.0.1`), `WORKBENCH_MAX_CONCURRENCY` (defaults to `2`)
-- Optional overrides: `POPOST_LLM_URL`, `POPOST_LLM_KEY`, `POPOST_GEN_CMD`, `POPOST_GEN_FRAMES`, `POPOST_GEN_NO_WAIT`, `POPOST_TTS_CMD`, `POPOST_VIDEO_CACHE`, `MAAS_TTS_REF_AUDIO`, `MAAS_TTS_REF_TEXT`, `POPOST_VISION_PYTHON`, `POPOST_VISION_MODEL`, `POPOST_MEDIA_MAX_UPLOAD_BYTES`, `POPOST_MEDIA_MAX_TOTAL_UPLOAD_BYTES`, `POPOST_HOME`, `POPOST_API_KEY`, `POPOST_BASE_URL`
+- Optional overrides: `POPOST_LLM_URL`, `POPOST_LLM_KEY`, `POPOST_GEN_CMD`, `POPOST_GEN_FRAMES`, `POPOST_GEN_NO_WAIT`, `POPOST_TTS_CMD`, `POPOST_VIDEO_CACHE`, `MAAS_TTS_REF_AUDIO`, `MAAS_TTS_REF_TEXT`, `POPOST_VISION_PYTHON`, `POPOST_VISION_MODEL`, `POPOST_AUDIO_PYTHON`, `POPOST_AUDIO_SEP_CMD`, `POPOST_MEDIA_MAX_UPLOAD_BYTES`, `POPOST_MEDIA_MAX_TOTAL_UPLOAD_BYTES`, `POPOST_HOME`, `POPOST_API_KEY`, `POPOST_BASE_URL`
 
 ## Studio Export Sync
 

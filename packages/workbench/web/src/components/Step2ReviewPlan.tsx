@@ -31,6 +31,7 @@ import { useConfirmDialog } from './ConfirmDialog.tsx';
 import { TrackReview } from './EditSelection.tsx';
 import { MultiLayerPlanReview } from './MultiLayerPlanReview.tsx';
 import { CaptionEraseControl } from './CaptionEraseControl.tsx';
+import { ShotStrategyMatrix } from './ShotStrategyMatrix.tsx';
 
 export const MAX_ANCHOR_PROMPT_LEN = 2000;
 
@@ -1895,6 +1896,64 @@ export function Step2ReviewPlan({
           />
           </>
         )}
+
+      {(() => {
+        const refShots = plan.referenceShots ?? [];
+        const matrixShots =
+          refShots.length > 0
+            ? refShots.map((rs, idx) => ({
+                shotIndex: idx,
+                fromSec: rs.fromSec,
+                toSec: rs.toSec,
+                cue: rs.cue,
+                speakingOnCamera: plan.shots.some((ps) => {
+                  if (!ps.speakingOnCamera) return false;
+                  const start = ps.splitStartSec ?? ps.timelineStartSec ?? 0;
+                  const end = ps.splitEndSec ?? ps.timelineEndSec ?? start + ps.seconds;
+                  return end > rs.fromSec && start < rs.toSec;
+                }),
+              }))
+            : plan.shots.length > 1
+              ? plan.shots.map((ps, idx) => {
+                  const start =
+                    ps.kind === 'broll' || ps.kind === 'split_screen'
+                      ? (ps.splitStartSec ?? ps.timelineStartSec ?? 0)
+                      : (ps.timelineStartSec ?? 0);
+                  const end =
+                    ps.kind === 'broll' || ps.kind === 'split_screen'
+                      ? (ps.splitEndSec ?? ps.timelineEndSec ?? start + ps.seconds)
+                      : (ps.timelineEndSec ?? start + ps.seconds);
+                  return {
+                    shotIndex: idx,
+                    fromSec: start,
+                    toSec: end,
+                    speakingOnCamera: ps.speakingOnCamera,
+                  };
+                })
+              : [];
+        if (matrixShots.length === 0) return null;
+        return (
+          <ShotStrategyMatrix
+            job={job}
+            shots={matrixShots}
+            sourceDurationSec={plan.referenceDurationSec}
+            disabled={isLocked || saving || producing}
+            onBusyChange={(busy) => {
+              if (busy) {
+                pendingSaveCountRef.current += 1;
+                setSaving(true);
+              } else {
+                pendingSaveCountRef.current = Math.max(0, pendingSaveCountRef.current - 1);
+                if (mountedRef.current && pendingSaveCountRef.current === 0) {
+                  setSaving(false);
+                }
+              }
+            }}
+            onJobUpdated={onJobUpdated}
+            onError={onError}
+          />
+        );
+      })()}
 
       <div className="wb-card">
         <div className="wb-card-title">

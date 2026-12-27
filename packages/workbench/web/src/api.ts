@@ -1,4 +1,4 @@
-import type { ReplicationRecipe } from '../../shared/recipe.ts';
+import type { ReplicationRecipe, ScenarioPreset } from '../../shared/recipe.ts';
 import type {
   AnchorStrategy,
   VisionConsent,
@@ -427,4 +427,11 @@ export const api = {
 
   syncStudioExport: (jobId: string) =>
     requestJson<{ job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}/studio/sync`, { method: 'POST' }),
+
+  deriveJob: (jobId: string, body: { preset: ScenarioPreset; title?: string }) =>
+    requestJson<{ job: JobRecord; sourceSha256: string }>(`/api/jobs/${encodeURIComponent(jobId)}/derive`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
 };

@@ -1156,6 +1156,13 @@ function AppContent() {
                   studioSessionActive={activeStudioJobIds.includes(activeJob.id)}
                   onStudioSessionChange={handleStudioSessionChange}
                   onJobUpdated={handleJobUpdated}
+                  onDerivedJob={(derived) => {
+                    const exists = jobsRef.current.some((j) => j.id === derived.id);
+                    setJobs((prev) => [derived, ...prev.filter((j) => j.id !== derived.id)]);
+                    if (!exists) setJobsTotal((n) => n + 1);
+                    void refreshJobList().catch(() => undefined);
+                    void handleSelectJob(derived.id);
+                  }}
                   onError={setErrorMsg}
                 />
               )}
