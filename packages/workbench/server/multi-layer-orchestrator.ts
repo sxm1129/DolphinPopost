@@ -353,7 +353,9 @@ export function aggregateLayerPreflights(
   const currencies = new Set(
     quoted.map((i) => i.currency?.trim()).filter((c): c is string => Boolean(c && /^[A-Z]{3}$/.test(c))),
   );
-  const warnings = items.map((i) => i.warning).filter((w): w is string => Boolean(w));
+  const warnings = Array.from(
+    new Set(items.map((i) => i.warning?.trim()).filter((w): w is string => Boolean(w))),
+  );
   if (hasLegacy || quoted.length === 0 || currencies.size !== 1) {
     return {
       mode: 'legacy',
@@ -428,7 +430,7 @@ export interface ExecuteMultiLayerParams {
   signal: AbortSignal;
   checkJobAlive?: () => boolean;
   onRenderStart?: () => void;
-  onLog?: (level: 'info' | 'warn', stage: 'video_gen' | 'render', message: string) => void;
+  onLog?: (level: 'info' | 'warn' | 'error', stage: 'video_gen' | 'render', message: string) => void;
 }
 
 /**
@@ -547,8 +549,10 @@ export async function executeMultiLayerEdits(params: ExecuteMultiLayerParams): P
         }
         genAc.signal.throwIfAborted();
         if (!produced) {
+          const errMsg = `图层「${spec.layer.label}」生成失败: ${res.stderr || res.stdout.slice(-300)}`;
           artifacts[spec.layer.id] = { label: spec.layer.label, status: 'failed' };
-          throw new Error(`图层「${spec.layer.label}」生成失败: ${res.stderr || res.stdout.slice(-300)}`);
+          onLog?.('error', 'video_gen', errMsg);
+          throw new Error(errMsg);
         }
         onLog?.('info', 'video_gen', `图层「${spec.layer.label}」视频生成完成。`);
       } finally {

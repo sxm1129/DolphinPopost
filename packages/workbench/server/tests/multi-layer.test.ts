@@ -402,4 +402,91 @@ describe('S04 multi-layer orchestrator, preflight aggregation & single-layer red
     expect(approval.layerQuotes?.['layer-person-1']).toBeUndefined();
     expect(approval.maxGatewayImages).toBe(3);
   });
+
+  it('deduplicates identical preflight warnings across layers', async () => {
+    const { aggregateLayerPreflights } = await import('../multi-layer-orchestrator.ts');
+    const agg = aggregateLayerPreflights(
+      [
+        { layerId: 'a', label: 'A', mode: 'quoted', currency: 'CNY', estimated: '0.50', reserve: '6.00', warning: '同款账号提示。' },
+        { layerId: 'b', label: 'B', mode: 'quoted', currency: 'CNY', estimated: '0.50', reserve: '6.00', warning: ' 同款账号提示。 ' },
+      ],
+      'layered_mux',
+    );
+    expect(agg.warning).toBe('同款账号提示。');
+  });
+
+  it('logs every failed layer error before runWithConcurrency surfaces firstErr', async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'wb-ml-errlog-'));
+    dirs.push(workDir);
+    mkdirSync(join(workDir, 'inputs'), { recursive: true });
+    const imgPath = join(workDir, 'inputs/a.png');
+    const refClip = join(workDir, 'inputs/ref-clip.mp4');
+    writeFileSync(imgPath, 'png');
+    writeFileSync(refClip, 'mp4');
+    const recipe = createRecipeForPreset('portrait_and_product');
+    recipe.layers[0]!.refAssetIds = ['a1'];
+    recipe.layers[1]!.refAssetIds = ['a2'];
+    const mask = Buffer.from([0, ...Array<number>(325).fill(255), 69]).toString('base64');
+    const track = { label: 0, fps: 8, segmentation: 'sam2' as const, points: [{ t: 0, box: [0, 0, 1, 1] as [number, number, number, number], others: [], mask }] };
+    const job: JobRecord = {
+      id: 'j-err',
+      title: 'err',
+      status: 'awaiting_confirm',
+      stage: 'video_gen',
+      autoRun: false,
+      topic: '',
+      trimStartSec: 0,
+      trimEndSec: 4,
+      refVideoDurationSec: 4,
+      anchorStrategy: 'source_edit',
+      editTarget: 'person',
+      voiceMode: 'native_host',
+      refAudioText: '',
+      models: { llm: '', image: '', video: 'demo', videoResolution: '480P', tts: '' },
+      plan: { planVersion: '1', shotCount: 1, referenceDurationSec: 4, aspect: '16:9', hasSplitScreen: false, anchorPrompt: '', beats: [], shots: [{ id: 'source-edit', kind: 'host_talk', seconds: 4, aspect: '16:9', prompt: 'edit' }], editTrack: track, layerTracks: { 'layer-person-1': track, 'layer-product-1': track } },
+      recipe,
+      estimate: null,
+      result: null,
+      errorMessage: null,
+      workDir,
+      createdAt: '',
+      updatedAt: '',
+      assets: [
+        { id: 'a1', jobId: 'j-err', role: 'person_image', filename: 'a.png', relPath: 'inputs/a.png', mime: 'image/png', sizeBytes: 3, url: '', createdAt: '' },
+        { id: 'a2', jobId: 'j-err', role: 'layer_ref_image', filename: 'b.png', relPath: 'inputs/a.png', mime: 'image/png', sizeBytes: 3, url: '', createdAt: '' },
+      ],
+    };
+    const cfg = { baseUrl: 'https://example.invalid', apiKey: 'secret', defaults: job.models, tools: { genAdapterPath: '/fake-gen.mjs', ffmpegBin: 'ffmpeg' } } as unknown as ResolvedWorkbenchConfig;
+    const specs = await buildLayerExecutionSpecs({ job, plan: job.plan!, recipe, config: cfg, ffmpeg: 'ffmpeg', runner: vi.fn(async () => ({ code: 1, stdout: '', stderr: '' })), options: { cwd: workDir } });
+    const logs: string[] = [];
+    const runner: ChildRunner = vi.fn(async (_cmd, args) => {
+      const target = args[3] ?? '';
+      return { code: 1, stdout: '', stderr: target.includes('layer-person-1') ? 'ERR_PERSON' : 'ERR_PRODUCT' };
+    });
+    await expect(
+      executeMultiLayerEdits({
+        job,
+        plan: job.plan!,
+        recipe,
+        specs,
+        config: cfg,
+        refClipAbs: refClip,
+        outAbs: join(workDir, 'out.mp4'),
+        width: 384,
+        height: 216,
+        fps: 8,
+        frames: 4,
+        ffmpeg: 'ffmpeg',
+        runner,
+        genEnv: process.env,
+        ffmpegEnv: process.env,
+        signal: new AbortController().signal,
+        onLog: (level, _stage, message) => {
+          if (level === 'error') logs.push(message);
+        },
+      }),
+    ).rejects.toThrow();
+    expect(logs.some((m) => m.includes('ERR_PERSON'))).toBe(true);
+    expect(logs.some((m) => m.includes('ERR_PRODUCT'))).toBe(true);
+  });
 });
