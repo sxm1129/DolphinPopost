@@ -150,7 +150,12 @@ function ShotDiagnosis({ shot, issues, onSeek }: {
       {issues.length > 0 && (
         <details className="wb-label">
           <summary>判定依据</summary>
-          {issues.map((issue, i) => <div key={i}>{issue.reason}</div>)}
+          {issues.map((issue, i) => (
+            <div key={i}>
+              {issue.layerLabel ? `[${issue.layerLabel}] ` : ''}
+              {issue.reason}
+            </div>
+          ))}
         </details>
       )}
     </li>
@@ -258,7 +263,11 @@ export function QualityReview({ report, sourceEdit, disabled, pending, onCheck, 
                   <button type="button" className="wb-btn wb-btn-sm" onClick={() => onSeek(issue.atSec ?? issue.fromSec, issue.outputAtSec)}>
                     定位镜头 {issue.shot} · {issue.atSec !== undefined ? seekLabel(issue.atSec, issue.outputAtSec) : `${seconds(issue.fromSec)}–${seconds(issue.toSec)}`}
                   </button>
-                  <span>{issue.reason}{typeof issue.score === 'number' && ` · ${pct(issue.score)}`}</span>
+                  <span>
+                    {issue.layerLabel ? `[${issue.layerLabel}] ` : ''}
+                    {issue.reason}
+                    {typeof issue.score === 'number' && ` · ${pct(issue.score)}`}
+                  </span>
                 </div>
               ))}
             </div>

@@ -30,9 +30,38 @@ export function formatQuoteAmount(raw: string | undefined, currency: string): st
 
 function Result({ result }: { result: EditPreflight }) {
   const currency = result.currency || '币种未知';
+  const strategyLabel =
+    result.strategy === 'layered_mux'
+      ? '独立分层并行合成'
+      : result.strategy === 'joint_single_call'
+        ? '单次多图联合编辑（1 份费用）'
+        : null;
   return <div className="wb-field" role="status" style={{ overflowWrap: 'anywhere' }}>
+    {strategyLabel && (
+      <div className="wb-row" style={{ justifyContent: 'space-between' }}>
+        <span className="wb-label">执行策略</span>
+        <span className="wb-badge wb-badge-accent">{strategyLabel}</span>
+      </div>
+    )}
+    {result.layers && result.layers.length > 1 && (
+      <div className="wb-field" style={{ gap: 6, padding: '8px 10px', borderRadius: 8, background: 'rgba(255,255,255,0.03)' }}>
+        <strong style={{ fontSize: 12 }}>分层费用明细（共 {result.layers.length} 层）</strong>
+        {result.layers.map((layer) => (
+          <div key={layer.layerId} className="wb-row wb-price-num" style={{ justifyContent: 'space-between', fontSize: 12 }}>
+            <span>{layer.label}</span>
+            <span>
+              {layer.mode === 'cached'
+                ? '复用缓存 · 免费'
+                : layer.mode === 'quoted'
+                  ? `预估 ${formatQuoteAmount(layer.estimated, layer.currency || currency)} / 预留 ${formatQuoteAmount(layer.reserve, layer.currency || currency)}`
+                  : '兼容模式（按账单）'}
+            </span>
+          </div>
+        ))}
+      </div>
+    )}
     {result.mode === 'quoted' ? <>
-      <strong>MaaS 实时报价</strong>
+      <strong>{result.layers && result.layers.length > 1 ? 'MaaS 分层汇总报价' : 'MaaS 实时报价'}</strong>
       <div className="wb-row wb-price-num" style={{ justifyContent: 'space-between' }}>
         <span className="wb-label">预估费用</span>
         <strong>{result.estimated ? formatQuoteAmount(result.estimated, currency) : '未提供'}</strong>

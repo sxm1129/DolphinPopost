@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { isPersonLayerKind } from '../../../shared/recipe.ts';
 import {
   type AnchorStrategy,
   type EditBox,
@@ -32,6 +33,10 @@ import { PortraitModel, portraitChoice } from './PortraitModel.tsx';
 import { DirectorStart, type Direction } from './DirectorStart.tsx';
 import { ModelPicker } from './SettingsDrawer.tsx';
 import { EditSelection } from './EditSelection.tsx';
+import { ScenarioLauncher } from './ScenarioLauncher.tsx';
+import { ReplacementSlotChecklist } from './ReplacementSlotChecklist.tsx';
+import { MultiTargetSelection } from './MultiTargetSelection.tsx';
+import { useRecipeActions } from '../hooks/useRecipeActions.ts';
 
 interface Props {
   directorDefault?: boolean;
@@ -149,6 +154,7 @@ export function Step1Inputs({
   const onJobUpdatedRef = useRef(onJobUpdated);
   const onErrorRef = useRef(onError);
   const uploadingRef = useRef<string | null>(null);
+  const uploadingLayerIdRef = useRef<string | null>(null);
   const cloningRef = useRef(false);
   const startingRef = useRef(false);
   const switchingModeRef = useRef(false);
@@ -159,7 +165,13 @@ export function Step1Inputs({
   const trimDirtyRef = useRef(false);
   const isLockedRef = useRef(false);
   const isActionBusyRef = () =>
-    Boolean(uploadingRef.current || cloningRef.current || startingRef.current || switchingModeRef.current);
+    Boolean(
+      uploadingRef.current ||
+        uploadingLayerIdRef.current ||
+        cloningRef.current ||
+        startingRef.current ||
+        switchingModeRef.current,
+    );
   const confirmDialog = useConfirmDialog();
 
   const [uploading, setUploading] = useState<string | null>(null);
@@ -242,7 +254,7 @@ export function Step1Inputs({
     registerBeforeLeave(async () => {
       if (isActionBusyRef()) {
         onErrorRef.current(
-          uploadingRef.current
+          uploadingRef.current || uploadingLayerIdRef.current
             ? '素材正在上传中，请等待上传完成或先点击「取消上传」后再离开当前步骤'
             : cloningRef.current
               ? '正在生成声音克隆试听，请稍后再离开当前步骤'
@@ -518,7 +530,7 @@ export function Step1Inputs({
 
   const switchEditMode = async (
     enable: boolean,
-    extra?: { editTarget?: EditTarget; preserveTrim?: boolean },
+    extra?: { editTarget?: EditTarget; preserveTrim?: boolean; recipe?: null },
   ): Promise<boolean> => {
     if (controlsDisabled || isActionBusyRef()) return false;
     const current = jobRef.current;
@@ -540,8 +552,16 @@ export function Step1Inputs({
     setSwitchingMode(true);
     try {
       const updated = await commitImmediate(enable
-        ? { anchorStrategy: 'source_edit', voiceMode: 'native_host', ...(extra?.editTarget ? { editTarget: extra.editTarget } : {}) }
-        : { anchorStrategy: 'faithful_bg' });
+        ? {
+            anchorStrategy: 'source_edit',
+            voiceMode: 'native_host',
+            ...(extra?.editTarget ? { editTarget: extra.editTarget } : {}),
+            ...(extra?.recipe !== undefined ? { recipe: extra.recipe } : {}),
+          }
+        : {
+            anchorStrategy: 'faithful_bg',
+            ...(extra?.recipe !== undefined ? { recipe: extra.recipe } : {}),
+          });
       if (updated && hasPlanOrResult && !extra?.preserveTrim) {
         resetTrimFromJob(updated);
       }
@@ -557,8 +577,8 @@ export function Step1Inputs({
   const selectEntryMode = async (mode: 'remake' | 'portrait') => {
     if (controlsDisabled || isActionBusyRef() || savingDraft) return;
     if (mode === 'remake') {
-      if (jobRef.current.anchorStrategy === 'source_edit') {
-        const ok = await switchEditMode(false);
+      if (jobRef.current.anchorStrategy === 'source_edit' || jobRef.current.recipe) {
+        const ok = await switchEditMode(false, jobRef.current.recipe ? { recipe: null } : undefined);
         if (ok) setSimple(false);
         return;
       }
@@ -567,7 +587,18 @@ export function Step1Inputs({
     }
     if (simple) return;
     const current = jobRef.current;
-    const alreadyPortrait = current.anchorStrategy === 'source_edit' && current.editTarget === 'person';
+    const hasNonSinglePortraitRecipe = Boolean(
+      current.recipe &&
+        (current.recipe.layers.length !== 1 ||
+          current.recipe.layers[0]?.kind !== 'person_head' ||
+          Boolean(current.recipe.layers[0]?.instruction) ||
+          Boolean(current.recipe.layers[0]?.protectNote) ||
+          current.assets?.some((a) => a.role === 'layer_ref_image')),
+    );
+    const alreadyPortrait =
+      current.anchorStrategy === 'source_edit' &&
+      current.editTarget === 'person' &&
+      !hasNonSinglePortraitRecipe;
     if (alreadyPortrait) {
       const jobIdAtStart = current.id;
       if (trimDirty && hasExistingPlanOrResult) {
@@ -598,7 +629,11 @@ export function Step1Inputs({
       const flushed = await flushDraft(0, { includeTrim: !hasExistingPlanOrResult });
       if (!flushed || !mountedRef.current) return;
     }
-    const ok = await switchEditMode(true, { editTarget: 'person', preserveTrim: true });
+    const ok = await switchEditMode(true, {
+      editTarget: 'person',
+      preserveTrim: true,
+      ...(current.recipe ? { recipe: null } : {}),
+    });
     if (!ok || !mountedRef.current) return;
     if (trimDirtyRef.current) {
       const flushedTrim = await flushDraft(0, { includeTrim: true });
@@ -809,16 +844,73 @@ export function Step1Inputs({
   const exceedsMaxClip = clipSec > maxTotalSec;
   const missingCloneAudio = job.voiceMode === 'clone_narration' && !refAudio;
   const editRangeInvalid = sourceEdit && (clipSec < 4 || exceedsMaxClip);
-  const editError = editRangeInvalid ? `原视频编辑仅支持 4–${maxClipSec} 秒，请调整裁切区间`
-    : sourceEdit && !personImage ? '请上传人物或商品目标图' : null;
-
   const uploadBusy = Boolean(uploading);
   const controlsDisabled = isLocked || uploadBusy || cloning || starting || switchingMode;
+  const {
+    activeRecipe,
+    uploadingLayerId,
+    savingRecipe,
+    persistRecipe,
+    selectScenarioPreset,
+    uploadLayerImage,
+    deleteLayerAsset,
+    saveLayerBox,
+  } = useRecipeActions({
+    job,
+    disabled: controlsDisabled || savingDraft,
+    onJobUpdated: handleJobUpdatedSync,
+    onError,
+    onSimpleChange: setSimple,
+    confirmSwitch: (message) =>
+      confirmDialog({
+        title: '确认修改替换方案？',
+        message,
+        confirmLabel: '确认继续',
+        cancelLabel: '取消',
+        danger: true,
+      }),
+  });
+  uploadingLayerIdRef.current = uploadingLayerId;
+  const liveRefAssetIds = new Set(
+    (job.assets ?? [])
+      .filter((a) => a.role === 'layer_ref_image' || a.role === 'person_image')
+      .map((a) => a.id),
+  );
+  const missingLayerRefs =
+    sourceEdit && activeRecipe.layers.length > 0
+      ? activeRecipe.layers.filter(
+          (l) =>
+            !l.refAssetIds.some((id) => liveRefAssetIds.has(id)) &&
+            !(activeRecipe.layers.length === 1 && personImage),
+        )
+      : [];
+  const hasAnyEditRef =
+    Boolean(personImage) ||
+    activeRecipe.layers.some((l) => l.refAssetIds.some((id) => liveRefAssetIds.has(id)));
+  const missingLayeredBoxes =
+    sourceEdit &&
+    activeRecipe.layers.length > 1 &&
+    activeRecipe.multiLayerStrategy !== 'joint_single_call'
+      ? activeRecipe.layers.filter((l) => !l.editBox && !isPersonLayerKind(l.kind))
+      : [];
+  const editError = editRangeInvalid
+    ? `原视频编辑仅支持 4–${maxClipSec} 秒，请调整裁切区间`
+    : sourceEdit && missingLayerRefs.length > 0
+      ? `请先为「${missingLayerRefs.map((l) => l.label).join('、')}」上传目标参考图`
+      : sourceEdit && !hasAnyEditRef
+        ? '请上传人物或商品目标图'
+        : null;
   const analyzeBlocked = preflightErrors.length > 0 || !refVideo || missingCloneAudio ||
-    exceedsMaxClip || controlsDisabled || Boolean(editError);
+    exceedsMaxClip || controlsDisabled || savingRecipe || Boolean(uploadingLayerId) || Boolean(editError);
   const recommendedVideo = defaultVideoModel(models);
   const effectiveVideo = resolveVideoModel(draft.models.video, config?.defaults.video, models);
-  const canPortrait = sourceEdit && job.editTarget !== 'object';
+  const canPortrait =
+    sourceEdit &&
+    job.editTarget !== 'object' &&
+    activeRecipe.layers.length <= 1 &&
+    !activeRecipe.layers.some((l) => !isPersonLayerKind(l.kind));
+  const hasExplicitRecipeLayers = Boolean(job.recipe && job.recipe.layers.length > 0);
+  const hasMultiRecipeLayers = Boolean(job.recipe && job.recipe.layers.length > 1);
   const portrait = canPortrait && Boolean(refVideo) ? portraitChoice(models, effectiveVideo,
     draft.models.videoResolution, Math.ceil(clipSec), job.plan?.aspect) : null;
   const videoMeta = models.meta?.[effectiveVideo];
@@ -896,98 +988,37 @@ export function Step1Inputs({
     player.currentTime = time;
   };
   const trimPendingConfirm = trimDirty && hasExistingPlanOrResult;
+  const activeScenarioPreset = simple
+    ? 'portrait_swap'
+    : !sourceEdit
+      ? 'viral_remake'
+      : job.recipe?.preset === 'product_swap' || job.recipe?.preset === 'portrait_and_product'
+        ? job.recipe.preset
+        : undefined;
+  const freeEditActive = !simple && sourceEdit && activeScenarioPreset === undefined;
   const entryCards = (
-    <div className="wb-entry-cards wb-entry-cards-3" role="group" aria-label="创作模式">
-      <label
-        className={`wb-entry-card wb-entry-card-btn ${!simple && !sourceEdit ? 'active' : ''}${controlsDisabled || savingDraft ? ' disabled' : ''}`}
-      >
-        <input
-          type="radio"
-          className="wb-entry-radio"
-          name="replication-mode"
-          id="step1-remake"
-          checked={!simple && !sourceEdit}
-          disabled={controlsDisabled || savingDraft}
-          onKeyDown={(e) => {
-            if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-              e.preventDefault();
-              document.getElementById('step1-portrait')?.focus();
-            } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-              e.preventDefault();
-              document.getElementById('step1-source-edit')?.focus();
-            }
-          }}
-          onChange={() => void selectEntryMode('remake')}
-        />
-        <div className="wb-entry-card-head">
-          <strong>按镜头爆款复刻（改脚本/配音/分屏，最长 60s）</strong>
-          <span className={`wb-badge ${!simple && !sourceEdit ? 'wb-badge-accent' : 'wb-badge-muted'}`}>
-            {!simple && !sourceEdit ? '当前模式' : '默认推荐'}
-          </span>
-        </div>
-        <span className="wb-muted">拆解镜头与字幕，改新主题、克隆配音、B-roll 分屏与定妆首帧。</span>
-      </label>
-      <button
-        type="button"
-        id="step1-portrait"
-        className={`wb-entry-card wb-entry-card-btn ${simple ? 'active' : ''}`}
-        aria-pressed={simple}
-        disabled={controlsDisabled || savingDraft}
-        onKeyDown={(e) => {
-          if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-            e.preventDefault();
-            document.getElementById('step1-source-edit')?.focus();
-          } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-            e.preventDefault();
-            document.getElementById('step1-remake')?.focus();
-          }
-        }}
-        onClick={() => void selectEntryMode('portrait')}
-      >
-        <div className="wb-entry-card-head">
-          <strong>一键换人（4–15s）</strong>
-          <span className={`wb-badge ${simple ? 'wb-badge-accent' : 'wb-badge-muted'}`}>
-            {simple ? '当前模式' : 'AI 导演'}
-          </span>
-        </div>
-        <span className="wb-muted">上传原片与目标头像，自动定位主角整段换人，保留原声与动作。</span>
-      </button>
-      <label
-        className={`wb-entry-card wb-entry-card-btn ${!simple && sourceEdit ? 'active' : ''}${controlsDisabled || savingDraft ? ' disabled' : ''}`}
-      >
-        <input
-          type="radio"
-          className="wb-entry-radio"
-          name="replication-mode"
-          id="step1-source-edit"
-          checked={!simple && sourceEdit}
-          disabled={controlsDisabled || savingDraft}
-          onKeyDown={(e) => {
-            if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-              e.preventDefault();
-              document.getElementById('step1-remake')?.focus();
-            } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-              e.preventDefault();
-              document.getElementById('step1-portrait')?.focus();
-            }
-          }}
-          onChange={() => {
-            if (simple) {
-              setSimple(false);
-              return;
-            }
-            void switchEditMode(true);
-          }}
-        />
-        <div className="wb-entry-card-head">
-          <strong>原视频自由编辑（4–15s）</strong>
-          <span className={`wb-badge ${!simple && sourceEdit ? 'wb-badge-accent' : 'wb-badge-muted'}`}>
-            {!simple && sourceEdit ? '当前模式' : '专业编辑'}
-          </span>
-        </div>
-        <span className="wb-muted">自定义替换人物或商品，精确裁切区间与目标框选，保留原声。</span>
-      </label>
-    </div>
+    <ScenarioLauncher
+      variant="selector"
+      activePreset={activeScenarioPreset}
+      freeEditActive={freeEditActive}
+      disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId)}
+      onSelect={(preset) => {
+        if (preset === 'viral_remake') {
+          void selectEntryMode('remake');
+        } else if (preset === 'portrait_swap') {
+          void selectEntryMode('portrait');
+        } else {
+          void selectScenarioPreset(preset);
+        }
+      }}
+      onFreeEdit={() => {
+        if (simple) {
+          setSimple(false);
+          if (!jobRef.current.recipe) return;
+        }
+        void switchEditMode(true, jobRef.current.recipe ? { editTarget: 'auto', recipe: null } : undefined);
+      }}
+    />
   );
   if (simple) {
     const errors = [...preflightErrors];
@@ -1421,28 +1452,78 @@ export function Step1Inputs({
         )}
       </div>
 
+      {sourceEdit && (
+        <>
+          <ReplacementSlotChecklist
+            recipe={activeRecipe}
+            assets={job.assets ?? []}
+            durationSec={clipSec}
+            disabled={controlsDisabled || savingDraft}
+            saving={savingRecipe}
+            uploadingLayerId={uploadingLayerId}
+            onChange={(next) => void persistRecipe(next)}
+            onUploadLayerImage={(layerId, file) => void uploadLayerImage(layerId, file)}
+            onDeleteAsset={(assetId) => void deleteLayerAsset(assetId)}
+          />
+          {refVideo && activeRecipe.layers.length > 1 && (
+            <MultiTargetSelection
+              jobId={job.id}
+              asset={refVideo}
+              layers={activeRecipe.layers}
+              start={job.trimStartSec}
+              end={job.trimEndSec}
+              disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId)}
+              isLocked={isLocked}
+              trimDirty={trimDirty}
+              rangeInvalid={editRangeInvalid}
+              onSaveLayerBox={saveLayerBox}
+            />
+          )}
+          {refVideo && missingLayeredBoxes.length > 0 && (
+            <div className="wb-alert-warn" role="status">
+              独立分层合成需要为「{missingLayeredBoxes.map((l) => l.label).join('、')}」框选目标区域后再分析（上方「多主体框选」可逐层框选）。
+            </div>
+          )}
+        </>
+      )}
+
       <div className="wb-card">
         <div className="wb-card-title">
-          <span>{sourceEdit ? '2. 替换指令与目标图' : '2. 复刻新主题 & 人物参考图'}</span>
-          {personImage && <span className="wb-badge wb-badge-ok">已上传 · {personImage.filename}</span>}
+          <span>
+            {sourceEdit
+              ? hasExplicitRecipeLayers
+                ? '2. 全局补充指令（可选）'
+                : '2. 替换指令与目标图'
+              : '2. 复刻新主题 & 人物参考图'}
+          </span>
+          {!hasExplicitRecipeLayers && personImage && <span className="wb-badge wb-badge-ok">已上传 · {personImage.filename}</span>}
         </div>
-        {sourceEdit && <div className="wb-field">
-          <span className="wb-label" id="step1-edit-target">替换对象</span>
-          <div className="wb-radio-group" role="radiogroup" aria-labelledby="step1-edit-target"
-            style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 136px), 1fr))' }}>
-            {EDIT_TARGETS.map(role => <label key={role} className={(job.editTarget ?? 'auto') === role ? 'wb-radio-card active' : 'wb-radio-card'}>
-              <input id={`step1-edit-target-${role}`} type="radio" name="edit-target" value={role} checked={(job.editTarget ?? 'auto') === role}
-                disabled={controlsDisabled} onChange={() => void changeTarget(role)} />
-              {EDIT_LABEL[role]}
-            </label>)}
-          </div>
-          <span className="wb-muted">{EDIT_RULE[job.editTarget ?? 'auto'] ||
-            '根据指令识别要替换的主体。如需框选，请先选择「只替换人物」或「只替换物品」。'}</span>
+        {sourceEdit && !hasMultiRecipeLayers && <div className="wb-field">
+          {!hasExplicitRecipeLayers && (
+            <>
+              <span className="wb-label" id="step1-edit-target">替换对象</span>
+              <div className="wb-radio-group" role="radiogroup" aria-labelledby="step1-edit-target"
+                style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 136px), 1fr))' }}>
+                {EDIT_TARGETS.map(role => <label key={role} className={(job.editTarget ?? 'auto') === role ? 'wb-radio-card active' : 'wb-radio-card'}>
+                  <input id={`step1-edit-target-${role}`} type="radio" name="edit-target" value={role} checked={(job.editTarget ?? 'auto') === role}
+                    disabled={controlsDisabled} onChange={() => void changeTarget(role)} />
+                  {EDIT_LABEL[role]}
+                </label>)}
+              </div>
+              <span className="wb-muted">{EDIT_RULE[job.editTarget ?? 'auto'] ||
+                '根据指令识别要替换的主体。如需框选，请先选择「只替换人物」或「只替换物品」。'}</span>
+            </>
+          )}
           {refVideo && (job.editTarget === 'person' || job.editTarget === 'object') &&
             <EditSelection key={JSON.stringify([job.id, refVideo.id, job.editTarget, job.trimStartSec, job.trimEndSec, job.editBox, isLocked])}
               asset={refVideo} target={job.editTarget} start={job.trimStartSec} end={job.trimEndSec}
               saved={job.editBox} disabled={controlsDisabled || savingDraft}
-              trimDirty={trimDirty} rangeInvalid={editRangeInvalid} onSave={changeBox} />}
+              trimDirty={trimDirty} rangeInvalid={editRangeInvalid}
+              onSave={(box) =>
+                hasExplicitRecipeLayers && activeRecipe.layers[0]
+                  ? saveLayerBox(activeRecipe.layers[0].id, box)
+                  : changeBox(box)
+              } />}
         </div>}
         <div className={sourceEdit ? 'wb-field' : 'wb-grid-2'}>
           <div className="wb-field">
@@ -1500,6 +1581,7 @@ export function Step1Inputs({
           </div>}
         </div>
 
+        {!(sourceEdit && hasExplicitRecipeLayers) && (
         <div className={sourceEdit ? 'wb-field' : 'wb-grid-2'}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <input
@@ -1582,6 +1664,7 @@ export function Step1Inputs({
             </select>
           </div>}
         </div>
+        )}
       </div>
 
       {!sourceEdit && <div className="wb-card">

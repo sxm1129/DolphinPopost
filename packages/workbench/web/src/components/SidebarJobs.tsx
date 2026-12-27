@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { SCENARIO_PRESETS } from '../../../shared/recipe.ts';
 import type { JobRecord, JobStatus } from '../../../shared/types.ts';
 import { qualityBadge } from './QualityReview.tsx';
 
@@ -32,13 +33,22 @@ function formatShortTime(iso: string): string {
   return `${mm}-${dd} ${hh}:${mi}`;
 }
 
+export type CreateJobEntry =
+  | 'remake'
+  | 'portrait'
+  | 'source_edit'
+  | 'portrait_swap'
+  | 'product_swap'
+  | 'portrait_and_product'
+  | 'viral_remake';
+
 interface Props {
   jobs: JobRecord[];
   total?: number;
   loadingMore?: boolean;
   activeJobId: string | null;
   onSelect: (jobId: string) => void;
-  onCreate: (entry?: 'remake' | 'portrait' | 'source_edit') => void;
+  onCreate: (entry?: CreateJobEntry) => void;
   onDelete: (jobId: string) => void | Promise<void>;
   onLoadMore?: () => void;
 }
@@ -174,45 +184,52 @@ export function SidebarJobs({
                 }
               }}
             >
-              <button
-                ref={(el) => { menuItemRefs.current[0] = el; }}
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setCreateMenuOpen(false);
-                  toggleRef.current?.focus();
-                  onCreate('remake');
-                }}
-              >
-                <strong>按镜头爆款复刻</strong>
-                <span>改脚本 / 配音 / 分屏（≤60s）</span>
-              </button>
-              <button
-                ref={(el) => { menuItemRefs.current[1] = el; }}
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setCreateMenuOpen(false);
-                  toggleRef.current?.focus();
-                  onCreate('portrait');
-                }}
-              >
-                <strong>一键换人（AI 导演）</strong>
-                <span>锁主角换脸，保留原声（4–15s）</span>
-              </button>
-              <button
-                ref={(el) => { menuItemRefs.current[2] = el; }}
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setCreateMenuOpen(false);
-                  toggleRef.current?.focus();
-                  onCreate('source_edit');
-                }}
-              >
-                <strong>原视频自由编辑</strong>
-                <span>换物品 / 局部替换，保留原声（4–15s）</span>
-              </button>
+              {(
+                [
+                  {
+                    entry: 'remake' as CreateJobEntry,
+                    title: '按镜头爆款复刻',
+                    desc: SCENARIO_PRESETS.find((p) => p.id === 'viral_remake')?.description ?? '改脚本 / 配音 / 分屏（≤60s）',
+                  },
+                  {
+                    entry: 'portrait' as CreateJobEntry,
+                    title: '一键换人（AI 导演）',
+                    desc: SCENARIO_PRESETS.find((p) => p.id === 'portrait_swap')?.description ?? '锁主角换脸，保留原声（4–15s）',
+                  },
+                  {
+                    entry: 'product_swap' as CreateJobEntry,
+                    title: SCENARIO_PRESETS.find((p) => p.id === 'product_swap')?.title ?? '一键换品',
+                    desc: SCENARIO_PRESETS.find((p) => p.id === 'product_swap')?.description ?? '多角度商品图换手持礼盒或广告屏（4–15s）',
+                  },
+                  {
+                    entry: 'portrait_and_product' as CreateJobEntry,
+                    title: SCENARIO_PRESETS.find((p) => p.id === 'portrait_and_product')?.title ?? '同片换人 + 换品',
+                    desc: SCENARIO_PRESETS.find((p) => p.id === 'portrait_and_product')?.description ?? '多主体独立分层无损合成（4–15s）',
+                  },
+                  {
+                    entry: 'source_edit' as CreateJobEntry,
+                    title: '原视频自由编辑',
+                    desc: '自定义指令与参数，保留原声（4–15s）',
+                  },
+                ]
+              ).map((item, idx) => (
+                <button
+                  key={item.entry}
+                  ref={(el) => {
+                    menuItemRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setCreateMenuOpen(false);
+                    toggleRef.current?.focus();
+                    onCreate(item.entry);
+                  }}
+                >
+                  <strong>{item.title}</strong>
+                  <span>{item.desc}</span>
+                </button>
+              ))}
             </div>
           )}
         </div>
@@ -238,9 +255,13 @@ export function SidebarJobs({
           const confirmLabel = compactLabel.length > 24 ? `${compactLabel.slice(0, 24)}…` : compactLabel;
           const modeTag =
             job.anchorStrategy === 'source_edit'
-              ? job.editTarget === 'person'
-                ? '换人'
-                : '编辑'
+              ? job.recipe?.preset === 'portrait_and_product'
+                ? '换人+品'
+                : job.recipe?.preset === 'product_swap'
+                  ? '换品'
+                  : job.editTarget === 'person'
+                    ? '换人'
+                    : '编辑'
               : '复刻';
 
           return (

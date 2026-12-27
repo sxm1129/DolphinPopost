@@ -57,7 +57,7 @@ function inspectPortraitPeaks(risks: PortraitRisk[], comparison: FidelityCompari
     const { atSec, kind } = risk;
     if (!Number.isFinite(atSec) || atSec < 0 || !score(risk.score) || !risk.score ||
         (kind !== 'rim' && kind !== 'occlusion')) continue;
-    const key = kind + '/' + atSec;
+    const key = `${risk.layerId ?? ''}/${kind}/${atSec}`;
     if (seen.has(key)) continue;
     // Compositing peaks are on the trimmed input clock, unlike detected
     // face conflicts. A frame on a cut belongs to the following shot.
@@ -75,8 +75,17 @@ function inspectPortraitPeaks(risks: PortraitRisk[], comparison: FidelityCompari
       startSec <= atSec && endSec >= atSec && endSec < spans.at(-1)!.reference.to && endSec > startSec
       ? ` · 原片 ${startSec.toFixed(2)}–${endSec.toFixed(2)} 秒` : '';
     const reason = kind === 'rim' ? '发际线附近可能有残留边缘' : '快速遮挡，建议核对前后层次';
-    report.issues.push({ shot: shot.shot, fromSec: reference.from, toSec: reference.to, atSec, outputAtSec,
-      provenance: kind, reason: reason + interval });
+    report.issues.push({
+      shot: shot.shot,
+      fromSec: reference.from,
+      toSec: reference.to,
+      atSec,
+      outputAtSec,
+      provenance: kind,
+      ...(risk.layerId ? { layerId: risk.layerId } : {}),
+      ...(risk.layerLabel ? { layerLabel: risk.layerLabel } : {}),
+      reason: reason + interval,
+    });
     if (shot.status === 'accepted') Object.assign(shot, { status: 'needs_review', atSec, outputAtSec });
   }
   if (seen.size) review.push(`合成时标记了 ${seen.size} 处轮廓或遮挡风险，请逐帧复核。`);
@@ -140,7 +149,7 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
     const visual = await measureVisual(job, compared, input.vision, signal);
     inspectComparison(compared, quality, { failures, review, missing }, plan, input.templateFps, visual.verified);
     inspectVisual(job, quality, { failures, review, missing }, visual);
-    if (plan?.portraitEdit && coverage?.risks?.length) inspectPortraitPeaks(coverage.risks, compared, quality, review);
+    if (coverage?.risks?.length) inspectPortraitPeaks(coverage.risks, compared, quality, review);
   }
   else missing.push(remeasure ? '旧版分镜与当前测量未能对齐，请重新拆解参考片后再验收。'
     : '未取得完整的逐镜对比结果，请检查参考片测量文件后重新验收。');

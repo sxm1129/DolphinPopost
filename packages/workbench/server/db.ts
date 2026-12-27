@@ -2,6 +2,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
+import type { ReplicationRecipe } from '../shared/recipe.ts';
 import type {
   AnchorStrategy,
   AssetRole,
@@ -33,6 +34,7 @@ interface RawJobRow {
   anchor_strategy: string;
   edit_target: EditTarget;
   edit_box_json: string | null;
+  recipe_json?: string | null;
   ref_audio_text: string;
   language?: string;
   models_json: string;
@@ -75,6 +77,7 @@ export interface CreateJobInput {
   trimEndSec: number;
   anchorStrategy: AnchorStrategy;
   editTarget?: EditTarget;
+  recipe?: ReplicationRecipe | null;
   refAudioText: string;
   language?: string;
   models: JobModels;
@@ -94,6 +97,7 @@ export interface UpdateJobPatch {
   anchorStrategy?: AnchorStrategy;
   editTarget?: EditTarget;
   editBox?: EditBox | null;
+  recipe?: ReplicationRecipe | null;
   refAudioText?: string;
   language?: string;
   models?: JobModels;
@@ -112,6 +116,10 @@ const SINGLE_SLOT_ROLES = new Set<AssetRole>([
   'voice_track',
   'anchor_image',
   'final_mp4',
+  'separated_vocals',
+  'separated_bgm',
+  'caption_erased_clip',
+  'mixed_audio',
 ]);
 
 const MAX_EVENTS_PER_JOB = 2000;
@@ -170,6 +178,8 @@ const rowToJob = (row: RawJobRow, assets?: JobAsset[]): JobRecord => ({
   ...(row.anchor_strategy === 'source_edit' ? { editTarget: row.edit_target } : {}),
   ...(row.anchor_strategy === 'source_edit' && row.edit_box_json
     ? { editBox: parseJsonObject<EditBox>(row.edit_box_json, `jobs(${row.id}).edit_box_json`) ?? undefined } : {}),
+  ...(row.recipe_json
+    ? { recipe: parseJsonObject<ReplicationRecipe>(row.recipe_json, `jobs(${row.id}).recipe_json`) } : {}),
   refAudioText: row.ref_audio_text,
   ...(row.language ? { language: row.language } : {}),
   models: parseJsonObject<JobModels>(row.models_json, `jobs(${row.id}).models_json`) ?? {
@@ -240,6 +250,7 @@ export class WorkbenchDb {
         anchor_strategy TEXT NOT NULL DEFAULT 'faithful_bg',
         edit_target TEXT NOT NULL DEFAULT 'auto' CHECK (edit_target IN ('auto', 'person', 'object')),
         edit_box_json TEXT,
+        recipe_json TEXT,
         ref_audio_text TEXT NOT NULL DEFAULT '',
         language TEXT NOT NULL DEFAULT '',
         models_json TEXT NOT NULL,
@@ -298,6 +309,11 @@ export class WorkbenchDb {
       if (!cols.some(c => c.name === 'edit_box_json')) this.db.exec('ALTER TABLE jobs ADD COLUMN edit_box_json TEXT;');
       this.db.exec('PRAGMA user_version = 3;');
     }
+    if (version < 4) {
+      const cols = this.db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name?: string }>;
+      if (!cols.some(c => c.name === 'recipe_json')) this.db.exec('ALTER TABLE jobs ADD COLUMN recipe_json TEXT;');
+      this.db.exec('PRAGMA user_version = 4;');
+    }
   }
 
   /** Marks jobs that were mid-flight during a previous server shutdown as failed so users can resume safely. */
@@ -321,8 +337,8 @@ export class WorkbenchDb {
         INSERT INTO jobs (
           id, title, status, stage, auto_run, voice_mode, topic,
           trim_start_sec, trim_end_sec, ref_video_duration_sec,
-          anchor_strategy, edit_target, ref_audio_text, language, models_json, work_dir, created_at, updated_at
-        ) VALUES (?, ?, 'draft', 'upload', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+          anchor_strategy, edit_target, recipe_json, ref_audio_text, language, models_json, work_dir, created_at, updated_at
+        ) VALUES (?, ?, 'draft', 'upload', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         input.id,
@@ -334,6 +350,7 @@ export class WorkbenchDb {
         input.trimEndSec,
         input.anchorStrategy,
         input.editTarget ?? 'auto',
+        input.recipe ? JSON.stringify(input.recipe) : null,
         input.refAudioText,
         input.language ?? '',
         JSON.stringify(input.models),
@@ -387,6 +404,7 @@ export class WorkbenchDb {
     if (patch.anchorStrategy !== undefined) add('anchor_strategy', patch.anchorStrategy);
     if (patch.editTarget !== undefined) add('edit_target', patch.editTarget);
     if (patch.editBox !== undefined) add('edit_box_json', patch.editBox ? JSON.stringify(patch.editBox) : null);
+    if (patch.recipe !== undefined) add('recipe_json', patch.recipe ? JSON.stringify(patch.recipe) : null);
     if (patch.refAudioText !== undefined) add('ref_audio_text', patch.refAudioText);
     if (patch.language !== undefined) add('language', patch.language);
     if (patch.models !== undefined) add('models_json', JSON.stringify(patch.models));
@@ -475,6 +493,32 @@ export class WorkbenchDb {
       url: assetUrl(input.jobId, input.relPath),
       createdAt: now,
     };
+  }
+
+  deleteAssetById(jobId: string, assetId: string): JobAsset | null {
+    const now = new Date().toISOString();
+    let existing: RawAssetRow | undefined;
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      existing = this.db
+        .prepare('SELECT * FROM job_assets WHERE job_id = ? AND id = ?')
+        .get(jobId, assetId) as unknown as RawAssetRow | undefined;
+      if (existing) {
+        const info = this.db.prepare('DELETE FROM job_assets WHERE job_id = ? AND id = ?').run(jobId, assetId);
+        if (Number(info.changes ?? 0) > 0) {
+          this.db.prepare('UPDATE jobs SET updated_at = ? WHERE id = ?').run(now, jobId);
+        }
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore if already rolled back
+      }
+      throw err;
+    }
+    return existing ? rowToAsset(existing) : null;
   }
 
   deleteAssetsByRoles(jobId: string, roles: readonly AssetRole[]): number {

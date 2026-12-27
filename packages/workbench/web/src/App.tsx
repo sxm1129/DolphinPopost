@@ -5,7 +5,9 @@ import { api, DEFAULT_JOB_TITLE, EMPTY_MODELS, FALLBACK_CONFIG, type MaaSConnect
 import { ConfirmDialogProvider, useConfirmDialog } from './components/ConfirmDialog.tsx';
 import { RightPreviewPanel } from './components/RightPreviewPanel.tsx';
 import { SettingsDrawer } from './components/SettingsDrawer.tsx';
-import { SidebarJobs } from './components/SidebarJobs.tsx';
+import { createRecipeForPreset } from '../../shared/recipe.ts';
+import { SidebarJobs, type CreateJobEntry } from './components/SidebarJobs.tsx';
+import { ScenarioLauncher } from './components/ScenarioLauncher.tsx';
 import { Step1Inputs } from './components/Step1Inputs.tsx';
 import { Step2ReviewPlan } from './components/Step2ReviewPlan.tsx';
 import { Step3Progress } from './components/Step3Progress.tsx';
@@ -148,6 +150,7 @@ function AppContent() {
   const [dismissedStatusKey, setDismissedStatusKey] = useState('');
   const [activeStudioJobIds, setActiveStudioJobIds] = useState<string[]>([]);
   const [rightPanelPref, setRightPanelPref] = useState<'auto' | 'open' | 'collapsed'>('auto');
+  const [creatingJob, setCreatingJob] = useState(false);
 
   const selectSeqRef = useRef(0);
   const refreshSeqRef = useRef(0);
@@ -631,13 +634,16 @@ function AppContent() {
       setStep(inferStep(detail.job));
     } catch (e) {
       if (seq === selectSeqRef.current) setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === selectSeqRef.current) setCreatingJob(false);
     }
   };
 
-  const handleCreateJob = async (mode: 'remake' | 'portrait' | 'source_edit' = 'remake') => {
+  const handleCreateJob = async (mode: CreateJobEntry = 'remake') => {
     const seq = ++selectSeqRef.current;
     const canLeave = await confirmLeaveCurrentStep();
     if (!canLeave || seq !== selectSeqRef.current) return;
+    setCreatingJob(true);
     setErrorMsg('');
     setSseDisconnected(false);
     try {
@@ -655,7 +661,7 @@ function AppContent() {
         ? { video, ...(nextRes !== currentRes ? { videoResolution: nextRes } : {}) }
         : undefined;
       const payload =
-        mode === 'portrait'
+        mode === 'portrait' || mode === 'portrait_swap'
           ? {
               title: '一键换人任务',
               anchorStrategy: 'source_edit' as const,
@@ -663,15 +669,36 @@ function AppContent() {
               voiceMode: 'native_host' as const,
               ...(modelPatch && { models: modelPatch }),
             }
-          : mode === 'source_edit'
+          : mode === 'product_swap'
             ? {
-                title: '原视频编辑任务',
+                title: '一键换品任务',
                 anchorStrategy: 'source_edit' as const,
-                editTarget: 'auto' as const,
+                editTarget: 'object' as const,
                 voiceMode: 'native_host' as const,
+                recipe: createRecipeForPreset('product_swap'),
                 ...(modelPatch && { models: modelPatch }),
               }
-            : { title: DEFAULT_JOB_TITLE, ...(modelPatch && { models: modelPatch }) };
+            : mode === 'portrait_and_product'
+              ? {
+                  title: '换人+换品任务',
+                  anchorStrategy: 'source_edit' as const,
+                  editTarget: 'person' as const,
+                  voiceMode: 'native_host' as const,
+                  recipe: createRecipeForPreset('portrait_and_product'),
+                  ...(modelPatch && { models: modelPatch }),
+                }
+              : mode === 'source_edit'
+                ? {
+                    title: '原视频编辑任务',
+                    anchorStrategy: 'source_edit' as const,
+                    editTarget: 'auto' as const,
+                    voiceMode: 'native_host' as const,
+                    ...(modelPatch && { models: modelPatch }),
+                  }
+                : {
+                    title: DEFAULT_JOB_TITLE,
+                    ...(modelPatch && { models: modelPatch }),
+                  };
       const { job } = await api.createJob(payload);
       let refreshErr = '';
       try {
@@ -699,6 +726,8 @@ function AppContent() {
       }
     } catch (e) {
       if (seq === selectSeqRef.current) setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === selectSeqRef.current) setCreatingJob(false);
     }
   };
 
@@ -897,7 +926,14 @@ function AppContent() {
       (!activeJob.plan &&
         ['draft', 'queued', 'analyzing', 'failed', 'cancelled'].includes(activeJob.status) &&
         activeJob.anchorStrategy === 'source_edit' &&
-        activeJob.editTarget === 'person'));
+        activeJob.editTarget === 'person' &&
+        (!activeJob.recipe ||
+          (activeJob.recipe.preset === 'portrait_swap' &&
+            activeJob.recipe.layers.length === 1 &&
+            activeJob.recipe.layers[0]?.kind === 'person_head' &&
+            !activeJob.recipe.layers[0]?.instruction &&
+            !activeJob.recipe.layers[0]?.protectNote &&
+            !activeJob.assets?.some((a) => a.role === 'layer_ref_image')))));
   const step2Done =
     activeJob?.status === 'generating' ||
     activeJob?.status === 'rendering' ||
@@ -1007,55 +1043,20 @@ function AppContent() {
                   先在本机免费拆解镜头与字幕，确认方案与费用后再调用 MaaS 生成视频。
                 </p>
               </div>
-              <div className="wb-entry-cards wb-entry-cards-3" aria-label="爆款视频复刻主流程入口">
-                <div className="wb-entry-card active">
-                  <div className="wb-entry-card-head">
-                    <strong>按镜头爆款复刻（改脚本/配音/分屏，最长 60s）</strong>
-                    <span className="wb-badge wb-badge-accent">默认主流程</span>
-                  </div>
-                  <p className="wb-muted">
-                    自动拆解原片镜头、画面文字与语音字幕及节奏，支持改编新主题、声音克隆旁白、定妆首帧、B-roll 分屏与 Studio 精修。
-                  </p>
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-primary"
-                    onClick={() => void handleCreateJob('remake')}
-                  >
-                    + 新建爆款复刻任务
-                  </button>
-                </div>
-                <div className="wb-entry-card">
-                  <div className="wb-entry-card-head">
-                    <strong>一键换人（4–15s）</strong>
-                    <span className="wb-badge wb-badge-muted">AI 导演</span>
-                  </div>
-                  <p className="wb-muted">
-                    上传原视频与目标人物头像，自动定位主角并整段直编换人，保留原声、动作与背景；支持逐镜复核。
-                  </p>
-                  <button
-                    type="button"
-                    className="wb-btn"
-                    onClick={() => void handleCreateJob('portrait')}
-                  >
-                    + 新建一键换人任务
-                  </button>
-                </div>
-                <div className="wb-entry-card">
-                  <div className="wb-entry-card-head">
-                    <strong>原视频自由编辑（4–15s）</strong>
-                    <span className="wb-badge wb-badge-muted">专业编辑</span>
-                  </div>
-                  <p className="wb-muted">
-                    手动框选人物或商品目标、自定义编辑指令与模型参数，保留原声与背景并支持多帧补框追踪。
-                  </p>
-                  <button
-                    type="button"
-                    className="wb-btn"
-                    onClick={() => void handleCreateJob('source_edit')}
-                  >
-                    + 新建自由编辑任务
-                  </button>
-                </div>
+              <ScenarioLauncher
+                variant="welcome"
+                disabled={creatingJob}
+                onSelect={(preset) => void handleCreateJob(preset)}
+              />
+              <div className="wb-row">
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-sm"
+                  disabled={creatingJob}
+                  onClick={() => void handleCreateJob('source_edit')}
+                >
+                  + 新建自由编辑任务（专业模式）
+                </button>
               </div>
               {config && (!config.hasApiKey || !config.baseUrl || (!config.defaults.video && !defaultVideoModel(models))) && (
                 <div>
@@ -1141,6 +1142,7 @@ function AppContent() {
                 <Step4Deliver
                   key={activeJob.id}
                   job={activeJob}
+                  config={config}
                   onGoStep={(target) => void handleStepChange(target)}
                   isLocked={activeIsLocked}
                   studioSessionActive={activeStudioJobIds.includes(activeJob.id)}

@@ -1,3 +1,5 @@
+import type { ConflictPolicy, LayerStrategy, ReplicationRecipe } from './recipe.ts';
+
 export type JobStatus =
   | 'draft'
   | 'queued'
@@ -103,7 +105,16 @@ export type AssetRole =
   | 'voice_track'
   | 'anchor_image'
   | 'generated_clip'
-  | 'final_mp4';
+  | 'final_mp4'
+  | 'layer_ref_image'
+  | 'broll_video'
+  | 'bgm_audio'
+  | 'layer_edited_clip'
+  | 'window_edited_clip'
+  | 'separated_vocals'
+  | 'separated_bgm'
+  | 'caption_erased_clip'
+  | 'mixed_audio';
 
 export interface JobModels {
   llm: string;
@@ -180,6 +191,12 @@ export interface JobPlan {
   portraitEdit?: true;
   editReference?: { width: number; height: number; sha256: string };
   editTrack?: EditTrack;
+  /** Per-layer tracked masks and resolved strategy for multi-subject source edits. */
+  layerTracks?: Record<string, EditTrack>;
+  layerPrompts?: Record<string, string>;
+  layerStrategyResolved?: Exclude<LayerStrategy, 'auto'>;
+  layerConflictPolicy?: ConflictPolicy;
+  layerOverlapRatio?: number;
   referenceShots?: ReferenceShot[];
   measuredSingleShot?: boolean;
   mappingWarning?: string;
@@ -220,14 +237,23 @@ export interface CostEstimate {
 
 /** Include unpriced requests: switching models or voice mode also needs fresh confirmation. */
 export function productionQuoteKey(job: Pick<JobRecord, 'models' | 'voiceMode' | 'estimate'> &
-  Partial<Pick<JobRecord, 'anchorStrategy' | 'plan' | 'assets' | 'editTarget' | 'editBox'>>,
+  Partial<Pick<JobRecord, 'anchorStrategy' | 'plan' | 'assets' | 'editTarget' | 'editBox' | 'recipe'>>,
   config?: Pick<WorkbenchPublicConfig, 'defaults' | 'baseUrl'> | null): string {
   const { models, estimate, voiceMode } = job;
   const defaults = config?.defaults;
+  const multiLayers = job.recipe && job.recipe.layers.length > 0
+    ? [
+        job.recipe.multiLayerStrategy,
+        job.recipe.conflictPolicy,
+        job.plan?.layerStrategyResolved,
+        job.recipe.layers.map((l) => [l.id, l.kind, l.zOrder, l.refAssetIds, l.editBox, l.instruction, l.protectNote]),
+      ]
+    : [];
   return JSON.stringify([
     ...(job.anchorStrategy === 'source_edit' ? ['source_edit', job.plan?.editInputKey,
       ...(job.editTarget && job.editTarget !== 'auto' ? [job.editTarget, EDIT_RULE[job.editTarget]] : []),
       ...(job.editBox ? [job.editBox, sourceEditPrompt(job.editTarget, '', job.plan?.editTrack)] : []),
+      ...multiLayers,
       job.assets?.find(a => a.role === 'person_image')?.id, job.assets?.find(a => a.role === 'ref_clip')?.id] : []),
     config?.baseUrl,
     models.video || defaults?.video, models.videoResolution || defaults?.videoResolution,
@@ -289,6 +315,7 @@ export interface EditRegions {
 
 export interface InstanceEvidence {
   portrait?: { before: number; after: number; comparable: number; matched: number; conflicts: number; available: boolean; firstConflictSec?: number; firstConflictRefSec?: number };
+  product?: { available: boolean; matchedRatio: number; missingKeywords: string[]; aspectDrift?: number };
   segmentation?: EditTrack['segmentation'];
   sceneStretched?: true;
   reidentified?: number;
@@ -395,6 +422,8 @@ export interface PortraitRisk {
   endSec?: number;
   kind: 'rim' | 'occlusion';
   score: number;
+  layerId?: string;
+  layerLabel?: string;
 }
 
 export interface QualityReport {
@@ -414,7 +443,9 @@ export interface QualityReport {
   dimensions?: Partial<Record<'structure' | 'transitions' | 'camera' | 'motion' | 'rhythm' | 'colour' | 'picture', number>>;
   cuts?: { matched: number; reference: number; actual: number };
   issues: Array<{
-    provenance?: 'rim' | 'occlusion' | 'face' | 'sample';
+    provenance?: 'rim' | 'occlusion' | 'face' | 'sample' | 'product';
+    layerId?: string;
+    layerLabel?: string;
     shot: number; fromSec: number; toSec: number; atSec?: number; outputAtSec?: number;
     reason: string; score?: number; repairs?: Record<string, string>;
   }>;
@@ -437,6 +468,7 @@ export interface JobResult {
   studioExportAvailable?: boolean;
   anchorPromptStale?: boolean;
   renderedVoiceMode?: VoiceMode;
+  layerArtifacts?: Record<string, { label: string; clipUrl?: string; sha256?: string; status: 'done' | 'failed'; adapted?: number }>;
 }
 
 export interface JobAsset {
@@ -474,6 +506,7 @@ export interface JobRecord {
   anchorStrategy: AnchorStrategy;
   editTarget?: EditTarget;
   editBox?: EditBox;
+  recipe?: ReplicationRecipe | null;
   refAudioText: string;
   language?: string;
   models: JobModels;
@@ -520,9 +553,21 @@ export interface ModelCapabilityMeta {
   resolutions?: string[];
 }
 
+export interface EditPreflightLayerItem {
+  layerId: string;
+  label: string;
+  mode: 'quoted' | 'legacy' | 'cached';
+  currency?: string;
+  estimated?: string;
+  reserve?: string;
+  warning?: string;
+}
+
 export interface EditPreflight {
   ticket: string;
   mode: 'quoted' | 'legacy' | 'cached';
+  strategy?: 'single' | 'layered_mux' | 'joint_single_call';
+  layers?: EditPreflightLayerItem[];
   currency?: string;
   estimated?: string;
   reserve?: string;

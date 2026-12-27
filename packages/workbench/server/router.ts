@@ -29,6 +29,7 @@ import {
   productionQuoteKey,
   selectionContext,
   EDIT_TARGETS,
+  type EditBox,
   type EditTarget,
   QUALITY_POLICY_VERSION,
   type AnchorStrategy,
@@ -46,7 +47,18 @@ import { ConfigValidationError, type ConfigStore, type ConfigUpdatePatch, type R
 import type { UpdateJobPatch, WorkbenchDb } from './db.ts';
 import type { JobEventHub } from './event-hub.ts';
 import { countTtsChars, estimateProductionCost, listGroupedModels, redactSecret } from './maas-client.ts';
-import { validEditDuration } from './source-edit.ts';
+import { resolveEditTargetAssets, validEditDuration } from './source-edit.ts';
+import {
+  assertLayerRefCapacity,
+  attachUploadedLayerAsset,
+  clearRecipeBoxes,
+  detachDeletedAssetFromRecipe,
+  MULTI_SLOT_UPLOAD_ROLES,
+  RecipeValidationError,
+  resolveUploadRelPath,
+  syncLegacyFromRecipe,
+  validateRecipeForJob,
+} from './replacement-slots.ts';
 import { editConflict } from './edit-intent.ts';
 import { selectedBox } from './instance-track.ts';
 import {
@@ -91,7 +103,7 @@ class HttpError extends Error {
   }
 }
 
-type UploadRole = 'ref_video' | 'person_image' | 'ref_audio';
+type UploadRole = 'ref_video' | 'person_image' | 'ref_audio' | 'layer_ref_image' | 'broll_video' | 'bgm_audio';
 
 const STATIC_MIME_MAP: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -147,15 +159,28 @@ const ALLOWED_UPLOAD_EXTS: Record<UploadRole, ReadonlySet<string>> = {
   ref_video: new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']),
   person_image: new Set(['.png', '.jpg', '.jpeg', '.webp']),
   ref_audio: new Set(['.wav', '.mp3', '.m4a', '.ogg', '.flac', '.aac']),
+  layer_ref_image: new Set(['.png', '.jpg', '.jpeg', '.webp']),
+  broll_video: new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']),
+  bgm_audio: new Set(['.wav', '.mp3', '.m4a', '.ogg', '.flac', '.aac']),
 };
 
 const DEFAULT_UPLOAD_EXT: Record<UploadRole, string> = {
   ref_video: '.mp4',
   person_image: '.png',
   ref_audio: '.wav',
+  layer_ref_image: '.png',
+  broll_video: '.mp4',
+  bgm_audio: '.mp3',
 };
 
-const VALID_UPLOAD_ROLES = new Set<string>(['ref_video', 'person_image', 'ref_audio']);
+const VALID_UPLOAD_ROLES = new Set<string>([
+  'ref_video',
+  'person_image',
+  'ref_audio',
+  'layer_ref_image',
+  'broll_video',
+  'bgm_audio',
+]);
 
 function isUploadRole(role: string | null): role is UploadRole {
   return role !== null && VALID_UPLOAD_ROLES.has(role);
@@ -814,7 +839,8 @@ function clearFinalDeliverables(
 }
 
 export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim', db: WorkbenchDb): void {
-  const replacedEditTarget = role === 'person_image' && job.anchorStrategy === 'source_edit';
+  const replacedEditTarget =
+    (role === 'person_image' || role === 'layer_ref_image') && job.anchorStrategy === 'source_edit';
   if (role === 'ref_video' || role === 'trim' || replacedEditTarget) {
     if (replacedEditTarget) invalidateAnchorArtifacts(job, db);
     for (const rel of ['inputs/ref-clip.mp4', 'inputs/ref-clip.mp4.model.mp4', 'inputs/ref-clip.key', 'ref', 'template', 'generated', 'project']) {
@@ -823,7 +849,7 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim'
     const anchorAsset = db.getAssetByRole(job.id, 'anchor_image');
     const clonedPreviewAsset = db.getAssetByRole(job.id, 'cloned_preview');
     const voiceTrackAsset = db.getAssetByRole(job.id, 'voice_track');
-    const rolesToDelete: AssetRole[] = ['ref_clip', 'generated_clip', 'final_mp4'];
+    const rolesToDelete: AssetRole[] = ['ref_clip', 'generated_clip', 'layer_edited_clip', 'final_mp4'];
     if (anchorAsset && anchorAsset.relPath.startsWith('project/')) {
       rolesToDelete.push('anchor_image');
       safeRmPath(resolveInside(job.workDir, 'inputs/host-anchor-prompt.txt'));
@@ -841,7 +867,7 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim'
       result: null,
       errorMessage: null,
       ...(role === 'ref_video'
-        ? { refVideoDurationSec: null, trimStartSec: 0, trimEndSec: 10.7, editBox: null }
+        ? { refVideoDurationSec: null, trimStartSec: 0, trimEndSec: 10.7, editBox: null, ...(job.recipe ? { recipe: clearRecipeBoxes(job.recipe) } : {}) }
         : {}),
       status: 'draft',
       stage: 'upload',
@@ -1177,10 +1203,25 @@ function validateEditSettings(voice: VoiceMode, duration?: number): void {
 }
 
 function hasEditInput(job: JobRecord, role: 'ref_video' | 'ref_clip' | 'person_image'): boolean {
+  const fileExistsNonEmpty = (asset?: { relPath: string }) => {
+    const path = asset && resolveInside(job.workDir, asset.relPath);
+    const stat = path && lstatSync(path, { throwIfNoEntry: false });
+    return Boolean(stat && stat.isFile() && stat.size > 0);
+  };
+  if (role === 'person_image') {
+    const targets = resolveEditTargetAssets(job);
+    if (targets.length === 0 || !targets.every(fileExistsNonEmpty)) return false;
+    if (job.recipe && job.recipe.layers.length > 1) {
+      const byId = new Map((job.assets ?? []).map((a) => [a.id, a]));
+      for (const layer of job.recipe.layers) {
+        const hasLayerFile = layer.refAssetIds.some((id) => fileExistsNonEmpty(byId.get(id)));
+        if (!hasLayerFile) return false;
+      }
+    }
+    return true;
+  }
   const asset = job.assets?.find(a => a.role === role);
-  const path = asset && resolveInside(job.workDir, asset.relPath);
-  const stat = path && lstatSync(path, { throwIfNoEntry: false });
-  return Boolean(stat && stat.isFile() && stat.size > 0);
+  return fileExistsNonEmpty(asset);
 }
 
 function validateSourceEditPlan(raw: unknown, saved: JobPlan | null): JobPlan {
@@ -2052,8 +2093,24 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             throw new HttpError(400, 'Invalid anchorStrategy (faithful_bg | creative | raw_original | source_edit)');
           }
         }
-        const anchorStrategy = (body.anchorStrategy ?? 'faithful_bg') as AnchorStrategy;
-        const editTarget = parseEditTarget(body.editTarget, anchorStrategy === 'source_edit');
+        let anchorStrategy = (body.anchorStrategy ?? 'faithful_bg') as AnchorStrategy;
+        let initialRecipe = undefined;
+        let syncedEditTarget: EditTarget | undefined;
+        if (body.recipe !== undefined && body.recipe !== null) {
+          initialRecipe = validateRecipeForJob(
+            body.recipe,
+            { trimStartSec, trimEndSec, anchorStrategy, assets: [] },
+          );
+          const synced = syncLegacyFromRecipe(initialRecipe);
+          if (body.anchorStrategy === undefined) {
+            anchorStrategy = synced.anchorStrategy;
+          }
+          if (body.editTarget === undefined && anchorStrategy === 'source_edit') {
+            syncedEditTarget = synced.editTarget;
+          }
+        }
+        const editTarget =
+          syncedEditTarget ?? parseEditTarget(body.editTarget, anchorStrategy === 'source_edit');
         if (body.editBox != null) throw new HttpError(400, '请先上传原视频，再框选替换对象。');
         if (body.voiceMode !== undefined && body.voiceMode !== 'native_host' && body.voiceMode !== 'clone_narration') {
           throw new HttpError(400, 'Invalid voiceMode (native_host | clone_narration)');
@@ -2133,6 +2190,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             trimEndSec,
             anchorStrategy,
             editTarget,
+            ...(initialRecipe ? { recipe: initialRecipe } : {}),
             refAudioText: refAudioTextStr,
             ...(language !== undefined ? { language } : {}),
             models: mergedModels,
@@ -2248,18 +2306,61 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               }
               safePatch.anchorStrategy = raw.anchorStrategy as AnchorStrategy;
             }
+            let changedRecipe = false;
+            let recipeSyncedEditBox: EditBox | null | undefined;
+            if (raw.recipe !== undefined) {
+              if (raw.recipe === null) {
+                safePatch.recipe = null;
+                changedRecipe = Boolean(currentJob.recipe);
+              } else {
+                const validated = validateRecipeForJob(raw.recipe, {
+                  trimStartSec: safePatch.trimStartSec ?? currentJob.trimStartSec,
+                  trimEndSec: safePatch.trimEndSec ?? currentJob.trimEndSec,
+                  refVideoDurationSec: currentJob.refVideoDurationSec,
+                  anchorStrategy: safePatch.anchorStrategy ?? currentJob.anchorStrategy,
+                  assets: currentJob.assets,
+                });
+                safePatch.recipe = validated;
+                changedRecipe = !isDeepStrictEqual(validated, currentJob.recipe ?? null);
+                const synced = syncLegacyFromRecipe(validated);
+                if (raw.anchorStrategy === undefined) {
+                  safePatch.anchorStrategy = synced.anchorStrategy;
+                }
+                if (raw.editTarget === undefined && (safePatch.anchorStrategy ?? currentJob.anchorStrategy) === 'source_edit') {
+                  safePatch.editTarget = synced.editTarget;
+                }
+                if (raw.editBox === undefined) {
+                  recipeSyncedEditBox = synced.editBox;
+                }
+              }
+            }
             const sourceEdit = (safePatch.anchorStrategy ?? currentJob.anchorStrategy) === 'source_edit';
             const switchedEdit = sourceEdit !== (currentJob.anchorStrategy === 'source_edit');
-            if (switchedEdit || raw.editTarget !== undefined) safePatch.editTarget = parseEditTarget(raw.editTarget, sourceEdit);
+            if (switchedEdit || raw.editTarget !== undefined) {
+              safePatch.editTarget = parseEditTarget(
+                raw.editTarget !== undefined ? raw.editTarget : safePatch.editTarget,
+                sourceEdit,
+              );
+            }
             const changedTarget = safePatch.editTarget !== undefined && safePatch.editTarget !== (currentJob.editTarget ?? 'auto');
             if (switchedEdit || changedTarget || trimReallyChanged || raw.editBox === null) safePatch.editBox = null;
+            if (recipeSyncedEditBox !== undefined && !trimReallyChanged) {
+              safePatch.editBox = recipeSyncedEditBox;
+            }
+            if (trimReallyChanged && raw.recipe === undefined && currentJob.recipe) {
+              safePatch.recipe = clearRecipeBoxes(currentJob.recipe);
+            }
+            if (switchedEdit && !sourceEdit && raw.recipe === undefined && currentJob.recipe) {
+              safePatch.recipe = null;
+              changedRecipe = true;
+            }
             if (raw.editBox != null) {
               const box = selectedBox(raw.editBox, { ...currentJob, ...safePatch });
               if (!box) throw new HttpError(400, '请选择人物或物品，在当前原片裁切范围内分时框选同一目标，检查是否存在重复时间或越界选框。');
               safePatch.editBox = box;
             }
             const changedBox = safePatch.editBox !== undefined && !isDeepStrictEqual(safePatch.editBox, currentJob.editBox ?? null);
-            if (sourceEdit) {
+            if ((safePatch.anchorStrategy ?? currentJob.anchorStrategy) === 'source_edit') {
               validateEditSettings(safePatch.voiceMode ?? currentJob.voiceMode);
               safePatch.autoRun = false;
             }
@@ -2296,7 +2397,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               };
             }
 
-            if (trimReallyChanged || switchedEdit || ((changedTarget || changedBox) && (currentJob.plan || currentJob.result))) {
+            if (trimReallyChanged || switchedEdit || ((changedTarget || changedBox || changedRecipe) && (currentJob.plan || currentJob.result))) {
               await deps.studioPool.closeJobAndWait(jobId);
               currentJob = requireLiveEditableJob(jobId, op);
               assertSelectionCurrent();
@@ -2408,10 +2509,15 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             checkRevision(requireLiveEditableJob(jobId, op));
             const roleParam = url.searchParams.get('role');
             if (!isUploadRole(roleParam)) {
-              sendJson(res, 400, { error: 'Invalid upload role (ref_video | person_image | ref_audio)' });
+              sendJson(res, 400, { error: 'Invalid upload role (ref_video | person_image | ref_audio | layer_ref_image | broll_video | bgm_audio)' });
               return;
             }
             const role: UploadRole = roleParam;
+            const layerIdParam = url.searchParams.get('layerId');
+            const isMultiSlot = MULTI_SLOT_UPLOAD_ROLES.has(role);
+            if (role === 'layer_ref_image') {
+              assertLayerRefCapacity(requireLiveEditableJob(jobId, op), layerIdParam);
+            }
             const { safeName, ext } = resolveUploadExtension(role, url.searchParams.get('filename'));
             const contentLength = parseContentLengthHeader(req);
             if (contentLength !== null && contentLength > maxUploadBytes) {
@@ -2419,12 +2525,13 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               return;
             }
 
-            const relPath = `inputs/${role}${ext}`;
+            const relPath = resolveUploadRelPath(role, ext, layerIdParam);
             const absPath = resolveInside(job.workDir, relPath);
             if (!absPath) {
               throw new HttpError(403, 'Invalid upload path');
             }
-            const prevAsset = deps.db.getAssetByRole(jobId, role);
+            if (isMultiSlot) mkdirSync(dirname(absPath), { recursive: true });
+            const prevAsset = isMultiSlot ? null : deps.db.getAssetByRole(jobId, role);
 
             // Request 'end' only means all bytes arrived. A cancelled XHR can
             // still disconnect while FFmpeg is validating the staged file.
@@ -2436,7 +2543,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             let durationSec: number | null = null;
             let currentJob: JobRecord;
             try {
-              if (role === 'ref_video') {
+              if (role === 'ref_video' || role === 'broll_video') {
                 durationSec = await validateVideoUpload(tmpPath, deps.configStore.getResolved().tools, op.signal);
               }
               if (res.destroyed) op.abort();
@@ -2444,7 +2551,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               checkRevision(currentJob);
               const projectVideoJson = resolveInside(currentJob.workDir, 'project/video.json');
               if (
-                role === 'ref_video' || role === 'person_image' ||
+                role === 'ref_video' ||
+                role === 'person_image' ||
+                (role === 'layer_ref_image' && currentJob.anchorStrategy === 'source_edit') ||
                 (role === 'ref_audio' &&
                   (currentJob.status === 'completed' || Boolean(projectVideoJson && existsSync(projectVideoJson))))
               ) {
@@ -2452,6 +2561,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                 if (res.destroyed) op.abort();
                 currentJob = requireLiveEditableJob(jobId, op);
                 checkRevision(currentJob);
+              }
+              if (role === 'layer_ref_image') {
+                assertLayerRefCapacity(currentJob, layerIdParam);
               }
             } catch (err) {
               safeRmPath(tmpPath);
@@ -2510,19 +2622,42 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               throw dbErr;
             }
 
-            // Remove any orphaned old file with a different extension for the same role
-            if (prevAsset && prevAsset.relPath !== relPath) {
-              const prevAbs = resolveInside(currentJob.workDir, prevAsset.relPath);
-              if (prevAbs && prevAbs !== absPath) {
-                safeRmPath(prevAbs);
-              }
-            }
-            for (const otherExt of ALLOWED_UPLOAD_EXTS[role]) {
-              if (otherExt !== ext) {
-                const otherAbs = resolveInside(currentJob.workDir, `inputs/${role}${otherExt}`);
-                if (otherAbs && otherAbs !== absPath) {
-                  safeRmPath(otherAbs);
+            // Remove any orphaned old file with a different extension for single-slot roles only
+            if (!isMultiSlot) {
+              if (prevAsset && prevAsset.relPath !== relPath) {
+                const prevAbs = resolveInside(currentJob.workDir, prevAsset.relPath);
+                if (prevAbs && prevAbs !== absPath) {
+                  safeRmPath(prevAbs);
                 }
+              }
+              for (const otherExt of ALLOWED_UPLOAD_EXTS[role]) {
+                if (otherExt !== ext) {
+                  const otherAbs = resolveInside(currentJob.workDir, `inputs/${role}${otherExt}`);
+                  if (otherAbs && otherAbs !== absPath) {
+                    safeRmPath(otherAbs);
+                  }
+                }
+              }
+              if (role === 'person_image' && prevAsset && currentJob.recipe) {
+                let recipePatched = false;
+                const nextRecipe = structuredClone(currentJob.recipe);
+                for (const layer of nextRecipe.layers) {
+                  const mapped = layer.refAssetIds.map((id) => (id === prevAsset.id ? asset.id : id));
+                  if (mapped.some((id, idx) => id !== layer.refAssetIds[idx])) {
+                    layer.refAssetIds = Array.from(new Set(mapped));
+                    recipePatched = true;
+                  }
+                }
+                if (recipePatched) deps.db.updateJob(jobId, { recipe: nextRecipe });
+              }
+            } else if (role === 'layer_ref_image') {
+              try {
+                const updatedRecipe = attachUploadedLayerAsset(currentJob, asset, layerIdParam);
+                if (updatedRecipe) deps.db.updateJob(jobId, { recipe: updatedRecipe });
+              } catch (attachErr) {
+                deps.db.deleteAssetById(jobId, asset.id);
+                safeRmPath(absPath);
+                throw attachErr;
               }
             }
 
@@ -2542,6 +2677,39 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             const enriched = enrichJobWithStudioState(latest, deps.db, () => deps.configStore.getResolved().defaults.image);
             deps.hub.emit(jobId, 'job', enriched);
             sendJson(res, 200, { asset, durationSec, job: enriched });
+          });
+          return;
+        }
+
+        if (method === 'DELETE' && sub.startsWith('assets/')) {
+          await withJobOp(jobId, async (op) => {
+            let currentJob = requireLiveEditableJob(jobId, op);
+            const assetId = safeDecode(sub.slice('assets/'.length));
+            const target = currentJob.assets?.find((a) => a.id === assetId);
+            if (!target || !MULTI_SLOT_UPLOAD_ROLES.has(target.role)) {
+              throw new HttpError(404, '未找到可删除的槽位素材。');
+            }
+            if (target.role === 'layer_ref_image' && currentJob.anchorStrategy === 'source_edit') {
+              await deps.studioPool.closeJobAndWait(jobId);
+              currentJob = requireLiveEditableJob(jobId, op);
+            }
+            const removed = deps.db.deleteAssetById(jobId, assetId);
+            if (!removed) throw new HttpError(404, '素材已不存在。');
+            const abs = resolveInside(currentJob.workDir, removed.relPath);
+            if (abs) safeRmPath(abs);
+            const nextRecipe = detachDeletedAssetFromRecipe(currentJob, assetId);
+            if (nextRecipe) deps.db.updateJob(jobId, { recipe: nextRecipe });
+            if (removed.role === 'layer_ref_image' && currentJob.anchorStrategy === 'source_edit') {
+              invalidateJobArtifacts(currentJob, 'layer_ref_image', deps.db);
+            }
+            const latest = deps.db.getJob(jobId);
+            if (!latest || deletingJobs.has(jobId)) {
+              sendJson(res, 404, { error: 'Job not found' });
+              return;
+            }
+            const enriched = enrichJobWithStudioState(latest, deps.db, () => deps.configStore.getResolved().defaults.image);
+            deps.hub.emit(jobId, 'job', enriched);
+            sendJson(res, 200, { job: enriched });
           });
           return;
         }
@@ -2837,6 +3005,15 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                 redo.some(id => typeof id !== 'string' || !activeIds.has(id))) {
               throw new HttpError(400, '重做列表包含无效或重复镜头。');
             }
+            const redoLayers = body.redoLayerIds === undefined ? [] : body.redoLayerIds;
+            const validLayerIds = new Set((currentJob.recipe?.layers ?? []).map((l) => l.id));
+            if (
+              !Array.isArray(redoLayers) ||
+              redoLayers.length !== new Set(redoLayers).size ||
+              redoLayers.some((id) => typeof id !== 'string' || !validLayerIds.has(id))
+            ) {
+              throw new HttpError(400, '重做图层列表包含无效或重复图层。');
+            }
             const resolved = deps.configStore.getResolved();
             const confirmedQuote = productionQuoteKey(currentJob, resolved);
             const stillConfirmed = (latest: JobRecord, config: ResolvedWorkbenchConfig) =>
@@ -2886,14 +3063,14 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             if (sourceEdit) {
               try {
                 if (sub === 'edit-preflight') {
-                  const preflight = await editTickets.prepare(currentJob, resolved, redo, op.signal, deps.fetchImpl);
+                  const preflight = await editTickets.prepare(currentJob, resolved, redo, op.signal, deps.fetchImpl, redoLayers);
                   if (!stillConfirmed(requireLiveEditableJob(jobId,op),deps.configStore.getResolved())) {
                     throw new Error('模型、配置或素材发生变化，请重新预检。');
                   }
                   sendJson(res, 200, { preflight });
                   return;
                 }
-                approval = editTickets.take(currentJob, resolved, redo, body.editTicket);
+                approval = editTickets.take(currentJob, resolved, redo, body.editTicket, redoLayers);
               } catch (error) {
                 throw new HttpError(409, error instanceof Error && !(error instanceof SyntaxError)
                   ? redactSecret(error.message, resolved.apiKey).slice(0,240) : '预检服务返回无效响应，请重新预检。');
@@ -2906,7 +3083,12 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             deps.db.updateJob(jobId, { status: 'queued', stage: 'video_gen', errorMessage: null });
             const queued = deps.queue.enqueue({
               jobId,
-              run: (signal) => deps.pipeline.runProduceStage(jobId, signal, redo, stillConfirmed, ...approval ? [approval] : []),
+              run: (signal) =>
+                redoLayers.length > 0
+                  ? deps.pipeline.runProduceStage(jobId, signal, redo, stillConfirmed, approval, redoLayers)
+                  : approval
+                    ? deps.pipeline.runProduceStage(jobId, signal, redo, stillConfirmed, approval)
+                    : deps.pipeline.runProduceStage(jobId, signal, redo, stillConfirmed),
             });
             const latest = deps.db.getJob(jobId);
             const enrichedLatest = latest ? enrichJobWithStudioState(latest, deps.db, () => deps.configStore.getResolved().defaults.image) : null;
@@ -3232,7 +3414,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
       const status =
         err instanceof HttpError
           ? err.status
-          : err instanceof ConfigValidationError
+          : err instanceof ConfigValidationError || err instanceof RecipeValidationError
             ? err.status
             : err instanceof StudioPoolError
               ? err.status

@@ -225,7 +225,17 @@ export function inspectVisual(job: JobRecord, report: QualityReport, findings: F
       if (!sampleReason) continue;
       const scope = editing ? `第${shot.shot}镜（${span.reference.from}–${span.reference.to} 秒）` : '';
       const repairs = span.clipId && hints.length ? { [span.clipId]: scope + '本次修正：' + hints.join('。') + '。' } : undefined;
-      report.issues.push({ ...range, reason: sampleReason, atSec, outputAtSec, repairs, provenance: 'sample' });
+      const isProductFinding = Boolean(
+        row.instance?.product?.available && /商品包装|商品比例/.test(sampleReason),
+      );
+      report.issues.push({
+        ...range,
+        reason: sampleReason,
+        atSec,
+        outputAtSec,
+        repairs,
+        provenance: isProductFinding ? 'product' : 'sample',
+      });
     }
     if (!checks.length || checks.length !== group.length) {
       missing++;

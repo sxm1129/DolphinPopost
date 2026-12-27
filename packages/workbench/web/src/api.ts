@@ -1,3 +1,4 @@
+import type { ReplicationRecipe } from '../../shared/recipe.ts';
 import type {
   AnchorStrategy,
   VisionConsent,
@@ -43,6 +44,7 @@ interface ConfirmedPlan {
   confirmedPlan: JobPlan;
   confirmedQuote: string;
   redoClipIds?: string[];
+  redoLayerIds?: string[];
 }
 
 export type EditConfirmation = ConfirmedPlan & { confirmSourceEdit: true };
@@ -244,6 +246,7 @@ export const api = {
     trimEndSec: number;
     anchorStrategy: AnchorStrategy;
     editTarget: EditTarget;
+    recipe: ReplicationRecipe;
     refAudioText: string;
     language: string;
     models: Partial<JobModels>;
@@ -268,6 +271,7 @@ export const api = {
       anchorStrategy: AnchorStrategy;
       editTarget: EditTarget;
       editBox: EditBox | null;
+      recipe: ReplicationRecipe | null;
       selectionContext: string;
       refAudioText: string;
       language: string;
@@ -283,11 +287,17 @@ export const api = {
   deleteJob: (jobId: string) =>
     requestJson<{ ok: boolean }>(`/api/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' }),
 
+  deleteAsset: (jobId: string, assetId: string) =>
+    requestJson<{ job: JobRecord }>(
+      `/api/jobs/${encodeURIComponent(jobId)}/assets/${encodeURIComponent(assetId)}`,
+      { method: 'DELETE' },
+    ),
+
   uploadAsset: (
     jobId: string,
     role: AssetRole,
     file: File,
-    options?: { onProgress?: (pct: number) => void; signal?: AbortSignal; revision?: string },
+    options?: { onProgress?: (pct: number) => void; signal?: AbortSignal; revision?: string; layerId?: string },
   ): Promise<{ asset: JobAsset; durationSec: number | null; job: JobRecord }> =>
     new Promise((resolve, reject) => {
       if (options?.signal?.aborted) {
@@ -296,7 +306,8 @@ export const api = {
       }
 
       const xhr = new XMLHttpRequest();
-      const url = `/api/jobs/${encodeURIComponent(jobId)}/upload?role=${encodeURIComponent(role)}&filename=${encodeURIComponent(file.name)}`;
+      const layerQuery = options?.layerId ? `&layerId=${encodeURIComponent(options.layerId)}` : '';
+      const url = `/api/jobs/${encodeURIComponent(jobId)}/upload?role=${encodeURIComponent(role)}&filename=${encodeURIComponent(file.name)}${layerQuery}`;
 
       const cleanup = () => {
         options?.signal?.removeEventListener('abort', onAbort);

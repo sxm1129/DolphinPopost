@@ -64,6 +64,15 @@ import { prepareReference } from './edit-reference.ts';
 import { assessPortraitModel, defaultVideoModel, pickSupportedVideoResolution } from '../shared/portrait-model.ts';
 import { trackSelection } from './instance-track.ts';
 import { hasEditablePixels, muxEdit } from './instance-guard.ts';
+import { muxLayers } from './layer-edit.ts';
+import {
+  buildLayerExecutionSpecs,
+  executeMultiLayerEdits,
+  normalizeLayerBoxForTrim,
+  resolveMultiLayerStrategy,
+} from './multi-layer-orchestrator.ts';
+import { prepareLayerReferenceImages } from './product-edit.ts';
+import { isPersonLayerKind } from '../shared/recipe.ts';
 import { expireVisual, layoutStamp, localVision, stageSubjects, visualStamp } from './vision.ts';
 export { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
 import { composeMasterClip, normalizeClip, type HostClipInput, type SecondaryClipInput } from './composer.ts';
@@ -2124,7 +2133,62 @@ export class ReplicationPipeline {
         if (reference) this.log(jobId, 'info', 'plan',
           `模型输入已适配至 ${reference.width}×${reference.height}，本地合成保留 ${canvasWidth}×${canvasHeight}。`);
         assertNotAborted(signal);
-        const initial = sourceEditPlan(current, refDurationSec, structured.shotCount, canvasWidth, canvasHeight, targetAspect, track, reference, portraitEdit);
+        const updatedRecipe = current.recipe ? structuredClone(current.recipe) : undefined;
+        let resolvedMulti: ReturnType<typeof resolveMultiLayerStrategy> | undefined;
+        const layerTracks: Record<string, NonNullable<JobPlan['editTrack']>> = {};
+        if (updatedRecipe && updatedRecipe.layers.length > 1) {
+          for (const layer of updatedRecipe.layers) {
+            const wantPortrait = layer.kind === 'person_head';
+            if (layer.editBox) {
+              const canReusePrimary =
+                track &&
+                current.editBox &&
+                portraitEdit === wantPortrait &&
+                JSON.stringify(layer.editBox) === JSON.stringify(current.editBox);
+              if (canReusePrimary) {
+                layerTracks[layer.id] = track;
+              } else {
+                const target = isPersonLayerKind(layer.kind) ? 'person' : 'object';
+                const lTrack = await trackSelection(
+                  { ...current, editTarget: target, editBox: layer.editBox },
+                  resolved.tools,
+                  this.runner,
+                  signal,
+                  wantPortrait,
+                );
+                if (lTrack) layerTracks[layer.id] = lTrack;
+              }
+            } else if (isPersonLayerKind(layer.kind) && resolved.tools.vision) {
+              const autoJob: JobRecord = { ...current, editTarget: 'person', editBox: undefined };
+              const lTrack = await trackSelection(autoJob, resolved.tools, this.runner, signal, true);
+              if (lTrack) {
+                layerTracks[layer.id] = lTrack;
+                if (autoJob.editBox) layer.editBox = autoJob.editBox;
+              }
+            }
+          }
+          resolvedMulti = resolveMultiLayerStrategy(updatedRecipe, layerTracks);
+          if (resolvedMulti.strategy === 'layered_mux') {
+            const missingTrackLayer = updatedRecipe.layers.find((l) => !layerTracks[l.id]);
+            if (missingTrackLayer) {
+              throw new Error(
+                `图层「${missingTrackLayer.label}」缺少框选跟踪区域，请返回步骤①在多主体框选中框出该主体后再分析。`,
+              );
+            }
+          }
+        }
+        const jobForPlan: JobRecord = updatedRecipe ? { ...current, recipe: updatedRecipe } : current;
+        const initial = sourceEditPlan(jobForPlan, refDurationSec, structured.shotCount, canvasWidth, canvasHeight, targetAspect, track, reference, portraitEdit);
+        if (updatedRecipe && updatedRecipe.layers.length > 1 && resolvedMulti) {
+          initial.layerTracks = layerTracks;
+          initial.layerPrompts = resolvedMulti.layerPrompts;
+          initial.layerStrategyResolved = resolvedMulti.strategy;
+          initial.layerConflictPolicy = resolvedMulti.conflictPolicy;
+          initial.layerOverlapRatio = resolvedMulti.maxOverlapRatio;
+          if (resolvedMulti.strategy === 'joint_single_call' && initial.shots[0]) {
+            initial.shots[0].prompt = resolvedMulti.jointPrompt;
+          }
+        }
         validateTemplateForPlan(initial, job.workDir);
         if (director?.model) this.log(jobId, 'info', 'plan', '正在逐镜提取关键帧，交给视觉模型分析动作和遮挡。');
         const plan = director && portraitEdit ? await directPortrait({
@@ -2133,11 +2197,21 @@ export class ReplicationPipeline {
         }) : initial;
         assertNotAborted(signal);
         if (plan.director?.warning) this.log(jobId, 'warn', 'plan', plan.director.warning);
+        const estimateShots =
+          updatedRecipe && updatedRecipe.layers.length > 1 && resolvedMulti?.strategy === 'layered_mux' && plan.shots[0]
+            ? Array.from({ length: updatedRecipe.layers.length }, () => plan.shots[0]!)
+            : plan.shots;
         const estimate = await estimateProductionCost(resolved.baseUrl, resolved.apiKey, effectiveModels,
-          plan.shots, job.voiceMode, 0, this.fetchImpl, signal, { sourceEdit: true });
+          estimateShots, job.voiceMode, 0, this.fetchImpl, signal, { sourceEdit: true });
         assertNotAborted(signal);
-        this.db.updateJob(jobId, { models: effectiveModels, plan, estimate,
-          ...(portraitEdit && current.editBox && { editBox: current.editBox }), result: { refClipMp4Url: clipAsset.url } });
+        this.db.updateJob(jobId, {
+          models: effectiveModels,
+          plan,
+          estimate,
+          ...(updatedRecipe ? { recipe: updatedRecipe } : {}),
+          ...(portraitEdit && current.editBox && { editBox: current.editBox }),
+          result: { refClipMp4Url: clipAsset.url },
+        });
         this.setStage(jobId, 'awaiting_confirm', 'plan', signal);
         this.log(jobId, 'info', 'plan', `已拆解 ${plan.shotCount} 镜。确认后将发送裁切原片（含原声）和目标图，整段编辑一次。`);
         return;
@@ -2456,7 +2530,7 @@ export class ReplicationPipeline {
 
   async runProduceStage(jobId: string, signal: AbortSignal, redoClipIds: readonly string[] = [],
     stillConfirmed?: (job: JobRecord, config: ResolvedWorkbenchConfig) => boolean,
-    approval?: EditApproval): Promise<void> {
+    approval?: EditApproval, redoLayerIds: readonly string[] = []): Promise<void> {
     const job = this.db.getJob(jobId);
     if (!job) return;
 
@@ -2634,7 +2708,26 @@ export class ReplicationPipeline {
       mkdirSync(join(job.workDir, 'inputs'), { recursive: true });
 
       if (editing && plan.portraitEdit && !resolved.tools.vision) throw new Error('一键换人需要本地视觉环境，请恢复后重试。');
-      const edit = editing ? sourceEditRequest(job, plan) : undefined;
+      const rawEdit = editing ? sourceEditRequest(job, plan) : undefined;
+      const isJointMultiLayer = Boolean(
+        rawEdit && job.recipe && job.recipe.layers.length > 1 && plan.layerStrategyResolved === 'joint_single_call',
+      );
+      const isLayeredMulti = Boolean(
+        rawEdit && job.recipe && job.recipe.layers.length > 1 && plan.layerStrategyResolved === 'layered_mux',
+      );
+      let edit = rawEdit;
+      if (rawEdit && !isLayeredMulti && rawEdit.images.length > 0) {
+        const preparedRefs = await prepareLayerReferenceImages({
+          imagePaths: rawEdit.images,
+          maxGatewayImages: isJointMultiLayer ? null : approval?.maxGatewayImages,
+          ...(isJointMultiLayer ? { maxImages: rawEdit.images.length } : {}),
+          workDir: job.workDir,
+          ffmpeg: ffmpegBin,
+          runner: this.runner,
+          options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
+        });
+        edit = { ...rawEdit, images: preparedRefs.images };
+      }
       const anchorAsset = editing ? null : this.db.getAssetByRole(jobId, 'anchor_image');
       const personAsset = this.db.getAssetByRole(jobId, 'person_image');
       if (!editing && personAsset && !anchorAsset && job.anchorStrategy !== 'raw_original') {
@@ -2742,8 +2835,13 @@ export class ReplicationPipeline {
       }
       const pendingTasks: GenTaskSpec[] = [];
       const measuredStaging = plan.referenceShots || plan.measuredSingleShot;
+      const multiLayered = Boolean(
+        edit && job.recipe && job.recipe.layers.length > 1 && plan.layerStrategyResolved === 'layered_mux',
+      );
+      let multiLayerArtifacts: NonNullable<JobRecord['result']>['layerArtifacts'];
+      let multiLayerRisks: NonNullable<Parameters<typeof assessQuality>[0]['portraitFrames']>['risks'];
 
-      for (let idx = 0; idx < hostOutPaths.length; idx++) {
+      for (let idx = 0; !multiLayered && idx < hostOutPaths.length; idx++) {
         const { shot, path: outPath } = hostOutPaths[idx]!;
         const segBeats = resolveSegmentBeats(job.plan.beats, shot, hostOutPaths.length);
         const segLines = segBeats.map((b) => unmarkCaptionText(b.newText)).filter(Boolean);
@@ -2963,33 +3061,191 @@ export class ReplicationPipeline {
       assertNotAborted(signal);
 
       // Stitch multiple host segments & composite secondary windows (split_screen / overlay / cutaway)
-      this.setStage(jobId, 'rendering', 'speech_check', signal);
       let activeClipRel = 'assets/host-talk.mp4';
       let activeClipAbs = hostOut;
       let portraitFrames: Parameters<typeof assessQuality>[0]['portraitFrames'];
-      if (edit) {
+      if (edit && multiLayered && job.recipe) {
+        if (approval) {
+          if (approval.expires <= Date.now()) throw new Error('报价已过期，请重新预检。');
+          const latest = this.db.getJob(jobId);
+          if (!latest || !stillConfirmed?.(latest, this.configStore.getResolved())) {
+            throw new Error('模型或方案变化，请重新预检。');
+          }
+          sourceEditRequest(latest, plan);
+        }
+        const hasPersonLayer = job.recipe.layers.some((l) => isPersonLayerKind(l.kind));
+        if (hasPersonLayer && (!approval || approval.mode === 'legacy')) {
+          const catalog = await listGroupedModels(resolved.baseUrl, resolved.apiKey, this.fetchImpl, signal)
+            .catch(() => undefined);
+          assertNotAborted(signal);
+          const latest = this.db.getJob(jobId);
+          if (!latest) return;
+          if (!stillConfirmed?.(latest, this.configStore.getResolved())) {
+            this.setStage(jobId, 'awaiting_confirm', 'plan', signal);
+            this.log(jobId, 'warn', 'video_gen', '核对模型期间配置发生变化，请重新确认费用。');
+            return;
+          }
+          const check = assessPortraitModel(
+            catalog?.meta?.[effectiveModels.video],
+            effectiveModels.videoResolution,
+            edit.seconds,
+          );
+          if (check.status === 'blocked') {
+            throw new Error(`多主体换人未提交。${check.reason}，请返回步骤①调整模型或片段。`);
+          }
+          sourceEditRequest(latest, plan);
+          this.log(jobId, check.status === 'edit' ? 'info' : 'warn', 'video_gen', check.reason);
+        }
+        activeClipRel = 'assets/source-edit-mux.mp4';
+        activeClipAbs = join(job.workDir, 'project', activeClipRel);
+        const fps = safeFpsFromProbe(template?.canvas?.fps);
+        const frames = template?.frames ?? Math.round(plan.referenceDurationSec * fps);
+        const specs = await buildLayerExecutionSpecs({
+          job,
+          plan,
+          recipe: job.recipe,
+          config: resolved,
+          redoLayerIds,
+          maxGatewayImages: approval?.maxGatewayImages,
+          ffmpeg: ffmpegBin,
+          runner: this.runner,
+          options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
+        });
+        const multiRes = await executeMultiLayerEdits({
+          job,
+          plan,
+          recipe: job.recipe,
+          specs,
+          config: resolved,
+          approval,
+          refClipAbs,
+          outAbs: activeClipAbs,
+          width: plan.canvasWidth ?? 1280,
+          height: plan.canvasHeight ?? 720,
+          fps,
+          frames,
+          ffmpeg: ffmpegBin,
+          runner: this.runner,
+          genEnv: env,
+          ffmpegEnv,
+          signal,
+          checkJobAlive: () => Boolean(this.db.getJob(jobId)),
+          onRenderStart: () => this.setStage(jobId, 'rendering', 'speech_check', signal),
+          onLog: (level, stage, message) => this.log(jobId, level, stage, message),
+        });
+        if (multiRes.deletedMidGen) return;
+        multiLayerArtifacts = multiRes.layerArtifacts;
+        const flatRisks = Object.values(multiRes.risksByLayer).flat();
+        const portraitLayer = job.recipe.layers.find((l) => l.kind === 'person_head');
+        const realAdapted = portraitLayer
+          ? (multiRes.layerAdaptedById[portraitLayer.id] ?? 0)
+          : frames;
+        if (portraitLayer || flatRisks.length > 0) {
+          multiLayerRisks = flatRisks.length > 0 ? flatRisks : undefined;
+          portraitFrames = {
+            adapted: realAdapted,
+            total: frames,
+            fps,
+            ...(multiLayerRisks ? { risks: multiLayerRisks } : {}),
+          };
+        }
+      } else if (edit) {
+        this.setStage(jobId, 'rendering', 'speech_check', signal);
         // Keep the actual source audio. The video model only supplies picture.
         activeClipRel = 'assets/source-edit-mux.mp4';
         activeClipAbs = join(job.workDir, 'project', activeClipRel);
         const fps = safeFpsFromProbe(template?.canvas?.fps);
         const frames = template?.frames ?? Math.round(plan.referenceDurationSec * fps);
-        const maskStats = await muxEdit({ cwd: job.workDir, input: refClipAbs, edited: hostOut, out: activeClipAbs, tools: resolved.tools,
-          ffmpeg: ffmpegBin, fps, frames, portraitEdit: plan.portraitEdit, track: plan.editTrack, width: plan.canvasWidth, height: plan.canvasHeight,
-          runner: this.runner, options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey } });
-        assertNotAborted(signal);
-        if (!existsSync(activeClipAbs)) throw new Error('原视频编辑结果无法与原声合并，请检查视频输出。');
-        if (plan.portraitEdit && maskStats) {
-          portraitFrames = { adapted: maskStats.adapted, total: frames, fps, risks: maskStats.risks };
-          if (editReceipt && maskStats.adapted === frames) rememberEdit(resolved, editReceipt, {
-            model:effectiveModels.video, resolution:effectiveModels.videoResolution, seconds:edit.seconds, aspect:edit.aspect,
-          });
-          this.log(jobId, 'info', 'render', `头部边缘精修完成，${maskStats.protectedFrames ?? 0} 帧在快速遮挡处保留了原片像素。`);
+        const trackedJointLayers =
+          isJointMultiLayer && job.recipe && plan.layerTracks
+            ? job.recipe.layers
+                .map((layer) => ({ layer, track: plan.layerTracks?.[layer.id] }))
+                .filter((row): row is { layer: (typeof job.recipe.layers)[number]; track: NonNullable<JobPlan['editTrack']> } =>
+                  Boolean(row.track),
+                )
+            : [];
+        if (
+          isJointMultiLayer &&
+          job.recipe &&
+          trackedJointLayers.length === job.recipe.layers.length &&
+          trackedJointLayers.length >= 2
+        ) {
+          const sourceSha256 = sha256File(refClipAbs);
+          const tmpOut = `${activeClipAbs}.tmp-${randomUUID().slice(0, 8)}.mp4`;
+          try {
+            const receipt = await muxLayers({
+              cwd: job.workDir,
+              input: refClipAbs,
+              out: tmpOut,
+              width: plan.canvasWidth ?? 1280,
+              height: plan.canvasHeight ?? 720,
+              fps,
+              frames,
+              ffmpeg: ffmpegBin,
+              runner: this.runner,
+              tools: resolved.tools,
+              options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
+              conflictPolicy: job.recipe.conflictPolicy,
+              softMatte: true,
+              layers: trackedJointLayers.map(({ layer, track }) => ({
+                id: layer.id,
+                edited: hostOut,
+                sourceSha256,
+                box: normalizeLayerBoxForTrim(layer.editBox, track, job.trimStartSec),
+                track,
+                zOrder: layer.zOrder,
+                portraitEdit: layer.kind === 'person_head',
+              })),
+            });
+            assertNotAborted(signal);
+            renameSync(tmpOut, activeClipAbs);
+            const labelById = new Map(trackedJointLayers.map(({ layer }) => [layer.id, layer.label]));
+            const flatRisks = receipt.layers.flatMap((info) =>
+              (info.risks ?? []).map((risk) => ({
+                ...risk,
+                layerId: info.id,
+                layerLabel: labelById.get(info.id) ?? info.id,
+              })),
+            );
+            const portraitLayer = trackedJointLayers.find(({ layer }) => layer.kind === 'person_head');
+            const portraitInfo = portraitLayer
+              ? receipt.layers.find((info) => info.id === portraitLayer.layer.id)
+              : undefined;
+            if (portraitInfo || flatRisks.length > 0) {
+              portraitFrames = {
+                adapted: portraitInfo?.adapted ?? frames,
+                total: frames,
+                fps,
+                ...(flatRisks.length > 0 ? { risks: flatRisks } : {}),
+              };
+            }
+          } finally {
+            rmSync(tmpOut, { force: true });
+          }
+        } else {
+          const maskStats = await muxEdit({ cwd: job.workDir, input: refClipAbs, edited: hostOut, out: activeClipAbs, tools: resolved.tools,
+            ffmpeg: ffmpegBin, fps, frames,
+            portraitEdit: isJointMultiLayer ? false : plan.portraitEdit,
+            track: isJointMultiLayer ? undefined : plan.editTrack,
+            width: plan.canvasWidth, height: plan.canvasHeight,
+            runner: this.runner, options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey } });
+          assertNotAborted(signal);
+          if (!existsSync(activeClipAbs)) throw new Error('原视频编辑结果无法与原声合并，请检查视频输出。');
+          if (plan.portraitEdit && maskStats) {
+            portraitFrames = { adapted: maskStats.adapted, total: frames, fps, risks: maskStats.risks };
+            if (editReceipt && maskStats.adapted === frames) rememberEdit(resolved, editReceipt, {
+              model:effectiveModels.video, resolution:effectiveModels.videoResolution, seconds:edit.seconds, aspect:edit.aspect,
+            });
+            this.log(jobId, 'info', 'render', `头部边缘精修完成，${maskStats.protectedFrames ?? 0} 帧在快速遮挡处保留了原片像素。`);
+          }
+          if (plan.editTrack?.segmentation) {
+            this.log(jobId, maskStats ? 'info' : 'warn', 'render', maskStats
+              ? `双向主体分割匹配 ${maskStats.adapted}/${frames} 帧，其余帧沿用原片保护范围。`
+              : '未获得可用的回片主体轮廓，已沿用原片保护范围，请核对边缘与遮挡。');
+          }
         }
-        if (plan.editTrack?.segmentation) {
-          this.log(jobId, maskStats ? 'info' : 'warn', 'render', maskStats
-            ? `双向主体分割匹配 ${maskStats.adapted}/${frames} 帧，其余帧沿用原片保护范围。`
-            : '未获得可用的回片主体轮廓，已沿用原片保护范围，请核对边缘与遮挡。');
-        }
+      } else {
+        this.setStage(jobId, 'rendering', 'speech_check', signal);
       }
       // Independent materials stay editable. Native speech needs a continuous audio receipt,
       // and secondary windows or long shots need a master track on the template's exact clock.
@@ -3335,7 +3591,9 @@ export class ReplicationPipeline {
       for (const p of parsedFill?.problems ?? []) {
         if (p?.level === 'warning' && p.message) {
           runLimitations.push(p.message);
-          this.log(jobId, 'warn', 'fill', p.message);
+          const expectedZeroCaption =
+            editing && plan.beats.length === 0 && /^The (?:fill|plan) has 0 caption lines;/.test(p.message);
+          this.log(jobId, expectedZeroCaption ? 'info' : 'warn', 'fill', p.message);
         }
       }
       for (const note of parsedFill?.notes ?? []) {
@@ -3432,6 +3690,7 @@ export class ReplicationPipeline {
         renderedVoiceMode: job.voiceMode,
         renderedLayout: layoutStamp(plan),
         ...(producedNarrationUrl ? { clonedWavUrl: producedNarrationUrl } : {}),
+        ...(multiLayerArtifacts ? { layerArtifacts: multiLayerArtifacts } : {}),
         ...reviewed,
         ...(speechShare !== undefined ? { speechShare } : {}),
         ...(runLimitations.length > 0 ? { limitations: runLimitations } : {}),

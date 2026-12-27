@@ -42,6 +42,12 @@ export function hasEditablePixels(track: EditTrack, fps: number, frames: number)
   return false;
 }
 
+interface LayerDetailPayload {
+  coverage: string;
+  matte: string;
+  matteFactor: 1 | 2;
+}
+
 interface MuxRequest {
   cwd: string; input: string; edited: string; out: string; ffmpeg: string; fps: number; frames: number;
   track?: EditTrack; width?: number; height?: number; runner: ChildRunner; options: ChildRunOptions;
@@ -49,6 +55,8 @@ interface MuxRequest {
   portraitEdit?: boolean;
   /** A temporary raw mask. Consume it before the callback resolves. */
   onLayer?: (coverage: string) => Promise<void>;
+  /** Temporary coverage + soft feathered matte planes. Consume before callback resolves. */
+  onLayerDetail?: (payload: LayerDetailPayload) => Promise<void>;
 }
 
 // Match only isolated hard cuts visible in both streams. A gradual pan,
@@ -173,8 +181,8 @@ async function registration(folder: string, shifts: [number,number][], width: nu
 }
 
 // Capture the support of the resulting layer, including repairs and feathered
-// edges. The rendered RGB already contains the blend against the original.
-async function layerCoverage(folder: string, paired: boolean, frames: number, signal?: AbortSignal) {
+// edges. When pairedDetail=true, blend.gray is 2x resolution and downsampled 2x2 to WxH.
+async function layerCoverage(folder: string, paired: boolean, frames: number, signal?: AbortSignal, pairedDetail = false) {
   const path = join(folder,'coverage.gray');
   const size = W*H;
   const out = await open(path,'wx',0o600);
@@ -182,15 +190,99 @@ async function layerCoverage(folder: string, paired: boolean, frames: number, si
   try {
     masks = await open(join(folder,paired?'blend.gray':'source.gray'),'r');
     if (paired) patches = await open(join(folder,'repair.bgra'),'r');
+    const detailW = pairedDetail ? W * 2 : W;
+    const maskFrameSize = pairedDetail ? size * 4 : size;
+    const rawMask = Buffer.alloc(maskFrameSize);
     const pixels = Buffer.alloc(size), patch = Buffer.alloc(4*size);
     for (let i=0; i<frames; i++) {
       signal?.throwIfAborted();
-      if ((await masks.read(pixels)).bytesRead !== size ||
+      if ((await masks.read(rawMask)).bytesRead !== maskFrameSize ||
           (patches && (await patches.read(patch)).bytesRead !== 4*size)) throw new Error('合成图层数据不完整。');
-      for (let j=0; j<size; j++) pixels[j] = pixels[j] || patch[4*j+3] ? 255 : 0;
+      if (pairedDetail) {
+        for (let y = 0; y < H; y++) {
+          const row0 = (y * 2) * detailW;
+          const row1 = (y * 2 + 1) * detailW;
+          for (let x = 0; x < W; x++) {
+            const j = y * W + x;
+            const anyDetail =
+              rawMask[row0 + x * 2]! |
+              rawMask[row0 + x * 2 + 1]! |
+              rawMask[row1 + x * 2]! |
+              rawMask[row1 + x * 2 + 1]!;
+            pixels[j] = anyDetail || patch[4 * j + 3] ? 255 : 0;
+          }
+        }
+      } else {
+        for (let j=0; j<size; j++) pixels[j] = rawMask[j] || patch[4*j+3] ? 255 : 0;
+      }
       await out.writeFile(pixels);
     }
   } finally { await Promise.all([out.close(),masks?.close(),patches?.close()]); }
+  return path;
+}
+
+/**
+ * Builds a soft feathered layer matte (1x or 2x detail resolution) combining both
+ * `blend.gray` AND `repair.bgra` alpha so vacated background/hairline repairs are
+ * never discarded during multi-layer compositing.
+ */
+async function layerMatte(
+  dir: string,
+  paired: boolean,
+  frames: number,
+  signal?: AbortSignal,
+  pairedDetail = false,
+): Promise<string> {
+  if (!paired) return join(dir, 'source.gray');
+  const path = join(dir, 'matte.gray');
+  const size = W * H;
+  const factor = pairedDetail ? 2 : 1;
+  const matteSize = size * factor * factor;
+  const out = await open(path, 'wx', 0o600);
+  let masks: Awaited<ReturnType<typeof open>> | undefined;
+  let patches: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    masks = await open(join(dir, 'blend.gray'), 'r');
+    patches = await open(join(dir, 'repair.bgra'), 'r');
+    const rawMask = Buffer.alloc(matteSize);
+    const patch = Buffer.alloc(4 * size);
+    const merged = Buffer.alloc(matteSize);
+    const detailW = W * 2;
+    for (let i = 0; i < frames; i++) {
+      signal?.throwIfAborted();
+      if (
+        (await masks.read(rawMask)).bytesRead !== matteSize ||
+        (await patches.read(patch)).bytesRead !== 4 * size
+      ) {
+        throw new Error('合成图层柔边数据不完整。');
+      }
+      if (pairedDetail) {
+        for (let y = 0; y < H; y++) {
+          const row0 = y * 2 * detailW;
+          const row1 = (y * 2 + 1) * detailW;
+          for (let x = 0; x < W; x++) {
+            const repairAlpha = patch[4 * (y * W + x) + 3]!;
+            const p00 = row0 + x * 2;
+            const p01 = p00 + 1;
+            const p10 = row1 + x * 2;
+            const p11 = p10 + 1;
+            merged[p00] = rawMask[p00]! >= repairAlpha ? rawMask[p00]! : repairAlpha;
+            merged[p01] = rawMask[p01]! >= repairAlpha ? rawMask[p01]! : repairAlpha;
+            merged[p10] = rawMask[p10]! >= repairAlpha ? rawMask[p10]! : repairAlpha;
+            merged[p11] = rawMask[p11]! >= repairAlpha ? rawMask[p11]! : repairAlpha;
+          }
+        }
+      } else {
+        for (let j = 0; j < size; j++) {
+          const repairAlpha = patch[4 * j + 3]!;
+          merged[j] = rawMask[j]! >= repairAlpha ? rawMask[j]! : repairAlpha;
+        }
+      }
+      await out.writeFile(merged);
+    }
+  } finally {
+    await Promise.all([out.close(), masks?.close(), patches?.close()]);
+  }
   return path;
 }
 
@@ -199,7 +291,7 @@ export async function muxEdit(req: MuxRequest) {
   if (req.portraitEdit && (!track?.segmentation || track.label !== 0 || !req.tools?.vision)) {
     throw new Error('一键换人需要本地视觉模型和已跟踪的人物轮廓。');
   }
-  if (req.onLayer && !track) throw new Error('独立编辑需要框选轨迹。');
+  if ((req.onLayer || req.onLayerDetail) && !track) throw new Error('独立编辑需要框选轨迹。');
   // Preserve the original audio and limit missing tails to 125 ms.
   const reference = `setpts=PTS-STARTPTS,fps=${fps}`;
   const {clock,boundaries} = await alignCuts(req,`${reference},tpad=stop_mode=clone:stop=${Math.max(1, Math.round(fps*.125))},trim=end_frame=${frames}`,reference);
@@ -221,8 +313,8 @@ export async function muxEdit(req: MuxRequest) {
       } finally { await handle.close(); }
       const size = `${Math.ceil(width/2)*2}:${Math.ceil(height/2)*2}`;
       const scale = `scale=${size},setsar=1`;
-      // Layer export consumes the original fixed-size support planes.
-      const detailAlpha = !!req.portraitEdit && !req.onLayer;
+      // Legacy binary layer export uses fixed WxH; onLayerDetail preserves 2x portrait detail alpha.
+      const detailAlpha = !!req.portraitEdit && (!req.onLayer || Boolean(req.onLayerDetail));
       stats = await pairedMasks(req, detailAlpha, dir, clock, reference, boundaries);
       if (req.portraitEdit && !stats?.adapted) throw new Error('回片未匹配到人物轮廓，请检查画面和选人。');
       const detail = req.portraitEdit ? ',unsharp=5:5:0.42:3:3:0' : '';
@@ -257,8 +349,16 @@ export async function muxEdit(req: MuxRequest) {
     if (written !== undefined && Number(written) < frames) {
       throw new Error(`原视频编辑回片过短，补尾后仅 ${written}/${frames} 帧，无法保持原切点和时长。`);
     }
-    if (req.onLayer && dir) {
-      await req.onLayer(await layerCoverage(dir, !!stats, frames, options.signal));
+    if ((req.onLayer || req.onLayerDetail) && dir) {
+      const matteFactor: 1 | 2 = stats && req.portraitEdit && (!req.onLayer || Boolean(req.onLayerDetail)) ? 2 : 1;
+      const coverage = await layerCoverage(dir, !!stats, frames, options.signal, matteFactor === 2);
+      if (req.onLayer) {
+        await req.onLayer(coverage);
+      }
+      if (req.onLayerDetail) {
+        const matte = await layerMatte(dir, !!stats, frames, options.signal, matteFactor === 2);
+        await req.onLayerDetail({ coverage, matte, matteFactor });
+      }
       options.signal?.throwIfAborted();
     }
     return stats;

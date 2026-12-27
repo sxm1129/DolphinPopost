@@ -1,15 +1,23 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { extname, join } from 'node:path';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import type { EditPreflight, JobRecord, JobPlan } from '../shared/types.ts';
+import { isPersonLayerKind } from '../shared/recipe.ts';
+import type { EditPreflight, EditPreflightLayerItem, JobRecord, JobPlan } from '../shared/types.ts';
 import { assessDirectEdit } from '../shared/portrait-model.ts';
 import type { ResolvedWorkbenchConfig as Config } from './config.ts';
 import { listGroupedModels, normalizeMaasBaseUrl, readResponseTextLimited } from './maas-client.ts';
+import { aggregateLayerPreflights, buildLayerExecutionSpecs } from './multi-layer-orchestrator.ts';
+import { defaultChildRunner, type ChildRunner } from './pipeline.ts';
+import { prepareLayerReferenceImages } from './product-edit.ts';
 import { sourceEditRequest } from './source-edit.ts';
 import { sha256File } from './file-hash.ts';
 
 type RecordValue = Record<string, unknown>;
-type Edit = ReturnType<typeof sourceEditRequest>;
+export type EditPayload = ReturnType<typeof sourceEditRequest> & {
+  audios?: string[];
+  audio?: boolean;
+};
+type Edit = EditPayload;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const fieldMap = (value: unknown): RecordValue => value && typeof value === 'object' && !Array.isArray(value)
@@ -28,13 +36,14 @@ export function editGeneratorReqHash(model: string, resolution: string, edit: Ed
   const env = process.env;
   const duration = Number.isFinite(edit.seconds) && edit.seconds > 0 ? Math.max(1, Math.round(edit.seconds)) : 5;
   const ratio = edit.aspect && edit.aspect !== 'adaptive' ? edit.aspect : null;
+  const generateAudio = edit.audio !== false;
   return hash({
     baseUrl: normalizeMaasBaseUrl(config.baseUrl),
     model: model.trim(),
     prompt: edit.prompt,
     duration,
     resolution: resolution.trim() || '720P',
-    generateAudio: edit.audio === false ? false : true,
+    generateAudio,
     ratio,
     refImagesField: (env.MAAS_VIDEO_REF_IMAGES_FIELD || 'reference_images').trim(),
     refVideosField: (env.MAAS_VIDEO_REF_VIDEOS_FIELD || 'reference_videos').trim(),
@@ -43,7 +52,7 @@ export function editGeneratorReqHash(model: string, resolution: string, edit: Ed
     lastFrame: null,
     images: edit.images.length > 0 ? edit.images.map(fingerprintLocalMedia) : null,
     videos: edit.videos.length > 0 ? edit.videos.map(fingerprintLocalMedia) : null,
-    audios: null,
+    audios: edit.audios && edit.audios.length > 0 ? edit.audios.map(fingerprintLocalMedia) : null,
   }).slice(0, 16);
 }
 
@@ -69,11 +78,15 @@ export function inspectEditSidecar(sidecarPath: string, reqHash: string): Sideca
 }
 
 export function editFingerprint(job: JobRecord, plan: JobPlan, edit: Edit, config: Config) {
+  const refAudioSha256 =
+    edit.audios && edit.audios.length > 0 ? edit.audios.map(fingerprintLocalMedia) : null;
+  const generateAudio = edit.audio !== false;
   return hash({
     baseUrl: config.baseUrl, model: job.models.video || config.defaults.video,
     res: job.models.videoResolution || config.defaults.videoResolution, voiceMode: job.voiceMode,
-    prompt: edit.prompt, seconds: edit.seconds, aspect: edit.aspect, audio: false,
-    editInputKey: plan.editInputKey, firstFrameSha256: null, refAudioSha256: null,
+    prompt: edit.prompt, seconds: edit.seconds, aspect: edit.aspect, audio: generateAudio,
+    editInputKey: plan.editInputKey, firstFrameSha256: null, refAudioSha256,
+    images: edit.images.map(fingerprintLocalMedia),
     refClipSha256: sha256File(join(job.workDir, 'inputs/ref-clip.mp4')),
   }).slice(0,16);
 }
@@ -82,8 +95,9 @@ export function editWireBody(model: string, resolution: string, edit: Edit) {
   // Mirror the generator upload limits before allocating or sending base64.
   const env = process.env;
   if ((env.MAAS_VIDEO_REF_IMAGES_FIELD || 'reference_images').trim() !== 'reference_images' ||
-      (env.MAAS_VIDEO_REF_VIDEOS_FIELD || 'reference_videos').trim() !== 'reference_videos') {
-    throw new Error('当前模型预检不支持自定义素材字段，请恢复标准图片和视频字段。');
+      (env.MAAS_VIDEO_REF_VIDEOS_FIELD || 'reference_videos').trim() !== 'reference_videos' ||
+      (edit.audios?.length && (env.MAAS_VIDEO_REF_AUDIOS_FIELD || 'reference_audios').trim() !== 'reference_audios')) {
+    throw new Error('当前模型预检不支持自定义素材字段，请恢复标准图片、视频和音频字段。');
   }
   const limit = (raw:string | undefined, fallback:number) =>
     Number.isFinite(Number(raw)) && Number(raw)>0 ? Math.floor(Number(raw)) : fallback;
@@ -91,39 +105,65 @@ export function editWireBody(model: string, resolution: string, edit: Edit) {
   const total = limit(env.POPOST_MEDIA_MAX_TOTAL_UPLOAD_BYTES,120*1024*1024);
   let bytes = 0;
   const prefix = (file: string) => {
-    const type = new Map([['.jpg','image/jpeg'],['.jpeg','image/jpeg'],['.png','image/png'],
-      ['.webp','image/webp'],['.mp4','video/mp4']]).get(extname(file).toLowerCase());
+    const type = new Map([
+      ['.jpg','image/jpeg'],['.jpeg','image/jpeg'],['.png','image/png'],['.webp','image/webp'],
+      ['.mp4','video/mp4'],
+      ['.wav','audio/wav'],['.mp3','audio/mpeg'],['.m4a','audio/mp4'],['.ogg','audio/ogg'],['.flac','audio/flac'],['.aac','audio/aac'],
+    ]).get(extname(file).toLowerCase());
     if (!type) throw new Error('不支持的参考素材格式。');
     return 'data:' + type + ';base64,';
   };
-  for (const file of [...edit.images,...edit.videos]) {
+  const audios = edit.audios ?? [];
+  for (const file of [...edit.images,...edit.videos,...audios]) {
     const size = statSync(file).size;
     if (size > single) throw new Error('单个素材超过上传限制，请压缩后重新预检。');
     bytes += prefix(file).length + 4*Math.ceil(size/3);
   }
   if (bytes > total) throw new Error('素材编码后总量超过上传限制，请压缩后重新预检。');
   const encode = (file:string) => prefix(file) + readFileSync(file, 'base64');
-  return { model, prompt: edit.prompt, duration: edit.seconds, resolution, generate_audio: false,
+  const generateAudio = edit.audio !== false;
+  return { model, prompt: edit.prompt, duration: edit.seconds, resolution, generate_audio: generateAudio,
     ...(edit.aspect && edit.aspect !== 'adaptive' ? { ratio: edit.aspect } : {}),
-    reference_images: edit.images.map(encode), reference_videos: edit.videos.map(encode) };
+    reference_images: edit.images.map(encode), reference_videos: edit.videos.map(encode),
+    ...(audios.length > 0 ? { reference_audios: audios.map(encode) } : {}) };
+}
+
+function buildPreviewShape(model: string, resolution: string, edit: Edit): ReturnType<typeof editWireBody> {
+  const audios = edit.audios ?? [];
+  return {
+    model,
+    prompt: edit.prompt,
+    duration: edit.seconds,
+    resolution,
+    generate_audio: edit.audio !== false,
+    ...(edit.aspect && edit.aspect !== 'adaptive' ? { ratio: edit.aspect } : {}),
+    reference_images: edit.images.map(() => 'preview'),
+    reference_videos: edit.videos.map(() => 'preview'),
+    ...(audios.length > 0 ? { reference_audios: audios.map(() => 'preview') } : {}),
+  };
 }
 
 export function checkEditProfile(
   profile: RecordValue,
   body: ReturnType<typeof editWireBody>,
-  imageBytes: number,
+  imageBytes: number | readonly number[],
   videoBytes?: number,
 ) {
   if (profile.model_name !== body.model || !Array.isArray(profile.scenarios) ||
       typeof profile.profile_revision !== 'string' || !profile.profile_revision) throw new Error('模型能力契约缺失或型号不一致。');
   const limits = fieldMap(profile.media_limits);
   const parameters = fieldMap(profile.parameters);
+  const imageSizes = Array.isArray(imageBytes) ? imageBytes : [imageBytes];
+  const maxImageByteActual = imageSizes.length > 0 ? Math.max(...imageSizes) : 0;
+  const imageCountActual = Math.max(1, body.reference_images.length || imageSizes.length);
+  const audioCountActual = Array.isArray(body.reference_audios) ? body.reference_audios.length : 0;
   for (const [name, actual] of Object.entries({
-    max_images: 1,
-    max_videos: 1,
+    max_images: imageCountActual,
+    max_videos: Math.max(1, body.reference_videos.length),
     max_video_seconds: body.duration,
-    max_image_bytes: imageBytes,
+    max_image_bytes: maxImageByteActual,
     ...(typeof videoBytes === 'number' ? { max_video_bytes: videoBytes } : {}),
+    ...(audioCountActual > 0 ? { max_audios: audioCountActual } : {}),
   })) {
     const max = limits[name];
     if (typeof max === 'number' && actual > max) throw new Error('参考素材超过模型限制 ' + name + '，上限 ' + max);
@@ -173,105 +213,323 @@ async function request(config: Config, path: string, input: unknown, signal: Abo
   return fieldMap(data.data);
 }
 
+export interface BoundQuote {
+  id: string;
+  expiresAt: string;
+  bodyHash: string;
+  key: string;
+}
+
 export interface EditApproval {
   mode: EditPreflight['mode'];
   expires: number;
-  quote?: { id: string; expiresAt: string; bodyHash: string; key: string };
+  quote?: BoundQuote;
+  layerQuotes?: Record<string, BoundQuote>;
+  maxGatewayImages?: number | null;
+}
+
+function validatePreflightQuote(
+  q: RecordValue | null,
+  model: string,
+  profile: RecordValue,
+  contextLabel = '',
+): { quoteId: string; expiresAt: string; expiresMs: number; currency: string; reserve: string; estimated: string } {
+  const reserve = money(q?.reserve_amount);
+  const estimated = money(q?.estimated_cost_amount);
+  const expiresAt = typeof q?.expires_at === 'string' ? q.expires_at : '';
+  const expiresMs = expiresAt ? Date.parse(expiresAt) : NaN;
+  if (
+    !q ||
+    q.model_name !== model ||
+    q.profile_revision !== profile.profile_revision ||
+    typeof q.quote_id !== 'string' ||
+    !q.quote_id.trim() ||
+    !Number.isFinite(expiresMs) ||
+    expiresMs <= Date.now() ||
+    typeof q.currency !== 'string' ||
+    !/^[A-Z]{3}$/.test(q.currency) ||
+    !reserve ||
+    !estimated
+  ) {
+    throw new Error(`${contextLabel}MaaS 报价不完整、已过期或模型契约已变，请重新预检。`);
+  }
+  return {
+    quoteId: q.quote_id,
+    expiresAt,
+    expiresMs,
+    currency: q.currency,
+    reserve,
+    estimated,
+  };
 }
 
 export class EditTickets {
   private active = new Map<string, { view: EditPreflight; binding: string; approval: EditApproval }>();
 
-  private binding(job: JobRecord, config: Config, redo: readonly string[]) {
-    return hash([job.id, job.plan, job.models, job.estimate, config.baseUrl, config.apiKey, config.defaults, redo]);
+  private binding(job: JobRecord, config: Config, redo: readonly string[], redoLayers: readonly string[] = []) {
+    return hash([job.id, job.plan, job.recipe, job.models, job.estimate, config.baseUrl, config.apiKey, config.defaults, redo, redoLayers]);
   }
 
-  take(job: JobRecord, config: Config, redo: readonly string[], ticket: unknown) {
+  take(job: JobRecord, config: Config, redo: readonly string[], ticket: unknown, redoLayers: readonly string[] = []) {
     const saved = this.active.get(job.id);
-    if (!saved || saved.view.ticket !== ticket || saved.binding !== this.binding(job,config,redo) ||
+    if (!saved || saved.view.ticket !== ticket || saved.binding !== this.binding(job,config,redo,redoLayers) ||
         saved.approval.expires <= Date.now()) throw new Error('预检已过期或请求发生变化，请重新预检并确认。');
     sourceEditRequest(job, job.plan!);
     this.active.delete(job.id);
     return saved.approval;
   }
 
-  async prepare(job: JobRecord, config: Config, redo: readonly string[], signal: AbortSignal, send = fetch) {
+  async prepare(
+    job: JobRecord,
+    config: Config,
+    redo: readonly string[],
+    signal: AbortSignal,
+    send = fetch,
+    redoLayers: readonly string[] = [],
+    runner: ChildRunner = defaultChildRunner,
+  ) {
     for (const [id,item] of this.active) if (item.approval.expires <= Date.now()) this.active.delete(id);
     this.active.delete(job.id);
     const plan = job.plan!;
     const edit = sourceEditRequest(job,plan);
     const model = job.models.video || config.defaults.video;
     const resolution = job.models.videoResolution || config.defaults.videoResolution;
-    const binding = this.binding(job,config,redo);
-    const issue = (result: Omit<EditPreflight,'ticket'>, quote?: EditApproval['quote']) => {
-      const expires = quote ? Date.parse(quote.expiresAt) : Date.now()+120_000;
+    const binding = this.binding(job,config,redo,redoLayers);
+    const issue = (
+      result: Omit<EditPreflight, 'ticket'>,
+      approvalExtras?: Omit<EditApproval, 'mode' | 'expires'> & { expiresMs?: number },
+    ) => {
+      const expires =
+        approvalExtras?.expiresMs ??
+        (approvalExtras?.quote ? Date.parse(approvalExtras.quote.expiresAt) : Date.now() + 120_000);
       if (!Number.isFinite(expires) || expires <= Date.now()) throw new Error('报价已过期，请重新预检。');
       const view = { ...result, expiresAt: new Date(expires).toISOString(), ticket: randomUUID() };
-      this.active.set(job.id,{ view, binding, approval:{ mode:view.mode, expires, quote } });
+      const { expiresMs: _ignored, ...rest } = approvalExtras ?? {};
+      this.active.set(job.id, { view, binding, approval: { mode: view.mode, expires, ...rest } });
       return view;
     };
+
+    const isObjectOnlyEdit =
+      job.recipe && job.recipe.layers.length > 0
+        ? job.recipe.layers.every((l) => !isPersonLayerKind(l.kind))
+        : job.editTarget === 'object';
+
+    // Multi-layer layered_mux preflight: uses the exact canonical spec builder as execution
+    // so prompts, reference normalization/stitching, sidecars, and per-layer quotes stay bound.
+    if (job.recipe && job.recipe.layers.length > 1 && plan.layerStrategyResolved === 'layered_mux') {
+      const catalog = await listGroupedModels(config.baseUrl, config.apiKey, send, signal).catch((error) => {
+        if (error instanceof Error && /^GET \/v1\/models failed with HTTP (404|405)\b/.test(error.message)) return undefined;
+        throw error;
+      });
+      const meta = catalog?.meta?.[model];
+      const assessment = assessDirectEdit(
+        isObjectOnlyEdit ? { ...meta, supportsRealPersonAssets: undefined } : meta,
+        resolution,
+        edit.seconds,
+      );
+      if (assessment.status === 'blocked') throw new Error(assessment.reason);
+
+      const profile = await request(config, 'integration-profile', { model }, signal, send);
+      const rawMaxImages = fieldMap(profile?.media_limits).max_images;
+      const maxGatewayImages = typeof rawMaxImages === 'number' && rawMaxImages >= 1 ? rawMaxImages : null;
+
+      const specs = await buildLayerExecutionSpecs({
+        job,
+        plan,
+        recipe: job.recipe,
+        config,
+        redoLayerIds: redoLayers,
+        maxGatewayImages,
+        ffmpeg: config.tools.ffmpegBin,
+        runner,
+        options: { cwd: job.workDir, env: process.env, signal, redact: config.apiKey },
+      });
+
+      const needsGeneration = specs.some((s) => s.cacheState === 'generate');
+      if (needsGeneration && !profile && assessment.direct) {
+        throw new Error('直传需要服务商预检，此接口未开放。');
+      }
+
+      const items: EditPreflightLayerItem[] = [];
+      const layerQuotes: Record<string, BoundQuote> = {};
+      let earliestExpiry = Infinity;
+
+      for (const spec of specs) {
+        if (spec.cacheState === 'disk' || spec.cacheState === 'resumable_sidecar') {
+          items.push({ layerId: spec.layer.id, label: spec.layer.label, mode: 'cached' });
+          continue;
+        }
+        if (!profile) {
+          items.push({
+            layerId: spec.layer.id,
+            label: spec.layer.label,
+            mode: 'legacy',
+            warning: spec.staleNotice ?? '该服务未提供能力契约，无法取得实时预检报价。继续将按旧接口计费。',
+          });
+          continue;
+        }
+        const imageBytes = spec.edit.images.map((img) => statSync(img).size);
+        const videoBytes = statSync(spec.edit.videos[0]!).size;
+        const previewShape = buildPreviewShape(model, resolution, spec.edit);
+        const warn = [checkEditProfile(profile, previewShape, imageBytes, videoBytes), spec.staleNotice]
+          .filter(Boolean)
+          .join(' ') || undefined;
+        const wire = editWireBody(model, resolution, spec.edit);
+        const q = await request(config, 'generations/preflight', wire, signal, send);
+        const validated = validatePreflightQuote(q, model, profile, `图层「${spec.layer.label}」`);
+        earliestExpiry = Math.min(earliestExpiry, validated.expiresMs);
+        layerQuotes[spec.layer.id] = {
+          id: validated.quoteId,
+          expiresAt: validated.expiresAt,
+          bodyHash: hash(wire),
+          key: randomUUID(),
+        };
+        items.push({
+          layerId: spec.layer.id,
+          label: spec.layer.label,
+          mode: 'quoted',
+          currency: validated.currency,
+          estimated: validated.estimated,
+          reserve: validated.reserve,
+          ...(warn ? { warning: warn } : {}),
+        });
+      }
+
+      const agg = aggregateLayerPreflights(items, 'layered_mux');
+      return issue(agg, {
+        maxGatewayImages,
+        ...(agg.mode === 'quoted'
+          ? {
+              layerQuotes,
+              expiresMs: earliestExpiry,
+            }
+          : {}),
+      });
+    }
+
     const output = join(job.workDir,'project/assets/source-edit.mp4');
-    const fp = editFingerprint(job,plan,edit,config);
-    const reqHash = editGeneratorReqHash(model,resolution,edit,config);
-    const marker = output + '.workbench-req.sha256';
-    const stagingSidecar = output + '.redo-' + fp + '.mp4.maas-job.json';
-    const mainSidecar = output + '.maas-job.json';
-    const stagingState = inspectEditSidecar(stagingSidecar,reqHash);
-    const mainState = inspectEditSidecar(mainSidecar,reqHash);
-    if (stagingState === 'matching' || mainState === 'matching') {
-      return issue({ mode:'cached', warning:'仅复用已有视频或续取已有任务，不发起新生成。' });
+    const isJointMultiLayer = Boolean(
+      job.recipe && job.recipe.layers.length > 1 && plan.layerStrategyResolved === 'joint_single_call',
+    );
+    const checkCachedFor = (candidateEdit: Edit) => {
+      const fp = editFingerprint(job, plan, candidateEdit, config);
+      const reqHash = editGeneratorReqHash(model, resolution, candidateEdit, config);
+      const marker = output + '.workbench-req.sha256';
+      const stagingSidecar = output + '.redo-' + fp + '.mp4.maas-job.json';
+      const mainSidecar = output + '.maas-job.json';
+      const stagingState = inspectEditSidecar(stagingSidecar, reqHash);
+      const mainState = inspectEditSidecar(mainSidecar, reqHash);
+      if (stagingState === 'matching' || mainState === 'matching') {
+        return { hit: true as const, mainState };
+      }
+      if (stagingState === 'corrupt' || stagingState === 'mismatched') {
+        throw new Error('当前请求的未完结任务回执损坏或状态不明，已阻止重复扣费。请先核对平台账单或清理损坏回执后重试。');
+      }
+      if (!redo.length && stagingState === 'missing' && statSync(output, { throwIfNoEntry: false })?.size &&
+          existsSync(marker) && readFileSync(marker, 'utf8').trim() === fp) {
+        return { hit: true as const, mainState };
+      }
+      if (mainState === 'corrupt') {
+        throw new Error('原视频编辑回执损坏或状态不明，已阻止重复扣费。请先核对平台账单或清理损坏回执后重试。');
+      }
+      return { hit: false as const, mainState };
+    };
+
+    const rawCache = checkCachedFor(edit);
+    if (rawCache.hit) {
+      return issue({
+        mode: 'cached',
+        ...(isJointMultiLayer ? { strategy: 'joint_single_call' as const } : {}),
+        warning: '仅复用已有视频或续取已有任务，不发起新生成。',
+      });
     }
-    if (stagingState === 'corrupt' || stagingState === 'mismatched') {
-      throw new Error('当前请求的未完结任务回执损坏或状态不明，已阻止重复扣费。请先核对平台账单或清理损坏回执后重试。');
-    }
-    if (!redo.length && stagingState === 'missing' && statSync(output,{throwIfNoEntry:false})?.size &&
-        existsSync(marker) && readFileSync(marker,'utf8').trim() === fp) {
-      return issue({ mode:'cached', warning:'仅复用已有视频或续取已有任务，不发起新生成。' });
-    }
-    if (mainState === 'corrupt') {
-      throw new Error('原视频编辑回执损坏或状态不明，已阻止重复扣费。请先核对平台账单或清理损坏回执后重试。');
-    }
-    const staleNotice = mainState === 'mismatched'
-      ? '检测到此前不同参数的未完结编辑回执，继续将按当前参数单独提交生成并保留旧回执，请留意平台账单。'
-      : undefined;
-    const withStaleNotice = (base?: string) => [base, staleNotice].filter(Boolean).join(' ') || undefined;
+
     const catalog = await listGroupedModels(config.baseUrl, config.apiKey, send, signal).catch(error => {
       if (error instanceof Error && /^GET \/v1\/models failed with HTTP (404|405)\b/.test(error.message)) return undefined;
       throw error;
     });
     const meta = catalog?.meta?.[model];
-    const assessment = assessDirectEdit(job.editTarget === 'object' ? { ...meta, supportsRealPersonAssets:undefined } : meta,
+    const assessment = assessDirectEdit(isObjectOnlyEdit ? { ...meta, supportsRealPersonAssets:undefined } : meta,
       resolution,edit.seconds);
     if (assessment.status === 'blocked') throw new Error(assessment.reason);
     const profile = await request(config,'integration-profile',{model},signal,send);
+    const rawMaxImages = fieldMap(profile?.media_limits).max_images;
+    const maxGatewayImages = typeof rawMaxImages === 'number' && rawMaxImages >= 1 ? rawMaxImages : null;
+
+    // Normalize oversized (>2MB / >1536px) reference images and stitch multi-angle single-layer product refs if max_images===1.
+    const editInputRaw = sourceEditRequest(job, plan);
+    const preparedRefs =
+      editInputRaw.images.length > 0
+        ? await prepareLayerReferenceImages({
+            imagePaths: editInputRaw.images,
+            maxGatewayImages: isJointMultiLayer ? null : maxGatewayImages,
+            ...(isJointMultiLayer ? { maxImages: editInputRaw.images.length } : {}),
+            workDir: job.workDir,
+            ffmpeg: config.tools.ffmpegBin,
+            runner,
+            options: { cwd: job.workDir, env: process.env, signal, redact: config.apiKey },
+          })
+        : { images: editInputRaw.images, stitched: false };
+    const editInput: Edit = { ...editInputRaw, images: preparedRefs.images };
+
+    const preparedCache =
+      preparedRefs.images.length !== edit.images.length ||
+      preparedRefs.images.some((p, idx) => p !== edit.images[idx])
+        ? checkCachedFor(editInput)
+        : rawCache;
+    if (preparedCache.hit) {
+      return issue(
+        {
+          mode: 'cached',
+          ...(isJointMultiLayer ? { strategy: 'joint_single_call' as const } : {}),
+          warning: '仅复用已有视频或续取已有任务，不发起新生成。',
+        },
+        { maxGatewayImages },
+      );
+    }
+
+    const staleNotice = preparedCache.mainState === 'mismatched'
+      ? '检测到此前不同参数的未完结编辑回执，继续将按当前参数单独提交生成并保留旧回执，请留意平台账单。'
+      : undefined;
+    const withStaleNotice = (base?: string) => [base, staleNotice].filter(Boolean).join(' ') || undefined;
+
     if (!profile) {
       if (assessment.direct) throw new Error('直传需要服务商预检，此接口未开放。');
-      return issue({ mode:'legacy', warning: withStaleNotice('该服务未提供能力契约，无法取得实时预检报价。继续将按旧接口计费。') });
+      return issue(
+        {
+          mode: 'legacy',
+          ...(isJointMultiLayer ? { strategy: 'joint_single_call' as const } : {}),
+          warning: withStaleNotice('该服务未提供能力契约，无法取得实时预检报价。继续将按旧接口计费。'),
+        },
+        { maxGatewayImages },
+      );
     }
-    const editInput = sourceEditRequest(job, plan);
-    const imageBytes = statSync(editInput.images[0]!).size;
+    const imageBytes = editInput.images.map((img) => statSync(img).size);
     const videoBytes = statSync(editInput.videos[0]!).size;
-    const previewShape: ReturnType<typeof editWireBody> = {
-      model,
-      prompt: editInput.prompt,
-      duration: editInput.seconds,
-      resolution,
-      generate_audio: false,
-      ...(editInput.aspect && editInput.aspect !== 'adaptive' ? { ratio: editInput.aspect } : {}),
-      reference_images: [],
-      reference_videos: [],
-    };
+    const previewShape = buildPreviewShape(model, resolution, editInput);
     const warning = withStaleNotice(checkEditProfile(profile, previewShape, imageBytes, videoBytes));
     const body = editWireBody(model, resolution, editInput);
     const q = await request(config,'generations/preflight',body,signal,send);
-    const reserve = money(q?.reserve_amount);
-    const estimated = money(q?.estimated_cost_amount);
-    if (!q || q.model_name !== model || q.profile_revision !== profile.profile_revision ||
-        typeof q.quote_id !== 'string' || !q.quote_id.trim() || typeof q.expires_at !== 'string' ||
-        typeof q.currency !== 'string' || !/^[A-Z]{3}$/.test(q.currency) || !reserve || !estimated) {
-      throw new Error('MaaS 报价不完整或模型契约已变，请重新预检。');
-    }
-    return issue({ mode:'quoted', currency:q.currency, estimated, reserve, warning },
-      { id:q.quote_id, expiresAt:q.expires_at, bodyHash:hash(body), key:randomUUID() });
+    const validated = validatePreflightQuote(q, model, profile);
+    return issue(
+      {
+        mode: 'quoted',
+        ...(isJointMultiLayer ? { strategy: 'joint_single_call' as const } : {}),
+        currency: validated.currency,
+        estimated: validated.estimated,
+        reserve: validated.reserve,
+        warning,
+      },
+      {
+        maxGatewayImages,
+        expiresMs: validated.expiresMs,
+        quote: {
+          id: validated.quoteId,
+          expiresAt: validated.expiresAt,
+          bodyHash: hash(body),
+          key: randomUUID(),
+        },
+      },
+    );
   }
 }

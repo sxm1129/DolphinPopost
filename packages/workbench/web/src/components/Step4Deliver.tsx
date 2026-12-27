@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import type { JobRecord, StudioSessionInfo, VoiceMode } from '../../../shared/types.ts';
+import type { JobRecord, StudioSessionInfo, VoiceMode, WorkbenchPublicConfig } from '../../../shared/types.ts';
 import { api, deliveryPreviewUrls, isSafeHttpUrl, withCacheBuster } from '../api.ts';
 import { DirectorDelivery } from './DirectorDelivery.tsx';
+import { LayerRedoPanel } from './LayerRedoPanel.tsx';
 import { QualityReview } from './QualityReview.tsx';
 import { useConfirmDialog } from './ConfirmDialog.tsx';
 
@@ -10,6 +11,7 @@ const latestStudioOpenTokenByJob = new Map<string, number>();
 
 interface Props {
   job: JobRecord;
+  config?: WorkbenchPublicConfig | null;
   isLocked?: boolean;
   studioSessionActive?: boolean;
   onStudioSessionChange?: (jobId: string, active: boolean) => void;
@@ -109,6 +111,7 @@ export function resolveDeliveredVoiceInfo(
 
 export function Step4Deliver({
   job,
+  config = null,
   isLocked: propIsLocked,
   studioSessionActive,
   onStudioSessionChange,
@@ -1174,6 +1177,17 @@ export function Step4Deliver({
           </div>
         )}
       </div>
+
+      {hasOutput && job.anchorStrategy === 'source_edit' && job.recipe && job.recipe.layers.length > 1 && (
+        <LayerRedoPanel
+          job={job}
+          config={config}
+          disabled={isLocked || syncingStudio || openingStudio || Boolean(checking)}
+          onJobUpdated={onJobUpdated}
+          onGoStep={onGoStep}
+          onError={onError}
+        />
+      )}
 
       {reviewSheetSrc && (
         <div className="wb-card">

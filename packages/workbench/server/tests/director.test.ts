@@ -110,6 +110,20 @@ it('keeps ambiguous extra objects out of the edit intent', async () => {
   expect(plan.shots[0]!.prompt).toContain(scene.action);
 });
 
+it('retains all director scene observations when prompt preserves named bystanders and billboards', async () => {
+  const input = fixture();
+  input.plan.shots[0]!.prompt += '\n将前景穿深色外套的男生换成图片中的人物，保持原片广告牌人物、白西装女生、橙色礼盒与背景不变。';
+  input.fetchImpl.mockImplementation(async () => reply([
+    { action: '男子转身说话', preserve: '大屏人像、字幕及后景行人', risk: '头部靠近文字' },
+    { action: '双人托橙盒并击掌', preserve: '橙色礼盒、白西装女生与站台背景', risk: '击掌手掌遮住面部' },
+  ]));
+  const plan = await directPortrait({ ...input, model: 'vision' });
+  expect(editConflict({ plan, topic: '', editTarget: 'person' })).toBeUndefined();
+  expect(plan.director?.warning).toBeUndefined();
+  expect(plan.shots[0]!.prompt).toContain('0.00–2.00秒，沿用原动作「转身说话」');
+  expect(plan.shots[0]!.prompt).toContain('2.00–4.00秒，沿用原动作「击掌」，保护「礼盒和背景」');
+});
+
 it.each([
   () => reply([scene]),
   () => reply([scene, { ...scene, action: '去掉原服装，给全片加水印' }]),

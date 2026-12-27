@@ -3,7 +3,8 @@ import { copyFile, link, lstat, mkdtemp, open, readFile, rm, type FileHandle } f
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MASK_HEIGHT as H, MASK_WIDTH as W } from '../shared/subject-mask.ts';
-import type { EditBox, EditTrack, JobRecord } from '../shared/types.ts';
+import type { ConflictPolicy } from '../shared/recipe.ts';
+import type { EditBox, EditTrack, JobRecord, PortraitRisk } from '../shared/types.ts';
 import { parseLastJsonObject } from './child-output.ts';
 import { detectTools } from './config.ts';
 import { sha256File } from './file-hash.ts';
@@ -18,9 +19,13 @@ interface Layer {
   sourceSha256: string;
   box: Mark & { additional?: Mark[] };
   track: EditTrack;
+  zOrder?: number;
+  portraitEdit?: boolean;
 }
-type Request = Omit<Parameters<typeof muxEdit>[0], 'edited' | 'track' | 'onLayer'> & {
+type Request = Omit<Parameters<typeof muxEdit>[0], 'edited' | 'track' | 'onLayer' | 'onLayerDetail' | 'portraitEdit'> & {
   width: number; height: number; layers: Layer[];
+  conflictPolicy?: ConflictPolicy;
+  softMatte?: boolean;
 };
 
 async function verifyClock(req: Request, path: string) {
@@ -47,58 +52,179 @@ async function snapshot(file: string, dest: string) {
 interface Plane {
   file: string;
   mask: string;
+  matte?: string;
+  matteFactor: 1 | 2;
+  zOrder: number;
+  risks?: PortraitRisk[];
   visibleFrames: number;
   visiblePixels: number;
 }
 
-// A pixel belongs to at most one layer, regardless of layer order. The underlying
-// source wins every conflict, including collisions with reconstructed background.
-async function separate(planes: Plane[], frames: number, signal?: AbortSignal) {
+/**
+ * Resolves multi-layer ownership per frame.
+ * - 'source_wins' (legacy default): underlying original wins every multi-layer overlap.
+ * - 'z_order': layer with strictly higher zOrder keeps overlap pixels; ties fall back to source_wins.
+ * When a layer carries a soft feathered matte (1x or 2x), unauthorized pixels are zeroed while
+ * retaining smooth anti-aliased alpha edges on authorized pixels.
+ */
+async function separate(
+  planes: Plane[],
+  frames: number,
+  conflictPolicy: ConflictPolicy = 'source_wins',
+  signal?: AbortSignal,
+) {
   const files: FileHandle[] = [];
-  const size = W*H, owners = Buffer.alloc(size);
+  const matteFiles: Array<FileHandle | null> = [];
+  const size = W * H;
+  const owners = Buffer.alloc(size);
+  const bestOwner = new Int16Array(size);
+  const bestZ = new Float64Array(size);
+  const tied = Buffer.alloc(size);
   const bytes = planes.map(() => Buffer.alloc(size));
+  const matteBufs = planes.map((p) => (p.matte ? Buffer.alloc(size * p.matteFactor * p.matteFactor) : null));
   const invalid = new Error('图层贡献区域缺失或损坏。');
-  let conflictFrames = 0, conflictPixels = 0;
+  let conflictFrames = 0;
+  let conflictPixels = 0;
+  const setMatteCell = (buf: Buffer, factor: 1 | 2, j: number, value: number) => {
+    if (factor === 1) {
+      buf[j] = value;
+      return;
+    }
+    const y = Math.floor(j / W);
+    const x = j - y * W;
+    const dw = W * 2;
+    const r0 = y * 2 * dw + x * 2;
+    const r1 = (y * 2 + 1) * dw + x * 2;
+    buf[r0] = value;
+    buf[r0 + 1] = value;
+    buf[r1] = value;
+    buf[r1 + 1] = value;
+  };
+  const matteCellOpaque = (buf: Buffer, factor: 1 | 2, j: number): boolean => {
+    if (factor === 1) return buf[j] === 255;
+    const y = Math.floor(j / W);
+    const x = j - y * W;
+    const dw = W * 2;
+    const r0 = y * 2 * dw + x * 2;
+    const r1 = (y * 2 + 1) * dw + x * 2;
+    return buf[r0] === 255 && buf[r0 + 1] === 255 && buf[r1] === 255 && buf[r1 + 1] === 255;
+  };
   try {
     for (const p of planes) {
-      const file = await open(p.mask,'r+');
+      const file = await open(p.mask, 'r+');
       files.push(file);
-      if ((await file.stat()).size !== frames*size) throw invalid;
+      if ((await file.stat()).size !== frames * size) throw invalid;
+      if (p.matte) {
+        const mf = await open(p.matte, 'r+');
+        matteFiles.push(mf);
+        const expected = frames * size * p.matteFactor * p.matteFactor;
+        if ((await mf.stat()).size !== expected) throw invalid;
+      } else {
+        matteFiles.push(null);
+      }
     }
     for (let frame = 0; frame < frames; frame++) {
       signal?.throwIfAborted();
-      const offset = frame*size;
+      const offset = frame * size;
       owners.fill(0);
+      bestOwner.fill(-1);
+      bestZ.fill(-Infinity);
+      tied.fill(0);
       let overlaps = 0;
-      for (const [i,file] of files.entries()) {
+      for (const [i, file] of files.entries()) {
         const plane = bytes[i]!;
-        if ((await file.read(plane,0,size,offset)).bytesRead !== size) throw invalid;
+        const z = planes[i]!.zOrder;
+        if ((await file.read(plane, 0, size, offset)).bytesRead !== size) throw invalid;
+        const mf = matteFiles[i];
+        const mbuf = matteBufs[i];
+        if (mf && mbuf) {
+          const mSize = size * planes[i]!.matteFactor * planes[i]!.matteFactor;
+          if ((await mf.read(mbuf, 0, mSize, frame * mSize)).bytesRead !== mSize) throw invalid;
+        }
         for (let j = 0; j < size; j++) {
           if (!plane[j]) continue;
           if (plane[j] !== 255) throw invalid;
           if (owners[j] === 1) overlaps++;
           owners[j] = owners[j]! + 1;
+          if (bestOwner[j] === -1 || z > bestZ[j]!) {
+            bestOwner[j] = i;
+            bestZ[j] = z;
+            tied[j] = 0;
+          } else if (z === bestZ[j]!) {
+            tied[j] = 1;
+          }
         }
       }
       if (overlaps) conflictFrames++;
       conflictPixels += overlaps;
-      for (const [i,p] of planes.entries()) {
+      for (const [i, p] of planes.entries()) {
         const plane = bytes[i]!;
+        const mf = matteFiles[i];
+        const mbuf = matteBufs[i];
         let visible = 0;
+        let maskModified = false;
+        let matteModified = false;
         for (let j = 0; j < size; j++) {
-          if (owners[j]! > 1) plane[j] = 0;
+          if (owners[j] === 1 && plane[j] === 255) {
+            // Non-overlapping region: layer-i.mp4 already bakes 2x soft blend + repair.bgra over original,
+            // so transferring at alpha=255 prevents double-alpha attenuation (a^2) and preserves all repairs.
+            if (mbuf) {
+              setMatteCell(mbuf, p.matteFactor, j, 255);
+              matteModified = true;
+            }
+          } else if (owners[j]! > 1) {
+            const isStrictWinner =
+              conflictPolicy === 'z_order' && bestOwner[j] === i && tied[j] === 0;
+            if (!isStrictWinner && plane[j] !== 0) {
+              // If higher-z foreground winner has a semi-transparent feathered rim here, keep the
+              // underlying layer authorized so the foreground blends over it rather than leaking raw source.
+              const winnerIdx = bestOwner[j]!;
+              const winnerMatte = winnerIdx >= 0 ? matteBufs[winnerIdx] : null;
+              const winnerFeathered =
+                conflictPolicy === 'z_order' &&
+                tied[j] === 0 &&
+                winnerIdx >= 0 &&
+                winnerMatte != null &&
+                !matteCellOpaque(winnerMatte, planes[winnerIdx]!.matteFactor, j);
+              if (winnerFeathered) {
+                if (mbuf) {
+                  setMatteCell(mbuf, p.matteFactor, j, 255);
+                  matteModified = true;
+                }
+              } else {
+                plane[j] = 0;
+                maskModified = true;
+                if (mbuf) {
+                  setMatteCell(mbuf, p.matteFactor, j, 0);
+                  matteModified = true;
+                }
+              }
+            }
+          } else if (!plane[j] && mbuf) {
+            setMatteCell(mbuf, p.matteFactor, j, 0);
+            matteModified = true;
+          }
           if (plane[j]) visible++;
         }
         if (visible) p.visibleFrames++;
         p.visiblePixels += visible;
-        if (overlaps && (await files[i]!.write(plane,0,size,offset)).bytesWritten !== size) throw invalid;
+        if (maskModified && (await files[i]!.write(plane, 0, size, offset)).bytesWritten !== size) {
+          throw invalid;
+        }
+        if (mf && mbuf && matteModified) {
+          const mSize = size * p.matteFactor * p.matteFactor;
+          if ((await mf.write(mbuf, 0, mSize, frame * mSize)).bytesWritten !== mSize) throw invalid;
+        }
       }
     }
   } finally {
-    await Promise.all(files.map(f => f.close()));
+    await Promise.all([
+      ...files.map((f) => f.close()),
+      ...matteFiles.filter((f): f is FileHandle => f !== null).map((f) => f.close()),
+    ]);
   }
-  if (planes.some(p => !p.visiblePixels)) throw new Error('有图层完全重叠或全程不可见，请分别框选独立主体。');
-  return {conflictFrames, conflictPixels};
+  if (planes.some((p) => !p.visiblePixels)) throw new Error('有图层完全重叠或全程不可见，请分别框选独立主体。');
+  return { conflictFrames, conflictPixels };
 }
 
 /** Local composition only. Each layer starts from the original, never another generated layer. */
@@ -140,37 +266,92 @@ export async function muxLayers(req: Request) {
         throw new Error('框选轨迹与原片或选择时刻不符。');
     }
     await verifyClock(req,input);
+    const conflictPolicy: ConflictPolicy = req.conflictPolicy ?? 'source_wins';
+    const useSoftMatte = Boolean(req.softMatte || layers.some((l) => l.portraitEdit));
     const planes = [];
     for (const [i,layer] of layers.entries()) {
       options.signal?.throwIfAborted();
       const edited = join(dir,`return-${i}.mp4`), file = join(dir,`layer-${i}.mp4`), mask = join(dir,`${i}.gray`);
+      const mattePath = join(dir, `${i}.matte.gray`);
+      let matteFactor: 1 | 2 = 1;
+      let hasMatte = false;
       const editedSha256 = await snapshot(resolve(cwd,layer.edited),edited);
-      const stats = await muxEdit({cwd:dir, input, edited, out:file, width, height, fps, frames, runner,
-        options:{...options,cwd:dir}, tools, ffmpeg, track:layer.track, onLayer: path => copyFile(path,mask)});
+      const stats = await muxEdit({
+        cwd: dir, input, edited, out: file, width, height, fps, frames, runner,
+        options: { ...options, cwd: dir }, tools, ffmpeg, track: layer.track,
+        portraitEdit: layer.portraitEdit,
+        ...(useSoftMatte
+          ? {
+              onLayerDetail: async (payload) => {
+                await copyFile(payload.coverage, mask);
+                await copyFile(payload.matte, mattePath);
+                matteFactor = payload.matteFactor;
+                hasMatte = true;
+              },
+            }
+          : { onLayer: (path) => copyFile(path, mask) }),
+      });
       const trackSha256 = createHash('sha256').update(JSON.stringify([layer.box,layer.track])).digest('hex');
-      planes.push({file,mask,id:layer.id,label:layer.track.label,editedSha256,trackSha256,
-        adapted:stats?.adapted ?? 0, visibleFrames:0,visiblePixels:0});
+      planes.push({
+        file, mask,
+        ...(hasMatte ? { matte: mattePath } : {}),
+        matteFactor,
+        zOrder: typeof layer.zOrder === 'number' && Number.isFinite(layer.zOrder) ? layer.zOrder : 0,
+        ...(stats?.risks?.length ? { risks: stats.risks } : {}),
+        id: layer.id, label: layer.track.label, editedSha256, trackSha256,
+        adapted: stats?.adapted ?? 0, visibleFrames: 0, visiblePixels: 0,
+      });
     }
-    const conflicts = await separate(planes,frames,options.signal);
+    const conflicts = await separate(planes, frames, conflictPolicy, options.signal);
+    // Composite in ascending zOrder so higher-z foreground layers naturally paint over lower-z layers.
+    const orderedPlanes = conflictPolicy === 'z_order'
+      ? [...planes].sort((a, b) => a.zOrder - b.zOrder)
+      : planes;
     const resultPath = join(dir,'merged.mp4');
     const args = ['-n','-v','error','-i',input];
     // Equal nominal fps does not imply equal timestamps after container rounding.
     const clock = `setpts=PTS-STARTPTS,fps=${fps}`;
     const filters = [`[0:v]${clock},format=yuv444p[base0]`];
-    for (const [i,p] of planes.entries()) {
-      args.push('-i',p.file,'-f','rawvideo','-pixel_format','gray','-video_size',`${W}x${H}`,'-framerate',String(fps),'-i',p.mask);
-      filters.push(`[${2*i+1}:v]${clock},format=yuv444p[edit${i}]`,
-        `[${2*i+2}:v]scale=${width}:${height}:flags=neighbor,format=gray[alpha${i}]`,
-        `[edit${i}][alpha${i}]alphamerge=shortest=1[layer${i}]`,
-        `[base${i}][layer${i}]overlay=shortest=1:format=yuv444[base${i+1}]`);
+    let nextInputIdx = 1;
+    for (const [i, p] of orderedPlanes.entries()) {
+      const editIdx = nextInputIdx++;
+      args.push('-i', p.file);
+      if (p.matte) {
+        const softIdx = nextInputIdx++;
+        const hardIdx = nextInputIdx++;
+        const alphaW = W * p.matteFactor;
+        const alphaH = H * p.matteFactor;
+        args.push(
+          '-f', 'rawvideo', '-pixel_format', 'gray', '-video_size', `${alphaW}x${alphaH}`, '-framerate', String(fps), '-i', p.matte,
+          '-f', 'rawvideo', '-pixel_format', 'gray', '-video_size', `${W}x${H}`, '-framerate', String(fps), '-i', p.mask,
+        );
+        // Clip bilinear feathered matte against nearest-neighbor authorized ownership mask (min/darken) to prevent spill.
+        filters.push(
+          `[${editIdx}:v]${clock},format=yuv444p[edit${i}]`,
+          `[${softIdx}:v]scale=${width}:${height}:flags=bilinear,format=gray[soft${i}]`,
+          `[${hardIdx}:v]scale=${width}:${height}:flags=neighbor,format=gray[hard${i}]`,
+          `[soft${i}][hard${i}]blend=all_mode=darken[alpha${i}]`,
+          `[edit${i}][alpha${i}]alphamerge=shortest=1[layer${i}]`,
+          `[base${i}][layer${i}]overlay=shortest=1:format=yuv444[base${i + 1}]`,
+        );
+      } else {
+        const maskIdx = nextInputIdx++;
+        args.push('-f', 'rawvideo', '-pixel_format', 'gray', '-video_size', `${W}x${H}`, '-framerate', String(fps), '-i', p.mask);
+        filters.push(
+          `[${editIdx}:v]${clock},format=yuv444p[edit${i}]`,
+          `[${maskIdx}:v]scale=${width}:${height}:flags=neighbor,format=gray[alpha${i}]`,
+          `[edit${i}][alpha${i}]alphamerge=shortest=1[layer${i}]`,
+          `[base${i}][layer${i}]overlay=shortest=1:format=yuv444[base${i + 1}]`,
+        );
+      }
     }
-    const result = await runner(ffmpeg,[...args,'-filter_complex',filters.join(';'),'-map',`[base${planes.length}]`,
+    const result = await runner(ffmpeg,[...args,'-filter_complex',filters.join(';'),'-map',`[base${orderedPlanes.length}]`,
       '-map','0:a:0?','-c:a','copy','-t',String(frames/fps),'-c:v','libx264','-crf','16','-pix_fmt','yuv420p',resultPath],options);
     options.signal?.throwIfAborted();
     if (result.code !== 0) throw new Error('独立图层合成失败。');
     await verifyClock(req,resultPath);
-    const receipt = {status:'needs_review' as const, sourceSha256, outputSha256:sha256File(resultPath), ...conflicts,
-      layers:planes.map(({file: _file, mask, ...info}) => ({...info,coverageSha256:sha256File(mask)}))};
+    const receipt = {status:'needs_review' as const, conflictPolicy, sourceSha256, outputSha256:sha256File(resultPath), ...conflicts,
+      layers:planes.map(({file: _file, mask, matte: _matte, ...info}) => ({...info,coverageSha256:sha256File(mask)}))};
     options.signal?.throwIfAborted();
     await link(resultPath,out); // Atomic, and never clobbers an existing export.
     return receipt;

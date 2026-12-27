@@ -252,6 +252,27 @@ def inspect_track(regions, track, window, reference, output, motion=None, *, det
     n = min(len(pairs), 10)
     before = after = improved = 0.
     detail = {"portrait": portrait.report(times)} if portrait is not None else {}
+    if role == "object" and target is not None and points:
+        th, tw = target.shape[:2]
+        if th > 0 and tw > 0:
+            ref_ar = tw / float(th)
+            drifts = []
+            for p in points:
+                box = p.get("box")
+                if not box or len(box) != 4:
+                    continue
+                _, _, bw, bh = box
+                if bw > 1e-4 and bh > 1e-4 and reference:
+                    fh, fw = reference[0][1].shape[:2]
+                    out_ar = (bw * fw) / float(bh * fh)
+                    drifts.append(abs(out_ar - ref_ar) / max(ref_ar, 1e-6))
+            if drifts:
+                detail["product"] = dict(
+                    available=True,
+                    matchedRatio=1.0,
+                    missingKeywords=[],
+                    aspectDrift=number(float(np.median(drifts))),
+                )
     if target is not None and n:
         indices = np.linspace(0, len(pairs)-1, n, dtype=int)
         if segmented:

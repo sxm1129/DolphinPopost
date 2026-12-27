@@ -124,3 +124,49 @@ it.runIf(ffmpegAvailable)('keeps the exact exclusion frame on a CFR source whose
     for (let i=0; i<12; i++) expect(bytes[(216*i+108)*384+300]).toBeCloseTo(i===2 ? 0 : 76,-1);
   } finally { rmSync(cwd,{recursive:true,force:true}); }
 }, 15000);
+
+it.runIf(ffmpegAvailable)('resolves overlap using z_order foreground priority with softMatte enabled while preserving source on equal-z ties', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'layers-zorder-'));
+  try {
+    const manifest = fixture(cwd);
+    const outZ = join(cwd, 'zorder.mp4');
+    // Assign red (product foreground) higher zOrder=30 than white (person) zOrder=20
+    const layers = [
+      { ...manifest.layers[0]!, zOrder: 20 },
+      { ...manifest.layers[1]!, zOrder: 30 },
+    ];
+    const result = await muxLayers({
+      ...manifest,
+      out: outZ,
+      layers,
+      conflictPolicy: 'z_order',
+      softMatte: true,
+      cwd,
+      runner: defaultChildRunner,
+      ffmpeg,
+      options: { cwd },
+    });
+    expect(result.status).toBe('needs_review');
+    expect(result.conflictPolicy).toBe('z_order');
+    expect(result.conflictFrames).toBe(3);
+    expect(result.outputSha256).toBe(sha256File(outZ));
+
+    const bytes = execFileSync(ffmpeg, ['-v', 'error', '-i', outZ, '-f', 'rawvideo', '-pix_fmt', 'gray', '-']);
+    expect(bytes.length).toBe(4 * 384 * 216);
+    for (let f = 0; f < 4; f++) {
+      const start = (216 * f + 108) * 384;
+      // Non-overlapping white region stays white (~255)
+      expect(bytes[start + 80]).toBeGreaterThan(230);
+      // Overlap pixel x=187: on frames 0,1,3 where red (z=30) overlaps white (z=20), red (~76) wins instead of black (0)!
+      // On frame 2 where red is absent, white (~255) stays visible!
+      if (f === 2) {
+        expect(bytes[start + 187]).toBeGreaterThan(230);
+      } else {
+        expect(bytes[start + 187]).toBeCloseTo(76, -1);
+      }
+      expect(bytes[start + 370]).toBeLessThan(5);
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 15000);

@@ -7,6 +7,7 @@ import type { ResolvedToolPaths } from './config.ts';
 import type { ChildRunner } from './pipeline.ts';
 import { editIntent, type EditIntent } from './edit-intent.ts';
 import { validInstance, validRegions } from './edit-review.ts';
+import { resolveEditTargetAssets } from './source-edit.ts';
 import { decodePlane } from '../shared/subject-mask.ts';
 
 type Span = { from: number; to: number };
@@ -22,8 +23,9 @@ export type VisionReader = (windows: WindowPair[], anchor?: string) => Promise<u
 type Direction = VisualCheck['direction'];
 
 export const subjectAnchor = (job: JobRecord) =>
-  (job.anchorStrategy === 'source_edit' ? undefined : job.assets?.find(a => a.role === 'anchor_image')) ??
-  job.assets?.find(a => a.role === 'person_image');
+  job.anchorStrategy === 'source_edit'
+    ? resolveEditTargetAssets(job)[0]
+    : (job.assets?.find(a => a.role === 'anchor_image') ?? job.assets?.find(a => a.role === 'person_image'));
 
 // Only rendering changes which layer owns the pixels in the final file.
 export function layoutStamp(plan: JobRecord['plan']) {
@@ -42,6 +44,7 @@ export function layoutChanged(job: JobRecord) {
 // Prompt edits alone must not invalidate the evidence used to apply a correction.
 export function visualStamp(job: JobRecord) {
   const anchor = subjectAnchor(job);
+  const targetAssets = job.anchorStrategy === 'source_edit' ? resolveEditTargetAssets(job) : [];
   const stamp = (file: string) => {
     try {
       const s = statSync(join(job.workDir, file));
@@ -51,7 +54,14 @@ export function visualStamp(job: JobRecord) {
   return createHash('sha256').update(JSON.stringify([
     stamp('inputs/ref-clip.mp4'), anchor && [anchor.id, stamp(anchor.relPath)],
     layoutStamp(job.plan),
-    ...(job.anchorStrategy === 'source_edit' ? ['edit-regions-v3', job.editTarget ?? 'auto', editIntent(job)] : []),
+    ...(job.anchorStrategy === 'source_edit'
+      ? [
+          'edit-regions-v3',
+          job.editTarget ?? 'auto',
+          editIntent(job),
+          ...(targetAssets.length > 1 ? [targetAssets.map((a) => [a.id, stamp(a.relPath)])] : []),
+        ]
+      : []),
     ...(job.plan?.portraitEdit ? ['portrait-v1'] : []),
     ...(job.editBox ? ['identity-v5', job.editBox, job.plan?.editTrack] : []),
   ])).digest('hex');

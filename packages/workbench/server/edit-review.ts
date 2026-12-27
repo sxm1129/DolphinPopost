@@ -27,6 +27,14 @@ export function validInstance(value: unknown): value is InstanceEvidence {
       r.recovered < 0 || r.recovered > r.total)) return false;
   if (r.sceneStretched !== undefined && (r.sceneStretched !== true ||
       r.identity?.status !== 'matched' || r.identity.matched !== r.samples || r.tracked !== r.total || r.interrupted)) return false;
+  if (r.product !== undefined) {
+    if (!r.product || typeof r.product.available !== 'boolean' || !unit(r.product.matchedRatio) ||
+        !Array.isArray(r.product.missingKeywords) ||
+        !r.product.missingKeywords.every(k => typeof k === 'string') ||
+        (r.product.aspectDrift !== undefined && (!Number.isFinite(r.product.aspectDrift) || r.product.aspectDrift < 0))) {
+      return false;
+    }
+  }
   if (r.portrait !== undefined) {
     if (!r.portrait || !r.segmentation) return false;
     const { available, before, after, comparable, matched, conflicts } = r.portrait;
@@ -104,10 +112,20 @@ export function checkInstance(r: InstanceEvidence, failures: string[], review: s
         p.conflicts || p.after < .38 || p.after - p.before < .08 ||
         r.identity?.conflicts || r.identity?.aliased || gain < -.04 || r.after < .55)
       return face(review, '可比人脸覆盖不足或匹配不稳定，请核对转头和遮挡前后的人物身份');
+  } else if (r.targetFound && r.samples >= 3) {
+    if (r.changed <= .02 || gain <= .01 || r.after < .55) failures.push('框选区域未验证到指定替换');
+    else if (r.after < .65 || gain < .04 || r.improved < .6) review.push('框选区域的目标匹配提升不稳定');
   }
-  else if (!r.targetFound || r.samples < 3) return;
-  else if (r.changed <= .02 || gain <= .01 || r.after < .55) failures.push('框选区域未验证到指定替换');
-  else if (r.after < .65 || gain < .04 || r.improved < .6) review.push('框选区域的目标匹配提升不稳定');
+  if (!r.portrait && r.product?.available) {
+    if (r.product.matchedRatio < 0.5) {
+      review.push(`商品包装关键文字识别保留率偏低（${Math.round(r.product.matchedRatio * 100)}%），请复核包装字迹与 Logo 清晰度`);
+    } else if (r.product.missingKeywords.length > 0) {
+      review.push(`商品包装部分文字未清晰检出（${r.product.missingKeywords.slice(0, 3).join('、')}），请人工核对`);
+    }
+    if ((r.product.aspectDrift ?? 0) > 0.22) {
+      review.push('商品比例相对参考图存在明显拉伸，请核对透视与边缘');
+    }
+  }
 }
 
 function comparable(row: RegionMatch): row is Required<RegionMatch> {

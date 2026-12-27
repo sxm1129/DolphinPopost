@@ -1,12 +1,36 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
-import { sourceEditPrompt, type EditTrack, type JobPlan, type JobRecord } from '../shared/types.ts';
+import { isPersonLayerKind } from '../shared/recipe.ts';
+import { sourceEditPrompt, type EditTrack, type JobAsset, type JobPlan, type JobRecord } from '../shared/types.ts';
 import { referencePath } from './edit-reference.ts';
 import { validTrack } from './instance-track.ts';
 import { sha256File } from './file-hash.ts';
 import { editConflict } from './edit-intent.ts';
+import { buildLayerPrompt } from './product-edit.ts';
 import { MAX_SINGLE_CLIP_SEC } from './storyboard.ts';
+
+export function resolveEditTargetAssets(job: Pick<JobRecord, 'assets' | 'recipe'>): JobAsset[] {
+  const byId = new Map<string, JobAsset>((job.assets ?? []).map((a) => [a.id, a]));
+  const seen = new Set<string>();
+  const out: JobAsset[] = [];
+  if (job.recipe && job.recipe.layers.length > 0) {
+    for (const layer of job.recipe.layers) {
+      for (const id of layer.refAssetIds) {
+        const asset = byId.get(id);
+        if (asset && !seen.has(asset.id)) {
+          seen.add(asset.id);
+          out.push(asset);
+        }
+      }
+    }
+  }
+  if (out.length === 0) {
+    const legacy = job.assets?.find((a) => a.role === 'person_image');
+    if (legacy) out.push(legacy);
+  }
+  return out;
+}
 
 export function validEditDuration(seconds: number) {
   // Fractional trim endpoints can differ from an exact second by one ULP.
@@ -19,19 +43,25 @@ export function checkEditInputs(job: JobRecord, seconds: number) {
   if (!validEditDuration(seconds)) {
     throw new Error(`原视频编辑需要 4–${MAX_SINGLE_CLIP_SEC} 秒的连续片段，请调整裁切范围。`);
   }
-  const image = job.assets?.find(a => a.role === 'person_image');
-  if (!image) throw new Error('请上传要替换进去的人物或物品目标图。');
-  return image;
+  const images = resolveEditTargetAssets(job);
+  if (images.length === 0) throw new Error('请上传要替换进去的人物或物品目标图。');
+  if (job.recipe && job.recipe.layers.length > 1) {
+    const byId = new Set((job.assets ?? []).map((a) => a.id));
+    const missing = job.recipe.layers.find((l) => !l.refAssetIds.some((id) => byId.has(id)));
+    if (missing) throw new Error(`图层「${missing.label}」缺少目标参考图，请先上传后再继续。`);
+  }
+  return images[0]!;
 }
 
 // Bind the reviewed trim (including its audio), target and time range to the
 // actual files. A retry must never send different bytes under an old approval.
 export function editInputKey(job: JobRecord, track?: EditTrack,
   ref?: JobPlan['editReference'], portraitEdit = false) {
-  const image = checkEditInputs(job, job.trimEndSec - job.trimStartSec);
+  checkEditInputs(job, job.trimEndSec - job.trimStartSec);
+  const targetImages = resolveEditTargetAssets(job);
   const clip = job.assets?.find(a => a.role === 'ref_clip');
   if (clip?.relPath !== 'inputs/ref-clip.mp4') throw new Error('缺少裁切原片，请重新拆解。');
-  const inputs = [clip, image].map(a => {
+  const inputs = [clip, ...targetImages].map(a => {
     const file = join(job.workDir, a.relPath);
     const stat = statSync(file, { throwIfNoEntry: false });
     if (!stat?.isFile() || !stat.size) throw new Error('原片或目标图缺失，请重新上传并拆解。');
@@ -43,19 +73,39 @@ export function editInputKey(job: JobRecord, track?: EditTrack,
   }
   const scope = job.editTarget && job.editTarget !== 'auto' ? [job.editTarget] : [];
   const selection = job.editBox ? [job.editBox, track] : [];
-  return createHash('sha256').update(JSON.stringify([job.trimStartSec, job.trimEndSec, inputs, ...(ref ? [ref] : []), ...(portraitEdit ? ['portrait-v1'] : []), ...scope, ...selection])).digest('hex');
+  const recipeKey =
+    job.recipe && job.recipe.layers.length > 0
+      ? [
+          job.recipe.multiLayerStrategy,
+          job.recipe.conflictPolicy,
+          job.recipe.layers.map((l) => [l.id, l.kind, l.zOrder, l.refAssetIds, l.editBox]),
+        ]
+      : [];
+  return createHash('sha256')
+    .update(JSON.stringify([job.trimStartSec, job.trimEndSec, inputs, ...(ref ? [ref] : []), ...(portraitEdit ? ['portrait-v1'] : []), ...scope, ...selection, ...recipeKey]))
+    .digest('hex');
 }
 
 export function sourceEditPlan(job: JobRecord, seconds: number, shotCount: number,
   canvasWidth: number, canvasHeight: number, aspect: string, track?: EditTrack,
   editReference?: JobPlan['editReference'], portraitEdit = false): JobPlan {
   checkEditInputs(job, seconds);
-  const prompt = [
-    job.editTarget && job.editTarget !== 'auto' ? '编辑视频1。' : '编辑视频1，将指定人物或物品替换成图片1中的主体。', portraitEdit
-      ? '只替换指定人物的脸、发型和眼镜，匹配图片1。保留原服装、体态、表情、口型和手部动作，背面不出现正脸。保留屏幕、倒影和其他人物。沿新发际线自然衔接原背景，不残留旧发丝或双重轮廓。手或物体经过脸部时保持原有层次和运动模糊，露出后延续同一张脸。'
-      : '', job.topic.trim(),
-    '各镜保持目标外观一致，保留原视频的构图、切点、运镜、动作方向、遮挡关系和时长。只改变指定主体，不添加字幕或水印。',
-  ].filter(Boolean).join('\n');
+  const singleLayer = job.recipe?.layers.length === 1 ? job.recipe.layers[0]! : null;
+  const useLayerBuilder = Boolean(
+    singleLayer &&
+      (!isPersonLayerKind(singleLayer.kind) ||
+        singleLayer.kind === 'person_full' ||
+        Boolean(singleLayer.instruction.trim()) ||
+        Boolean(singleLayer.protectNote?.trim())),
+  );
+  const prompt = useLayerBuilder && singleLayer
+    ? buildLayerPrompt(singleLayer, job.topic)
+    : [
+        job.editTarget && job.editTarget !== 'auto' ? '编辑视频1。' : '编辑视频1，将指定人物或物品替换成图片1中的主体。', portraitEdit
+          ? '只替换指定人物的脸、发型和眼镜，匹配图片1。保留原服装、体态、表情、口型和手部动作，背面不出现正脸。保留屏幕、倒影和其他人物。沿新发际线自然衔接原背景，不残留旧发丝或双重轮廓。手或物体经过脸部时保持原有层次和运动模糊，露出后延续同一张脸。'
+          : '', job.topic.trim(),
+        '各镜保持目标外观一致，保留原视频的构图、切点、运镜、动作方向、遮挡关系和时长。只改变指定主体，不添加字幕或水印。',
+      ].filter(Boolean).join('\n');
   return {
     ...(editReference && { editReference }), ...(portraitEdit && { portraitEdit: true }),
     editInputKey: editInputKey(job, track, editReference, portraitEdit), ...(track && { editTrack: track }), planVersion: randomUUID(), referenceDurationSec: seconds,
@@ -67,7 +117,8 @@ export function sourceEditPlan(job: JobRecord, seconds: number, shotCount: numbe
 }
 
 export function sourceEditRequest(job: JobRecord, plan: JobPlan) {
-  const image = checkEditInputs(job, plan.referenceDurationSec);
+  checkEditInputs(job, plan.referenceDurationSec);
+  const targetImages = resolveEditTargetAssets(job);
   const conflict = editConflict({ ...job, plan });
   if (conflict) throw new Error(conflict);
   const [shot] = plan.shots;
@@ -76,9 +127,14 @@ export function sourceEditRequest(job: JobRecord, plan: JobPlan) {
       plan.beats.length || plan.hasSplitScreen || plan.editInputKey !== editInputKey(job, plan.editTrack, plan.editReference, plan.portraitEdit)) {
     throw new Error('原片、目标图或编辑方案已变化，请重新拆解并确认。');
   }
+  const isJointMultiLayer = Boolean(
+    job.recipe && job.recipe.layers.length > 1 && plan.layerStrategyResolved === 'joint_single_call',
+  );
   return {
-    prompt: sourceEditPrompt(job.editTarget, shot.prompt, plan.editTrack), seconds: shot.seconds, aspect: shot.aspect, audio: false,
-    videos: [referencePath(join(job.workDir, 'inputs/ref-clip.mp4'), plan.editReference)], images: [join(job.workDir, image.relPath)],
+    prompt: isJointMultiLayer ? shot.prompt : sourceEditPrompt(job.editTarget, shot.prompt, plan.editTrack),
+    seconds: shot.seconds, aspect: shot.aspect, audio: false,
+    videos: [referencePath(join(job.workDir, 'inputs/ref-clip.mp4'), plan.editReference)],
+    images: targetImages.map((img) => join(job.workDir, img.relPath)),
   };
 }
 

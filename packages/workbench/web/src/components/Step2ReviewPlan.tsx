@@ -28,6 +28,7 @@ import { DirectorReview } from './DirectorPlan.tsx';
 import { EditPreflightReview } from './EditPreflightReview.tsx';
 import { useConfirmDialog } from './ConfirmDialog.tsx';
 import { TrackReview } from './EditSelection.tsx';
+import { MultiLayerPlanReview } from './MultiLayerPlanReview.tsx';
 
 export const MAX_ANCHOR_PROMPT_LEN = 2000;
 
@@ -398,6 +399,17 @@ export function Step2ReviewPlan({
   const isLocked = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
   const editDisabled = isLocked || producing || showCostConfirm || (sourceEdit && saving);
   const hasPersonImage = Boolean(job.assets?.some((a) => a.role === 'person_image'));
+  const liveRefIds = new Set(
+    (job.assets ?? [])
+      .filter((a) => a.role === 'person_image' || a.role === 'layer_ref_image')
+      .map((a) => a.id),
+  );
+  const hasEditTargetImage =
+    hasPersonImage ||
+    (sourceEdit &&
+      (job.recipe && job.recipe.layers.length > 0
+        ? job.recipe.layers.every((l) => l.refAssetIds.some((id) => liveRefIds.has(id)))
+        : Boolean(job.assets?.some((a) => a.role === 'layer_ref_image'))));
   const hasRefAudio = Boolean(job.assets?.some((a) => a.role === 'ref_audio'));
   const anchorAsset = job.assets?.find((a) => a.role === 'anchor_image');
   const anchorPreviewSrc = withCacheBuster(
@@ -1172,7 +1184,7 @@ export function Step2ReviewPlan({
       anchorStrategy !== job.anchorStrategy ||
       effectiveImageModel !== savedEffectiveImageModel);
   const gate = computeConfirmBlockers({
-    hasPersonImage,
+    hasPersonImage: sourceEdit ? hasEditTargetImage : hasPersonImage,
     hasRefClip: Boolean(job.assets?.some((a) => a.role === 'ref_clip')),
     hasAnchorAsset,
     anchorStrategy,
@@ -1340,8 +1352,19 @@ export function Step2ReviewPlan({
           <div className="wb-muted">{EDIT_RULE[job.editTarget ?? 'auto'] || '按指令识别替换对象。'} 如需更改替换对象，请返回步骤①。</div>
           {plan.portraitEdit && <strong>一键换人 · 请核对各镜中的目标。确认后自动修整头部轮廓、保留原服装并逐镜质检。</strong>}
           {plan.editReference && <span className="wb-muted">模型输入 {plan.editReference.width}×{plan.editReference.height} · 本地合成 {plan.canvasWidth}×{plan.canvasHeight}</span>}
-          {plan.editTrack && refClip && <TrackReview key={refClip.id} asset={refClip}
-            track={plan.editTrack} duration={plan.referenceDurationSec} />}
+          {job.recipe && job.recipe.layers.length > 1 ? (
+            <MultiLayerPlanReview
+              job={job}
+              plan={plan}
+              refClip={refClip}
+              disabled={editDisabled}
+              onJobUpdated={onJobUpdated}
+              onError={onError}
+            />
+          ) : (
+            plan.editTrack && refClip && <TrackReview key={refClip.id} asset={refClip}
+              track={plan.editTrack} duration={plan.referenceDurationSec} />
+          )}
           <label className="wb-label" htmlFor="step2-edit-prompt">整段编辑指令</label>
           {hostShot && <textarea id="step2-edit-prompt" name="editPrompt" className="wb-textarea" rows={5}
             value={hostShot.prompt} maxLength={MAX_ANCHOR_PROMPT_LEN} disabled={editDisabled}

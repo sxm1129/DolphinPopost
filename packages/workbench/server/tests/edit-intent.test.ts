@@ -73,6 +73,10 @@ it.each([
   ['person', '替换骑手，保留骑手换挡动作'], ['person', '替换骑手，保留骑手换档动作'],
   ['person', '替换骑手，不要同时替换摩托车'], ['object', '替换摩托车，禁止同时换人'],
   ['object', '车的轨迹保持不变，保留原骑手'], ['object', '保持车手的姿势，物品（摩托车）'],
+  ['person', '将前景穿深色外套的男生换成图片中的人物，保持原片广告牌人物、白西装女生、橙色礼盒与背景不变'],
+  ['person', '替换前景男生，保留大屏人像、后景行人、旁边女生和广告牌演员'],
+  ['person', 'replace the foreground man, keep background people and billboard actor unchanged'],
+  ['object', '替换手中礼盒，保留其他物品和背景车辆不变'],
 ] as const)('allows preserving attributes of the selected %s: %s', (editTarget, prompt) => {
   expect(editConflict({ ...plan(prompt), editTarget })).toBeUndefined();
 });
