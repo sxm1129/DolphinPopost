@@ -1899,6 +1899,8 @@ export function Step2ReviewPlan({
 
       {(() => {
         const refShots = plan.referenceShots ?? [];
+        const directorScenes = plan.director?.scenes ?? [];
+        const qualityShots = job.result?.quality?.shots ?? [];
         const matrixShots =
           refShots.length > 0
             ? refShots.map((rs, idx) => ({
@@ -1930,7 +1932,21 @@ export function Step2ReviewPlan({
                     speakingOnCamera: ps.speakingOnCamera,
                   };
                 })
-              : [];
+              : directorScenes.length > 1
+                ? directorScenes.map((sc, idx) => ({
+                    shotIndex: idx,
+                    fromSec: sc.startSec,
+                    toSec: sc.endSec,
+                    speakingOnCamera: plan.shots[0]?.speakingOnCamera,
+                  }))
+                : qualityShots.length > 1
+                  ? qualityShots.map((qs, idx) => ({
+                      shotIndex: idx,
+                      fromSec: qs.fromSec,
+                      toSec: qs.toSec,
+                      speakingOnCamera: plan.shots[0]?.speakingOnCamera,
+                    }))
+                  : [];
         if (matrixShots.length === 0) return null;
         return (
           <ShotStrategyMatrix

@@ -6,6 +6,7 @@ import { createRecipeForPreset, hasStructuralRecipeChange } from '../../../share
 import type { JobRecord } from '../../../shared/types.ts';
 import { api } from '../api.ts';
 import { JobRelayBar } from '../components/JobRelayBar.tsx';
+import { RightPreviewPanel } from '../components/RightPreviewPanel.tsx';
 import { ShotStrategyMatrix } from '../components/ShotStrategyMatrix.tsx';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -175,5 +176,20 @@ describe('Wave 3 UI: ShotStrategyMatrix & JobRelayBar', () => {
       finishDerive({ job: { ...job, id: 'late-child' }, sourceSha256: 'abc' });
     });
     expect(onDerivedAfterUnmount).not.toHaveBeenCalled();
+  });
+
+  it('shows accurate recipe badge in RightPreviewPanel and keeps JobRelayBar select inline-sized', () => {
+    const dubJob = { ...makeJob(), recipe: createRecipeForPreset('overseas_dub'), anchorStrategy: 'faithful_bg' as const };
+    act(() => {
+      root.render(createElement(RightPreviewPanel, { job: dubJob, events: [], trimming: true, step: 1 }));
+    });
+    expect(container.textContent).toContain('出海换声');
+    expect(container.textContent).not.toContain('按镜头复刻');
+
+    act(() => {
+      root.render(createElement(JobRelayBar, { jobId: dubJob.id, onDerivedJob: vi.fn(), onError: vi.fn() }));
+    });
+    const sel = container.querySelector<HTMLSelectElement>('select[name="relayPreset"]')!;
+    expect(sel.style.width).toBe('auto');
   });
 });

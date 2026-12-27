@@ -70,6 +70,7 @@ export function JobRelayBar({ jobId, disabled = false, onDerivedJob, onError }: 
           id={selectId}
           name="relayPreset"
           className="wb-select"
+          style={{ width: 'auto', minWidth: 220, maxWidth: '100%', flex: '0 1 auto' }}
           value={preset}
           disabled={disabled || busy}
           onChange={(e) => setPreset(e.target.value as Exclude<ScenarioPreset, 'custom'>)}

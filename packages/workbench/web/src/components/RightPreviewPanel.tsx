@@ -180,6 +180,16 @@ export function RightPreviewPanel({ job, events, trimming, step, collapsed = fal
   const referenceUrl = reference ? withCacheBuster(reference.url, reference.createdAt) : undefined;
   const hasPreviewMedia = Boolean(outputUrl || anchorUrl || refVideoUrl || reviewSheetUrl || (trimming && referenceUrl));
   const expandLogs = collapseMediaForDelivery || !hasPreviewMedia;
+  const presetLabelMap: Record<string, string> = {
+    overseas_dub: '出海换声',
+    portrait_and_product: '换人 + 换品',
+    product_swap: '一键换品',
+    portrait_swap: '一键换人',
+    viral_remake: '按镜头复刻',
+  };
+  const modeBadgeLabel =
+    (job.recipe?.preset && presetLabelMap[job.recipe.preset]) ||
+    (job.anchorStrategy === 'source_edit' ? '原视频编辑' : '按镜头复刻');
 
   return (
     <aside className="wb-right" aria-label="预览与执行日志">
@@ -188,7 +198,7 @@ export function RightPreviewPanel({ job, events, trimming, step, collapsed = fal
           <div className="wb-card-title">
             <span>执行日志视图</span>
             <div className="wb-row" style={{ gap: 6 }}>
-              <span className="wb-muted">{job.anchorStrategy === 'source_edit' ? '原视频编辑' : '按镜头复刻'}</span>
+              <span className="wb-muted">{modeBadgeLabel}</span>
               {onToggleCollapse && (
                 <button
                   type="button"
@@ -209,7 +219,7 @@ export function RightPreviewPanel({ job, events, trimming, step, collapsed = fal
           <div className="wb-card-title">
             <span>{trimming ? '素材核对' : '预览与对照'}</span>
             <div className="wb-row" style={{ gap: 6 }}>
-              <span className="wb-muted">{job.anchorStrategy === 'source_edit' ? '原视频编辑' : '按镜头复刻'}</span>
+              <span className="wb-muted">{modeBadgeLabel}</span>
               {onToggleCollapse && (
                 <button
                   type="button"
