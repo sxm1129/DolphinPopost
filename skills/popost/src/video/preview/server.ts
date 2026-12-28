@@ -69,7 +69,7 @@ const createEventHub = (): EventHub => {
   };
 };
 
-interface Context { rt: Runtime; projectDir: string; reference?: string; loader: Loader; hub: EventHub; hosts: Set<string> | undefined; stageHosts: Set<string> | undefined; shellOrigin: string; shellOrigins: Set<string>; stageOrigin: string; edit?: EditContext; cloud?: ReturnType<typeof createVideoCloud>; entitlement?: ExportEntitlement; thumbnails?: ReturnType<typeof createThumbnails>; peaks?: Peaks }
+interface Context { rt: Runtime; projectDir: string; reference?: string; loader: Loader; hub: EventHub; hosts: Set<string> | undefined; stageHosts: Set<string> | undefined; shellOrigin: string; shellOrigins: Set<string>; shellPort: number; stageOrigin: string; stagePort: number; wildcard: boolean; edit?: EditContext; cloud?: ReturnType<typeof createVideoCloud>; entitlement?: ExportEntitlement; thumbnails?: ReturnType<typeof createThumbnails>; peaks?: Peaks }
 
 const text = (res: ServerResponse, status: number, body: string, extra: Record<string, string> = {}): void => {
   res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', ...extra }).end(body);
@@ -104,7 +104,7 @@ const servePeaks = async (ctx: Context, req: IncomingMessage, res: ServerRespons
 const route = async (ctx: Context, req: IncomingMessage, res: ServerResponse): Promise<void> => {
   // The raw path, not a normalised URL: "/project/../x" must be refused, not quietly turned into "/x".
   const pathname = (req.url ?? '/').split('?')[0] ?? '/';
-  if (pathname === '/') return html(res, 200, shellHtml(Boolean(ctx.edit), ctx.stageOrigin));
+  if (pathname === '/') return html(res, 200, shellHtml(Boolean(ctx.edit), ctx.wildcard ? { port: ctx.stagePort } : ctx.stageOrigin));
   if (pathname === '/page') {
     const { page } = await ctx.loader.load();
     // On the privileged Studio shell origin, /page is strictly sandboxed (zero scripts, opaque origin).
@@ -155,8 +155,30 @@ const route = async (ctx: Context, req: IncomingMessage, res: ServerResponse): P
   return text(res, 404, 'Not found: ' + pathname + '. The preview serves /, /page, /project/<file>, /reference, /api/state and /api/events.');
 };
 
-const stagePolicyFor = (ctx: Context): string => {
-  const ancestors = ctx.shellOrigins.size > 0 ? [...ctx.shellOrigins].join(' ') : ctx.shellOrigin;
+const SAFE_STAGE_HOSTNAME = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)$/;
+
+const resolveWildcardShellOrigin = (ctx: Context, req: IncomingMessage): string => {
+  const rawHost = (req.headers.host ?? '').trim();
+  if (!rawHost) return ctx.shellOrigin;
+  let reqUrl: URL;
+  try {
+    reqUrl = new URL('http://' + rawHost);
+  } catch {
+    return ctx.shellOrigin;
+  }
+  if (!SAFE_STAGE_HOSTNAME.test(reqUrl.hostname) || reqUrl.username || reqUrl.password || reqUrl.pathname !== '/' || reqUrl.search || reqUrl.hash) {
+    return ctx.shellOrigin;
+  }
+  if ((reqUrl.port || '80') !== String(ctx.stagePort)) return ctx.shellOrigin;
+  return 'http://' + reqUrl.hostname + ':' + ctx.shellPort;
+};
+
+const stagePolicyFor = (ctx: Context, shellOrigin: string): string => {
+  const ancestors = ctx.wildcard
+    ? shellOrigin
+    : ctx.shellOrigins.size > 0
+      ? [...ctx.shellOrigins].join(' ')
+      : ctx.shellOrigin;
   return "default-src 'self' data: blob: 'unsafe-inline'; connect-src 'none'; form-action 'none'; object-src 'none'; frame-ancestors " + ancestors;
 };
 
@@ -165,9 +187,13 @@ const stageRoute = async (ctx: Context, req: IncomingMessage, res: ServerRespons
   if (pathname === '/page') {
     const { page } = await ctx.loader.load();
     const requestedShell = new URL(req.url ?? '/page', 'http://localhost').searchParams.get('shell') ?? '';
-    const shellOrigin = ctx.shellOrigins.has(requestedShell) ? requestedShell : ctx.shellOrigin;
+    const shellOrigin = ctx.wildcard
+      ? resolveWildcardShellOrigin(ctx, req)
+      : ctx.shellOrigins.has(requestedShell)
+        ? requestedShell
+        : ctx.shellOrigin;
     const body = page.status === 200 ? withShellOrigin(page.html, shellOrigin) : page.html;
-    return html(res, page.status, body, { 'content-security-policy': stagePolicyFor(ctx) });
+    return html(res, page.status, body, { 'content-security-policy': stagePolicyFor(ctx, shellOrigin) });
   }
   if (pathname.startsWith('/project/')) return serveProjectFile(ctx, req, res, pathname.slice('/project/'.length), false);
   if (pathname === '/favicon.ico') return void res.writeHead(204).end();
@@ -246,6 +272,7 @@ const checkInputs = async (rt: Runtime, o: PreviewOptions): Promise<void> => {
 };
 
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
+const WILDCARD = new Set(['0.0.0.0', '::']);
 
 const allowedHosts = (host: string, port: number): Set<string> | undefined => {
   if (!LOOPBACK.has(host)) return undefined;
@@ -310,7 +337,7 @@ export const startPreview = async (rt: Runtime, opts: PreviewOptions): Promise<P
     throw e;
   });
   const hub = createEventHub();
-  const ctx: Context = { rt, projectDir, ...(sources.reference ? { reference: sources.reference } : {}), loader, hub, hosts: undefined, stageHosts: undefined, shellOrigin: '', shellOrigins: new Set(), stageOrigin: '' };
+  const ctx: Context = { rt, projectDir, ...(sources.reference ? { reference: sources.reference } : {}), loader, hub, hosts: undefined, stageHosts: undefined, shellOrigin: '', shellOrigins: new Set(), shellPort: 0, stageOrigin: '', stagePort: 0, wildcard: WILDCARD.has(host) };
   const server = processes.createServer(handle(ctx));
   const address = await listen(server, opts.port ?? 0, host).catch(async (e: unknown) => {
     await hold.release();
@@ -328,6 +355,8 @@ export const startPreview = async (rt: Runtime, opts: PreviewOptions): Promise<P
   const shown = host.includes(':') ? '[' + host + ']' : host;
   ctx.hosts = allowedHosts(host, address.port);
   ctx.stageHosts = allowedHosts(host, stageAddress.port);
+  ctx.shellPort = address.port;
+  ctx.stagePort = stageAddress.port;
   ctx.shellOrigin = 'http://' + shown + ':' + address.port;
   ctx.shellOrigins = new Set(ctx.hosts ? [...ctx.hosts].map((h) => 'http://' + h) : [ctx.shellOrigin]);
   ctx.stageOrigin = 'http://' + shown + ':' + stageAddress.port;

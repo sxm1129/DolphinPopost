@@ -10,9 +10,18 @@ import { STUDIO_CSS, STUDIO_REFINEMENTS } from './shell/studio/style';
 export const escapeHtml = (s: string): string =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
-export const shellHtml = (edit = false, stageOrigin?: string): string => {
+export const shellHtml = (edit = false, stage?: string | { origin?: string; port?: number }): string => {
   const js = SHELL_BUNDLE.replace(/<\/script/gi, '<\\/script');
-  const stageAttr = stageOrigin ? ' data-stage-origin="' + escapeHtml(stageOrigin) + '"' : '';
+  const stageAttr =
+    typeof stage === 'string' && stage
+      ? ' data-stage-origin="' + escapeHtml(stage) + '"'
+      : stage && typeof stage === 'object'
+        ? stage.origin
+          ? ' data-stage-origin="' + escapeHtml(stage.origin) + '"'
+          : typeof stage.port === 'number' && Number.isSafeInteger(stage.port) && stage.port > 0
+            ? ' data-stage-port="' + stage.port + '"'
+            : ''
+        : '';
   return '<!doctype html>\n<html lang="en" data-mode="' + (edit ? 'edit' : 'readonly') + '"' + stageAttr + '><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
     '<meta name="color-scheme" content="light dark"><title>Popost Video Studio</title><style>' + SHELL_CSS + (edit ? STUDIO_CSS + STUDIO_REFINEMENTS : '') + '</style></head>' +
     '<body><div id="app"></div><script>' + js + '</script></body></html>\n';

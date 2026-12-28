@@ -3114,7 +3114,9 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
     // 3. tts.mjs inline audio_url preserves ready_to_download, keeps receipt on fallback poll 404/410, and resumes download with 0 second POST.
     const ttsOut = join(dir, 'tts-ready.wav');
     let ttsPosts = 0;
+    let ttsPollHits = 0;
     let ttsDlMode: '503' | '403' | 'ok' = '503';
+    let ttsPollMode: '404' | '410' = '404';
     const ttsFetch: typeof fetch = async (input) => {
       const u = String(input);
       if (u.endsWith('/v1/audio/speech')) {
@@ -3127,7 +3129,10 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
         return new Response(VALID_WAV, { status: 200, headers: { 'content-type': 'audio/wav' } });
       }
       if (u.endsWith('/v1/audio/jobs/tts-task-7')) {
-        return new Response('not found', { status: 404 });
+        ttsPollHits += 1;
+        return ttsPollMode === '410'
+          ? new Response('gone', { status: 410 })
+          : new Response('not found', { status: 404 });
       }
       return new Response('not found', { status: 404 });
     };
@@ -3138,14 +3143,34 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
       jobId: 'tts-task-7',
       mediaUrl: 'https://cdn.example/tts-7.wav',
     });
-    // Fallback poll returning 404 MUST keep ready_to_download receipt (with mediaUrl) and report OUTCOME_UNKNOWN!
+    // Fallback poll returning 410 or exhausted 404 (>=3 misses) MUST keep ready_to_download receipt (with mediaUrl) and report OUTCOME_UNKNOWN!
     ttsDlMode = '403';
+    ttsPollMode = '410';
+    const rTtsFallback410 = await runTts(
+      [txtFile, ttsOut],
+      { ...baseEnv, MAAS_TTS_MODEL: 'tts-demo', MAAS_RETRY_MAX_ATTEMPTS: '1' },
+      { fetchImpl: ttsFetch, sleepImpl: async () => undefined },
+    );
+    expect(rTtsFallback410.exitCode).toBe(1);
+    expect(rTtsFallback410.stderr).toContain('OUTCOME_UNKNOWN');
+    expect(rTtsFallback410.stderr).toContain('receipt preserved');
+    expect(JSON.parse(readFileSync(`${ttsOut}.maas-job.json`, 'utf8'))).toMatchObject({
+      state: 'ready_to_download',
+      jobId: 'tts-task-7',
+      mediaUrl: 'https://cdn.example/tts-7.wav',
+    });
+
+    ttsPollMode = '404';
+    ttsPollHits = 0;
     const rTtsFallback404 = await runTts(
       [txtFile, ttsOut],
-      { ...baseEnv, MAAS_TTS_MODEL: 'tts-demo', MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '0' },
+      { ...baseEnv, MAAS_TTS_MODEL: 'tts-demo', MAAS_RETRY_MAX_ATTEMPTS: '3', MAAS_404_GRACE_MS: '0' },
       { fetchImpl: ttsFetch, sleepImpl: async () => undefined },
     );
     expect(rTtsFallback404.exitCode).toBe(1);
+    expect(ttsPollHits).toBeGreaterThanOrEqual(3);
+    expect(rTtsFallback404.stderr).toContain('OUTCOME_UNKNOWN');
+    expect(rTtsFallback404.stderr).toContain('receipt preserved');
     expect(JSON.parse(readFileSync(`${ttsOut}.maas-job.json`, 'utf8'))).toMatchObject({
       state: 'ready_to_download',
       jobId: 'tts-task-7',

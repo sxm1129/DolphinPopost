@@ -131,7 +131,7 @@ const pageDriver = (iframe: HTMLIFrameElement, store: Store): PageDriver => {
     const raw = document.documentElement.dataset.stageOrigin;
     if (raw) return raw;
     const port = document.documentElement.dataset.stagePort;
-    if (port) return location.protocol + '//' + (location.hostname.includes(':') ? '[' + location.hostname + ']' : location.hostname) + ':' + port;
+    if (port) return location.protocol + '//' + (location.hostname.includes(':') && !location.hostname.startsWith('[') ? '[' + location.hostname + ']' : location.hostname) + ':' + port;
     return location.origin;
   })();
   const bridge = createStageBridge(iframe, stageOrigin);

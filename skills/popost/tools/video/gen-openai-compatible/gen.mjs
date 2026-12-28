@@ -339,7 +339,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       const lockStaleAgeMs = Math.max(DEFAULT_LOCK_STALE_MS, pollTimeoutMs + reqTimeoutMs + 60_000);
       releaseLock = acquireJobLock(`${imageJobFile}.lock`, { nowImpl, staleAgeMs: lockStaleAgeMs });
 
-      const saveImageBase64 = (rawB64) => {
+      const saveImageBase64 = (rawB64, receiptLabel = 'job receipt') => {
         if (!/[^\s=]/.test(rawB64)) {
           return errorResult('NO_RESULT', 'Image response decoded to an empty buffer', false, apiKey);
         }
@@ -349,7 +349,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         } catch (err) {
           return errorResult(
             'OUTCOME_UNKNOWN',
-            `Image was generated but decoding b64_json failed (do not re-submit automatically): ${formatErrorDetail(err)}`,
+            `Image was generated but decoding b64_json failed (${receiptLabel} preserved at ${imageJobFile}; do not re-submit automatically): ${formatErrorDetail(err)}`,
             false,
             apiKey,
           );
@@ -363,7 +363,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         } catch (err) {
           return errorResult(
             'OUTCOME_UNKNOWN',
-            `Image was generated but saving the result failed (do not re-submit automatically): ${formatErrorDetail(err)}`,
+            `Image was generated but saving the result failed (${receiptLabel} preserved at ${imageJobFile}; do not re-submit automatically): ${formatErrorDetail(err)}`,
             false,
             apiKey,
           );
@@ -607,7 +607,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
             };
           }
           if (b64Json) {
-            const b64Err = saveImageBase64(b64Json);
+            const b64Err = saveImageBase64(b64Json, 'submitting sentinel');
             if (b64Err) return b64Err;
             removeIfExists(imageJobFile);
             const credits = extractCredits(data);
@@ -805,7 +805,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
           };
         }
         if (b64Json && (TERMINAL_SUCCESS_STATES.has(rawStatus) || rawStatus === '')) {
-          const b64Err = saveImageBase64(b64Json);
+          const b64Err = saveImageBase64(b64Json, 'job state');
           if (b64Err) return { done: true, result: b64Err };
           removeIfExists(imageJobFile);
           const credits = extractCredits(state);

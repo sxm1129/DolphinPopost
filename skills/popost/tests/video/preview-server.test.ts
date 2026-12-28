@@ -40,7 +40,7 @@ interface Reply { status: number; headers: IncomingHttpHeaders; body: Buffer }
 const get = (url: string, pathname: string, headers: Record<string, string> = {}, method = 'GET'): Promise<Reply> =>
   new Promise((resolve, reject) => {
     const u = new URL(url);
-    const req = request({ host: u.hostname, port: u.port, path: pathname, method, headers, agent: false }, (res) => {
+    const req = request({ host: u.hostname.replace(/^\[|\]$/g, ''), port: u.port, path: pathname, method, headers, agent: false }, (res) => {
       const chunks: Buffer[] = [];
       res.on('data', (c: Buffer) => chunks.push(c));
       res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
@@ -157,6 +157,75 @@ describe('preview server', () => {
       expect((await get(stageOrigin, denied)).status, denied).toBe(404);
     }
     expect((await get(stageOrigin, '/page', {}, 'POST')).status).toBe(405);
+
+    // Privileged shell origin also sandboxes HTML files served via /reference.
+    const refHtml = path.join(root, 'ref-evil.html');
+    await writeFile(refHtml, evilHtml);
+    const withEvilRef = await startPreview(rt, { projectDir: dir, reference: refHtml });
+    try {
+      const r = await get(withEvilRef.url, '/reference');
+      expect(r.status).toBe(200);
+      expect(r.headers['content-security-policy']).toContain('sandbox');
+      expect(r.headers['content-security-policy']).not.toContain('allow-scripts');
+      expect(r.headers['content-security-policy']).not.toContain('allow-same-origin');
+      expect(r.headers['x-content-type-options']).toBe('nosniff');
+    } finally {
+      await withEvilRef.close();
+    }
+
+    // Wildcard host (0.0.0.0) emits data-stage-port and locks popost-shell-origin/frame-ancestors to the matching request hostname.
+    const wild = await startPreview(rt, { projectDir: dir, host: '0.0.0.0' });
+    try {
+      const shellPort = new URL(wild.url).port;
+      const stagePort = new URL(wild.stageUrl!).port;
+      const wildShell = await get(`http://127.0.0.1:${shellPort}/`, '/');
+      expect(wildShell.status).toBe(200);
+      expect(wildShell.body.toString()).toContain(`data-stage-port="${stagePort}"`);
+      expect(wildShell.body.toString()).not.toContain('data-stage-origin=');
+      const localShellOrigin = `http://127.0.0.1:${shellPort}`;
+      const wildPage = await get(`http://127.0.0.1:${stagePort}/`, '/page?shell=' + encodeURIComponent(localShellOrigin));
+      expect(wildPage.status).toBe(200);
+      expect(wildPage.body.toString()).toContain(`name="popost-shell-origin" content="${localShellOrigin}"`);
+      expect(wildPage.headers['content-security-policy']).toContain(`frame-ancestors ${localShellOrigin}`);
+      const wildSpoof = await get(`http://127.0.0.1:${stagePort}/`, '/page?shell=' + encodeURIComponent('https://evil.example'));
+      expect(wildSpoof.body.toString()).not.toContain('https://evil.example');
+      expect(wildSpoof.body.toString()).toContain(`name="popost-shell-origin" content="${localShellOrigin}"`);
+      expect(wildSpoof.headers['content-security-policy']).toContain(`frame-ancestors ${localShellOrigin}`);
+      const wildOtherHost = await get(`http://127.0.0.1:${stagePort}/`, '/page?shell=' + encodeURIComponent(`http://localhost:${shellPort}`));
+      expect(wildOtherHost.body.toString()).toContain(`name="popost-shell-origin" content="${localShellOrigin}"`);
+      expect(wildOtherHost.headers['content-security-policy']).toContain(`frame-ancestors ${localShellOrigin}`);
+      // Missing/mismatched port in Host falls back to wild.url origin instead of accepting attacker hostname.
+      const wildBadHost = await get(`http://127.0.0.1:${stagePort}/`, '/page', { host: 'evil.example' });
+      expect(wildBadHost.body.toString()).not.toContain('evil.example');
+      expect(wildBadHost.headers['content-security-policy']).toContain(`frame-ancestors http://0.0.0.0:${shellPort}`);
+    } finally {
+      await wild.close();
+    }
+
+    // IPv6 wildcard (::) must emit single-bracketed [::1] shell origin and data-stage-port.
+    let wild6: PreviewServer | undefined;
+    try {
+      wild6 = await startPreview(rt, { projectDir: dir, host: '::' });
+    } catch {
+      // Skip only if the test host lacks IPv6 dual-stack loopback.
+    }
+    if (wild6) {
+      try {
+        const shellPort = new URL(wild6.url).port;
+        const stagePort = new URL(wild6.stageUrl!).port;
+        const shellRes = await get(`http://[::1]:${shellPort}/`, '/');
+        expect(shellRes.status).toBe(200);
+        expect(shellRes.body.toString()).toContain(`data-stage-port="${stagePort}"`);
+        expect(shellRes.body.toString()).not.toContain('[[::1]]');
+        const v6Origin = `http://[::1]:${shellPort}`;
+        const v6Page = await get(`http://[::1]:${stagePort}/`, '/page?shell=' + encodeURIComponent(v6Origin));
+        expect(v6Page.status).toBe(200);
+        expect(v6Page.body.toString()).toContain(`name="popost-shell-origin" content="${v6Origin}"`);
+        expect(v6Page.headers['content-security-policy']).toContain(`frame-ancestors ${v6Origin}`);
+      } finally {
+        await wild6.close();
+      }
+    }
   });
 
   it('refuses paths outside the project directory and anything but GET and HEAD', async () => {
