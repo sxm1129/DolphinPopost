@@ -1176,7 +1176,13 @@ export function Step1Inputs({
 
       <div className="wb-card">
         <div className="wb-card-title">
-          <span>{sourceEdit ? '1. 上传原视频，选择编辑区间' : '1. 上传爆款参考视频 & 选择复刻区间'}</span>
+          <span>
+            {activeScenarioPreset === 'overseas_dub'
+              ? '1. 上传原视频 & 选择翻译换声区间'
+              : sourceEdit
+                ? '1. 上传原视频，选择编辑区间'
+                : '1. 上传爆款参考视频 & 选择复刻区间'}
+          </span>
           <div className="wb-row">
             {(savingDraft || isDirty) && (
               <span className="wb-badge wb-badge-muted">

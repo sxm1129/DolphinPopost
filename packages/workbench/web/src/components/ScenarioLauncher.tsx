@@ -99,6 +99,12 @@ export function ScenarioLauncher({
     }
   };
 
+  const activeControlId = freeEditActive
+    ? (onFreeEdit ? 'step1-source-edit' : SELECTOR_IDS[SELECTOR_ORDER[0]!])
+    : activePreset && SELECTOR_ORDER.includes(activePreset as LauncherPresetId)
+      ? SELECTOR_IDS[activePreset as LauncherPresetId]
+      : SELECTOR_IDS[SELECTOR_ORDER[0]!];
+
   return (
     <div
       className="wb-scenario-grid-wrap"
@@ -123,6 +129,7 @@ export function ScenarioLauncher({
                 className="wb-scenario-radio"
                 value={presetId}
                 checked={checked}
+                tabIndex={controlId === activeControlId ? 0 : -1}
                 disabled={disabled}
                 onKeyDown={(e) => handleRovingKey(controlId, e)}
                 onChange={() => onSelect(presetId)}
@@ -147,6 +154,7 @@ export function ScenarioLauncher({
               name="replication-mode"
               value="source_edit"
               checked={freeEditActive}
+              tabIndex={activeControlId === 'step1-source-edit' ? 0 : -1}
               disabled={disabled}
               onKeyDown={(e) => handleRovingKey('step1-source-edit', e)}
               onChange={() => onFreeEdit()}

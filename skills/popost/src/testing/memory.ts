@@ -151,7 +151,22 @@ export const createTestRuntime = (
   let tick = 0;
   const fetchImpl: typeof globalThis.fetch = async (input, init) => {
     if (!fetchHandler) throw new Error('network is disabled in this test');
-    return fetchHandler(new Request(input, init));
+    const request = new Request(input, init);
+    const sourceSignal =
+      init && 'signal' in init && init.signal !== undefined
+        ? init.signal ?? undefined
+        : input instanceof Request
+          ? input.signal
+          : undefined;
+    // Preserve the caller's AbortSignal directly: Node v26 / undici 8.14.1 can GC-drop abort propagation on Request's derived signal.
+    if (sourceSignal) {
+      Object.defineProperty(request, 'signal', {
+        get: () => sourceSignal,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    return fetchHandler(request);
   };
   const rt: TestRuntime = {
     fs: createMemoryFileSystem(files).fs,

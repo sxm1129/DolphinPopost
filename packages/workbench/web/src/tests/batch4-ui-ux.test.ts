@@ -405,6 +405,9 @@ it('Step1Inputs preserves 3-mode group with roving keyboard focus, keeps trim vi
   const modeGroup = container.querySelector('[role="radiogroup"][aria-label="创作模式"]');
   expect(modeGroup).toBeTruthy();
   expect(modeGroup!.querySelectorAll('.wb-entry-card').length).toBe(5);
+  const modeRadios = Array.from(modeGroup!.querySelectorAll<HTMLInputElement>('input[type="radio"]'));
+  expect(modeRadios.filter((r) => r.tabIndex === 0)).toHaveLength(1);
+  expect(modeRadios.filter((r) => r.tabIndex === -1)).toHaveLength(modeRadios.length - 1);
 
   // Verify ArrowRight / ArrowLeft roving focus across all 5 scenario cards + free-edit radio
   const remake = container.querySelector<HTMLInputElement>('#step1-remake')!;
@@ -523,4 +526,30 @@ it('[Batch 4 P2] Step3Progress keeps back-to-step-1 edit-mode action enabled eve
   expect(backBtn.disabled).toBe(false);
   act(() => backBtn.click());
   expect(onGoStep).toHaveBeenCalledWith(1);
+});
+
+it('[Opt residuals] Step1Inputs shows overseas_dub-specific upload heading', async () => {
+  const { createRecipeForPreset } = await import('../../../shared/recipe.ts');
+  const job = makeJob({
+    anchorStrategy: 'faithful_bg',
+    voiceMode: 'clone_narration',
+    recipe: createRecipeForPreset('overseas_dub'),
+  });
+  act(() =>
+    root.render(
+      createElement(
+        ConfirmDialogProvider,
+        null,
+        createElement(Step1Inputs, {
+          job,
+          config: FALLBACK_CONFIG,
+          models: EMPTY_MODELS,
+          onJobUpdated: vi.fn(),
+          onError: vi.fn(),
+        }),
+      ),
+    ),
+  );
+  expect(container.textContent).toContain('1. 上传原视频 & 选择翻译换声区间');
+  expect(container.textContent).not.toContain('1. 上传爆款参考视频 & 选择复刻区间');
 });
