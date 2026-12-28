@@ -29,9 +29,9 @@ def consensus(frames, cuts, times, match, votes, left, right):
     return best and best[1:]
 
 
-def primary(frames, cuts, times, match, encoder=features):
+def primary(frames, cuts, times, match, encoder=features, max_cuts=12, max_pool=384):
     edges = sorted({0, *cuts, len(times)})
-    if len(edges) > 13:
+    if len(edges) > max_cuts + 1:
         return
     people = [[d for d in row if d.label == 0 and d.confidence >= .38] for row in frames]
     votes = []
@@ -61,7 +61,7 @@ def primary(frames, cuts, times, match, encoder=features):
     rivals = [q for i, d, _ in views for q in people[i] if q is not d and prominence(q) >= .035]
     pool = list(dict.fromkeys([*gallery, *rivals, *people[first[0]],
                                *(d for row in people[edges[1]:] for d in row)]))
-    if len(pool) > 384:
+    if len(pool) > max_pool:
         return
     embeddings = encoder(pool)
     if not np.isfinite(embeddings).all():
@@ -101,10 +101,10 @@ def primary(frames, cuts, times, match, encoder=features):
     return (seeds, merged) if merged else None
 
 
-def continuous(frames, cuts, order, count, fps, match, encoder=features):
+def continuous(frames, cuts, order, count, fps, match, encoder=features, max_cuts=12, max_pool=384):
     # A pan or a turn can resemble a dissolve. Keep the measured shot breaks
     # for segmentation. Never bridge a pixel cut, gap or uncertain identity.
-    if not cuts or len(cuts) >= 12:
+    if not cuts or len(cuts) >= max_cuts:
         return
     try:
         data = json.loads(Path('ref/measure.json').read_text(encoding='utf-8'))
@@ -118,7 +118,7 @@ def continuous(frames, cuts, order, count, fps, match, encoder=features):
         return
 
     times = [i/fps for i in order]
-    single = primary(frames, set(), times, match)
+    single = primary(frames, set(), times, match, max_cuts=max_cuts, max_pool=max_pool)
     if not single:
         return
     trace = single[1][0]

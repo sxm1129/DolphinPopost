@@ -185,12 +185,20 @@ def track(request, detect=None):
     automatic = request.get("automatic") is True
     if automatic and (request["target"] != "person" or extra or "atSec" in request):
         return {"error": "invalid"}
+    raw_max_sec = request.get("maxDurationSec", 15)
+    if type(raw_max_sec) not in (int, float) or not math.isfinite(raw_max_sec) or not 15 <= raw_max_sec <= 60:
+        return {"error": "invalid"}
+    max_sec = float(raw_max_sec)
+    # Match instance-track.ts (481 probes at 8 fps for 60s, plus optional mid-interval marks).
+    max_points = 481 if max_sec > 15 else 160
     marks = []
     for row in ([] if automatic else [request, *extra]):
         if not isinstance(row, dict):
             return {"error": "invalid"}
         at, u, v, a, b = mark = [row.get(k) for k in ("atSec", "x", "y", "w", "h")]
-        if (any(type(n) not in (int, float) or not 0 <= n <= 15 for n in mark)
+        if (any(type(n) not in (int, float) or not math.isfinite(n) for n in mark)
+                or not 0 <= at <= max_sec
+                or any(not 0 <= n <= 1 for n in (u, v, a, b))
                 or min(a, b) < .03 or u+a > 1.000001 or v+b > 1.000001):
             return {"error": "invalid"}
         marks.append(mark)
@@ -219,7 +227,7 @@ def track(request, detect=None):
         count = round(capture.get(cv.CAP_PROP_FRAME_COUNT))
         if not 1 <= fps <= 1000 or count < 1:
             return {"error": "unavailable"}
-        if count > 15*fps + .5 or any(m[0]*fps > count for m in marks):
+        if count > max_sec*fps + .5 or any(m[0]*fps > count for m in marks):
             return {"error": "invalid"}
         # The source-edit trim is CFR. Include the exact frame displayed at
         # the selection time and the last frame even between regular probes.
@@ -233,9 +241,10 @@ def track(request, detect=None):
             measured = boundaries(count, fps)
             # Sample both sides, so interpolation never crosses a cut.
             for boundary in sorted(measured):
-                if len(indices) + 2 > 160:
-                    break
-                indices.update((boundary-1, boundary))
+                missing = {boundary-1, boundary} - indices
+                if len(indices) + len(missing) > max_points:
+                    continue
+                indices.update(missing)
                 applied_measured.add(boundary)
         frames, cuts = sample(capture, indices, detect)
     finally:
@@ -285,9 +294,11 @@ def track(request, detect=None):
         try:
             if automatic:
                 from portrait_selection import continuous, primary
-                selection = primary(frames, cuts, times, match)
+                auto_cuts = 32 if max_sec > 15 else 12
+                auto_pool = 1536 if max_sec > 15 else 384
+                selection = primary(frames, cuts, times, match, max_cuts=auto_cuts, max_pool=auto_pool)
                 if not selection and not pixel_cuts:
-                    selection = continuous(frames, cuts, order, count, fps, match)
+                    selection = continuous(frames, cuts, order, count, fps, match, max_cuts=auto_cuts, max_pool=auto_pool)
                 if not selection:
                     return {"error": "ambiguous"}
                 seeds, merged = selection

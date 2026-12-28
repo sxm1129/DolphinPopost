@@ -88,10 +88,10 @@ print("OK")
       mkdirSync(join(dir, 'template'), { recursive: true });
       mkdirSync(join(dir, 'inputs'), { recursive: true });
       writeFileSync(join(dir, 'inputs/ref-clip.mp4'), 'stub');
-      // 450 frames @ 30fps split into 25 shots of 18 frames (24 measured boundaries > 160-frame cap).
+      // 450 frames @ 30fps split into 45 shots of 10 frames (44 measured boundaries truly exceed the 160-frame cap).
       writeFileSync(
         join(dir, 'template/template.json'),
-        JSON.stringify({ frames: 450, canvas: { fps: 30 }, shots: Array.from({ length: 25 }, () => ({ frames: 18 })) }),
+        JSON.stringify({ frames: 450, canvas: { fps: 30 }, shots: Array.from({ length: 45 }, () => ({ frames: 10 })) }),
       );
       const out = execFileSync(
         visionPy,
@@ -133,10 +133,11 @@ track_edit.track(
      ]},
     detect=lambda _f: [],
 )
-# Every marked cut index must align to an actual 18-frame shot boundary (multiple of 18), never a shifted regular probe!
+# Every marked cut index must align to an actual 10-frame shot boundary (multiple of 10), never a shifted regular probe!
 cut_frames = [captured['times'][i] for i in captured['cuts']]
+assert len(captured['times']) <= 160, len(captured['times'])
 assert len(cut_frames) > 0, cut_frames
-assert all(f % 18 == 0 for f in cut_frames), cut_frames
+assert all(f % 10 == 0 for f in cut_frames), cut_frames
 print(json.dumps({"count": len(cut_frames), "max_cut": max(cut_frames)}))
 `,
         ],
@@ -144,7 +145,7 @@ print(json.dumps({"count": len(cut_frames), "max_cut": max(cut_frames)}))
       ).trim();
       const parsed = JSON.parse(out) as { count: number; max_cut: number };
       expect(parsed.count).toBeGreaterThan(0);
-      expect(parsed.count).toBeLessThan(24);
+      expect(parsed.count).toBeLessThan(44);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

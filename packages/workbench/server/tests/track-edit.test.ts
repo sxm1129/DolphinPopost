@@ -401,3 +401,139 @@ with tempfile.TemporaryDirectory() as d:
 `, join(tools.repoRoot, 'packages/workbench/tools')], { encoding: 'utf8' });
   expect(out.trim()).toBe('ok');
 });
+
+it.skipIf(!tools.vision)('tracks up to 60s and 481 probes only when maxDurationSec is explicitly enabled, keeping 15s/160 default', async () => {
+  const { createRecipeForPreset } = await import('../../shared/recipe.ts');
+  const { validInstance } = await import('../edit-review.ts');
+  const { trackSelection, validTrack } = await import('../instance-track.ts');
+  const out = execFileSync(tools.vision!.python, ['-I', '-c', `
+import json, math, os, sys, tempfile, numpy as np
+sys.path.insert(0, sys.argv[1])
+import track_edit, portrait_selection
+with tempfile.TemporaryDirectory() as d:
+    os.makedirs(os.path.join(d, "inputs"))
+    os.makedirs(os.path.join(d, "template"))
+    open(os.path.join(d, "inputs/ref-clip.mp4"), "wb").close()
+    # 60s @ 8fps = 480 frames, 30 shots of 16 frames (29 measured boundaries already in indices)
+    open(os.path.join(d, "template/template.json"), "w").write(json.dumps({
+        "frames": 480, "canvas": {"fps": 8}, "shots": [{"frames": 16}] * 30,
+    }))
+    os.chdir(d)
+    state = {"count": 480, "fps": 8.0}
+    class FakeCap:
+        def get(self, p):
+            if p == track_edit.cv.CAP_PROP_FRAME_COUNT: return state["count"]
+            if p == track_edit.cv.CAP_PROP_FPS: return state["fps"]
+            if p in (track_edit.cv.CAP_PROP_FRAME_WIDTH, track_edit.cv.CAP_PROP_FRAME_HEIGHT): return 64
+            return 0
+        def grab(self): return True
+        def retrieve(self): return True, np.zeros((64, 64, 3), np.uint8)
+        def release(self): pass
+    track_edit.cv.VideoCapture = lambda *_a, **_k: FakeCap()
+    det = lambda _f: [(0, 0.9, (6, 6, 38, 38))]
+    # Default rejects >15s clip, atSec>15, and invalid maxDurationSec values
+    assert track_edit.track({"target": "person", "atSec": 0, "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}, det) == {"error": "invalid"}
+    assert track_edit.track({"target": "person", "atSec": 18, "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}, det) == {"error": "invalid"}
+    for bad in (True, False, None, 14, 61, "60", float("nan"), float("inf")):
+        assert track_edit.track({"target": "person", "maxDurationSec": bad, "atSec": 0, "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}, det) == {"error": "invalid"}
+
+    # Stub CLIP encoder so this boundary/limit test runs fast and deterministically offline
+    import subject_link, subject_marks
+    emb_fn = lambda rows: np.tile(np.array([1.0, 0.0], np.float32), (len(rows), 1))
+    subject_link.features = emb_fn
+    subject_marks.features = emb_fn
+    orig_associate = subject_marks.associate
+    seen_cuts = {}
+    def spy_associate(frames, cuts, seeds, times, match, *rest):
+        seen_cuts["count"] = len(cuts)
+        return orig_associate(frames, cuts, seeds, times, match, emb_fn)
+    subject_marks.associate = spy_associate
+    res = track_edit.track({
+        "target": "person", "maxDurationSec": 60,
+        "atSec": 0, "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5,
+        "additional": [{"atSec": 18, "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}],
+    }, det)
+    assert "error" not in res, res
+    assert len(res["points"]) == 480
+    assert seen_cuts.get("count") == 29, seen_cuts
+
+    # 60s @ 24fps (1440 frames) with off-grid mark produces 482 points (>481, <=493)
+    state["count"], state["fps"] = 1440, 24.0
+    res24 = track_edit.track({
+        "target": "person", "maxDurationSec": 60,
+        "atSec": 0, "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5,
+        "additional": [{"atSec": 1.041667, "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}],
+    }, det)
+    subject_marks.associate = orig_associate
+    assert "error" not in res24, res24
+    assert len(res24["points"]) == 482, len(res24["points"])
+
+    # Solo-person 60s 2-shot automatic selection works past the old 384-detection pool cap
+    frames_480 = [[type("D", (), {
+        "label": 0, "confidence": 0.9, "box": [0.1, 0.1, 0.5, 0.5],
+        "size": np.array([0.5, 0.5]), "center": np.array([0.35, 0.35]),
+        "difference": lambda self, other: 0.0,
+    })()] for _ in range(480)]
+    times_480 = [i / 8.0 for i in range(480)]
+    matcher = lambda anchor, last, prev, cur, *rest: cur[0]
+    assert portrait_selection.primary(frames_480, {40}, times_480, matcher, encoder=emb_fn) is None
+    assert portrait_selection.primary(frames_480, {40}, times_480, matcher, encoder=emb_fn, max_cuts=32, max_pool=1536) is not None
+
+    # maxDurationSec=15.1 permits 15.1s clips; maxDurationSec=15 keeps 15s limit
+    state["count"], state["fps"] = 121, 8.0
+    assert track_edit.track({"target": "person", "maxDurationSec": 15, "atSec": 0, "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}, det) == {"error": "invalid"}
+    res151 = track_edit.track({"target": "person", "maxDurationSec": 15.1, "atSec": 0, "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}, det)
+    assert "error" not in res151, res151
+    print("ok")
+`, join(tools.repoRoot, 'packages/workbench/tools')], { encoding: 'utf8' });
+  expect(out.trim()).toBe('ok');
+
+  // Verify instance-track.ts passes maxDurationSec: 60 only when job.recipe && span > 15
+  const sentRequests: Record<string, unknown>[] = [];
+  const makeJob = (withRecipe: boolean, durationSec: number) => ({
+    id: `j${durationSec}`,
+    anchorStrategy: 'source_edit' as const,
+    editTarget: 'person' as const,
+    trimStartSec: 0,
+    trimEndSec: durationSec,
+    refVideoDurationSec: durationSec,
+    workDir: '/tmp',
+    assets: [{ id: 'vid-1', jobId: `j${durationSec}`, role: 'ref_video' as const, filename: 'r.mp4', relPath: 'inputs/r.mp4', mime: 'video/mp4', sizeBytes: 1, url: '', createdAt: '' }],
+    editBox: { assetId: 'vid-1', atSec: 0, x: 0.1, y: 0.1, w: 0.5, h: 0.5 },
+    recipe: withRecipe ? createRecipeForPreset('portrait_swap') : null,
+  });
+  const makePts = (n: number, fps = 8) =>
+    Array.from({ length: n }, (_, i) => ({
+      t: Number((i < 481 ? i / fps : 59.9 + (i - 480) * 0.005).toFixed(6)),
+      box: [0.1, 0.1, 0.5, 0.5] as [number, number, number, number],
+      others: [],
+    })).sort((a, b) => a.t - b.t);
+  const track493 = { label: 0, fps: 8, points: makePts(493) };
+  const track494 = { label: 0, fps: 8, points: makePts(494) };
+  const runner = async (_cmd: string, args: readonly string[]) => {
+    sentRequests.push(JSON.parse(args[2]!));
+    return { code: 0, stdout: JSON.stringify(track493), stderr: '' };
+  };
+  const recipeJob60 = makeJob(true, 60) as Parameters<typeof trackSelection>[0];
+  await trackSelection(recipeJob60, tools, runner, new AbortController().signal);
+  expect(sentRequests[0]?.maxDurationSec).toBe(60);
+  expect(validTrack(track493, recipeJob60)).toBe(true);
+  expect(validTrack(track494, recipeJob60)).toBe(false);
+
+  const recipeJob12 = makeJob(true, 12) as Parameters<typeof trackSelection>[0];
+  await expect(trackSelection(recipeJob12, tools, runner, new AbortController().signal)).rejects.toThrow();
+  expect(sentRequests[1]).not.toHaveProperty('maxDurationSec');
+
+  const legacyJob60 = makeJob(false, 60) as Parameters<typeof trackSelection>[0];
+  expect(validTrack(track493, legacyJob60)).toBe(false);
+  await expect(trackSelection(legacyJob60, tools, runner, new AbortController().signal)).rejects.toThrow();
+  expect(sentRequests[2]).not.toHaveProperty('maxDurationSec');
+
+  // Verify edit-review validInstance aligns with MAX_TRACK_POINTS (493 vs 494)
+  const baseEvidence = {
+    total: 493, tracked: 493, samples: 10, others: 0, targetFound: true, interrupted: false,
+    before: 0.5, after: 0.8, improved: 0.3, changed: 0.5, collateral: null, outside: 0.01,
+  };
+  expect(validInstance(baseEvidence)).toBe(true);
+  expect(validInstance({ ...baseEvidence, total: 494, tracked: 494 })).toBe(false);
+});

@@ -41,7 +41,8 @@ export function validTrack(data: unknown, job: JobRecord): data is EditTrack {
   if (!Number.isFinite(fps) || fps < 1 || fps > 120) return false;
   const gap = Math.max(.26, 1 / fps + 1e-6);
   const span = job.trimEndSec - job.trimStartSec;
-  const maxPoints = job.recipe ? 481 : 160;
+  const allowExtendedTrack = Boolean(job.recipe) && span > 15 + 1e-6;
+  const maxPoints = allowExtendedTrack ? 481 + MAX_EDIT_MARKS : 160;
   if (!Number.isInteger(label) || label < (job.editTarget === 'object' ? -1 : 0) || label > 79 ||
       (label === 0) !== (job.editTarget === 'person') ||
       !Array.isArray(points) || points.length < 3 || points.length > maxPoints) return false;
@@ -115,8 +116,9 @@ export async function trackSelection(job: JobRecord, tools: ResolvedToolPaths, r
   const timeout = AbortSignal.timeout(360000);
   let response: Awaited<ReturnType<ChildRunner>>;
   try {
+    const allowExtendedTrack = Boolean(job.recipe) && (job.trimEndSec - job.trimStartSec) > 15 + 1e-6;
     response = await runner(tools.vision.python, ['-I', join(tools.repoRoot, 'packages/workbench/tools/track_edit.py'),
-      JSON.stringify({ target: job.editTarget, ...(box
+      JSON.stringify({ target: job.editTarget, ...(allowExtendedTrack && { maxDurationSec: 60 }), ...(box
         ? { ...relative(box), ...(portraitEdit && { portraitEdit: true }), ...(box.additional && { additional: box.additional.map(relative) }) }
         : { automatic: true }) })], {
       cwd: job.workDir, env: { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE,

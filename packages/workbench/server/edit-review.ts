@@ -1,4 +1,4 @@
-import { MOTION_LABELS, type EditRegions, type InstanceEvidence, type RegionMatch } from '../shared/types.ts';
+import { MAX_EDIT_MARKS, MOTION_LABELS, type EditRegions, type InstanceEvidence, type RegionMatch } from '../shared/types.ts';
 
 function unit(n: unknown) {
   return typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 1;
@@ -68,7 +68,7 @@ export function validInstance(value: unknown): value is InstanceEvidence {
       typeof r.reidentified !== 'number' || !Number.isInteger(r.reidentified) ||
       r.reidentified < 0 || r.reidentified > r.total)) return false;
   return [r.total,r.tracked,r.samples,r.others].every(n => Number.isInteger(n) && n >= 0) &&
-    r.total <= 160 && r.tracked <= r.total && r.samples <= Math.min(r.tracked, 10) && r.others <= 12 &&
+    r.total <= 481 + MAX_EDIT_MARKS && r.tracked <= r.total && r.samples <= Math.min(r.tracked, 10) && r.others <= 12 &&
     typeof r.targetFound === 'boolean' && typeof r.interrupted === 'boolean' &&
     [r.before,r.after,r.improved,r.changed].every(unit) &&
     [r.collateral,r.outside].every(n => n === null || unit(n)) && (r.enclosed == null || unit(r.enclosed));
