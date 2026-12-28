@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, renameSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ReplicationRecipe } from '../shared/recipe.ts';
-import type { JobRecord } from '../shared/types.ts';
+import type { JobRecord, JobResult } from '../shared/types.ts';
 import type { ResolvedToolPaths } from './config.ts';
 import { prepareReference } from './edit-reference.ts';
 import { sha256File } from './file-hash.ts';
@@ -17,7 +17,10 @@ export async function refreshCaptionInput(job: JobRecord, recipe: ReplicationRec
   const plan = job.plan!;
   const inputs = join(job.workDir, 'inputs');
   const original = join(inputs, 'ref-clip.mp4');
+  const clean = join(inputs, 'ref-clip-clean.mp4');
   const originalHash = sha256File(original);
+  const hadClean = existsSync(clean);
+  const prevCleanHash = hadClean ? sha256File(clean) : null;
   const check = () => {
     options.signal?.throwIfAborted();
     assertCurrent();
@@ -33,24 +36,54 @@ export async function refreshCaptionInput(job: JobRecord, recipe: ReplicationRec
       ? await runHardCaptionErase({ inputClipAbs: original, workDir: stage, boxes, tools, runner, options })
       : undefined;
     if (erased && !erased.ok) throw new Error('硬字幕擦除失败，请检查本地视觉环境后重试。');
-    const selected = erased?.outputPath ?? original;
-    const ref = plan.editReference ? await prepareReference(selected, plan.canvasWidth!, plan.canvasHeight!,
+    let selected = erased?.outputPath;
+    if (!selected && plan.editReference) {
+      // Never overwrite live inputs/ref-clip.mp4.model.mp4 before check() and originalHash succeed.
+      mkdirSync(join(stage, 'inputs'), { recursive: true });
+      selected = join(stage, 'inputs/ref-clip.mp4');
+      copyFileSync(original, selected);
+    }
+    const ref = plan.editReference && selected ? await prepareReference(selected, plan.canvasWidth!, plan.canvasHeight!,
       tools.ffmpegBin, runner, options) : undefined;
     check();
     if (sha256File(original) !== originalHash) throw new Error('裁切原片已变化，请重新分析。');
-    const clean = join(inputs, 'ref-clip-clean.mp4');
+    const nextCleanHash = erased?.outputPath ? sha256File(erased.outputPath) : null;
+    const clipChanged = nextCleanHash !== prevCleanHash;
     if (erased?.outputPath) {
       renameSync(join(stage, 'inputs/ref-clip-clean.key'), join(inputs, 'ref-clip-clean.key'));
-      if (ref) renameSync(selected + '.model.mp4', clean + '.model.mp4');
-      renameSync(selected, clean);
+      if (ref) renameSync(erased.outputPath + '.model.mp4', clean + '.model.mp4');
+      renameSync(erased.outputPath, clean);
     } else {
+      if (ref && selected) renameSync(selected + '.model.mp4', original + '.model.mp4');
       for (const path of [clean, clean + '.model.mp4', join(inputs, 'ref-clip-clean.key')]) rmSync(path, { force: true });
     }
+    const nextPlan = {
+      ...plan,
+      planVersion: randomUUID(),
+      ...(plan.editInputKey && {
+        editReference: ref,
+        editInputKey: editInputKey({ ...job, recipe }, plan.editTrack, ref, plan.portraitEdit),
+      }),
+    };
+    const nextResult: JobResult = { ...job.result, captionEraseApplied: erased?.report };
+    if (clipChanged || (plan.editInputKey && nextPlan.editInputKey !== plan.editInputKey)) {
+      delete nextResult.outputMp4Url;
+      delete nextResult.reviewSheetUrl;
+      delete nextResult.layerArtifacts;
+      delete nextResult.audioMixReport;
+      delete nextResult.quality;
+      delete nextResult.durationSec;
+      delete nextResult.speechShare;
+      delete nextResult.limitations;
+      delete nextResult.renderedVoiceMode;
+      delete nextResult.renderedLayout;
+      delete nextResult.ctaTailSec;
+      delete nextResult.studioModifiedAt;
+      delete nextResult.studioExportAvailable;
+    }
     return {
-      plan: { ...plan, planVersion: randomUUID(), ...(plan.editInputKey && {
-        editReference: ref, editInputKey: editInputKey({ ...job, recipe }, plan.editTrack, ref, plan.portraitEdit),
-      }) },
-      result: { ...job.result, captionEraseApplied: erased?.report },
+      plan: nextPlan,
+      result: nextResult,
     };
   } finally {
     rmSync(stage, { recursive: true, force: true });

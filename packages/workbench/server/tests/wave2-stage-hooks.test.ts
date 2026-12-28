@@ -222,4 +222,71 @@ describe('Wave 2 stage hooks, Transcript frame conversion & source_edit clean/vo
     expect(existsSync(cleanMp4)).toBe(false);
     expect(existsSync(cleanKey)).toBe(false);
   });
+
+  it('[Batch 1 regressions] stages ref-clip.mp4 outside live inputs in refreshCaptionInput and clears stale results on edit change', async () => {
+    const { refreshCaptionInput } = await import('../caption-update.ts');
+    const dir = mkdtempSync(join(tmpdir(), 'wb-caption-stage-'));
+    dirs.push(dir);
+    mkdirSync(join(dir, 'inputs'), { recursive: true });
+    const origClip = join(dir, 'inputs/ref-clip.mp4');
+    const liveModel = join(dir, 'inputs/ref-clip.mp4.model.mp4');
+    writeFileSync(origClip, 'orig-bytes');
+    writeFileSync(liveModel, 'approved-model-bytes');
+    writeFileSync(join(dir, 'inputs/a.png'), 'face-bytes');
+
+    const recipe = createRecipeForPreset('portrait_swap');
+    const job = { ...makeSourceEditJob(dir, recipe), voiceMode: 'native_host' as const };
+    job.plan = {
+      ...sourceEditPlan(job, 5, 1, 1920, 1080, '16:9', undefined, { width: 1280, height: 720, sha256: 'old' }),
+      editReference: { width: 1280, height: 720, sha256: 'old' },
+    };
+    job.result = {
+      outputMp4Url: '/old.mp4',
+      reviewSheetUrl: '/old.png',
+      layerArtifacts: { l1: { label: 'L1', status: 'done' } },
+      audioMixReport: { engine: 'off', bgmGainDb: -12, duckApplied: false },
+      quality: { status: 'accepted', score: 90, issues: [], checks: [], shots: [] } as never,
+      durationSec: 5.2,
+      speechShare: 0.85,
+      limitations: ['old limitation'],
+      renderedVoiceMode: 'native_host',
+      renderedLayout: 'old-layout',
+      ctaTailSec: 2,
+      studioModifiedAt: '2026-12-27T00:00:00Z',
+      studioExportAvailable: true,
+    };
+
+    // Abort right after prepareReference stages temp file -> live model.mp4 MUST remain untouched!
+    let calls = 0;
+    const runner = async (_cmd: string, args: readonly string[]) => {
+      calls += 1;
+      const out = args[args.length - 1]!;
+      expect(out).toContain('.caption-');
+      writeFileSync(out, 'new-model-bytes');
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    await expect(
+      refreshCaptionInput(job, recipe, tools, runner, { cwd: dir }, () => {
+        if (calls > 0) throw new Error('concurrent edit');
+      }),
+    ).rejects.toThrow('concurrent edit');
+    expect(readFileSync(liveModel, 'utf8')).toBe('approved-model-bytes');
+
+    // Successful run commits staged model.mp4 and clears stale results because editReference hash changed.
+    const updated = await refreshCaptionInput(job, recipe, tools, runner, { cwd: dir }, () => undefined);
+    expect(readFileSync(liveModel, 'utf8')).toBe('new-model-bytes');
+    expect(updated.result.outputMp4Url).toBeUndefined();
+    expect(updated.result.reviewSheetUrl).toBeUndefined();
+    expect(updated.result.layerArtifacts).toBeUndefined();
+    expect(updated.result.audioMixReport).toBeUndefined();
+    expect(updated.result.quality).toBeUndefined();
+    expect(updated.result.durationSec).toBeUndefined();
+    expect(updated.result.speechShare).toBeUndefined();
+    expect(updated.result.limitations).toBeUndefined();
+    expect(updated.result.renderedVoiceMode).toBeUndefined();
+    expect(updated.result.renderedLayout).toBeUndefined();
+    expect(updated.result.ctaTailSec).toBeUndefined();
+    expect(updated.result.studioModifiedAt).toBeUndefined();
+    expect(updated.result.studioExportAvailable).toBeUndefined();
+  });
 });

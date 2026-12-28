@@ -192,4 +192,120 @@ describe('Wave 3 UI: ShotStrategyMatrix & JobRelayBar', () => {
     const sel = container.querySelector<HTMLSelectElement>('select[name="relayPreset"]')!;
     expect(sel.style.width).toBe('auto');
   });
+
+  it('[Batch 2 regressions] releases ShotStrategyMatrix busy state on unmount and preserves queued recipe saves across updatedAt bumps', async () => {
+    const { useRecipeActions } = await import('../hooks/useRecipeActions.ts');
+    const job = makeJob();
+    let resolvePatch!: (v: { job: JobRecord }) => void;
+    vi.spyOn(api, 'updateJob').mockImplementation(
+      () => new Promise((resolve) => { resolvePatch = resolve; }),
+    );
+    const busyEvents: boolean[] = [];
+    act(() => {
+      root.render(
+        createElement(ShotStrategyMatrix, {
+          job,
+          shots: [{ shotIndex: 0, fromSec: 0, toSec: 5 }],
+          sourceDurationSec: 5,
+          onBusyChange: (b) => busyEvents.push(b),
+          onJobUpdated: vi.fn(),
+          onError: vi.fn(),
+        }),
+      );
+    });
+    const sel0 = container.querySelector<HTMLSelectElement>('select[name="shotPolicy-0"]')!;
+    await act(async () => {
+      sel0.value = 'keep_original';
+      sel0.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(busyEvents).toEqual([true]);
+    act(() => { root.unmount(); });
+    root = createRoot(container);
+    expect(busyEvents).toEqual([true, false]);
+    resolvePatch({ job: { ...job, updatedAt: 'rev-late' } });
+
+    // useRecipeActions: stale full-recipe snapshot rejects loudly (no silent overwrite of layer 0),
+    // while functional updaters both succeed across updatedAt bumps and preserve both layer edits.
+    const seenContexts: string[] = [];
+    const seenRecipes: Array<[string, string]> = [];
+    let resolveFirst!: (v: { job: JobRecord }) => void;
+    let callIdx = 0;
+    vi.spyOn(api, 'updateJob').mockImplementation(async (_id, patch) => {
+      callIdx += 1;
+      seenContexts.push(String(patch.selectionContext ?? ''));
+      const r = patch.recipe;
+      if (r) seenRecipes.push([r.layers[0]?.instruction ?? '', r.layers[1]?.instruction ?? '']);
+      if (callIdx === 1) {
+        return new Promise((resolve) => { resolveFirst = resolve; });
+      }
+      return { job: { ...job, ...patch, updatedAt: `rev-${callIdx + 1}` } as JobRecord };
+    });
+    let actions!: ReturnType<typeof useRecipeActions>;
+    const errors: string[] = [];
+    function Harness({ current }: { current: JobRecord }) {
+      actions = useRecipeActions({
+        job: current,
+        disabled: false,
+        onJobUpdated: (updated) => {
+          root.render(createElement(Harness, { current: updated }));
+        },
+        onError: (msg) => {
+          if (msg) errors.push(msg);
+        },
+        onSimpleChange: vi.fn(),
+      });
+      return null;
+    }
+    act(() => {
+      root.render(createElement(Harness, { current: job }));
+    });
+    const r1 = structuredClone(job.recipe!);
+    r1.layers[0]!.instruction = '第一层文案';
+    const r2Stale = structuredClone(job.recipe!);
+    r2Stale.layers[1]!.instruction = '第二层文案';
+    const p1 = actions.persistRecipe(r1);
+    const p2 = actions.persistRecipe(r2Stale);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      resolveFirst({ job: { ...job, recipe: r1, updatedAt: 'rev-2' } });
+      await Promise.all([p1, p2]);
+    });
+    expect(seenContexts).toHaveLength(1);
+    expect(errors).toEqual(['任务已更新，请核对替换方案后重试。']);
+
+    // Now test functional updaters across updatedAt bump: both succeed and preserve both layer edits.
+    errors.length = 0;
+    seenContexts.length = 0;
+    seenRecipes.length = 0;
+    callIdx = 0;
+    const f1 = actions.persistRecipe((draft) => {
+      draft.layers[0]!.instruction = '层1新文案';
+      return draft;
+    });
+    const f2 = actions.persistRecipe((draft) => {
+      draft.layers[1]!.instruction = '层2新文案';
+      return draft;
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      resolveFirst({
+        job: {
+          ...job,
+          recipe: (() => {
+            const nr = structuredClone(job.recipe!);
+            nr.layers[0]!.instruction = '层1新文案';
+            return nr;
+          })(),
+          updatedAt: 'rev-10',
+        },
+      });
+      await Promise.all([f1, f2]);
+    });
+    expect(errors).toEqual([]);
+    expect(seenContexts).toHaveLength(2);
+    expect(seenContexts[1]).toContain('rev-10');
+    expect(seenRecipes[1]).toEqual(['层1新文案', '层2新文案']);
+  });
 });

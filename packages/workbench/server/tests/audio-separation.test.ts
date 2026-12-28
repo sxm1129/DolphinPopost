@@ -8,6 +8,7 @@ import type { JobRecord } from '../../shared/types.ts';
 import { detectTools } from '../config.ts';
 import {
   mixNarrationWithBgm,
+  probeMediaSummary,
   resolveEffectiveAudioMix,
   separateSourceAudio,
 } from '../audio-separation.ts';
@@ -250,4 +251,29 @@ describe('S06/S07 audio separation, lossless dual-track mix & lip-sync routing',
     );
     expect(dur).toBeGreaterThanOrEqual(3.9);
   }, 25_000);
+
+  it('[Batch 1 regression] probeMediaSummary parses ffmpeg -i output regardless of binary suffix', async () => {
+    let seenBin = '';
+    const summary = await probeMediaSummary(
+      '/tmp/video.mp4',
+      '/opt/bin/ffmpeg-custom-7.1',
+      async (cmd, args) => {
+        seenBin = cmd;
+        expect(args).toEqual(['-hide_banner', '-i', '/tmp/video.mp4']);
+        return {
+          code: 1,
+          stdout: '',
+          stderr: [
+            "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from '/tmp/video.mp4':",
+            '  Duration: 00:00:12.50, start: 0.000000, bitrate: 1200 kb/s',
+            '  Stream #0:0(und): Video: h264, yuv420p, 1080x1920, 29.97 fps, 30 tbr',
+            '  Stream #0:1(und): Audio: aac, 48000 Hz, stereo',
+          ].join('\n'),
+        };
+      },
+      { cwd: '/tmp' },
+    );
+    expect(seenBin).toBe('/opt/bin/ffmpeg-custom-7.1');
+    expect(summary).toEqual({ ok: true, hasAudio: true, durationSec: 12.5, fps: 29.97 });
+  });
 });

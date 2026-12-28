@@ -291,7 +291,7 @@ export async function buildLayerExecutionSpecs(params: {
     if (stagingState === 'matching') {
       cacheState = 'resumable_sidecar';
       resumeTargetPath = stagingPath;
-    } else if (!redoSet.has(layer.id) && mainState === 'matching') {
+    } else if (mainState === 'matching') {
       cacheState = 'resumable_sidecar';
       resumeTargetPath = outPath;
     } else if (

@@ -297,4 +297,120 @@ describe('S02 ScenarioLauncher & ReplacementSlotChecklist UI', () => {
     const ids = currentRecipe.layers.map((l) => l.id);
     expect(new Set(ids).size).toBe(ids.length);
   });
+
+  it('[Batch 2 regressions] hides layered_mux redo controls on hybrid jobs and preserves dirty draft text on re-render', () => {
+    const onError = vi.fn();
+    const mockConfig = {
+      baseUrl: 'https://example.invalid',
+      hasApiKey: true,
+      maskedApiKey: 'sk-***',
+      defaults: { llm: '', image: '', video: '', videoResolution: '720P' as const, tts: '' },
+      tools: { cliBuilt: true, ffmpeg: true, asr: true, ocr: true, vision: true, genAdapter: true, ttsAdapter: true },
+    };
+    const hybridRecipe = createRecipeForPreset('portrait_and_product');
+    hybridRecipe.shotPolicies = [
+      { shotIndex: 0, policy: 'local_edit' },
+      { shotIndex: 1, policy: 'keep_original' },
+    ];
+    const hybridJob: JobRecord = {
+      id: 'j-hybrid-redo',
+      title: 'hybrid',
+      status: 'completed',
+      stage: 'done',
+      autoRun: false,
+      topic: '',
+      trimStartSec: 0,
+      trimEndSec: 10,
+      refVideoDurationSec: 10,
+      anchorStrategy: 'source_edit',
+      editTarget: 'person',
+      voiceMode: 'native_host',
+      refAudioText: '',
+      models: mockConfig.defaults,
+      plan: {
+        planVersion: 'v1',
+        referenceDurationSec: 10,
+        shotCount: 2,
+        hasSplitScreen: false,
+        beats: [],
+        anchorPrompt: '',
+        shots: [{ id: 'source-edit', kind: 'host_talk', seconds: 10, aspect: '9:16', prompt: 'edit' }],
+        layerStrategyResolved: 'layered_mux',
+        editShotSpans: [
+          { shotIndex: 0, fromSec: 0, toSec: 5 },
+          { shotIndex: 1, fromSec: 5, toSec: 10 },
+        ],
+      },
+      recipe: hybridRecipe,
+      estimate: null,
+      result: { outputMp4Url: '/out.mp4' },
+      errorMessage: null,
+      workDir: '/tmp/j-hybrid-redo',
+      createdAt: '',
+      updatedAt: '',
+      assets: [],
+    };
+    act(() => {
+      root.render(
+        createElement(LayerRedoPanel, {
+          job: hybridJob,
+          config: mockConfig,
+          onGoStep: vi.fn(),
+          onError,
+        }),
+      );
+    });
+    expect(container.textContent).toContain('按镜头混合窗口编排');
+    expect(container.textContent).not.toContain('仅重跑此图层');
+    expect(container.textContent).not.toContain('切换分层策略');
+
+    // Open dialog on a layered_mux job, then transition mid-dialog to hybrid -> dialog must close (no blank shell).
+    const layeredRecipe = createRecipeForPreset('portrait_and_product');
+    const layeredJob: JobRecord = {
+      ...hybridJob,
+      recipe: layeredRecipe,
+      plan: { ...hybridJob.plan!, editShotSpans: undefined },
+    };
+    act(() => {
+      root.render(createElement(LayerRedoPanel, { job: layeredJob, config: mockConfig, onGoStep: vi.fn(), onError }));
+    });
+    const redoBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('仅重跑此图层'))!;
+    act(() => redoBtn.click());
+    expect(container.querySelector('dialog')?.hasAttribute('open')).toBe(true);
+    act(() => {
+      root.render(createElement(LayerRedoPanel, { job: hybridJob, config: mockConfig, onGoStep: vi.fn(), onError }));
+    });
+    expect(container.querySelector('dialog')?.hasAttribute('open')).toBe(false);
+
+    // ReplacementSlotChecklist preserves dirty draft text across parent re-renders with fresh recipe reference (e.g. after save failure)
+    const baseRecipe = createRecipeForPreset('portrait_and_product');
+    const renderWithFreshClone = () => {
+      act(() => {
+        root.render(
+          createElement(ReplacementSlotChecklist, {
+            recipe: structuredClone(baseRecipe),
+            assets: [],
+            durationSec: 10,
+            onChange: vi.fn(),
+            onUploadLayerImage: vi.fn(),
+            onDeleteAsset: vi.fn(),
+          }),
+        );
+      });
+    };
+    renderWithFreshClone();
+    const input = container.querySelector<HTMLInputElement>('input[name="layerInstruction_layer-product-1"]')!;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(input, '保留未保存的礼盒文案');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    act(() => {
+      input.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+    });
+    // Simulate parent re-render with unchanged server recipe (save failed)
+    renderWithFreshClone();
+    const afterInput = container.querySelector<HTMLInputElement>('input[name="layerInstruction_layer-product-1"]')!;
+    expect(afterInput.value).toBe('保留未保存的礼盒文案');
+  });
 });

@@ -98,4 +98,33 @@ describe('video cloud serialization',()=>{
   expect(uploads.filter(u=>u.fileName==='card.png')).toHaveLength(2);expect(puts).toBe(uploads.length);cloud.dispose();
  });
 
+ it('[Batch 3 regression] drops previous account record when writing intermediate upload state for a different account',async()=>{
+  const rt=createTestRuntime({env:{POPOST_API_KEY:'account-b-key'},files:{'/work/P/assets/card.png':'picture-bytes'}});
+  await rt.fs.mkdir('/work/P/.studio');
+  await rt.fs.writeFile('/work/P/.studio/cloud.json',JSON.stringify({
+   projectId:'proj-shared',
+   scope:'old-account-scope',
+   uploads:{oldhash:'old-upload'},
+   record:{assets:{oldhash:'old-upload'},projectId:'proj-shared',deckId:'old-deck',webUrl:'https://popost.ai/zh/workspace/projects/old-deck',assetsUrl:'https://popost.ai/zh/assets',version:3,fingerprint:'old-fp',syncedAt:'2026-01-01T00:00:00Z'},
+  }));
+  let sawSyncFail=false;
+  const rtWithFetch={...rt,fetch:async(input:RequestInfo|URL,init?:RequestInit)=>{
+   const url=new URL(typeof input==='string'?input:input instanceof URL?input.href:input.url);
+   if(url.hostname==='storage.test')return new Response('',{status:200});
+   if(url.pathname.endsWith('/uploads'))return Response.json({success:true,data:{uploadId:'new-upload',uploadUrl:'https://storage.test/new',headers:{}}});
+   if(url.pathname.endsWith('/projects/sync')){sawSyncFail=true;return Response.json({success:false,error:{code:'SERVICE_UNAVAILABLE',message:'temporary'}},{status:503});}
+   throw new Error(`Unexpected ${url.href} ${init?.method}`);
+  }} as typeof rt;
+  const p:Project={version:1,canvas:{width:320,height:180,fps:30},materials:[{id:'card',kind:'image',file:'assets/card.png'}],segments:[{id:'a',frames:60,base:{material:'card',fit:'cover'}}],tracks:[]};
+  const state:PreviewState={generation:0,project:{dir:'/work/P',name:'Video'},source:p,resolved:resolve(p),problems:[],measure:null,referenceMeasure:null,score:null,notes:null,reference:null,messages:[]};
+  const cloud=createVideoCloud(rtWithFetch,'/work/P',async()=>state);
+  await cloud.push({lang:'zh'});
+  expect(sawSyncFail).toBe(true);
+  const persisted=JSON.parse(await rt.fs.readText('/work/P/.studio/cloud.json')) as {scope:string;uploads:Record<string,string>;record?:unknown};
+  expect(persisted.scope).not.toBe('old-account-scope');
+  expect(persisted.record).toBeUndefined();
+  expect(Object.values(persisted.uploads)).not.toContain('old-upload');
+  cloud.dispose();
+ });
+
 });

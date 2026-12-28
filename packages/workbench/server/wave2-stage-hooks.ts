@@ -5,6 +5,7 @@ import type { ReplicationRecipe } from '../shared/recipe.ts';
 import type { JobPlan, JobRecord, JobResult } from '../shared/types.ts';
 import {
   mixNarrationWithBgm,
+  probeMediaSummary,
   resolveEffectiveAudioMix,
   optionalMediaRunner,
   separateSourceAudio,
@@ -311,15 +312,9 @@ export async function appendWave2CtaPostQc(params: {
   });
   if (res.ok) {
     let finalDurationSec: number | undefined;
-    const ffprobeBin = tools.ffmpegBin === 'ffmpeg' ? 'ffprobe' : tools.ffmpegBin.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
-    const probe = await runner(
-      ffprobeBin,
-      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', finalAbs],
-      options,
-    );
-    const parsedDur = Number(probe.stdout.trim());
-    if (probe.code === 0 && Number.isFinite(parsedDur) && parsedDur > 0) {
-      finalDurationSec = Number(parsedDur.toFixed(2));
+    const probe = await probeMediaSummary(finalAbs, tools.ffmpegBin, runner, options);
+    if (probe.ok && probe.durationSec !== null) {
+      finalDurationSec = Number(probe.durationSec.toFixed(2));
     }
     onLog?.('info', 'render', `已在主片质检后拼接 ${res.ctaTailSec}s 品牌尾帧 CTA。`);
     return {

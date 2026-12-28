@@ -321,4 +321,25 @@ describe('image tasks: a generation sent without waiting', () => {
     expect(await mock.status(sent.taskId as string)).toMatchObject({ status: 'completed' });
     expect(await mock.materialize(sent.taskId as string, '/work/mock-out')).toHaveLength(1);
   });
+
+  it('[Batch 3 regression] redacts deviceAccess tokens from refusal and network error messages', async () => {
+    const token = 'pat_device_' + 'Z'.repeat(32);
+    const scene = await newScene({ env: { POPOST_API_KEY: undefined } });
+    const rtWithDevice = { ...scene.rt, deviceAccess: async () => token };
+    const client = new PopostClient(rtWithDevice, { baseUrl: BASE_URL });
+
+    scene.stub.set('GET', '/models', err(401, 'UNAUTHORIZED', `bad token ${token}`));
+    const refusalErr = (await failure(() => client.request('GET', '/models'))) as PopostApiError;
+    expect(refusalErr.message).not.toContain(token);
+    expect(refusalErr.message).toContain('[REDACTED]');
+
+    const failRt = {
+      ...rtWithDevice,
+      fetch: async () => {
+        throw new TypeError(`connect failed with ${token}`);
+      },
+    };
+    const netErr = (await failure(() => new PopostClient(failRt, { baseUrl: BASE_URL }).request('GET', '/models'))) as PopostApiError;
+    expect(netErr.message).not.toContain(token);
+  });
 });

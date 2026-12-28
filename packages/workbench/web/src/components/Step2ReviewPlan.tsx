@@ -1907,6 +1907,7 @@ export function Step2ReviewPlan({
         )}
 
       {(() => {
+        if (!sourceEdit) return null;
         const editShotSpans = plan.editShotSpans ?? [];
         const refShots = plan.referenceShots ?? [];
         const directorScenes = plan.director?.scenes ?? [];
@@ -1960,26 +1961,34 @@ export function Step2ReviewPlan({
                     }))
                   : [];
         if (matrixShots.length === 0) return null;
+        const layeredMuxBlocked = plan.layerStrategyResolved === 'layered_mux';
         return (
-          <ShotStrategyMatrix
-            job={job}
-            shots={matrixShots}
-            sourceDurationSec={plan.referenceDurationSec}
-            disabled={isLocked || saving || producing}
-            onBusyChange={(busy) => {
-              if (busy) {
-                pendingSaveCountRef.current += 1;
-                setSaving(true);
-              } else {
-                pendingSaveCountRef.current = Math.max(0, pendingSaveCountRef.current - 1);
-                if (mountedRef.current && pendingSaveCountRef.current === 0) {
-                  setSaving(false);
+          <>
+            {layeredMuxBlocked && (
+              <div className="wb-alert-warn" role="status">
+                当前方案为「独立分层并行合成（layered_mux）」，暂不支持直接按镜头改写编排策略；如需按镜头混编，请返回第 1 步切换为「单次多图联合编辑」后重新分析。
+              </div>
+            )}
+            <ShotStrategyMatrix
+              job={job}
+              shots={matrixShots}
+              sourceDurationSec={plan.referenceDurationSec}
+              disabled={isLocked || saving || producing || layeredMuxBlocked}
+              onBusyChange={(busy) => {
+                if (busy) {
+                  pendingSaveCountRef.current += 1;
+                  setSaving(true);
+                } else {
+                  pendingSaveCountRef.current = Math.max(0, pendingSaveCountRef.current - 1);
+                  if (mountedRef.current && pendingSaveCountRef.current === 0) {
+                    setSaving(false);
+                  }
                 }
-              }
-            }}
-            onJobUpdated={onJobUpdated}
-            onError={onError}
-          />
+              }}
+              onJobUpdated={onJobUpdated}
+              onError={onError}
+            />
+          </>
         );
       })()}
 

@@ -69,6 +69,7 @@ export function ReplacementSlotChecklist({
   const baseId = useId();
   const fileInputs = useRef<Record<string, HTMLInputElement | null>>({});
   const focusedFieldRef = useRef<string | null>(null);
+  const dirtyFieldsRef = useRef<Set<string>>(new Set());
   const [textDrafts, setTextDrafts] = useState<Record<string, { instruction: string; protectNote: string }>>(() => {
     const init: Record<string, { instruction: string; protectNote: string }> = {};
     for (const l of recipe.layers) {
@@ -78,19 +79,34 @@ export function ReplacementSlotChecklist({
   });
 
   useEffect(() => {
+    const layerIds = new Set(recipe.layers.map((l) => l.id));
+    for (const key of [...dirtyFieldsRef.current]) {
+      const sep = key.lastIndexOf(':');
+      const layerId = sep >= 0 ? key.slice(0, sep) : key;
+      if (!layerIds.has(layerId)) dirtyFieldsRef.current.delete(key);
+    }
     setTextDrafts((prev) => {
       const next: Record<string, { instruction: string; protectNote: string }> = {};
       for (const l of recipe.layers) {
         const existing = prev[l.id];
+        const instKey = `${l.id}:instruction`;
+        const protectKey = `${l.id}:protectNote`;
+        const savedProtect = l.protectNote ?? '';
+        if (existing && existing.instruction.trim() === l.instruction.trim()) {
+          dirtyFieldsRef.current.delete(instKey);
+        }
+        if (existing && existing.protectNote.trim() === savedProtect.trim()) {
+          dirtyFieldsRef.current.delete(protectKey);
+        }
         next[l.id] = {
           instruction:
-            focusedFieldRef.current === `${l.id}:instruction` && existing
+            (focusedFieldRef.current === instKey || dirtyFieldsRef.current.has(instKey)) && existing
               ? existing.instruction
               : l.instruction,
           protectNote:
-            focusedFieldRef.current === `${l.id}:protectNote` && existing
+            (focusedFieldRef.current === protectKey || dirtyFieldsRef.current.has(protectKey)) && existing
               ? existing.protectNote
-              : (l.protectNote ?? ''),
+              : savedProtect,
         };
       }
       return next;
@@ -457,6 +473,9 @@ export function ReplacementSlotChecklist({
                       }}
                       onChange={(e) => {
                         const val = e.target.value;
+                        const fieldKey = `${layer.id}:instruction`;
+                        if (val.trim() === layer.instruction.trim()) dirtyFieldsRef.current.delete(fieldKey);
+                        else dirtyFieldsRef.current.add(fieldKey);
                         setTextDrafts((prev) => ({
                           ...prev,
                           [layer.id]: { instruction: val, protectNote: prev[layer.id]?.protectNote ?? layer.protectNote ?? '' },
@@ -491,6 +510,9 @@ export function ReplacementSlotChecklist({
                       }}
                       onChange={(e) => {
                         const val = e.target.value;
+                        const fieldKey = `${layer.id}:protectNote`;
+                        if (val.trim() === (layer.protectNote ?? '').trim()) dirtyFieldsRef.current.delete(fieldKey);
+                        else dirtyFieldsRef.current.add(fieldKey);
                         setTextDrafts((prev) => ({
                           ...prev,
                           [layer.id]: { instruction: prev[layer.id]?.instruction ?? layer.instruction, protectNote: val },

@@ -15,8 +15,10 @@
  * inside an agent's side panel where the user is not signed in. Its address is built here from the configured site and
  * one of the two languages: no part of it ever comes from a request.
  */
+import { DeviceRequestError } from '../device-login';
 import { PopostClient, DEFAULT_BASE_URL } from '../providers/api';
 import { isRecord } from '../providers/base';
+import { PopostApiError } from '../providers/errors';
 import type { Runtime } from '../runtime';
 import type { CloudLang, CloudMode } from './service';
 
@@ -110,16 +112,24 @@ export class ExportEntitlement {
   private async read(client: PopostClient, scope: string, isCurrent: () => boolean): Promise<void> {
     let plan: Known['plan'] = null;
     let failed = false;
+    let authFailed = false;
     try {
       plan = planOf(await client.request('GET', '/me', { timeoutSec: 10 }));
-    } catch {
+    } catch (error) {
       failed = true;
+      authFailed =
+        (error instanceof PopostApiError &&
+          (error.code === 'UNAUTHORIZED' || error.code === 'FORBIDDEN' || error.status === 401 || error.status === 403)) ||
+        (error instanceof DeviceRequestError && !error.retryable);
     }
     if (!isCurrent()) return;
     const now = this.rt.now().getTime();
-    // A failed read keeps what was known of the same account and is retried soon.
-    if (failed && this.known?.scope === scope && this.known.plan) this.known = { ...this.known, at: now - ENTITLEMENT_TTL_MS + RETRY_MS };
-    else this.known = { scope, plan, at: failed || !plan ? now - ENTITLEMENT_TTL_MS + RETRY_MS : now };
+    // A transient read failure keeps what was known of the same account; auth failures clear stale plan immediately.
+    if (failed && !authFailed && this.known?.scope === scope && this.known.plan) {
+      this.known = { ...this.known, at: now - ENTITLEMENT_TTL_MS + RETRY_MS };
+    } else {
+      this.known = { scope, plan: authFailed ? null : plan, at: failed || !plan ? now - ENTITLEMENT_TTL_MS + RETRY_MS : now };
+    }
   }
 
   /** The current entitlement; `fresh` asks the platform again instead of trusting an answer of the last minutes. */

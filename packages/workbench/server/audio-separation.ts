@@ -113,19 +113,42 @@ function splitCommandString(cmd: string): string[] {
   return parts;
 }
 
+export async function probeMediaSummary(
+  inputPath: string,
+  ffmpegBin: string,
+  runner: ChildRunner,
+  options: ChildRunOptions,
+): Promise<{ ok: boolean; hasAudio: boolean; durationSec: number | null; fps: number | null }> {
+  const res = await runner(ffmpegBin, ['-hide_banner', '-i', inputPath], options);
+  const info = `${res.stderr}\n${res.stdout}`;
+  if (!/Input #0/i.test(info)) {
+    return { ok: false, hasAudio: false, durationSec: null, fps: null };
+  }
+  const hasAudio = /Stream #\d+:\d+[^\n]*Audio:/i.test(info);
+  let durationSec: number | null = null;
+  const durMatch = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/i.exec(info);
+  if (durMatch) {
+    const secs = Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3]);
+    if (Number.isFinite(secs) && secs > 0) durationSec = secs;
+  }
+  let fps: number | null = null;
+  const videoLine = /Stream #\d+:\d+[^\n]*Video:[^\n]*/i.exec(info)?.[0] ?? '';
+  const fpsMatch = /(\d+(?:\.\d+)?)\s*fps\b/i.exec(videoLine) ?? /(\d+(?:\.\d+)?)\s*tbr\b/i.exec(videoLine);
+  if (fpsMatch) {
+    const parsedFps = Number(fpsMatch[1]);
+    if (Number.isFinite(parsedFps) && parsedFps > 0) fps = parsedFps;
+  }
+  return { ok: true, hasAudio, durationSec, fps };
+}
+
 async function hasAudioStream(
   inputPath: string,
   ffmpegBin: string,
   runner: ChildRunner,
   options: ChildRunOptions,
 ): Promise<boolean> {
-  const ffprobeBin = ffmpegBin === 'ffmpeg' ? 'ffprobe' : ffmpegBin.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
-  const res = await runner(
-    ffprobeBin,
-    ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', inputPath],
-    options,
-  );
-  return res.code === 0 && res.stdout.includes('audio');
+  const summary = await probeMediaSummary(inputPath, ffmpegBin, runner, options);
+  return summary.ok && summary.hasAudio;
 }
 
 async function runFfmpegCenterAttenuation(

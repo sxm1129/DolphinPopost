@@ -67,6 +67,30 @@ describe('previewHtml', () => {
     expect(body).not.toContain('evil.test');
     expect(body).not.toContain('refresh');
   });
+
+  it('[Batch 3 regression] sanitizes extended URL attrs, srcset, obfuscated schemes, SVG data URIs, always strips base/http-equiv, and injects base via parser', () => {
+    const dirty =
+      '<base href="https://evil.test/"><meta http-equiv="refresh" content="0;url=https://evil.test/">' +
+      '<svg><use xlink:href="javascript:alert(1)"></use><use xlink:href="#local"></use></svg>' +
+      '<form action="https://evil.test/f"><button formaction="java\tscript:alert(1)">ok</button></form>' +
+      '<video poster="vbscript:msgbox(1)"></video>' +
+      '<img src="data:image/svg+xml;base64,PHN2Zz4=">' +
+      '<img srcset="data:image/png;base64,AAAA 1x, https://evil.test/2x.png 2x, data:image/svg+xml;base64,PHN2Zz4= 3x, ../assets/ok.png 4x">' +
+      '<img src="  java\tscript:alert(1)">';
+    const clean = sanitizeHtml(dirty);
+    expect(clean).not.toMatch(/<base|http-equiv|evil\.test|javascript|vbscript|svg\+xml|alert\(|msgbox/i);
+    expect(clean).toContain('xlink:href="#local"');
+    expect(clean).toContain('srcset="data:image/png;base64,AAAA 1x, ../assets/ok.png 4x"');
+
+    // Trailing-comma data: URLs must not swallow subsequent external candidates.
+    expect(sanitizeHtml('<img srcset="data:image/png;base64, https://evil.test/2x.png 2x">')).not.toMatch(/evil\.test/i);
+    expect(sanitizeHtml('<img srcset="data:image/png;,&#x09;https://evil.test/2x.png 2x">')).not.toMatch(/evil\.test/i);
+
+    // previewHtml injects <base href="/pages/"> at the real <head> tag, not inside a <style> literal string.
+    const { body } = previewHtml('<html><style>.x::after{content:"<head>"}</style><head lang="en"><title>t</title></head><body>ok</body></html>', null);
+    expect(body).toContain('<head lang="en"><base href="/pages/"><title>t</title></head>');
+    expect(body).not.toContain('content:"<head><base href="/pages/">"');
+  });
 });
 
 const page = (id: string, html = `<div class="post">${id}</div>`, extra: Record<string, unknown> = {}) => ({

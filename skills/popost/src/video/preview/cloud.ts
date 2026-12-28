@@ -101,7 +101,8 @@ export const createVideoCloud = (base: Runtime, dir: string, state: ()=>Promise<
  const saved=async():Promise<Saved>=>{let value:Saved|undefined;const run=queue.then(async()=>{value=await read();if(!await rt.fs.stat(path))await write(value);});queue=run.catch(()=>{});await run;return value!;};
  const snapshot=async()=>{const s=await state();if(!s.source||!s.resolved)throw new Error('Fix the project before saving it to the cloud.');const own=await projectFiles(rt,dir,s.source),film=await filmFile(rt,dir).catch(()=>undefined);const files=film&&!own.some(f=>f.path===FILM_PATH)?[...own,film]:own;return {state:s,files,fingerprint:sha256(JSON.stringify([s.source,files.map(f=>[f.path,f.hash])]))};};
  const push=async(client:PopostClient,force:boolean,lang:'zh'|'en'):Promise<void>=>{
-  const local=await saved(),snap=await snapshot();const uploads=local.scope===scope()?{...local.uploads}:{};
+  const local=await saved(),snap=await snapshot();const currentScope=scope();const sameScope=local.scope===currentScope;const uploads=sameScope?{...local.uploads}:{};
+  const baseSaved:Saved=sameScope&&local.record?{projectId:local.projectId,scope:currentScope,uploads,record:local.record}:{projectId:local.projectId,scope:currentScope,uploads};
   // The cover and one still a shot (stills.ts), drawn here because nothing draws the project where it is shown. They are
   // no part of the fingerprint: they follow from the project, and a machine that cannot draw them still saves it.
   const stills=(await projectStills(rt,dir,snap.state.resolved!,snap.fingerprint)).files;
@@ -122,7 +123,7 @@ export const createVideoCloud = (base: Runtime, dir: string, state: ()=>Promise<
      throw error;
     });
     if(!response.ok)throw new Error('Cloud upload failed: '+response.status);
-    uploadId=String(ticket.uploadId);uploads[file.hash]=uploadId;await write({...local,scope:scope(),uploads});
+    uploadId=String(ticket.uploadId);uploads[file.hash]=uploadId;await write({...baseSaved,uploads});
    }
    files.push({path:file.path,sha256:file.hash,bytes:file.bytes,uploadId});
   }
@@ -133,12 +134,12 @@ export const createVideoCloud = (base: Runtime, dir: string, state: ()=>Promise<
   const reply=await send().catch(async(error:unknown)=>{
    const stale=staleFileIndexes(error).flatMap(i=>sent[i]?[sent[i]!.hash]:[]);if(!stale.length)throw error;
    for(const hash of stale)delete uploads[hash];
-   await write({...local,scope:scope(),uploads});
+   await write({...baseSaved,uploads});
    return send();
   });
   if(typeof reply.deckId!=='string'||!reply.deckId||!Number.isSafeInteger(reply.version)||Number(reply.version)<0||typeof reply.webUrl!=='string')throw new Error('Cloud save returned an invalid project revision.');
   const webUrl=String(reply.webUrl);if(new URL(webUrl).origin!==new URL(client.baseUrl).origin)throw new Error('Cloud save returned an invalid project URL.');
-  await write({scope:scope(),projectId:local.projectId,uploads,record:{assets:uploads,projectId:local.projectId,deckId:String(reply.deckId),webUrl,assetsUrl:String(reply.assetsUrl),version:Number(reply.version),fingerprint:snap.fingerprint,syncedAt:rt.now().toISOString()}});
+  await write({scope:currentScope,projectId:local.projectId,uploads,record:{assets:uploads,projectId:local.projectId,deckId:String(reply.deckId),webUrl,assetsUrl:String(reply.assetsUrl),version:Number(reply.version),fingerprint:snap.fingerprint,syncedAt:rt.now().toISOString()}});
  };
  const adapter:CloudProjectAdapter={info:async()=>{const local=await saved();const s=await state();return {projectId:local.projectId,title:String(object(s.source).title??s.project.name),pages:0};},record:async()=>{const local=await saved();return local.scope===scope()?local.record??null:null;},revision:async()=>(await snapshot()).fingerprint,push};
  return new CloudService(rt,()=>dir,{project:adapter,enabled});

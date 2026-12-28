@@ -292,4 +292,56 @@ describe('ExportEntitlement', () => {
     expect(refreshCalls).toBe(0);
     offService.dispose();
   });
+
+  it('[Batch 3 regression] clears cached paid plan immediately on 401/403 auth errors while keeping cache on 5xx', async () => {
+    const d = desk();
+    const e = await cloudEditor(d);
+    e.stub.me = { user, plan: { tier: 'pro', premiumExport: true } };
+    expect((await options(e)).state).toBe('paid');
+
+    // Transient 503 keeps previously verified paid plan
+    e.stub.set('GET', '/me', [503, { success: false, error: { code: 'SERVICE_UNAVAILABLE', message: 'down' } }]);
+    d.state.at += ENTITLEMENT_TTL_MS + 1;
+    expect((await options(e)).state).toBe('paid');
+
+    // Auth failure (401 UNAUTHORIZED) clears stale paid plan immediately
+    e.stub.set('GET', '/me', [401, { success: false, error: { code: 'UNAUTHORIZED', message: 'revoked' } }]);
+    d.state.at += ENTITLEMENT_TTL_MS + 1;
+    expect(await options(e)).toMatchObject({ state: 'unknown', connected: true, premium: false, verified: false });
+
+    // Re-verify 403 FORBIDDEN also clears stale paid plan
+    e.stub.me = { user, plan: { tier: 'pro', premiumExport: true } };
+    e.stub.set('GET', '/me', [200, { success: true, data: e.stub.me, error: null }]);
+    d.state.at += ENTITLEMENT_TTL_MS + 1;
+    expect((await options(e)).state).toBe('paid');
+    e.stub.set('GET', '/me', [403, { success: false, error: { code: 'FORBIDDEN', message: 'denied' } }]);
+    d.state.at += ENTITLEMENT_TTL_MS + 1;
+    expect(await options(e)).toMatchObject({ state: 'unknown', connected: true, premium: false, verified: false });
+
+    // Non-retryable DeviceRequestError (revoked device grant) clears cached paid plan immediately; retryable keeps cache.
+    const { DeviceRequestError } = await import('../src/device-login');
+    let deviceError: Error | null = null;
+    const devRt = {
+      ...e.rt,
+      env: { ...e.rt.env, POPOST_API_KEY: '', POPOST_BASE_URL: `${SITE}/api/open/v1` },
+      deviceAccess: async () => {
+        if (deviceError) throw deviceError;
+        return 'pat_device_' + 'a'.repeat(43);
+      },
+      fetch: vi.fn(async () =>
+        new Response(JSON.stringify({ success: true, data: { user, plan: { tier: 'pro', premiumExport: true } } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      ),
+    };
+    const devEnt = new ExportEntitlement(devRt);
+    expect((await devEnt.status('en')).state).toBe('paid');
+    deviceError = new DeviceRequestError('temp outage', true);
+    d.state.at += ENTITLEMENT_TTL_MS + 1;
+    expect((await devEnt.status('en')).state).toBe('paid');
+    deviceError = new DeviceRequestError('revoked', false);
+    d.state.at += ENTITLEMENT_TTL_MS + 1;
+    expect(await devEnt.status('en')).toMatchObject({ state: 'unknown', connected: true, premium: false, verified: false });
+  });
 });

@@ -566,6 +566,12 @@ export class EditTickets {
         });
       }
 
+      const quotedCurrencies = new Set(
+        items.filter((i) => i.mode === 'quoted' && i.currency).map((i) => i.currency!),
+      );
+      if (quotedCurrencies.size > 1) {
+        throw new Error(`多层编辑返回了不一致的计价币种（${[...quotedCurrencies].join(' / ')}），已阻止降级直传，请更换统一计价的模型或分批处理。`);
+      }
       const agg = aggregateLayerPreflights(items, 'layered_mux');
       return issue(
         { ...agg, supportsReferenceAudios },

@@ -36,6 +36,29 @@ function needsDestructiveConfirm(job: JobRecord): boolean {
   return Boolean(job.plan || hasJobDeliverables(job) || hasJobAnchorAsset(job));
 }
 
+function structuralSelectionKey(job: JobRecord, includeRecipe = true): string {
+  const refIds = (job.assets ?? [])
+    .filter((a) =>
+      a.role === 'ref_video' ||
+      a.role === 'person_image' ||
+      a.role === 'layer_ref_image' ||
+      a.role === 'bgm_audio',
+    )
+    .map((a) => `${a.role}:${a.id}`)
+    .sort();
+  return JSON.stringify([
+    job.id,
+    job.anchorStrategy,
+    job.editTarget,
+    job.trimStartSec,
+    job.trimEndSec,
+    refIds,
+    job.editBox ?? null,
+    job.plan?.planVersion ?? null,
+    ...(includeRecipe ? [job.recipe ?? null] : []),
+  ]);
+}
+
 export function useRecipeActions({
   job,
   disabled,
@@ -72,23 +95,32 @@ export function useRecipeActions({
   const enqueue = useCallback(async <T,>(
     actionLabel: string,
     fn: (current: JobRecord, context: string) => Promise<T>,
+    options?: { includeRecipe?: boolean },
   ): Promise<T | null> => {
+    const includeRecipe = options?.includeRecipe ?? true;
     const current = jobRef.current;
-    const context = selectionContext(current);
+    const contextBeforeConfirm = selectionContext(current);
+    const expectedStructural = structuralSelectionKey(current, includeRecipe);
     if (needsDestructiveConfirm(current) && confirmSwitch) {
       const ok = await confirmSwitch(
         `${actionLabel}会清空当前已有分析计划、成片或定妆照（并关闭已打开的 Studio），确定继续吗？`,
       );
       if (!ok) return null;
-    }
-    // A dialog or an earlier write may outlive the selection that initiated this action.
-    const run = inFlightRef.current.then(() => {
-      if (!mountedRef.current || current.id !== jobRef.current.id) return null;
-      if (context !== selectionContext(jobRef.current)) {
+      if (!mountedRef.current || jobRef.current.id !== current.id || selectionContext(jobRef.current) !== contextBeforeConfirm) {
         onErrorRef.current('任务已更新，请核对替换方案后重试。');
         return null;
       }
-      return fn(current, context);
+    }
+    // Re-read the latest job inside the serialized queue so non-structural updatedAt bumps from earlier queued edits
+    // never reject functional updaters, while stale full-recipe snapshots and any change during confirmSwitch fail loudly.
+    const run = inFlightRef.current.then(() => {
+      const latest = jobRef.current;
+      if (!mountedRef.current || current.id !== latest.id) return null;
+      if (expectedStructural !== structuralSelectionKey(latest, includeRecipe)) {
+        onErrorRef.current('任务已更新，请核对替换方案后重试。');
+        return null;
+      }
+      return fn(latest, selectionContext(latest));
     });
     inFlightRef.current = run.then(
       () => undefined,
@@ -99,17 +131,23 @@ export function useRecipeActions({
 
   const persistRecipe = useCallback(
     async (
-      next: ReplicationRecipe,
+      nextOrUpdater: ReplicationRecipe | ((latest: ReplicationRecipe) => ReplicationRecipe),
       actionLabel = '修改替换方案',
       overrideVoiceMode?: 'native_host' | 'clone_narration',
     ): Promise<JobRecord | null> => {
       if (disabled) return null;
-      return enqueue(actionLabel, async (current, context) => {
-        const jobIdAtStart = current.id;
-        setSavingRecipe(true);
-        onErrorRef.current('');
-        try {
-          const clean = sanitizeRecipeRefs(next, current);
+      const isUpdater = typeof nextOrUpdater === 'function';
+      return enqueue(
+        actionLabel,
+        async (current, context) => {
+          const jobIdAtStart = current.id;
+          setSavingRecipe(true);
+          onErrorRef.current('');
+          try {
+            const next = isUpdater
+              ? nextOrUpdater(structuredClone(deriveRecipeFromLegacyJob(current)))
+              : nextOrUpdater;
+            const clean = sanitizeRecipeRefs(next, current);
           const synced = legacyFieldsFromRecipe(clean);
           const isSourceEdit = synced.anchorStrategy === 'source_edit';
           const forceNativeHost = isSourceEdit && clean.audioMix.mode === 'keep_original';
@@ -141,7 +179,7 @@ export function useRecipeActions({
         } finally {
           if (mountedRef.current) setSavingRecipe(false);
         }
-      });
+      }, { includeRecipe: !isUpdater });
     },
     [disabled, enqueue],
   );
@@ -231,13 +269,15 @@ export function useRecipeActions({
 
   const saveLayerBox = useCallback(
     async (layerId: string, box: EditBox | null): Promise<boolean> => {
-      const current = jobRef.current;
-      const next = structuredClone(deriveRecipeFromLegacyJob(current));
-      const target = next.layers.find((l) => l.id === layerId);
-      if (!target) return false;
-      if (box) target.editBox = box;
-      else delete target.editBox;
-      return Boolean(await persistRecipe(next, '更新多主体框选'));
+      return Boolean(
+        await persistRecipe((draft) => {
+          const target = draft.layers.find((l) => l.id === layerId);
+          if (!target) return draft;
+          if (box) target.editBox = box;
+          else delete target.editBox;
+          return draft;
+        }, '更新多主体框选'),
+      );
     },
     [persistRecipe],
   );

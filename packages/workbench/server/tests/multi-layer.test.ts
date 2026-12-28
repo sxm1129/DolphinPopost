@@ -489,4 +489,130 @@ describe('S04 multi-layer orchestrator, preflight aggregation & single-layer red
     expect(logs.some((m) => m.includes('ERR_PERSON'))).toBe(true);
     expect(logs.some((m) => m.includes('ERR_PRODUCT'))).toBe(true);
   });
+
+  it('[Batch 1 regressions] resumes matching main sidecar even under redoLayerIds and fails closed on mixed layered_mux currencies', async () => {
+    const { EditTickets } = await import('../edit-contract.ts');
+    const { sourceEditPlan } = await import('../source-edit.ts');
+
+    const workDir = mkdtempSync(join(tmpdir(), 'wb-ml-b1-'));
+    dirs.push(workDir);
+    mkdirSync(join(workDir, 'inputs/layers'), { recursive: true });
+    mkdirSync(join(workDir, 'project/assets/layers'), { recursive: true });
+    writeFileSync(join(workDir, 'inputs/ref-clip.mp4'), 'video-bytes');
+    writeFileSync(join(workDir, 'inputs/layers/p1.png'), 'person-bytes');
+    writeFileSync(join(workDir, 'inputs/layers/g1.png'), 'gift-bytes');
+
+    const recipe = createRecipeForPreset('portrait_and_product');
+    recipe.layers[0]!.kind = 'person_full';
+    recipe.layers[0]!.refAssetIds = ['a1'];
+    recipe.layers[1]!.refAssetIds = ['a2'];
+    const track1: EditTrack = { fps: 8, label: 0, points: [{ t: 0, box: [0, 0, 0.4, 0.8], others: [] }] };
+    const track2: EditTrack = { fps: 8, label: 39, points: [{ t: 0, box: [0.5, 0.2, 0.4, 0.6], others: [] }] };
+    const job: JobRecord = {
+      id: 'job-b1',
+      title: 'b1',
+      status: 'awaiting_confirm',
+      stage: 'plan',
+      autoRun: false,
+      topic: '',
+      trimStartSec: 0,
+      trimEndSec: 4,
+      refVideoDurationSec: 4,
+      anchorStrategy: 'source_edit',
+      editTarget: 'person',
+      voiceMode: 'native_host',
+      refAudioText: '',
+      models: { llm: '', image: '', video: 'demo-edit', videoResolution: '720P', tts: '' },
+      plan: null,
+      recipe,
+      estimate: null,
+      result: null,
+      errorMessage: null,
+      workDir,
+      createdAt: '2026-12-26T00:00:00Z',
+      updatedAt: '2026-12-26T00:00:00Z',
+      assets: [
+        { id: 'c1', jobId: 'job-b1', role: 'ref_clip', filename: 'ref-clip.mp4', relPath: 'inputs/ref-clip.mp4', mime: 'video/mp4', sizeBytes: 11, url: '', createdAt: '' },
+        { id: 'a1', jobId: 'job-b1', role: 'layer_ref_image', filename: 'p1.png', relPath: 'inputs/layers/p1.png', mime: 'image/png', sizeBytes: 12, url: '', createdAt: '' },
+        { id: 'a2', jobId: 'job-b1', role: 'layer_ref_image', filename: 'g1.png', relPath: 'inputs/layers/g1.png', mime: 'image/png', sizeBytes: 10, url: '', createdAt: '' },
+      ],
+    };
+    const plan = sourceEditPlan(job, 4, 1, 384, 216, '16:9');
+    plan.layerTracks = { 'layer-person-1': track1, 'layer-product-1': track2 };
+    plan.layerStrategyResolved = 'layered_mux';
+    plan.layerConflictPolicy = 'z_order';
+    job.plan = plan;
+
+    const cfg = {
+      baseUrl: 'https://example.invalid',
+      apiKey: 'secret',
+      defaults: job.models,
+      tools: { genAdapterPath: '/fake-gen.mjs', ffmpegBin: 'ffmpeg' },
+    } as unknown as ResolvedWorkbenchConfig;
+
+    // 1. Matching main sidecar MUST resume instead of regenerating when redoLayerIds includes the layer.
+    const initial = await buildLayerExecutionSpecs({
+      job,
+      plan,
+      recipe,
+      config: cfg,
+      ffmpeg: 'ffmpeg',
+      runner: vi.fn(async () => ({ code: 1, stdout: '', stderr: '' })),
+      options: { cwd: workDir },
+    });
+    const layer0 = initial[0]!;
+    writeFileSync(`${layer0.outPath}.maas-job.json`, JSON.stringify({ jobId: 'remote-1', reqHash: layer0.reqHash }));
+    const redoSpecs = await buildLayerExecutionSpecs({
+      job,
+      plan,
+      recipe,
+      config: cfg,
+      redoLayerIds: [layer0.layer.id],
+      ffmpeg: 'ffmpeg',
+      runner: vi.fn(async () => ({ code: 1, stdout: '', stderr: '' })),
+      options: { cwd: workDir },
+    });
+    expect(redoSpecs[0]!.cacheState).toBe('resumable_sidecar');
+    expect(redoSpecs[0]!.resumeTargetPath).toBe(layer0.outPath);
+    expect(redoSpecs[0]!.cached).toBe(true);
+    rmSync(`${layer0.outPath}.maas-job.json`, { force: true });
+
+    // 2. Mixed currencies in layered_mux preflight MUST throw fail-closed error.
+    let n = 0;
+    const mixedCurrencyFetch: typeof fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/v1/models')) return Response.json({ data: [{ id: 'demo-edit', supportsRealPersonAssets: true }] });
+      if (url.endsWith('/v1/video/integration-profile')) {
+        return Response.json({
+          data: {
+            model_name: 'demo-edit',
+            profile_revision: 'rev-1',
+            media_limits: { max_images: 3, max_videos: 1, max_video_seconds: 15 },
+            parameters: {},
+            scenarios: [{ required_fields: ['reference_videos', 'reference_images'] }],
+          },
+        });
+      }
+      if (url.endsWith('/v1/video/generations/preflight')) {
+        n += 1;
+        return Response.json({
+          data: {
+            model_name: 'demo-edit',
+            profile_revision: 'rev-1',
+            quote_id: `q-${n}`,
+            currency: n === 1 ? 'CNY' : 'USD',
+            estimated_cost_amount: '4.50',
+            reserve_amount: '5.40',
+            expires_at: new Date(Date.now() + 60_000).toISOString(),
+          },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const tickets = new EditTickets();
+    await expect(
+      tickets.prepare(job, cfg, [], new AbortController().signal, mixedCurrencyFetch, undefined, vi.fn(async () => ({ code: 1, stdout: '', stderr: '' }))),
+    ).rejects.toThrow(/不一致的计价币种/);
+  });
 });

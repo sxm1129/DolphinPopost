@@ -193,9 +193,11 @@ export class PopostClient {
   /** The pricing page of the site this client talks to. */
   pricingPage = (): string => `${new URL(this.baseUrl).origin}/pricing`;
 
-  private redact(text: string): string {
+  private redact(text: string, activeKey?: string | null): string {
     const key = (this.rt.env[this.keyEnv] ?? '').trim();
-    const redacted = key ? text.split(key).join('[REDACTED]') : text;
+    const active = (activeKey ?? '').trim();
+    let redacted = key ? text.split(key).join('[REDACTED]') : text;
+    if (active) redacted = redacted.split(active).join('[REDACTED]');
     return this.bearer ? redacted.split(this.bearer).join('[REDACTED]') : redacted;
   }
 
@@ -232,10 +234,10 @@ export class PopostClient {
     try {
       const response = await this.rt.fetch(url, { method, headers, ...(device ? {redirect:'error' as const} : {}), body: body === undefined ? undefined : JSON.stringify(body), signal });
       const raw = await this.readBody(response, ambiguous, hint);
-      return this.parse(response.status, raw, ambiguous, hint, this.retryAfter(response.headers.get('retry-after')));
+      return this.parse(response.status, raw, ambiguous, hint, this.retryAfter(response.headers.get('retry-after')), key);
     } catch (error) {
       if (error instanceof ImageProviderError) throw error;
-      return this.failed(error, url, wait, ambiguous, hint);
+      return this.failed(error, url, wait, ambiguous, hint, key);
     }
   }
 
@@ -254,7 +256,7 @@ export class PopostClient {
   }
 
   /** A request that got no answer: the host and why (DNS, refused, timeout, …), never the fetch error's own text. */
-  private failed(error: unknown, url: string, wait: number, ambiguous: boolean, hint: string): never {
+  private failed(error: unknown, url: string, wait: number, ambiguous: boolean, hint: string, activeKey?: string | null): never {
     if (isHostBlocked(error)) {
       const host = hostOf(url);
       throw new PopostApiError(
@@ -262,7 +264,7 @@ export class PopostClient {
         { code: 'NETWORK' },
       );
     }
-    const reason = this.redact(networkReason(error, url)).slice(0, 200);
+    const reason = this.redact(networkReason(error, url), activeKey).slice(0, 200);
     if (isNotDelivered(error))
       throw new PopostApiError(
         msg(`Could not reach popost.ai: ${reason}. The request was not delivered and nothing was charged`, `无法连接 popost.ai（${reason}）：请求未送达，未产生费用`),
@@ -288,7 +290,7 @@ export class PopostClient {
     return Number.isFinite(seconds) ? Math.max(0, Math.ceil(seconds)) : undefined;
   }
 
-  private parse(status: number, raw: Uint8Array, ambiguous: boolean, hint: string, retryAfter?: number): unknown {
+  private parse(status: number, raw: Uint8Array, ambiguous: boolean, hint: string, retryAfter?: number, activeKey?: string | null): unknown {
     let envelope: unknown = null;
     try {
       envelope = raw.length ? JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw)) : null;
@@ -297,7 +299,7 @@ export class PopostClient {
     }
     if (isRecord(envelope) && typeof envelope.success === 'boolean') {
       if (envelope.success) return this.successData(envelope, status, ambiguous, hint);
-      return this.refusal(envelope, status, ambiguous, hint, retryAfter);
+      return this.refusal(envelope, status, ambiguous, hint, retryAfter, activeKey);
     }
     // Not an envelope: an unparsable 2xx or a gateway 5xx means the request may have been processed.
     if (ambiguous && (status === 0 || (status >= 200 && status < 300) || status >= 500))
@@ -319,13 +321,13 @@ export class PopostClient {
     return envelope.data;
   }
 
-  private refusal(envelope: Record<string, unknown>, status: number, ambiguous: boolean, hint: string, retryAfter?: number): never {
+  private refusal(envelope: Record<string, unknown>, status: number, ambiguous: boolean, hint: string, retryAfter?: number, activeKey?: string | null): never {
     const given = isRecord(envelope.error) ? envelope.error : {};
     // A rate limit's wait: the details say it, else the Retry-After header does.
     const err = retryAfter !== undefined && given.code === 'RATE_LIMITED' && !(isRecord(given.details) && given.details.retryAfterSeconds !== undefined)
       ? { ...given, details: { ...(isRecord(given.details) ? given.details : {}), retryAfterSeconds: retryAfter } } : given;
     const code = String(err.code || 'UNKNOWN').slice(0, 64);
-    const text = this.redact(describeError(code, err.message, err.details, this.keyEnv))
+    const text = this.redact(describeError(code, err.message, err.details, this.keyEnv), activeKey)
       .replace(DEFAULT_KEY_PAGE, this.keyPage())
       .replace(DEFAULT_PRICING_PAGE, this.pricingPage());
     if (ambiguous && AMBIGUOUS_CODES.includes(code))

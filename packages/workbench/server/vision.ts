@@ -7,7 +7,7 @@ import type { ResolvedToolPaths } from './config.ts';
 import type { ChildRunner } from './pipeline.ts';
 import { editIntent, type EditIntent } from './edit-intent.ts';
 import { validInstance, validRegions } from './edit-review.ts';
-import { resolveEditTargetAssets } from './source-edit.ts';
+import { effectiveSourceClipRel, resolveEditTargetAssets } from './source-edit.ts';
 import { decodePlane } from '../shared/subject-mask.ts';
 
 type Span = { from: number; to: number };
@@ -52,7 +52,7 @@ export function visualStamp(job: JobRecord) {
     } catch { return null; }
   };
   return createHash('sha256').update(JSON.stringify([
-    stamp('inputs/ref-clip.mp4'), anchor && [anchor.id, stamp(anchor.relPath)],
+    stamp(effectiveSourceClipRel(job)), anchor && [anchor.id, stamp(anchor.relPath)],
     layoutStamp(job.plan),
     ...(job.anchorStrategy === 'source_edit'
       ? [

@@ -54,13 +54,23 @@ export function ShotStrategyMatrix({
   jobIdRef.current = job.id;
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingRef = useRef(0);
+  const reportedBusyRef = useRef(false);
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
 
   useEffect(() => {
     mountedRef.current = true;
+    setSaving(false);
+    setBusyShot(null);
     return () => {
       mountedRef.current = false;
+      pendingRef.current = 0;
+      if (reportedBusyRef.current) {
+        reportedBusyRef.current = false;
+        onBusyChangeRef.current?.(false);
+      }
     };
-  }, []);
+  }, [job.id]);
 
   const recipe: ReplicationRecipe = deriveRecipeFromLegacyJob(job);
   const hybridPlan = buildHybridWindowPlan(shots, recipe.shotPolicies, sourceDurationSec);
@@ -74,14 +84,22 @@ export function ShotStrategyMatrix({
       if (!mountedRef.current || jobIdRef.current !== startJobId) return;
       pendingRef.current += 1;
       setSaving(true);
-      onBusyChange?.(true);
+      if (!reportedBusyRef.current) {
+        reportedBusyRef.current = true;
+        onBusyChangeRef.current?.(true);
+      }
       try {
         await fn(startJobId);
       } finally {
-        pendingRef.current = Math.max(0, pendingRef.current - 1);
-        if (mountedRef.current && jobIdRef.current === startJobId && pendingRef.current === 0) {
-          setSaving(false);
-          onBusyChange?.(false);
+        if (jobIdRef.current === startJobId) {
+          pendingRef.current = Math.max(0, pendingRef.current - 1);
+          if (mountedRef.current && pendingRef.current === 0) {
+            setSaving(false);
+            if (reportedBusyRef.current) {
+              reportedBusyRef.current = false;
+              onBusyChangeRef.current?.(false);
+            }
+          }
         }
       }
     });

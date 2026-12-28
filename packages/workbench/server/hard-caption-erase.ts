@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import type { ReplicationRecipe } from '../shared/recipe.ts';
 import type { EditRect, JobResult } from '../shared/types.ts';
 import type { ResolvedToolPaths } from './config.ts';
+import { probeMediaSummary } from './audio-separation.ts';
 import { parseLastJsonObject } from './child-output.ts';
 import { sha256File } from './file-hash.ts';
 import type { ChildRunOptions, ChildRunner } from './pipeline.ts';
@@ -267,36 +268,10 @@ export async function appendEndCardCtaTail(params: {
   const durationSec = Math.max(1, Math.min(5, Number.isFinite(cta.durationSec) ? cta.durationSec : 2));
   const safeW = Math.max(320, Math.round(width / 2) * 2);
   const safeH = Math.max(240, Math.round(height / 2) * 2);
-  const ffprobeBin = tools.ffmpegBin === 'ffmpeg' ? 'ffprobe' : tools.ffmpegBin.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
-  const probeRes = await runner(
-    ffprobeBin,
-    ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type,r_frame_rate', '-of', 'json', mainMp4Abs],
-    options,
-  );
-  let probedFps = fps;
-  let mainHasAudio = true;
-  let mainDuration = 0;
-  if (probeRes.code === 0 && probeRes.stdout.trim()) {
-    try {
-      const info = JSON.parse(probeRes.stdout) as {
-        format?: { duration?: string };
-        streams?: Array<{ codec_type?: string; r_frame_rate?: string }>;
-      };
-      const dur = Number(info.format?.duration ?? 0);
-      if (Number.isFinite(dur) && dur > 0) mainDuration = dur;
-      const streams = info.streams ?? [];
-      mainHasAudio = streams.some((s) => s.codec_type === 'audio');
-      const vStream = streams.find((s) => s.codec_type === 'video');
-      if (vStream?.r_frame_rate) {
-        const [num, den] = vStream.r_frame_rate.split('/').map(Number);
-        if (num && den && Number.isFinite(num / den) && num / den > 0) {
-          probedFps = num / den;
-        }
-      }
-    } catch {
-      // keep caller fallback values
-    }
-  }
+  const probe = await probeMediaSummary(mainMp4Abs, tools.ffmpegBin, runner, options);
+  const probedFps = probe.ok && probe.fps ? probe.fps : fps;
+  const mainHasAudio = probe.ok ? probe.hasAudio : true;
+  const mainDuration = probe.ok && probe.durationSec ? probe.durationSec : 0;
   const safeFps = Math.max(12, Math.min(60, Number.isFinite(probedFps) ? probedFps : 25));
   const scriptPath = join(tools.repoRoot, 'packages/workbench/tools/render_cta_card.py');
   const pythonBin = tools.vision?.python;

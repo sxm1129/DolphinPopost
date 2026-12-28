@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { isHybridWindowJob } from '../../../shared/hybrid-plan.ts';
 import { LAYER_COLORS, LAYER_KIND_LABELS } from '../../../shared/recipe.ts';
 import { productionQuoteKey, type JobRecord, type WorkbenchPublicConfig } from '../../../shared/types.ts';
 import { api, type EditConfirmation, type TicketedEdit } from '../api.ts';
@@ -46,12 +47,21 @@ export function LayerRedoPanel({
   const recipe = job.recipe;
   const activeLayer =
     redoLayerId && recipe ? (recipe.layers.find((l) => l.id === redoLayerId) ?? null) : null;
-  const activeLayerKey = activeLayer?.id ?? null;
+  const hybrid = job.plan ? isHybridWindowJob(job, job.plan) : false;
+  const isLayered = Boolean(job.plan && !hybrid && job.plan.layerStrategyResolved === 'layered_mux');
+  const modalLayerKey = isLayered && activeLayer ? activeLayer.id : null;
+
+  useEffect(() => {
+    if (redoLayerId && !isLayered) {
+      setRedoLayerId(null);
+      setSubmitError('');
+    }
+  }, [redoLayerId, isLayered]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
-    if (activeLayerKey) {
+    if (modalLayerKey) {
       prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       if (!dialog.open) {
         if (typeof dialog.showModal === 'function') {
@@ -71,13 +81,12 @@ export function LayerRedoPanel({
       prevFocusRef.current?.focus();
       prevFocusRef.current = null;
     }
-  }, [activeLayerKey]);
+  }, [modalLayerKey]);
 
   if (job.anchorStrategy !== 'source_edit' || !recipe || recipe.layers.length < 2 || !job.plan) {
     return null;
   }
 
-  const isLayered = job.plan.layerStrategyResolved === 'layered_mux';
   const artifacts = job.result?.layerArtifacts ?? {};
   const quoteKey = config ? productionQuoteKey(job, config) : '';
 
@@ -88,7 +97,7 @@ export function LayerRedoPanel({
   };
 
   const openLayerRedo = async (layerId: string) => {
-    if (disabled || submitting || !config) return;
+    if (disabled || submitting || !config || !isLayered || hybrid) return;
     if (job.result?.studioModifiedAt) {
       const ok = await confirmDialog({
         title: '覆盖 Studio 精修内容？',
@@ -144,7 +153,7 @@ export function LayerRedoPanel({
       <div className="wb-card-title">
         <span>多主体分层交付明细（共 {recipe.layers.length} 层）</span>
         <span className="wb-badge wb-badge-accent">
-          {isLayered ? '独立分层合成 · 支持单层重跑' : '单次多图联合编辑'}
+          {hybrid ? '按镜头混合窗口编排' : isLayered ? '独立分层合成 · 支持单层重跑' : '单次多图联合编辑'}
         </span>
       </div>
       <div className="wb-slot-layer-list">
@@ -193,7 +202,13 @@ export function LayerRedoPanel({
         })}
       </div>
 
-      {!isLayered && onGoStep && (
+      {hybrid && (
+        <div className="wb-alert-warn" role="status">
+          当前任务为按镜头混合窗口编排（hybrid_windows），不支持独立分层（layered_mux）单层重跑。如需重做特定分段，请调整镜头策略后重新生成。
+        </div>
+      )}
+
+      {!isLayered && !hybrid && onGoStep && (
         <div className="wb-alert-warn" role="status" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
           <span>若单次联合编辑出现人物与商品串扰，可返回修改策略切换为「独立分层并行合成」。</span>
           <button type="button" className="wb-btn wb-btn-sm" disabled={disabled} onClick={() => onGoStep(1)}>
@@ -221,7 +236,7 @@ export function LayerRedoPanel({
           backdropDownRef.current = false;
         }}
       >
-        {activeLayer && (
+        {activeLayer && !hybrid && isLayered && (
           <>
             <div className="wb-modal-head">
               <strong>仅重跑图层「{activeLayer.label}」并重新本地合成</strong>
