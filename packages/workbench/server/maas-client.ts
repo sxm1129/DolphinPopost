@@ -51,6 +51,8 @@ interface ModelDetailResponse {
 export interface EstimateCostOptions {
   includeAnchorImage?: boolean;
   sourceEdit?: boolean;
+  editNarration?: boolean;
+  reuseSourceVideo?: boolean;
   editLayers?: readonly { label: string }[];
   ttsText?: string;
 }
@@ -1318,10 +1320,11 @@ export async function estimateProductionCost(
   if (signal?.aborted) throw createCancelledError();
   const normalizedBase = normalizeMaasBaseUrl(baseUrl);
   const sourceEdit = options?.sourceEdit === true;
-  const includeAnchorImage = !sourceEdit && options?.includeAnchorImage === true;
-  const includeNarration = !sourceEdit && voiceMode === 'clone_narration';
+  const reuseSource = !sourceEdit && options?.reuseSourceVideo;
+  const includeAnchorImage = !reuseSource && !sourceEdit && options?.includeAnchorImage === true;
+  const includeNarration = voiceMode === 'clone_narration' && (!sourceEdit || options?.editNarration === true);
   const [videoDetail, ttsDetail, imageDetail] = await Promise.all([
-    fetchModelDetail(normalizedBase, apiKey, models.video, fetchImpl, signal),
+    reuseSource ? Promise.resolve(null) : fetchModelDetail(normalizedBase, apiKey, models.video, fetchImpl, signal),
     includeNarration
       ? fetchModelDetail(normalizedBase, apiKey, models.tts, fetchImpl, signal)
       : Promise.resolve(null),
@@ -1336,7 +1339,7 @@ export async function estimateProductionCost(
   const noteParts: string[] = [
     '预估费用基于 MaaS 平台公开模型单价估算，实际扣费以平台账单为准；本地拆解、OCR、ASR 与渲染均为免费。',
   ];
-  if (sourceEdit) noteParts.push('仅估算视频输出费用，未含原视频输入费用。');
+  if (sourceEdit) noteParts.push(includeNarration ? '视频输出与配音分别估算，未含原视频输入费用。' : '仅估算视频输出费用，未含原视频输入费用。');
   const seenCurrencies = new Set<string>();
   let sawUnknownCurrency = false;
   let sawNonCny = false;
@@ -1367,7 +1370,7 @@ export async function estimateProductionCost(
   }
 
   const layers = sourceEdit ? options?.editLayers : undefined;
-  let videoShots = shots;
+  let videoShots = reuseSource ? [] : shots;
   if (sourceEdit) {
     const clip = shots.find(s => s.id === 'source-edit' && s.kind === 'host_talk');
     videoShots = clip ? Array.from({ length: layers?.length || 1 }, () => clip) : [];

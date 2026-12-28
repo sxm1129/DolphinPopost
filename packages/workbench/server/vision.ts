@@ -82,14 +82,14 @@ export type Evidence = Cue & Pick<VisualCheck, 'otherDirection' | 'otherAction' 
     scopedScene?: VisualCheck['scopedScene'] | null };
 
 // The adapter receives local times, never captions, topic, prompt text or credentials.
-export function localVision(tools: ResolvedToolPaths, cwd: string, runner: ChildRunner, signal: AbortSignal): VisionReader | null {
+export function localVision(tools: ResolvedToolPaths, cwd: string, runner: ChildRunner, signal: AbortSignal, reviewMain = false): VisionReader | null {
   const config = tools.vision;
   if (!config) return null;
   return async (windows, anchor) => {
     const script = join(tools.repoRoot, 'packages/workbench/tools/vision.py');
     const { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE } = process.env;
     const track = windows.find(w => w.track)?.track;
-    const request = { windows: windows.map(({ track: _, ...window }) => window), anchor, track };
+    const request = { ...(reviewMain && { reviewMain }), windows: windows.map(({ track: _, ...window }) => window), anchor, track };
     const payload = JSON.stringify(request);
     const pipe = !!track?.segmentation || Buffer.byteLength(payload) > 24000;
     const result = await runner(config.python, ['-I', script, pipe ? '-' : payload], {

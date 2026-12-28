@@ -15,6 +15,7 @@ import { JobQueue } from '../queue.ts';
 import { mapReferenceShots } from '../reference-shots.ts';
 import { createRequestHandler } from '../router.ts';
 import { reusablePortrait, sourceEditPlan, sourceEditRequest } from '../source-edit.ts';
+import { artifactHash } from '../quality.ts';
 import { visualStamp } from '../vision.ts';
 import { StudioProcessPool } from '../studio-pool.ts';
 
@@ -118,6 +119,99 @@ async function setupEdit() {
     confirmedQuote: productionQuoteKey(saved, configStore.getResolved()) };
   return { ...h, plan, confirmation, ordinary: h.plan };
 }
+
+it('binds source edit approval to the confirmed narration and reference audio', async () => {
+  const { db, job, call, confirmation, configStore, produce } = await setupEdit();
+  const recipe = createRecipeForPreset('viral_remake');
+  db.upsertAsset({ id: 'dry', jobId: job.id, role: 'ref_audio', filename: 'a.wav', relPath: 'inputs/a.wav',
+    mime: 'audio/wav', sizeBytes: 5 });
+  const current = db.getJob(job.id)!;
+  const saved = db.updateJob(job.id, { recipe, voiceMode: 'clone_narration', models: { ...current.models, tts: 'voice' } })!;
+  const config = configStore.getResolved();
+  const confirmedQuote = productionQuoteKey(saved, config);
+  expect(productionQuoteKey({ ...saved, assets: saved.assets?.filter(a => a.role !== 'ref_audio') }, config)).not.toBe(confirmedQuote);
+  const response = await call('edit-preflight', { ...confirmation, confirmedQuote });
+  expect(response.status).toBe(200);
+  const { preflight } = await response.json() as { preflight: { ticket: string; narrationModel: string } };
+  expect(preflight.narrationModel).toBe('voice');
+  const changed = db.updateJob(job.id, { refAudioText: 'different' })!;
+  const updatedQuote = productionQuoteKey(changed, config);
+  expect(updatedQuote).not.toBe(confirmedQuote);
+  expect((await call('produce', { ...confirmation, confirmedQuote: updatedQuote, editTicket: preflight.ticket })).status).toBe(409);
+  expect(produce).not.toHaveBeenCalled();
+});
+
+it('rebinds the original clip when disabling the last caption box, then drops boxes on trim', async () => {
+  const { db, job, call, configStore, confirmation } = await setupEdit();
+  const recipe = createRecipeForPreset('portrait_swap');
+  recipe.layers[0]!.refAssetIds = ['person_image'];
+  recipe.captionErase.enabled = true;
+  recipe.captionErase.boxes = [{ id: 'cue', role: 'caption', startFrame: 0, endFrame: 10,
+    rect: [0, 0, 1, 0.1], text: 'title', erase: true }];
+  writeFileSync(join(job.workDir, 'inputs/ref-clip-clean.mp4'), 'clean');
+  const editing = db.updateJob(job.id, { recipe, editTarget: 'person' })!;
+  const plan = sourceEditPlan(editing, 6, 2, 576, 1024, '9:16');
+  const old = db.updateJob(job.id, { plan })!;
+  recipe.captionErase.boxes[0]!.erase = false;
+  const patch = { recipe, selectionContext: selectionContext(old) };
+  expect((await call('', patch, 'PATCH')).status).toBe(200);
+  const latest = db.getJob(job.id)!;
+  expect(latest.plan?.editInputKey).not.toBe(plan.editInputKey);
+  expect(latest.plan?.shots).toEqual(plan.shots);
+  expect(sourceEditRequest(latest, latest.plan!).videos[0]).toBe(join(job.workDir, 'inputs/ref-clip.mp4'));
+  expect((await call('', patch, 'PATCH')).status).toBe(409);
+  expect((await call('edit-preflight', { ...confirmation, confirmedPlan: latest.plan,
+    planVersion: latest.plan!.planVersion, confirmedQuote: productionQuoteKey(latest, configStore.getResolved()) })).status).toBe(200);
+  expect((await call('', { recipe, trimEndSec: 5 }, 'PATCH')).status).toBe(200);
+  expect(db.getJob(job.id)?.recipe?.captionErase.boxes).toEqual([]);
+});
+
+it('blocks native host with a custom background track before dispatch', async () => {
+  const { db, job, call, plan, produce, configStore } = await setup();
+  const recipe = createRecipeForPreset('viral_remake');
+  recipe.audioMix.mode = 'custom_bgm';
+  const saved = db.updateJob(job.id, { recipe })!;
+  const response = await call('produce', { confirmedPlan: plan, planVersion: plan.planVersion,
+    confirmClips: true, confirmedQuote: productionQuoteKey(saved, configStore.getResolved()) });
+  expect(response.status).toBe(400);
+  expect(await response.text()).toContain('需要克隆旁白');
+  expect(produce).not.toHaveBeenCalled();
+});
+
+it.each([0, 2])('rechecks the exact original render for mixed output with %s seconds of CTA', async ctaTailSec => {
+  const { db, job, call, pipeline } = await setup();
+  expect((await call('quality/recheck')).status).toBe(200);
+  const main = join(job.workDir, 'project/out/main.mp4');
+  writeFileSync(main, 'main');
+  const result = db.getJob(job.id)!.result!;
+  const mainArtifactHash = await artifactHash(main);
+  result.quality!.basis = { ...result.quality!.basis!, ctaTailSec, mainArtifactHash };
+  db.updateJob(job.id, { result });
+  const review = vi.spyOn(pipeline, 'reviewOutput');
+  expect((await call('quality/recheck')).status).toBe(200);
+  expect(review.mock.calls[0]?.[2]?.artifactRel).toBe('project/out/main.mp4');
+  expect(db.getJob(job.id)?.result?.quality).toMatchObject({
+    artifactHash: result.quality!.artifactHash, basis: { ctaTailSec, mainArtifactHash },
+  });
+});
+
+it('rejects replacing the delivery while the CTA main clip is being reviewed', async () => {
+  const { db, job, call, pipeline, out } = await setup();
+  expect((await call('quality/recheck')).status).toBe(200);
+  const main = join(job.workDir, 'project/out/main.mp4');
+  writeFileSync(main, 'main');
+  const result = db.getJob(job.id)!.result!;
+  result.quality!.basis = { ...result.quality!.basis!, ctaTailSec: 2, mainArtifactHash: await artifactHash(main) };
+  db.updateJob(job.id, { result });
+  const review = pipeline.reviewOutput.bind(pipeline);
+  vi.spyOn(pipeline, 'reviewOutput').mockImplementationOnce(async (...args) => {
+    const evidence = await review(...args);
+    writeFileSync(out, 'other');
+    return evidence;
+  });
+  expect((await call('quality/recheck')).status).toBe(409);
+  expect(db.getJob(job.id)?.result?.quality?.artifactHash).not.toBe(await artifactHash(out));
+});
 
 it('persists the edit target, rejects invalid roles and invalidates the previous quote on change', async () => {
   const { db, job, call, jobs, confirmation, plan } = await setupEdit();

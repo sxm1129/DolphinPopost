@@ -326,7 +326,8 @@ def inspect(request):
                     from portrait_check import PortraitCheck
                     portrait = PortraitCheck(image)
     reference = video_windows("inputs/ref-clip.mp4", windows, "reference", request.get("track"), ref_probes, clock, portrait)
-    output = video_windows("project/out/final.mp4", windows, "other", request.get("track"), out_probes, clock, portrait) if paired else None
+    output_path = "project/out/main.mp4" if request.get("reviewMain") else "project/out/final.mp4"
+    output = video_windows(output_path, windows, "other", request.get("track"), out_probes, clock, portrait) if paired else None
     results, recurring = [], []
     for index, sample in enumerate(reference):
         other_sample = next(output) if paired else None
@@ -360,7 +361,7 @@ def inspect(request):
                     from protection_detail import ProtectionDetail
                     from scene_context import measure_scene
                     window = {**windows[index], **clock}
-                    detail = ProtectionDetail(("inputs/ref-clip.mp4","project/out/final.mp4"),
+                    detail = ProtectionDetail(("inputs/ref-clip.mp4",output_path),
                                               request["track"], window, temporal == "aligned")
                     row["instance"] = inspect_track(regions, request["track"], window, ref_probes,
                                                     out_probes, scoped_motion, detail=detail,

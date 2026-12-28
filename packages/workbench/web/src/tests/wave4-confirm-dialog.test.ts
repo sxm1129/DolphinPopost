@@ -490,6 +490,92 @@ it('Step2ReviewPlan savePlanInternal aborts when SSE replaces plan while confirm
   expect(onError).toHaveBeenCalledWith(expect.stringContaining('规划方案已更新'));
 });
 
+it('Step2ReviewPlan savePlanInternal reverts anchorStrategy and notifies when cancelled on stale plan', async () => {
+  const onError = vi.fn();
+  const fetchMock = vi.fn(async (_url: string) => Response.json({ job: makeJob() }));
+  vi.stubGlobal('fetch', fetchMock);
+  let beforeLeave: (() => Promise<boolean | 'busy'>) | null = null;
+  const cfg = { ...FALLBACK_CONFIG, baseUrl: 'https://example.invalid', hasApiKey: true };
+  const basePlanJob = makeJob({ status: 'awaiting_confirm', stage: 'plan', result: null });
+  act(() => root.render(createElement(
+    ConfirmDialogProvider,
+    null,
+    createElement(Step2ReviewPlan, {
+      job: basePlanJob,
+      config: cfg,
+      models: EMPTY_MODELS,
+      onJobUpdated: vi.fn(),
+      onError,
+      registerBeforeLeave: (fn) => { beforeLeave = fn; },
+    }),
+  )));
+  await act(async () => {
+    const sel = container.querySelector<HTMLSelectElement>('#step2-anchor-strategy')!;
+    sel.value = 'raw_original';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const jobWithAnchor = makeJob({
+    ...basePlanJob,
+    assets: [
+      ...basePlanJob.assets!,
+      {
+        id: 'a1',
+        jobId: 'job-cd',
+        role: 'anchor_image',
+        filename: 'host-anchor.png',
+        relPath: 'project/host-anchor.png',
+        mime: 'image/png',
+        sizeBytes: 10,
+        url: '/anchor.png',
+        createdAt: '2026-12-25T10:00:00Z',
+      },
+    ],
+  });
+  act(() => root.render(createElement(
+    ConfirmDialogProvider,
+    null,
+    createElement(Step2ReviewPlan, {
+      job: jobWithAnchor,
+      config: cfg,
+      models: EMPTY_MODELS,
+      onJobUpdated: vi.fn(),
+      onError,
+      registerBeforeLeave: (fn) => { beforeLeave = fn; },
+    }),
+  )));
+  let leavePromise: Promise<boolean | 'busy'>;
+  await act(async () => {
+    leavePromise = beforeLeave!();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  const dlg = container.querySelector('dialog.wb-confirm-dialog')!;
+  act(() => root.render(createElement(
+    ConfirmDialogProvider,
+    null,
+    createElement(Step2ReviewPlan, {
+      job: {
+        ...jobWithAnchor,
+        plan: { ...jobWithAnchor.plan!, anchorPrompt: 'hero frame v2', planVersion: 'v2' },
+      },
+      config: cfg,
+      models: EMPTY_MODELS,
+      onJobUpdated: vi.fn(),
+      onError,
+      registerBeforeLeave: (fn) => { beforeLeave = fn; },
+    }),
+  )));
+  let leaveResult: boolean | 'busy' | undefined;
+  await act(async () => {
+    btn('取消', dlg)!.click();
+    leaveResult = await leavePromise!;
+  });
+  expect(leaveResult).toBe(false);
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(container.querySelector<HTMLSelectElement>('#step2-anchor-strategy')?.value).toBe('faithful_bg');
+  expect(onError).toHaveBeenCalledWith('已取消策略切换；规划方案已更新，请核对后重新保存');
+});
+
 it('Step3Progress handleReanalyze blocks confirmation when portraitEdit flips mid-dialog', async () => {
   const onError = vi.fn();
   const fetchMock = vi.fn(async (_url: string) => Response.json({ job: makeJob({ status: 'queued', stage: 'describe' }) }));
@@ -522,31 +608,147 @@ it('Step3Progress handleReanalyze blocks confirmation when portraitEdit flips mi
   expect(onError).toHaveBeenCalledWith(expect.stringContaining('任务状态已变更'));
 });
 
-it('Step4Deliver resets openingStudio when closing Studio bumps openSeqRef during in-flight open', async () => {
-  let resolveOpen!: (res: Response) => void;
+it('Step3Progress handleReanalyze blocks confirmation when director mode flips mid-dialog', async () => {
+  const onError = vi.fn();
+  const fetchMock = vi.fn(async (_url: string) => Response.json({ job: makeJob({ status: 'queued', stage: 'describe' }) }));
+  vi.stubGlobal('fetch', fetchMock);
+  const baseJob = makeJob({ status: 'failed', stage: 'video_gen' });
+  act(() => root.render(createElement(
+    ConfirmDialogProvider,
+    null,
+    createElement(Step3Progress, {
+      job: { ...baseJob, plan: { ...baseJob.plan! } },
+      onJobUpdated: vi.fn(),
+      onError,
+    }),
+  )));
+  await act(async () => btn('重新拆解规划')!.click());
+  const dlg = container.querySelector('dialog.wb-confirm-dialog')!;
+  act(() => root.render(createElement(
+    ConfirmDialogProvider,
+    null,
+    createElement(Step3Progress, {
+      job: {
+        ...baseJob,
+        plan: {
+          ...baseJob.plan!,
+          director: { mode: 'local', summary: 'dir', scenes: [] },
+        },
+      },
+      onJobUpdated: vi.fn(),
+      onError,
+    }),
+  )));
+  await act(async () => btn('确认重新拆解', dlg)!.click());
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(onError).toHaveBeenCalledWith(expect.stringContaining('任务状态已变更'));
+});
+
+it('Step4Deliver resets openingStudio on close and skips stale DELETE when a new open is in flight', async () => {
+  const openResolvers: Array<(res: Response) => void> = [];
   const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
     if (String(url).endsWith('/studio') && init?.method === 'POST') {
-      return await new Promise<Response>((resolve) => { resolveOpen = resolve; });
+      return await new Promise<Response>((resolve) => { openResolvers.push(resolve); });
     }
     return Response.json({ ok: true });
   });
   vi.stubGlobal('fetch', fetchMock);
-  act(() => root.render(createElement(
+  const renderStep4 = (active: boolean) => root.render(createElement(
     ConfirmDialogProvider,
     null,
-    createElement(Step4Deliver, { job: makeJob(), studioSessionActive: true, onError: vi.fn() }),
-  )));
+    createElement(Step4Deliver, {
+      job: makeJob(),
+      studioSessionActive: active,
+      onStudioSessionChange: (_id, next) => {
+        renderStep4(next);
+      },
+      onError: vi.fn(),
+    }),
+  ));
+  act(() => renderStep4(true));
   await act(async () => btn('内嵌打开 Studio')!.click());
   expect(btn('启动 Studio...')?.disabled).toBe(true);
-  // Close session while openStudio is still in flight -> advances openSeqRef and resets openingStudio
+  // Close session while openStudio #1 is in flight -> sets studioSessionActive=false, advances openSeqRef, resets openingStudio
   await act(async () => btn('关闭 Studio 会话')!.click());
   await act(async () => btn('确认关闭', container.querySelector('dialog.wb-confirm-dialog')!)!.click());
   expect(btn('内嵌打开 Studio')?.disabled).toBe(false);
-  // Late settlement of superseded openStudio must leave button usable and not re-open stale session
+  // Re-open Studio #2 immediately while #1 has not settled and studioSessionActive is still false
+  await act(async () => btn('内嵌打开 Studio')!.click());
+  expect(openResolvers).toHaveLength(2);
+  expect(btn('启动 Studio...')?.disabled).toBe(true);
+  const deletesBeforeLateOpen = fetchMock.mock.calls.filter(([u, init]) => String(u).endsWith('/studio') && init?.method === 'DELETE').length;
+  expect(deletesBeforeLateOpen).toBe(1);
+  // Late settlement of superseded openStudio #1 must NOT fire DELETE (guarded solely by !openingStudioRef.current)
   await act(async () => {
-    resolveOpen(Response.json({ url: 'http://127.0.0.1:19999/' }));
+    openResolvers[0]!(Response.json({ url: 'http://127.0.0.1:19999/' }));
     await Promise.resolve();
     await Promise.resolve();
   });
-  expect(btn('内嵌打开 Studio')?.disabled).toBe(false);
+  const deletesAfterLateOpen = fetchMock.mock.calls.filter(([u, init]) => String(u).endsWith('/studio') && init?.method === 'DELETE').length;
+  expect(deletesAfterLateOpen).toBe(1);
+  // Settling #2 succeeds cleanly
+  await act(async () => {
+    openResolvers[1]!(Response.json({ url: 'http://127.0.0.1:20000/' }));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(btn('刷新内嵌 Studio')?.disabled).toBe(false);
+});
+
+it('Step4Deliver closes orphaned Studio when unmounted mid-open and protects new session when #2 settles first', async () => {
+  const openResolvers: Array<(res: Response) => void> = [];
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith('/studio') && init?.method === 'POST') {
+      return await new Promise<Response>((resolve) => { openResolvers.push(resolve); });
+    }
+    return Response.json({ ok: true });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  // Case A: close sets studioSessionActive=false and keeps it false when #2 settles -> only studioRef prevents DELETE from #1
+  const renderStep4CloseOnly = (active: boolean) => root.render(createElement(
+    ConfirmDialogProvider,
+    null,
+    createElement(Step4Deliver, {
+      job: makeJob(),
+      studioSessionActive: active,
+      onStudioSessionChange: (_id, next) => {
+        if (!next) renderStep4CloseOnly(false);
+      },
+      onError: vi.fn(),
+    }),
+  ));
+  act(() => renderStep4CloseOnly(true));
+  await act(async () => btn('内嵌打开 Studio')!.click());
+  await act(async () => btn('关闭 Studio 会话')!.click());
+  await act(async () => btn('确认关闭', container.querySelector('dialog.wb-confirm-dialog')!)!.click());
+  await act(async () => btn('内嵌打开 Studio')!.click());
+  await act(async () => {
+    openResolvers[1]!(Response.json({ url: 'http://127.0.0.1:20001/' }));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  await act(async () => {
+    openResolvers[0]!(Response.json({ url: 'http://127.0.0.1:20002/' }));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(fetchMock.mock.calls.filter(([u, init]) => String(u).endsWith('/studio') && init?.method === 'DELETE')).toHaveLength(1);
+
+  // Case B: unmount during in-flight open with no active session -> late response MUST send DELETE /studio
+  act(() => root.render(createElement(ConfirmDialogProvider, null, null)));
+  openResolvers.length = 0;
+  fetchMock.mockClear();
+  act(() => root.render(createElement(
+    ConfirmDialogProvider,
+    null,
+    createElement(Step4Deliver, { job: makeJob(), studioSessionActive: false, onError: vi.fn() }),
+  )));
+  await act(async () => btn('内嵌打开 Studio')!.click());
+  act(() => root.render(createElement(ConfirmDialogProvider, null, null)));
+  await act(async () => {
+    openResolvers[0]!(Response.json({ url: 'http://127.0.0.1:20003/' }));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(fetchMock.mock.calls.filter(([u, init]) => String(u).endsWith('/api/jobs/job-cd/studio') && init?.method === 'DELETE')).toHaveLength(1);
 });

@@ -109,7 +109,8 @@ export function SourceEditCostReview({ job, plan, model, resolution }: { job: Jo
   const { estimate } = job;
   const layerCount = sourceEditLayers(plan, job.recipe).length;
   const complete = !layerCount && typeof estimate?.totalCny === 'number';
-  const items = estimate?.items ?? [];
+  const items = estimate?.items.filter(i => i.clipId === 'source-edit') ?? [];
+  const narration = estimate?.items.find(i => !i.clipId);
   const output = items.length === (layerCount || 1) && items.every(i => typeof i.estimatedCny === 'number')
     ? items.reduce((sum, item) => sum + item.estimatedCny!, 0) : null;
   return (
@@ -142,6 +143,9 @@ export function SourceEditCostReview({ job, plan, model, resolution }: { job: Jo
           complete ? estimate.totalCny : output, estimate?.currency, '暂无报价',
         )}</strong></span>
       </div>
+      {job.voiceMode === 'clone_narration' && <strong>声音克隆旁白 · {narration?.model} · {formatEstimatePrice(
+        narration?.estimatedCny ?? null, estimate?.currency, '暂无报价',
+      )}（单独计费）</strong>}
       {layerCount > 0 && <span className="wb-label">按全部图层计算，未含原视频输入费用，未扣除缓存复用。本次新增请求以预检为准。</span>}
       {!layerCount && estimate?.omittedCosts?.length ? <span className="wb-label">未计入项 · {estimate.omittedCosts.join('、')}</span> : null}
       {!complete && <div className="wb-alert-warn" role="status">报价不完整，实际费用以平台账单为准。</div>}

@@ -178,6 +178,10 @@ export function clearRecipeBoxes(recipe: ReplicationRecipe | null | undefined): 
   if (!recipe) return undefined;
   let changed = false;
   const next = structuredClone(recipe);
+  if (next.captionErase.boxes.length) {
+    next.captionErase.boxes = [];
+    changed = true;
+  }
   for (const layer of next.layers) {
     if (layer.editBox) {
       delete layer.editBox;

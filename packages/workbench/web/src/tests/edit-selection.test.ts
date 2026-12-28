@@ -372,6 +372,53 @@ it('offers a higher detail portrait model only on explicit request and leaves or
   ]);
 });
 
+it('protects an unsaved prompt against caption rebind, and locks the prompt during a rebind', async () => {
+  trackedJob();
+  const recipe = createRecipeForPreset('portrait_swap');
+  recipe.captionErase.enabled = true;
+  recipe.captionErase.boxes = [{ id: 'c1', startFrame: 0, endFrame: 30, rect: [0, 0, .5, .5],
+    text: 'text', role: 'caption', erase: true }];
+  job.recipe = recipe;
+  const renderJob = () => act(() => root.render(createElement(Step2ReviewPlan, { ...props, job, key: job.id })));
+  renderJob();
+  const box = () => container.querySelector<HTMLInputElement>('[name="eraseBox-c1"]')!;
+  const prompt = () => container.querySelector<HTMLTextAreaElement>('[name="editPrompt"]')!;
+  expect(box().disabled).toBe(false);
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(prompt(), '未保存提示词');
+    prompt().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(box().disabled).toBe(true);
+  act(() => box().click());
+  expect(request).not.toHaveBeenCalled();
+  expect(prompt().value).toBe('未保存提示词');
+  job = { ...job, id: 'new-job' };
+  renderJob();
+  let finish!: () => void;
+  request.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(Response.json({ job })); }));
+  await act(async () => box().click());
+  expect(prompt().disabled).toBe(true);
+  await act(async () => finish());
+  expect(prompt().disabled).toBe(false);
+});
+
+it('never labels a cached video as a free narration retry', async () => {
+  trackedJob();
+  job.plan!.portraitEdit = true;
+  job.models.video = 'dual';
+  act(() => root.render(createElement(Step2ReviewPlan, { ...props, models: portraitCatalog, job })));
+  await click('核对换人费用');
+  await act(async () => container.querySelector<HTMLInputElement>('[role=dialog] input[type=checkbox]')!.click());
+  request.mockResolvedValueOnce(Response.json({ job })).mockResolvedValueOnce(Response.json({
+    preflight: { mode: 'cached', ticket: 'local', narrationModel: 'voice-test' },
+  }));
+  await click('同意上传并预检');
+  const dialog = container.querySelector('[role=dialog]')!;
+  expect(dialog.textContent).toContain('voice-test');
+  expect(dialog.textContent).not.toContain('不发起新的付费生成');
+  expect(button('确认视频和配音费用并继续')?.disabled).toBe(false);
+});
+
 it('allows cached portrait recovery even when a changed listing blocks new uploads', async () => {
   trackedJob();
   job.plan!.portraitEdit = true;

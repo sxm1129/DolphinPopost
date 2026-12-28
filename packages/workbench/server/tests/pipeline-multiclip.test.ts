@@ -272,6 +272,31 @@ describe('pipeline multi-clip orchestration', () => {
     expect(paid).toEqual([]);
   });
 
+  it('uses the cleaned source across all dubbed cuts without quoting or generating video', async () => {
+    const { db, job, workDir, pipeline, signal, paid, template } = setupSilentJob();
+    Object.assign(template, { format: 'popost-video-template', shots: [{ frames: 120 }, { frames: 120 }],
+      captions: { beats: [{ start: 0, end: 30 }] } });
+    const recipe = createRecipeForPreset('overseas_dub');
+    writeFileSync(join(workDir, 'inputs/ref.wav'), 'audio');
+    db.upsertAsset({ id: 'voice', jobId: job.id, role: 'ref_audio', filename: 'ref.wav', relPath: 'inputs/ref.wav',
+      mime: 'audio/wav', sizeBytes: 5 });
+    db.updateJob(job.id, { recipe, voiceMode: 'clone_narration', autoRun: false });
+    await pipeline.runAnalyzeStage(job.id, signal);
+    const analyzed = db.getJob(job.id)!;
+    expect(analyzed.errorMessage).toBeNull();
+    expect(analyzed.estimate?.items.map(i => i.model)).toEqual(['tts-a']);
+    const plan = analyzed.plan!;
+    plan.beats = [{ index: 0, startSec: 0, endSec: 1, originalText: '茶', newText: 'Tea' }];
+    db.updateJob(job.id, { plan });
+    writeFileSync(join(workDir, 'inputs/ref-clip-clean.mp4'), 'clean');
+    await pipeline.runProduceStage(job.id, signal);
+    expect(db.getJob(job.id)?.errorMessage).toBeNull();
+    const fill = JSON.parse(readFileSync(join(workDir, 'fill.json'), 'utf8'));
+    expect(fill.shots).toMatchObject([{ in: 0, audio: false }, { in: 'continue', audio: false }]);
+    for (const shot of fill.shots) expect(readFileSync(join(workDir, 'project', shot.footage), 'utf8')).toBe('clean');
+    expect(paid).toEqual([]);
+  });
+
   it('maps each measured cut to its own footage, confirms once and dispatches only a selected redo', async () => {
     const { db, job, workDir, pipeline, signal, paid, template } = setupSilentJob();
     Object.assign(template, {

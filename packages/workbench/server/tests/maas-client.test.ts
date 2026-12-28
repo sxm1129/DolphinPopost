@@ -640,6 +640,18 @@ describe('maas-client rewriteScriptWithLlm & estimateProductionCost', () => {
     expect(estimate.totalCny).toBeNull();
   });
 
+  it('prices narration separately from each source edit layer', async () => {
+    const estimate = await estimateProductionCost(
+      'https://example.invalid', 'fixture', { llm: 'l', image: 'i', video: 'v', videoResolution: '720P', tts: 't' },
+      [{ id: 'source-edit', kind: 'host_talk', seconds: 6, aspect: '9:16', prompt: 'p' }],
+      'clone_narration', 1000, async url => Response.json({ data: { currency: 'CNY',
+        pricing_unit: String(url).endsWith('/t') ? '1k_chars' : 'video_second', unit_price: 2 } }),
+      undefined, { sourceEdit: true, editNarration: true, editLayers: [{ label: 'A' }, { label: 'B' }] },
+    );
+    expect(estimate.items.map(i => [i.clipId, i.estimatedCny])).toEqual([['source-edit', 12], ['source-edit', 12], [undefined, 2]]);
+    expect(estimate.omittedCosts).toEqual(['原视频输入']);
+  });
+
   it.each([9999, null, 'invalid'])('estimates only source edit output for price %s', async (price) => {
     const pricing = price === 'invalid' ? { pricing_unit: 42 } : { pricing_unit: 'video_second', unit_price: price };
     const fetchPrice = vi.fn(async () => Response.json({ data: { currency: 'CNY', ...pricing } }));
