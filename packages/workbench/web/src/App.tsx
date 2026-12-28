@@ -153,6 +153,7 @@ function AppContent() {
   const [creatingJob, setCreatingJob] = useState(false);
 
   const selectSeqRef = useRef(0);
+  const creatingJobRef = useRef(false);
   const refreshSeqRef = useRef(0);
   const lastJobListRefreshAtRef = useRef(0);
   const deletedJobIdsRef = useRef<Set<string>>(new Set());
@@ -634,19 +635,19 @@ function AppContent() {
       setStep(inferStep(detail.job));
     } catch (e) {
       if (seq === selectSeqRef.current) setErrorMsg(e instanceof Error ? e.message : String(e));
-    } finally {
-      if (seq === selectSeqRef.current) setCreatingJob(false);
     }
   };
 
   const handleCreateJob = async (mode: CreateJobEntry = 'remake') => {
+    if (creatingJobRef.current) return;
+    creatingJobRef.current = true;
     const seq = ++selectSeqRef.current;
-    const canLeave = await confirmLeaveCurrentStep();
-    if (!canLeave || seq !== selectSeqRef.current) return;
-    setCreatingJob(true);
-    setErrorMsg('');
-    setSseDisconnected(false);
     try {
+      const canLeave = await confirmLeaveCurrentStep();
+      if (!canLeave || seq !== selectSeqRef.current) return;
+      setCreatingJob(true);
+      setErrorMsg('');
+      setSseDisconnected(false);
       const generation = maasFetchSeqRef.current;
       const pending = initialCatalog.current ?? (!config ? api.listMaasModels() : null);
       const catalog = pending ? await pending.catch(() => models) : models;
@@ -735,7 +736,8 @@ function AppContent() {
     } catch (e) {
       if (seq === selectSeqRef.current) setErrorMsg(e instanceof Error ? e.message : String(e));
     } finally {
-      if (seq === selectSeqRef.current) setCreatingJob(false);
+      creatingJobRef.current = false;
+      setCreatingJob(false);
     }
   };
 
@@ -978,6 +980,7 @@ function AppContent() {
           jobs={jobs}
           total={jobsTotal}
           loadingMore={loadingMoreJobs}
+          creatingJob={creatingJob}
           activeJobId={activeJob?.id ?? null}
           onSelect={(id) => void handleSelectJob(id)}
           onCreate={(entry) => void handleCreateJob(entry)}

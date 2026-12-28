@@ -402,7 +402,7 @@ it('Step1Inputs preserves 3-mode group with roving keyboard focus, keeps trim vi
     ),
   );
 
-  const modeGroup = container.querySelector('[role="group"][aria-label="创作模式"]');
+  const modeGroup = container.querySelector('[role="radiogroup"][aria-label="创作模式"]');
   expect(modeGroup).toBeTruthy();
   expect(modeGroup!.querySelectorAll('.wb-entry-card').length).toBe(5);
 
@@ -434,4 +434,93 @@ it('Step1Inputs preserves 3-mode group with roving keyboard focus, keeps trim vi
     expect(el.getAttribute('id'), `missing id on ${el.outerHTML.slice(0, 80)}`).toBeTruthy();
     expect(el.getAttribute('name'), `missing name on ${el.outerHTML.slice(0, 80)}`).toBeTruthy();
   }
+});
+
+it('[Batch 4 P2] disables SidebarJobs create controls while creatingJob is true', () => {
+  act(() =>
+    root.render(
+      createElement(SidebarJobs, {
+        jobs: [],
+        activeJobId: null,
+        creatingJob: true,
+        onSelect: vi.fn(),
+        onCreate: vi.fn(),
+        onDelete: vi.fn(),
+      }),
+    ),
+  );
+  const mainBtn = container.querySelector<HTMLButtonElement>('.wb-split-main')!;
+  const toggleBtn = container.querySelector<HTMLButtonElement>('.wb-split-toggle')!;
+  expect(mainBtn.disabled).toBe(true);
+  expect(toggleBtn.disabled).toBe(true);
+  expect(mainBtn.textContent).toContain('创建中');
+});
+
+it('[Batch 4 P2] CaptionEraseControl deduplicates Enter+blur commits and ignores IME composing Enter', async () => {
+  const { CaptionEraseControl } = await import('../components/CaptionEraseControl.tsx');
+  const { createRecipeForPreset } = await import('../../../shared/recipe.ts');
+  const recipe = createRecipeForPreset('overseas_dub');
+  recipe.captionErase.endCardCta = { enabled: true, title: '原标题', subtitle: '原副标', durationSec: 2 };
+  const onChange = vi.fn();
+  act(() =>
+    root.render(
+      createElement(CaptionEraseControl, { recipe, config: FALLBACK_CONFIG, onChange }),
+    ),
+  );
+  const titleInput = container.querySelector<HTMLInputElement>('input[name="endCardCtaTitle"]')!;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  act(() => {
+    setter.call(titleInput, '新标题');
+    titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  // Composing Enter must NOT commit
+  const imeEnter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true });
+  Object.defineProperty(imeEnter, 'isComposing', { value: true });
+  act(() => titleInput.dispatchEvent(imeEnter));
+  expect(onChange).not.toHaveBeenCalled();
+
+  // Normal Enter commits once; immediately following blur must NOT fire a duplicate PATCH
+  act(() => titleInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+  act(() => titleInput.dispatchEvent(new FocusEvent('blur', { bubbles: true })));
+  expect(onChange).toHaveBeenCalledTimes(1);
+  expect(onChange.mock.calls[0]![0].captionErase.endCardCta.title).toBe('新标题');
+
+  // If parent did not update prop (e.g. PATCH failed / confirm cancelled), next Enter retries the same value cleanly
+  act(() => titleInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+  expect(onChange).toHaveBeenCalledTimes(2);
+  act(() => titleInput.dispatchEvent(new FocusEvent('blur', { bubbles: true })));
+  expect(onChange).toHaveBeenCalledTimes(2);
+});
+
+it('[Batch 4 P2] Step3Progress keeps back-to-step-1 edit-mode action enabled even without ref_video or clone audio', () => {
+  const job = makeJob({
+    status: 'failed',
+    stage: 'describe',
+    anchorStrategy: 'source_edit',
+    voiceMode: 'clone_narration',
+    assets: [],
+    errorMessage: '请先选择编辑方式（换人或原视频编辑）后再重试',
+  });
+  const onGoStep = vi.fn();
+  act(() =>
+    root.render(
+      createElement(
+        ConfirmDialogProvider,
+        null,
+        createElement(Step3Progress, {
+          job,
+          onJobUpdated: vi.fn(),
+          onError: vi.fn(),
+          onGoStep,
+        }),
+      ),
+    ),
+  );
+  const backBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+    b.textContent?.includes('返回步骤①选择编辑方式后重试'),
+  )!;
+  expect(backBtn).toBeTruthy();
+  expect(backBtn.disabled).toBe(false);
+  act(() => backBtn.click());
+  expect(onGoStep).toHaveBeenCalledWith(1);
 });

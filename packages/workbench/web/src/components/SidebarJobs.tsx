@@ -47,6 +47,7 @@ interface Props {
   jobs: JobRecord[];
   total?: number;
   loadingMore?: boolean;
+  creatingJob?: boolean;
   activeJobId: string | null;
   onSelect: (jobId: string) => void;
   onCreate: (entry?: CreateJobEntry) => void;
@@ -58,6 +59,7 @@ export function SidebarJobs({
   jobs,
   total,
   loadingMore = false,
+  creatingJob = false,
   activeJobId,
   onSelect,
   onCreate,
@@ -89,6 +91,10 @@ export function SidebarJobs({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [confirmDeleteId, deletingIds]);
+
+  useEffect(() => {
+    if (creatingJob && createMenuOpen) setCreateMenuOpen(false);
+  }, [creatingJob, createMenuOpen]);
 
   useEffect(() => {
     if (!createMenuOpen) return;
@@ -147,8 +153,8 @@ export function SidebarJobs({
             }
           }}
         >
-          <button type="button" className="wb-btn wb-btn-primary wb-btn-sm wb-split-main" onClick={() => onCreate('remake')}>
-            + 新建
+          <button type="button" className="wb-btn wb-btn-primary wb-btn-sm wb-split-main" disabled={creatingJob} onClick={() => onCreate('remake')}>
+            {creatingJob ? '创建中...' : '+ 新建'}
           </button>
           <button
             ref={toggleRef}
@@ -157,6 +163,7 @@ export function SidebarJobs({
             aria-label="选择新建任务类型"
             aria-haspopup="menu"
             aria-expanded={createMenuOpen}
+            disabled={creatingJob}
             onClick={() => setCreateMenuOpen((prev) => !prev)}
           >
             ▾
@@ -226,6 +233,7 @@ export function SidebarJobs({
                   }}
                   type="button"
                   role="menuitem"
+                  disabled={creatingJob}
                   onClick={() => {
                     setCreateMenuOpen(false);
                     toggleRef.current?.focus();

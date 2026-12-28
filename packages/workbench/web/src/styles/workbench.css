@@ -789,13 +789,24 @@ textarea:focus-visible,
   gap: 6px;
 }
 
-.wb-btn:hover:not(:disabled) {
+.wb-btn:hover:not(:disabled, .disabled) {
   background: var(--bg-3);
 }
 
-.wb-btn:disabled {
+.wb-btn:disabled,
+.wb-btn.disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.wb-file-btn-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.wb-file-btn-wrap:focus-within .wb-btn {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .wb-btn-primary {

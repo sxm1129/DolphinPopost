@@ -479,7 +479,7 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
               <button
                 type="button"
                 className="wb-btn wb-btn-primary wb-btn-sm"
-                disabled={actionBusy || (!shouldRetryProduce && !hasRefVideo) || missingCloneAudio}
+                disabled={actionBusy || (!chooseEditMode && !reviewRetryCost && ((!shouldRetryProduce && !hasRefVideo) || missingCloneAudio))}
                 onClick={() => void handleRetry()}
                 title={
                   missingCloneAudio

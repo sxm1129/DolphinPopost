@@ -338,38 +338,40 @@ export function ShotStrategyMatrix({
 
               {entry.policy === 'user_broll_replace' && (
                 <div className="wb-row" style={{ gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                  <input
-                    id={fileId}
-                    name={`brollVideo-${entry.shotIndex}`}
-                    type="file"
-                    accept={VIDEO_ACCEPT}
-                    disabled={controlsDisabled}
-                    style={{
-                      position: 'absolute',
-                      width: 1,
-                      height: 1,
-                      opacity: 0,
-                      overflow: 'hidden',
-                      pointerEvents: 'none',
-                    }}
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      e.target.value = '';
-                      if (file) handleUploadBroll(entry.shotIndex, file);
-                    }}
-                  />
-                  <label
-                    htmlFor={fileId}
-                    aria-disabled={controlsDisabled}
-                    className={`wb-btn wb-btn-sm${controlsDisabled ? ' disabled' : ''}`}
-                    style={{ cursor: controlsDisabled ? 'not-allowed' : 'pointer' }}
-                  >
-                    {busyShot === entry.shotIndex
-                      ? '上传校验中...'
-                      : brollAsset
-                        ? '更换实拍素材'
-                        : '+ 上传实拍视频（0 费）'}
-                  </label>
+                  <span className="wb-file-btn-wrap">
+                    <input
+                      id={fileId}
+                      name={`brollVideo-${entry.shotIndex}`}
+                      type="file"
+                      accept={VIDEO_ACCEPT}
+                      disabled={controlsDisabled}
+                      style={{
+                        position: 'absolute',
+                        width: 1,
+                        height: 1,
+                        opacity: 0,
+                        overflow: 'hidden',
+                        pointerEvents: 'none',
+                      }}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (file) handleUploadBroll(entry.shotIndex, file);
+                      }}
+                    />
+                    <label
+                      htmlFor={fileId}
+                      aria-disabled={controlsDisabled}
+                      className={`wb-btn wb-btn-sm${controlsDisabled ? ' disabled' : ''}`}
+                      style={{ cursor: controlsDisabled ? 'not-allowed' : 'pointer' }}
+                    >
+                      {busyShot === entry.shotIndex
+                        ? '上传校验中...'
+                        : brollAsset
+                          ? '更换实拍素材'
+                          : '+ 上传实拍视频（0 费）'}
+                    </label>
+                  </span>
                   {brollAsset && (
                     <span className="wb-badge wb-badge-muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                       {brollAsset.filename}
@@ -397,7 +399,7 @@ export function ShotStrategyMatrix({
       </div>
 
       <p className="wb-muted" style={{ margin: 0, fontSize: 12 }}>
-        说明：按镜头混合策略与实拍 B-roll 素材会持久化保存至任务配方（零破坏）；切点窗口聚类与拼装引擎已就绪（自动分段付费提交将结合后续真片验收开放）。
+        说明：按镜头混合策略与实拍 B-roll 素材会持久化保存至任务配方；超过 15 秒的原片将按切点自动聚类为多段窗口并在步骤②逐段核价与提交。
       </p>
     </section>
   );

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import type { ReplicationRecipe } from '../../../shared/recipe.ts';
 import type { WorkbenchPublicConfig } from '../../../shared/types.ts';
 import './ScenarioLauncher.css';
@@ -24,12 +24,16 @@ export function CaptionEraseControl({ recipe, config, disabled = false, onChange
   const cta = captionErase.endCardCta ?? { enabled: false, title: '', subtitle: '', durationSec: 2 };
   const [titleDraft, setTitleDraft] = useState(cta.title);
   const [subDraft, setSubDraft] = useState(cta.subtitle);
+  const skipBlurTitleRef = useRef<string | null>(null);
+  const skipBlurSubRef = useRef<string | null>(null);
 
   useEffect(() => {
+    skipBlurTitleRef.current = null;
     setTitleDraft(cta.title);
   }, [cta.title]);
 
   useEffect(() => {
+    skipBlurSubRef.current = null;
     setSubDraft(cta.subtitle);
   }, [cta.subtitle]);
 
@@ -177,12 +181,21 @@ export function CaptionEraseControl({ recipe, config, disabled = false, onChange
               placeholder="例如：限时体验 · 点击下方链接"
               value={titleDraft}
               disabled={disabled}
-              onChange={(e) => setTitleDraft(e.target.value)}
+              onChange={(e) => {
+                skipBlurTitleRef.current = null;
+                setTitleDraft(e.target.value);
+              }}
               onBlur={() => {
+                const skipped = skipBlurTitleRef.current;
+                skipBlurTitleRef.current = null;
+                if (skipped === titleDraft) return;
                 if (titleDraft !== cta.title) updateCta({ title: titleDraft });
               }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && titleDraft !== cta.title) updateCta({ title: titleDraft });
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && titleDraft !== cta.title) {
+                  skipBlurTitleRef.current = titleDraft;
+                  updateCta({ title: titleDraft });
+                }
               }}
             />
           </div>
@@ -198,12 +211,21 @@ export function CaptionEraseControl({ recipe, config, disabled = false, onChange
               placeholder="例如：官方正品保障 · 顺丰直发"
               value={subDraft}
               disabled={disabled}
-              onChange={(e) => setSubDraft(e.target.value)}
+              onChange={(e) => {
+                skipBlurSubRef.current = null;
+                setSubDraft(e.target.value);
+              }}
               onBlur={() => {
+                const skipped = skipBlurSubRef.current;
+                skipBlurSubRef.current = null;
+                if (skipped === subDraft) return;
                 if (subDraft !== cta.subtitle) updateCta({ subtitle: subDraft });
               }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && subDraft !== cta.subtitle) updateCta({ subtitle: subDraft });
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && subDraft !== cta.subtitle) {
+                  skipBlurSubRef.current = subDraft;
+                  updateCta({ subtitle: subDraft });
+                }
               }}
             />
           </div>

@@ -150,3 +150,44 @@ it('steps from the currently presented frame even late in its display interval',
     expect(videos.map(v => Math.floor(v.currentTime * fps))).toEqual([target, target]);
   }
 });
+
+it('[Batch 4 P1-10 & P2] exposes popup-blocked Studio link and sync/close controls outside collapsed director details, and warns on JobRelayBar when needs_iteration', async () => {
+  const { api } = await import('../api.ts');
+  const openSpy = vi.spyOn(api, 'openStudio').mockResolvedValue({ url: 'http://127.0.0.1:4444/', port: 4444 } as never);
+  const popupSpy = vi.spyOn(window, 'open').mockReturnValue(null);
+  try {
+    const job: JobRecord = {
+      id: 'job-dir-pop', title: '测试', status: 'completed', stage: 'done', autoRun: false, topic: '',
+      trimStartSec: 0, trimEndSec: 6, refVideoDurationSec: 6, anchorStrategy: 'source_edit',
+      voiceMode: 'native_host', refAudioText: '', models: { llm: '', image: '', video: 'v', videoResolution: '480P', tts: '' },
+      plan: { referenceDurationSec: 6, shotCount: 1, anchorPrompt: '', hasSplitScreen: false, beats: [], shots: [],
+        director: { mode: 'local', summary: '', scenes: [] } },
+      estimate: null, result: { outputMp4Url: '/final.mp4', refClipMp4Url: '/ref.mp4',
+        quality: { status: 'needs_iteration', checkedAt, reasons: ['切点偏差'], canApprove: false, artifactHash: 'h', composite: .4, issues: [] } },
+      errorMessage: null,
+      workDir: '/tmp/job', createdAt: checkedAt, updatedAt: checkedAt,
+    };
+    act(() => root.render(createElement(Step4Deliver, {
+      job, config: null, studioSessionActive: false, isLocked: false, onJobUpdated: vi.fn(),
+      onStudioSessionChange: vi.fn(), onDerivedJob: vi.fn(), onError: vi.fn(), onGoStep,
+    })));
+    // needs_iteration warning appears above JobRelayBar outside collapsed details
+    expect(container.querySelector('.wb-director-delivery')).toBeTruthy();
+    expect(container.textContent).toContain('继续接力派生可能将当前问题带入下游任务');
+
+    const studioBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('.wb-director-actions button'))
+      .find(b => b.textContent?.includes('在 Studio 精修'))!;
+    await act(async () => {
+      studioBtn.click();
+    });
+    const deliveryText = container.querySelector('.wb-director-delivery')!.textContent ?? '';
+    expect(deliveryText).toContain('http://127.0.0.1:4444/');
+    expect(deliveryText).toContain('弹窗已被浏览器拦截');
+    const actionLabels = Array.from(container.querySelectorAll('.wb-director-actions button')).map(b => b.textContent ?? '');
+    expect(actionLabels.some(t => t.includes('同步 Studio 最新导出'))).toBe(true);
+    expect(actionLabels.some(t => t.includes('关闭 Studio 会话'))).toBe(true);
+  } finally {
+    openSpy.mockRestore();
+    popupSpy.mockRestore();
+  }
+});

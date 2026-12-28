@@ -100,8 +100,13 @@ export function ScenarioLauncher({
   };
 
   return (
-    <div className="wb-scenario-grid-wrap" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-      <div className="wb-scenario-grid" role="group" aria-label="创作模式">
+    <div
+      className="wb-scenario-grid-wrap"
+      role="radiogroup"
+      aria-label="创作模式"
+      style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
+    >
+      <div className="wb-scenario-grid">
         {SELECTOR_ORDER.map((presetId) => {
           const preset = byId.get(presetId)!;
           const controlId = SELECTOR_IDS[presetId];

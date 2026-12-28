@@ -988,6 +988,36 @@ export function Step4Deliver({
     </>
   );
   const emptyDraftDelivery = !hasAnyVideo;
+  const blockedStudioAlert = safeBlockedStudioUrl ? (
+    <div className="wb-alert-warn wb-alert-dismissible" role="status">
+      <span>
+        弹窗已被浏览器拦截，请手动打开：{' '}
+        <a
+          href={safeBlockedStudioUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          style={{ color: 'inherit', textDecoration: 'underline' }}
+          onClick={() => {
+            externalTabOpenedRef.current = true;
+          }}
+          onAuxClick={(e) => {
+            if (e.button === 1) externalTabOpenedRef.current = true;
+          }}
+        >
+          {safeBlockedStudioUrl}
+        </a>
+      </span>
+      <button
+        type="button"
+        className="wb-alert-close"
+        aria-label="关闭弹窗提示"
+        onClick={() => setBlockedStudioUrl(null)}
+      >
+        ×
+      </button>
+    </div>
+  ) : null;
+
   const tools = emptyDraftDelivery ? (
     <div className="wb-card wb-empty-state">
       <strong className="wb-empty-title">尚未生成复刻成片</strong>
@@ -1150,35 +1180,7 @@ export function Step4Deliver({
           </div>
         </div>
 
-        {safeBlockedStudioUrl && (
-          <div className="wb-alert-warn wb-alert-dismissible" role="status">
-            <span>
-              弹窗已被浏览器拦截，请手动打开：{' '}
-              <a
-                href={safeBlockedStudioUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                style={{ color: 'inherit', textDecoration: 'underline' }}
-                onClick={() => {
-                  externalTabOpenedRef.current = true;
-                }}
-                onAuxClick={(e) => {
-                  if (e.button === 1) externalTabOpenedRef.current = true;
-                }}
-              >
-                {safeBlockedStudioUrl}
-              </a>
-            </span>
-            <button
-              type="button"
-              className="wb-alert-close"
-              aria-label="关闭弹窗提示"
-              onClick={() => setBlockedStudioUrl(null)}
-            >
-              ×
-            </button>
-          </div>
-        )}
+        {!director && blockedStudioAlert}
       </div>
 
       {hasOutput && job.anchorStrategy === 'source_edit' && job.recipe && job.recipe.layers.length > 1 && (
@@ -1238,6 +1240,29 @@ export function Step4Deliver({
       >
         {openingStudio ? '启动 Studio...' : '在 Studio 精修 ↗'}
       </button>
+      {(studioExportAvailable || hasStudioSession) && (
+        <button
+          type="button"
+          className={`wb-btn wb-btn-sm${studioExportAvailable ? ' wb-btn-primary' : ''}`}
+          disabled={isLocked || Boolean(checking) || syncingStudio || !hasOutput}
+          onClick={() => void handleSyncStudioExport()}
+        >
+          {syncingStudio
+            ? '同步中...'
+            : studioExportAvailable
+              ? '同步 Studio 最新导出（有新导出）'
+              : '同步 Studio 最新导出'}
+        </button>
+      )}
+      {!embedStudio && (safeStudioUrl || studioSessionActive) && !isLocked && (
+        <button
+          type="button"
+          className="wb-btn wb-btn-sm"
+          onClick={handleCloseStudioSession}
+        >
+          关闭 Studio 会话
+        </button>
+      )}
       {job.result?.quality?.status === 'needs_review' &&
         job.result.quality.canApprove &&
         job.result.quality.artifactHash && (
@@ -1257,18 +1282,25 @@ export function Step4Deliver({
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       {director ? (
         <DirectorDelivery key={job.id} report={job.result?.quality} scenes={director.scenes}
-          comparison={comparison} download={download} actions={directorActions} onSeek={seekBoth}>
+          comparison={comparison} download={download} actions={directorActions} notice={blockedStudioAlert} onSeek={seekBoth}>
           {tools}
         </DirectorDelivery>
       ) : tools}
 
       {job.result?.outputMp4Url && onDerivedJob && (
-        <JobRelayBar
-          jobId={job.id}
-          disabled={isLocked}
-          onDerivedJob={onDerivedJob}
-          onError={onError}
-        />
+        <>
+          {deliveryBlocked && (
+            <div className="wb-alert-warn" role="status">
+              当前成片质检未通过（待修改），继续接力派生可能将当前问题带入下游任务。
+            </div>
+          )}
+          <JobRelayBar
+            jobId={job.id}
+            disabled={isLocked}
+            onDerivedJob={onDerivedJob}
+            onError={onError}
+          />
+        </>
       )}
 
       {embedStudio && safeStudioUrl && !isLocked && (

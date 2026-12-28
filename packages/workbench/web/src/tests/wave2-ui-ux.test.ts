@@ -291,7 +291,7 @@ it('blocks DirectorStart submit and vision consent while trim is dirty, and supp
     onJobUpdated: vi.fn(),
     onError: vi.fn(),
   })));
-  expect(container.querySelector('[aria-label="创作模式"]')?.getAttribute('role')).toBe('group');
+  expect(container.querySelector('[aria-label="创作模式"]')?.getAttribute('role')).toBe('radiogroup');
   const remakeRadio = container.querySelector<HTMLInputElement>('#step1-remake')!;
   remakeRadio.focus();
   act(() => remakeRadio.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));

@@ -1022,8 +1022,14 @@ export function Step1Inputs({
       }}
       onFreeEdit={() => {
         if (simple) {
-          setSimple(false);
-          if (!jobRef.current.recipe) return;
+          if (!jobRef.current.recipe) {
+            setSimple(false);
+            return;
+          }
+          void switchEditMode(true, { editTarget: 'auto', recipe: null }).then((ok) => {
+            if (ok && mountedRef.current) setSimple(false);
+          });
+          return;
         }
         void switchEditMode(true, jobRef.current.recipe ? { editTarget: 'auto', recipe: null } : undefined);
       }}
