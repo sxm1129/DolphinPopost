@@ -24,7 +24,7 @@
  *   MAAS_SEND_IDEMPOTENCY_KEY When "1", send Idempotency-Key: <reqHash> on POST submits
  */
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { extname } from 'node:path';
 import {
   DEFAULT_LOCK_STALE_MS,
@@ -43,6 +43,7 @@ import {
   extractMediaUrl,
   fetchWithSafeRedirects,
   fingerprintMediaRef,
+  inspectSidecar,
   isMainModule,
   isTransientHttpStatus,
   isTransientNetworkError,
@@ -171,6 +172,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
     MAX_SAFE_TEXT_BYTES,
   );
   const sendIdempotencyKey = env.MAAS_SEND_IDEMPOTENCY_KEY === '1';
+  const allowForceRetry = env.MAAS_FORCE_RETRY === '1';
   const responseFormat = TTS_FORMAT_BY_EXT[extname(outWav).toLowerCase()] || 'wav';
 
   let refAudioFingerprint = null;
@@ -268,50 +270,35 @@ export async function runTts(argv, env = process.env, deps = {}) {
 
     let jobId = null;
     let jobState = null;
-    if (existsSync(jobFile)) {
-      let saved;
-      try {
-        saved = JSON.parse(readFileSync(jobFile, 'utf8'));
-      } catch (err) {
-        return {
-          exitCode: 1,
-          stderr: redactSecret(
-            `OUTCOME_UNKNOWN: Existing job sidecar ${jobFile} is unreadable or corrupted (check upstream history or remove it explicitly before retrying): ${formatErrorDetail(err)}`,
-            apiKey,
-          ),
-        };
-      }
-      const savedJobId = extractJobId({ job_id: saved?.jobId });
-      if (
-        !saved ||
-        typeof saved !== 'object' ||
-        Array.isArray(saved) ||
-        typeof saved.reqHash !== 'string' ||
-        !saved.reqHash ||
-        !savedJobId
-      ) {
-        return {
-          exitCode: 1,
-          stderr: redactSecret(
-            `OUTCOME_UNKNOWN: Existing job sidecar ${jobFile} is missing valid jobId/reqHash fields (check upstream history or remove it explicitly before retrying)`,
-            apiKey,
-          ),
-        };
-      }
-      if (saved.reqHash === reqHash) {
-        jobId = savedJobId;
-        const savedCreatedAtMs = Date.parse(saved.createdAt);
-        const savedFirstMissAtMs = Date.parse(saved.firstMissAt);
-        jobState = {
-          jobId,
-          reqHash,
-          model: typeof saved.model === 'string' && saved.model ? saved.model : model,
-          createdAt: Number.isFinite(savedCreatedAtMs) ? saved.createdAt : new Date(nowImpl()).toISOString(),
-          hasSeenJob: Boolean(saved.hasSeenJob),
-          pollMisses: nonNegativeInt(saved.pollMisses, 0),
-          ...(Number.isFinite(savedFirstMissAtMs) ? { firstMissAt: saved.firstMissAt } : {}),
-        };
-      }
+    let readyTtsDownload = null;
+    const ttsSidecar = inspectSidecar(jobFile, reqHash, { allowForceRetry });
+    if (
+      ttsSidecar.state === 'invalid' ||
+      ttsSidecar.state === 'corrupt' ||
+      ttsSidecar.state === 'submitting' ||
+      ttsSidecar.state === 'mismatch'
+    ) {
+      return {
+        exitCode: 1,
+        stderr: redactSecret(`OUTCOME_UNKNOWN: ${ttsSidecar.reason}`, apiKey),
+      };
+    }
+    if (ttsSidecar.state === 'ready_to_download') {
+      readyTtsDownload = ttsSidecar.saved;
+    } else if (ttsSidecar.state === 'resume') {
+      const saved = ttsSidecar.saved;
+      jobId = ttsSidecar.jobId;
+      const savedCreatedAtMs = Date.parse(saved.createdAt);
+      const savedFirstMissAtMs = Date.parse(saved.firstMissAt);
+      jobState = {
+        jobId,
+        reqHash,
+        model: typeof saved.model === 'string' && saved.model ? saved.model : model,
+        createdAt: Number.isFinite(savedCreatedAtMs) ? saved.createdAt : new Date(nowImpl()).toISOString(),
+        hasSeenJob: Boolean(saved.hasSeenJob),
+        pollMisses: nonNegativeInt(saved.pollMisses, 0),
+        ...(Number.isFinite(savedFirstMissAtMs) ? { firstMissAt: saved.firstMissAt } : {}),
+      };
     }
 
     const persistJobState = (strict) => {
@@ -326,6 +313,42 @@ export async function runTts(argv, env = process.env, deps = {}) {
         throw err;
       }
     };
+
+    if (readyTtsDownload) {
+      const savedTaskId = extractJobId({ job_id: readyTtsDownload.jobId });
+      if (readyTtsDownload.mediaUrl) {
+        try {
+          await downloadAudio(readyTtsDownload.mediaUrl, nowImpl() + timeoutMs);
+          removeIfExists(jobFile);
+          return { exitCode: 0, stderr: '' };
+        } catch (err) {
+          const status = err && typeof err === 'object' ? err.status : undefined;
+          if (!savedTaskId || (status !== 403 && status !== 404 && status !== 410)) {
+            return {
+              exitCode: 1,
+              stderr: redactSecret(
+                `TTS audio download retry failed (OUTCOME_UNKNOWN: receipt preserved at ${jobFile}; do not re-submit automatically): ${formatErrorDetail(err)}`,
+                apiKey,
+              ),
+            };
+          }
+        }
+      }
+      if (savedTaskId) {
+        const savedCreatedAtMs = Date.parse(readyTtsDownload.createdAt);
+        jobId = savedTaskId;
+        jobState = {
+          jobId: savedTaskId,
+          reqHash,
+          model: typeof readyTtsDownload.model === 'string' && readyTtsDownload.model ? readyTtsDownload.model : model,
+          createdAt: Number.isFinite(savedCreatedAtMs) ? readyTtsDownload.createdAt : new Date(nowImpl()).toISOString(),
+          ...(readyTtsDownload.mediaUrl ? { mediaUrl: readyTtsDownload.mediaUrl } : {}),
+          fallbackFromReady: true,
+          hasSeenJob: false,
+          pollMisses: 0,
+        };
+      }
+    }
 
     if (!jobId) {
       const body = {
@@ -364,6 +387,22 @@ export async function runTts(argv, env = process.env, deps = {}) {
         'Content-Type': 'application/json',
         ...(sendIdempotencyKey ? { 'Idempotency-Key': reqHash } : {}),
       };
+      writeFileAtomic(
+        jobFile,
+        Buffer.from(
+          JSON.stringify(
+            {
+              state: 'submitting',
+              reqHash,
+              model,
+              pid: process.pid,
+              createdAt: new Date(nowImpl()).toISOString(),
+            },
+            null,
+            2,
+          ),
+        ),
+      );
       let res;
       try {
         res = await fetchSafe(`${baseUrl}/v1/audio/speech`, {
@@ -373,9 +412,16 @@ export async function runTts(argv, env = process.env, deps = {}) {
         });
       } catch (err) {
         if (err && typeof err === 'object' && err.retryable === false) {
-          throw err;
+          return {
+            exitCode: 1,
+            stderr: redactSecret(
+              `TTS submit failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; submitting sentinel preserved at ${jobFile}, remove it after reconciliation or retry with MAAS_FORCE_RETRY=1): ${formatErrorDetail(err)}`,
+              apiKey,
+            ),
+          };
         }
         if (isPreConnectError(err)) {
+          removeIfExists(jobFile);
           return {
             exitCode: 1,
             stderr: redactSecret(`TTS submit could not connect: ${formatErrorDetail(err)}`, apiKey),
@@ -398,6 +444,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
             stderr: `TTS failed HTTP ${res.status} (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${safeSnippet(errRaw, 300, apiKey)}`,
           };
         }
+        removeIfExists(jobFile);
         return { exitCode: 1, stderr: `TTS failed HTTP ${res.status}: ${safeSnippet(errRaw, 300, apiKey)}` };
       }
 
@@ -447,6 +494,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
 
       const createdStatus = typeof created?.status === 'string' ? created.status.trim().toLowerCase() : '';
       if (TERMINAL_FAIL_STATES.has(createdStatus)) {
+        removeIfExists(jobFile);
         return { exitCode: 1, stderr: `TTS request failed: ${safeSnippet(JSON.stringify(created?.error || created), 200, apiKey)}` };
       }
 
@@ -469,13 +517,31 @@ export async function runTts(argv, env = process.env, deps = {}) {
 
       const inlineUrl = extractMediaUrl(created, 'audio_url');
       if (inlineUrl && (!createdStatus || TERMINAL_SUCCESS_STATES.has(createdStatus))) {
+        const taskId = extractJobId(created);
+        writeFileAtomic(
+          jobFile,
+          Buffer.from(
+            JSON.stringify(
+              {
+                state: 'ready_to_download',
+                reqHash,
+                model,
+                ...(taskId ? { jobId: taskId } : {}),
+                mediaUrl: inlineUrl,
+                createdAt: new Date(nowImpl()).toISOString(),
+              },
+              null,
+              2,
+            ),
+          ),
+        );
         try {
           await downloadAudio(inlineUrl, nowImpl() + timeoutMs);
         } catch (err) {
           return {
             exitCode: 1,
             stderr: redactSecret(
-              `TTS audio was generated but downloading the result failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${formatErrorDetail(err)}`,
+              `TTS audio was generated but downloading the result failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; receipt preserved at ${jobFile}): ${formatErrorDetail(err)}`,
               apiKey,
             ),
           };
@@ -486,7 +552,10 @@ export async function runTts(argv, env = process.env, deps = {}) {
 
       jobId = extractJobId(created);
       if (!jobId) {
-        return { exitCode: 1, stderr: `TTS JSON response missing job id: ${safeSnippet(text, 200, apiKey)}` };
+        return {
+          exitCode: 1,
+          stderr: `TTS JSON response missing job id (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; submitting sentinel preserved at ${jobFile}, remove it after reconciliation or retry with MAAS_FORCE_RETRY=1): ${safeSnippet(text, 200, apiKey)}`,
+        };
       }
 
       jobState = {
@@ -515,6 +584,14 @@ export async function runTts(argv, env = process.env, deps = {}) {
           );
           if (pollRes.status === 410) {
             const pollText = await readResponseTextLimited(pollRes, jsonMaxBytes).catch(() => '');
+            if (jobState.fallbackFromReady) {
+              return {
+                fatal: {
+                  exitCode: 1,
+                  stderr: `TTS download fallback poll returned HTTP 410 (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; receipt preserved at ${jobFile}): ${safeSnippet(pollText, 200, apiKey)}`,
+                },
+              };
+            }
             removeIfExists(jobFile);
             return {
               fatal: {
@@ -534,6 +611,14 @@ export async function runTts(argv, env = process.env, deps = {}) {
             // Require >=3 misses AND grace elapsed from first miss even before the first HTTP 200.
             const shouldDelete = jobState.pollMisses >= 3 && missAgeMs >= poll404GraceMs;
             if (shouldDelete) {
+              if (jobState.fallbackFromReady) {
+                return {
+                  fatal: {
+                    exitCode: 1,
+                    stderr: `TTS download fallback poll returned HTTP 404 (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; receipt preserved at ${jobFile}): ${safeSnippet(pollText, 200, apiKey)}`,
+                  },
+                };
+              }
               removeIfExists(jobFile);
               return {
                 fatal: {
@@ -542,7 +627,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
                 },
               };
             }
-            persistJobState(false);
+            if (!jobState.fallbackFromReady) persistJobState(false);
             const snippet = safeSnippet(pollText, 200, apiKey);
             const retryAfterMs = parseRetryAfterMs(pollRes.headers?.get?.('retry-after'), nowImpl());
             const err = createHttpError(
@@ -571,10 +656,12 @@ export async function runTts(argv, env = process.env, deps = {}) {
           } catch {
             return { fatal: { exitCode: 1, stderr: `TTS poll response is not valid JSON: ${safeSnippet(pollText, 200, apiKey)}` } };
           }
-          if (!jobState.hasSeenJob || jobState.pollMisses !== 0 || jobState.firstMissAt) {
+          if (!jobState.hasSeenJob || jobState.pollMisses !== 0 || jobState.firstMissAt || jobState.fallbackFromReady) {
             jobState.hasSeenJob = true;
             jobState.pollMisses = 0;
             delete jobState.firstMissAt;
+            delete jobState.fallbackFromReady;
+            delete jobState.mediaUrl;
             persistJobState(false);
           }
           return { state };

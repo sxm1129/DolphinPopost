@@ -16,6 +16,8 @@ const CONTENT_TYPES: Readonly<Record<string, string>> = {
 
 /** What a scene's page may do (the same policy the renderer sends, render/session.ts SCENE_POLICY): no connection of any kind. */
 const SCENE_POLICY = "default-src 'self' data: blob: 'unsafe-inline'; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'";
+/** Strict sandbox policy for HTML served on the privileged Studio shell origin: zero scripts, opaque origin. */
+export const SHELL_HTML_SANDBOX_POLICY = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: blob:; sandbox";
 const SVG_POLICY = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 
 /** The extension of a file name, with its dot, as node:path's extname gives it ("" for ".hidden"). */
@@ -71,7 +73,13 @@ export const parseRange = (header: string | undefined, size: number): ByteRange 
 const NO_STORE = { 'cache-control': 'no-store' };
 
 /** Sends a file (GET or HEAD), honouring a single byte range. Answers 404 when it is not a readable file. */
-export const sendFile = async (rt: Runtime, req: IncomingMessage, res: ServerResponse, file: string): Promise<void> => {
+export const sendFile = async (
+  rt: Runtime,
+  req: IncomingMessage,
+  res: ServerResponse,
+  file: string,
+  opts: { sandboxHtml?: boolean } = {},
+): Promise<void> => {
   const info = await rt.fs.stat(file).catch(() => null);
   if (!info?.isFile) {
     res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...NO_STORE }).end('Not found: ' + rt.path.basename(file));
@@ -81,7 +89,7 @@ export const sendFile = async (rt: Runtime, req: IncomingMessage, res: ServerRes
   const range = parseRange(req.headers.range, size);
   const type = contentType(file);
   const cspHeaders = type.startsWith('text/html')
-    ? { 'content-security-policy': SCENE_POLICY }
+    ? { 'content-security-policy': opts.sandboxHtml ? SHELL_HTML_SANDBOX_POLICY : SCENE_POLICY }
     : type === 'image/svg+xml'
       ? { 'content-security-policy': SVG_POLICY }
       : {};

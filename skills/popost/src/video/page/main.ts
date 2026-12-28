@@ -9,6 +9,7 @@ import { sceneFacts } from './fit';
 import { layoutOf } from './layout';
 import { prepareScene, SceneLoadError, type SceneNode } from './scene';
 import { clampFrame, segmentsAt } from '../timeline/frame';
+import { nativeFootage } from '../preview/shell/footage';
 
 const readData = (): PageData => {
   const el = document.getElementById('popost-data');
@@ -166,6 +167,171 @@ const drawnMarkup = (stage: HTMLElement): string => {
   return copy.innerHTML;
 };
 
+const readShellOrigin = (): string | null => {
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="popost-shell-origin"]');
+  const value = meta?.content?.trim() ?? '';
+  if (!value) return null;
+  try {
+    const parsed = new URL(value);
+    return parsed.origin === value && (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? value : null;
+  } catch {
+    return null;
+  }
+};
+
+const collectVisibleSlots = (r: PageData['resolved'], frame: number) => {
+  const segment = r.segments.find((s) => frame >= s.start && frame < s.end);
+  if (!segment) return [];
+  const out: { selection: { kind: 'slot'; id: string; name: string }; box: [number, number, number, number]; value: string; image: boolean }[] = [];
+  for (const scene of Array.from(document.querySelectorAll<HTMLIFrameElement>('iframe'))) {
+    const doc = scene.contentDocument, win = scene.contentWindow;
+    if (!doc || !win) continue;
+    if (scene.parentElement?.dataset.segment !== segment.id) continue;
+    const outer = scene.getBoundingClientRect();
+    if (!outer.width || !outer.height) continue;
+    if (win.getComputedStyle(scene).visibility === 'hidden') continue;
+    for (const node of Array.from(doc.querySelectorAll<HTMLElement>('[data-slot]'))) {
+      let visible = true, opacity = 1;
+      for (let el: Element | null = node; el; el = el.parentElement) {
+        const style = win.getComputedStyle(el);
+        opacity *= Number(style.opacity);
+        if (style.display === 'none' || style.visibility === 'hidden') visible = false;
+      }
+      const rect = node.getBoundingClientRect();
+      if (!visible || opacity < 0.1 || !rect.width || !rect.height || rect.right <= 0 || rect.bottom <= 0 || rect.left >= scene.clientWidth || rect.top >= scene.clientHeight) continue;
+      const name = node.dataset.slot;
+      if (!name) continue;
+      out.push({
+        selection: { kind: 'slot', id: segment.id, name },
+        box: [
+          (outer.left + rect.left * outer.width / (scene.clientWidth || r.canvas.width)) / r.canvas.width,
+          (outer.top + rect.top * outer.height / (scene.clientHeight || r.canvas.height)) / r.canvas.height,
+          rect.width / r.canvas.width,
+          rect.height / r.canvas.height,
+        ],
+        value: node.tagName === 'IMG' ? node.getAttribute('src') ?? '' : node.textContent ?? '',
+        image: node.tagName === 'IMG',
+      });
+    }
+  }
+  return out;
+};
+
+const attachShellBridge = (page: PopostVideoPage, data: PageData, shellOrigin: string): void => {
+  const r = data.resolved;
+  const post = (msg: Record<string, unknown>): void => window.parent.postMessage(msg, shellOrigin);
+  let footage: ReturnType<typeof nativeFootage> | undefined;
+  let savedPreviewStyles = new Map<HTMLElement, string>();
+  let latestApplyReqId = 0;
+  const restorePreview = (): void => {
+    savedPreviewStyles.forEach((css, el) => { el.style.cssText = css; });
+    savedPreviewStyles = new Map();
+  };
+  const fitText = (req: Record<string, unknown>): number | null => {
+    const trackId = typeof req.trackId === 'string' ? req.trackId : '';
+    const text = typeof req.text === 'string' ? req.text : '';
+    const width = Number(req.width), height = Number(req.height), maximum = Number(req.maxFontSize), letterSpacing = Number(req.letterSpacing);
+    if (!trackId || !Number.isFinite(width) || !Number.isFinite(height) || !Number.isFinite(maximum)) return null;
+    const original = document.querySelector<HTMLElement>('[data-item="' + CSS.escape(trackId) + '"] > div');
+    if (!original) return null;
+    const probe = original.cloneNode(false) as HTMLElement;
+    probe.textContent = text;
+    Object.assign(probe.style, { position: 'fixed', left: '0', top: '0', width: width + 'px', height: 'auto', visibility: 'hidden', transform: 'none' });
+    document.body.append(probe);
+    const fits = (size: number): boolean => {
+      probe.style.fontSize = size + 'px';
+      probe.style.letterSpacing = (Number.isFinite(letterSpacing) ? letterSpacing : 0) * size + 'px';
+      return probe.scrollHeight <= height + 0.5 && probe.scrollWidth <= width + 0.5;
+    };
+    try {
+      if (fits(maximum)) return null;
+      let low = 1, high = maximum;
+      for (let i = 0; i < 16; i++) {
+        const mid = (low + high) / 2;
+        if (fits(mid)) low = mid;
+        else high = mid;
+      }
+      return Math.floor(low * 100) / 100 / r.canvas.height;
+    } finally {
+      probe.remove();
+    }
+  };
+  window.addEventListener('message', (event) => {
+    if (event.source !== window.parent || event.origin !== shellOrigin) return;
+    const msg = event.data as Record<string, unknown> | null;
+    if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
+    const reqId = typeof msg.reqId === 'number' ? msg.reqId : 0;
+    if (msg.type === 'popost:prepare') {
+      const frame = typeof msg.frame === 'number' ? msg.frame : 0;
+      const run = page.preparePreview?.(frame) ?? page.prepare();
+      void run.then(() => null, (e: unknown) => (e instanceof Error ? e.message : String(e))).then((error) => {
+        if (!footage) footage = nativeFootage(document, r, (file) => post({ type: 'popost:footage-error', file }));
+        post({ type: 'popost:prepared', reqId, error });
+      });
+    } else if (msg.type === 'popost:apply') {
+      if (reqId < latestApplyReqId) return;
+      latestApplyReqId = reqId;
+      const frame = typeof msg.frame === 'number' ? msg.frame : 0;
+      const playing = msg.playing === true;
+      const speed = typeof msg.speed === 'number' && Number.isFinite(msg.speed) ? msg.speed : 1;
+      const run = page.preparePreview?.(frame) ?? Promise.resolve();
+      void run.then(async () => {
+        if (reqId !== latestApplyReqId) return;
+        if (playing && page.previewFrame && footage && !footage.needsPictures()) page.previewFrame(frame);
+        else page.applyFrame(frame);
+        footage?.sync(frame, playing, speed);
+        await page.settle();
+      }).then(() => null, (e: unknown) => (e instanceof Error ? e.message : String(e))).then((error) => {
+        if (reqId !== latestApplyReqId) return;
+        post({ type: 'popost:applied', reqId, frame, error, slots: collectVisibleSlots(r, frame) });
+      });
+    } else if (msg.type === 'popost:scan-slot-frames') {
+      const segmentId = typeof msg.segmentId === 'string' ? msg.segmentId : '';
+      const restoreFrame = typeof msg.restoreFrame === 'number' ? msg.restoreFrame : 0;
+      const segment = r.segments.find((s) => s.id === segmentId);
+      if (!segment || segment.base.kind !== 'scene') {
+        post({ type: 'popost:slot-frames', reqId, segmentId, frames: [] });
+        return;
+      }
+      const sceneDoc = document.querySelector<HTMLIFrameElement>('[data-segment="' + CSS.escape(segmentId) + '"] > iframe')?.contentDocument;
+      if (!sceneDoc || sceneDoc.URL === 'about:blank' || sceneDoc.readyState !== 'complete') {
+        post({ type: 'popost:slot-frames', reqId, segmentId, frames: null });
+        return;
+      }
+      const frames = new Map<string, number>();
+      try {
+        for (let i = 0; i <= 32; i++) {
+          const sample = Math.min(segment.end - 1, segment.start + Math.floor((segment.end - segment.start) * i / 33));
+          page.applyFrame(sample);
+          for (const slot of collectVisibleSlots(r, sample)) {
+            if (!frames.has(slot.selection.name)) frames.set(slot.selection.name, sample);
+          }
+        }
+      } finally {
+        page.applyFrame(restoreFrame);
+      }
+      post({ type: 'popost:slot-frames', reqId, segmentId, frames: [...frames.entries()] });
+    } else if (msg.type === 'popost:preview-move') {
+      const ids = Array.isArray(msg.ids) ? msg.ids.filter((id): id is string => typeof id === 'string') : [];
+      const box = msg.box;
+      if (!Array.isArray(box) || box.length !== 4 || !box.every((n) => typeof n === 'number' && Number.isFinite(n))) return;
+      const [x, y, w, h] = box as [number, number, number, number];
+      for (const id of ids) {
+        const el = document.querySelector<HTMLElement>('[data-item="' + CSS.escape(id) + '"]');
+        if (!el) continue;
+        if (!savedPreviewStyles.has(el)) savedPreviewStyles.set(el, el.style.cssText);
+        Object.assign(el.style, { left: x * r.canvas.width + 'px', top: y * r.canvas.height + 'px', width: w * r.canvas.width + 'px', height: h * r.canvas.height + 'px' });
+      }
+    } else if (msg.type === 'popost:preview-restore') {
+      restorePreview();
+    } else if (msg.type === 'popost:fit-text') {
+      post({ type: 'popost:text-fitted', reqId, fittedSize: fitText(msg) });
+    }
+  });
+  window.addEventListener('beforeunload', () => footage?.dispose());
+  post({ type: 'popost:ready', ok: true });
+};
+
 const start = (): void => {
   const data = readData();
   const r = data.resolved;
@@ -203,6 +369,8 @@ const start = (): void => {
   };
   page.applyFrame(0);
   window.__popostVideo = page;
+  const shellOrigin = readShellOrigin();
+  if (shellOrigin && window.parent !== window) attachShellBridge(page, data, shellOrigin);
 };
 
 start();

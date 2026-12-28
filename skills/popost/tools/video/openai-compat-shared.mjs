@@ -8,6 +8,7 @@ import {
   closeSync,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -1807,6 +1808,101 @@ export function acquireJobLock(lockPath, opts = {}) {
   lockErr.code = 'JOB_LOCKED';
   lockErr.retryable = false;
   throw lockErr;
+}
+
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+const errDetail = (err) => {
+  const message = err instanceof Error ? err.message : String(err);
+  const code = err && typeof err === 'object' && typeof err.code === 'string' && err.code.trim() ? err.code.trim() : '';
+  return code && !message.includes(code) ? `${code}: ${message}` : message;
+};
+
+/**
+ * Inspect an existing adapter sidecar fail-closed.
+ * - Rejects directories, symlinks, and other non-regular files (prevents EISDIR/symlink bypasses).
+ * - Preserves `submitting` sentinels (blocks automatic re-billing unless `allowForceRetry` is explicitly enabled).
+ * - Resumes `ready_to_download` receipts for identical `reqHash` without re-submitting.
+ * - Fails closed on mismatched `reqHash` or `quoteHash` rather than overwriting an existing receipt.
+ */
+export function inspectSidecar(sidecarPath, reqHash, opts = {}) {
+  const { quoteHash = null, allowForceRetry = false } = opts;
+  const st = lstatSync(sidecarPath, { throwIfNoEntry: false });
+  if (!st) return { state: 'missing' };
+  if (!st.isFile()) {
+    return {
+      state: 'invalid',
+      reason: `Existing job sidecar ${sidecarPath} is not a regular file (check upstream history or remove it explicitly before retrying)`,
+    };
+  }
+  let saved;
+  try {
+    saved = JSON.parse(readFileSync(sidecarPath, 'utf8'));
+  } catch (err) {
+    return {
+      state: 'corrupt',
+      reason: `Existing job sidecar ${sidecarPath} is unreadable or corrupted (check upstream history or remove it explicitly before retrying): ${errDetail(err)}`,
+    };
+  }
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+    return {
+      state: 'corrupt',
+      reason: `Existing job sidecar ${sidecarPath} is not a valid JSON object (check upstream history or remove it explicitly before retrying)`,
+    };
+  }
+  if (saved.state === 'submitting') {
+    if (allowForceRetry) return { state: 'missing', forced: true };
+    return {
+      state: 'submitting',
+      saved,
+      reason: `Existing job sidecar ${sidecarPath} marks an in-flight/ambiguous submission (OUTCOME_UNKNOWN: check upstream history before removing it or retrying with MAAS_FORCE_RETRY=1)`,
+    };
+  }
+  if (saved.state === 'ready_to_download') {
+    const savedJobId = extractJobId({ job_id: saved.jobId });
+    const hasMediaUrl = typeof saved.mediaUrl === 'string' && saved.mediaUrl.length > 0;
+    if (typeof saved.reqHash !== 'string' || !saved.reqHash || (!hasMediaUrl && !savedJobId)) {
+      return {
+        state: 'corrupt',
+        reason: `Existing download sidecar ${sidecarPath} is missing valid mediaUrl/jobId or reqHash fields (check upstream history or remove it explicitly before retrying)`,
+      };
+    }
+    if (saved.reqHash !== reqHash) {
+      return {
+        state: 'mismatch',
+        saved,
+        reason: `Existing download sidecar ${sidecarPath} belongs to a different request (check upstream history or remove it explicitly before retrying)`,
+      };
+    }
+    return { state: 'ready_to_download', saved, jobId: savedJobId || null };
+  }
+  const savedJobId = extractJobId({ job_id: saved.jobId });
+  if (typeof saved.reqHash !== 'string' || !saved.reqHash || !savedJobId) {
+    return {
+      state: 'corrupt',
+      reason: `Existing job sidecar ${sidecarPath} is missing valid jobId/reqHash fields (check upstream history or remove it explicitly before retrying)`,
+    };
+  }
+  if (saved.quoteHash !== undefined && (typeof saved.quoteHash !== 'string' || !SHA256_HEX_RE.test(saved.quoteHash))) {
+    return {
+      state: 'corrupt',
+      reason: `Existing job sidecar ${sidecarPath} has an invalid quoteHash field (check upstream history or remove it explicitly before retrying)`,
+    };
+  }
+  if ((quoteHash && saved.quoteHash !== quoteHash) || (saved.quoteHash && saved.reqHash !== reqHash)) {
+    return {
+      state: 'mismatch',
+      saved,
+      reason: `Existing job sidecar ${sidecarPath} does not match this quote or input (check upstream history or remove it explicitly before retrying)`,
+    };
+  }
+  if (saved.reqHash !== reqHash) {
+    return {
+      state: 'mismatch',
+      saved,
+      reason: `Existing job sidecar ${sidecarPath} belongs to a different request (check upstream history or remove it explicitly before retrying)`,
+    };
+  }
+  return { state: 'resume', saved, jobId: savedJobId };
 }
 
 export function writeFileAtomic(destPath, buf) {

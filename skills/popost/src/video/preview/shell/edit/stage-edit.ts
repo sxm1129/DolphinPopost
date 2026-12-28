@@ -7,7 +7,8 @@
 import { mountInlineEdit } from './inline';
 import type { Store, View } from '../app';
 import { h, placeBox } from '../dom';
-import { slotFrame, visibleSlots } from '../studio/scene-selection';
+import { slotFrame, visibleSlots, sceneSlotFrames } from '../studio/scene-selection';
+import { getStageBridge } from '../stage-bridge';
 import { boxAt } from '../../../presets/window';
 import { itemsAt } from '../model';
 import type { EditActions } from './controller';
@@ -71,27 +72,15 @@ const readoutText = (b: Box4, W: number, H: number): string => {
 };
 
 /** Moves the page's elements of a target while dragging, and puts their style back when the edit is refused. */
-const pagePreview = (iframe: HTMLIFrameElement, store: Store) => {
-  let saved = new Map<HTMLElement, string>();
-  return {
-    move: (t: Target, box: Box4): void => {
-      const doc = iframe.contentDocument;
-      const { W, H } = canvasOf(store.get());
-      for (const id of itemIds(store.get(), t)) {
-        const el = doc?.querySelector<HTMLElement>('[data-item="' + CSS.escape(id) + '"]');
-        if (!el) continue;
-        if (!saved.has(el)) saved.set(el, el.style.cssText);
-        Object.assign(el.style, { left: box[0] * W + 'px', top: box[1] * H + 'px', width: box[2] * W + 'px', height: box[3] * H + 'px' });
-      }
-    },
-    restore: (): void => {
-      saved.forEach((css, el) => { el.style.cssText = css; });
-      saved = new Map();
-    },
-    /** The page was loaded again: the elements kept are gone. */
-    forget: (): void => { saved = new Map(); },
-  };
-};
+const pagePreview = (iframe: HTMLIFrameElement, store: Store) => ({
+  move: (t: Target, box: Box4): void => {
+    getStageBridge(iframe)?.previewMove(itemIds(store.get(), t), box);
+  },
+  restore: (): void => {
+    getStageBridge(iframe)?.previewRestore();
+  },
+  forget: (): void => undefined,
+});
 
 const canvasOf = (v: View): { W: number; H: number } => ({ W: v.state?.resolved?.canvas.width ?? 1, H: v.state?.resolved?.canvas.height ?? 1 });
 
@@ -147,7 +136,13 @@ export const mountStageEdit = (frameBox: HTMLElement, iframe: HTMLIFrameElement,
     const v=store.get();drawBox(ui,v,drag && !drag.moved ? undefined : pending?.box);
     const picked=v.pinned; const slot=picked?.kind==='slot'?visibleSlots(iframe,store).find(s=>s.selection.id===picked.id&&s.selection.name===picked.name):undefined;
     if(picked?.kind==='slot'&&revealPending&&document.body.dataset.ready==='1'){
-      revealPending=false;const frame=slotFrame(iframe,store,picked);if(frame===undefined){edit.select(null);return;}if(frame!==v.frame){edit.reveal(picked,frame);return;}
+      const scanned=sceneSlotFrames(iframe,store,picked.id);
+      if(slot||scanned){
+        revealPending=false;
+        const frame=slot?v.frame:slotFrame(iframe,store,picked);
+        if(frame===undefined){edit.select(null);return;}
+        if(frame!==v.frame){edit.reveal(picked,frame);return;}
+      }
     }
     slotOutline.hidden=!slot;if(slot){placeBox(slotOutline,slot.box);slotOutline.firstElementChild!.textContent=slot.image?(v.lang==='zh'?'图片':'Image'):slot.value.slice(0,40);}
   };
@@ -216,6 +211,7 @@ export const mountStageEdit = (frameBox: HTMLElement, iframe: HTMLIFrameElement,
     if (!drag && (v.state !== prev.state || v.pinned !== prev.pinned || v.frame !== prev.frame)) draw();
   });
   iframe.addEventListener('frameapplied', draw);
+  document.addEventListener('studio:slots-ready', draw);
   new ResizeObserver(draw).observe(frameBox);
   draw();
   return {

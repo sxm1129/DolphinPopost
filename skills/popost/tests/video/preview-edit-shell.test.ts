@@ -105,10 +105,11 @@ describe.skipIf(!chrome)('preview shell in edit mode (Chrome)', () => {
     await area.fill('Edited title');
     await area.press('Tab');
     await expect.poll(async () => ((await read()).tracks[0] as TextTrack).text, { timeout: 10_000 }).toBe('Edited title');
-    await page.waitForFunction(() => {
-      const doc = document.querySelector<HTMLIFrameElement>('#page')?.contentDocument;
-      return doc?.querySelector('[data-item="title"]')?.textContent === 'Edited title' && document.body.dataset.ready === '1' && document.body.dataset.applied === '10';
-    }, undefined, { timeout: 10_000 });
+    await expect.poll(async () => {
+      const ready = await page.evaluate(() => document.body.dataset.ready === '1' && document.body.dataset.applied === '10');
+      if (!ready) return null;
+      return stage().evaluate(() => document.querySelector('[data-item="title"]')?.textContent ?? null);
+    }, { timeout: 10_000 }).toBe('Edited title');
     expect(await stage().evaluate(() => document.querySelector<HTMLElement>('[data-item="title"]')?.style.display)).toBe('flex');
     expect(await page.locator('#edit-status').textContent()).toBe('Saved: title.text');
   });

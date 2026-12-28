@@ -41,7 +41,7 @@ describe.skipIf(!chrome)('on-demand preview scenes', () => {
       const full = await browser.newPage();
       const loaded: string[] = [];
       full.on('request', (request) => { if (/\/project\/(first|second)\.html$/.test(request.url())) loaded.push(request.url()); });
-      await full.goto(preview.url + 'page');
+      await full.goto(preview.stageUrl! + 'page');
       await full.evaluate(async () => { await window.__popostVideo!.prepare(); window.__popostVideo!.applyFrame(35); await window.__popostVideo!.settle(); });
       expect(loaded.filter((url) => /\/(first|second)\.html$/.test(url))).toHaveLength(2);
       const rendered = full.frames().find((frame) => frame.url().endsWith('/second.html'))!;

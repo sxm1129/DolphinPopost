@@ -1,16 +1,15 @@
 /**
- * The stage: the project's page in a same-origin iframe, scaled to fit, driven only by applyFrame(n); the reference
+ * The stage: the project's page in an isolated cross-origin iframe, scaled to fit, driven via postMessage; the reference
  * video beside it at the same time (in edit mode, the last render instead when asked); and the overlays (item boxes,
  * measured events, safe area).
  */
-import type { PopostVideoPage } from '../../page/contract';
 import type { Measure } from '../../types';
 import type { Actions, Store, View } from './app';
 import { h, placeBox } from './dom';
 import { t } from './i18n';
 import { boxAt } from '../../presets/window';
 import { eventLabel, eventsAt, itemsAt, safeArea, segmentAt, timelineFps } from './model';
-import { nativeFootage } from './footage';
+import { createStageBridge, parseSlotBoxes } from './stage-bridge';
 
 interface Viewer { root: HTMLElement; caption: HTMLElement; note: HTMLElement; box: HTMLElement; overlay: HTMLElement }
 
@@ -128,62 +127,96 @@ interface PageDriver { load(generation: number): void; apply(): void; loaded(): 
  * tests; data-applied is set once the frame's video pictures are decoded (settle), so it names a frame that is shown.
  */
 const pageDriver = (iframe: HTMLIFrameElement, store: Store): PageDriver => {
-  let page: PopostVideoPage | undefined;
+  const stageOrigin = (() => {
+    const raw = document.documentElement.dataset.stageOrigin;
+    if (raw) return raw;
+    const port = document.documentElement.dataset.stagePort;
+    if (port) return location.protocol + '//' + (location.hostname.includes(':') ? '[' + location.hostname + ']' : location.hostname) + ':' + port;
+    return location.origin;
+  })();
+  const bridge = createStageBridge(iframe, stageOrigin);
+  let ready = false;
   let generation = -1;
   let token = 0;
   let applied = 0;
-  let footage: ReturnType<typeof nativeFootage> | undefined;
   let announced: string | undefined;
   const apply = (): void => {
-    const target = page;
-    if (!target) return;
+    if (!ready) return;
     const v = store.get(), n = v.frame, mine = ++applied;
-    const ready = target.preparePreview?.(n) ?? Promise.resolve();
-    void ready.then(async () => {
-      if (mine !== applied) return;
-      if (v.playing && target.previewFrame && footage && !footage.needsPictures()) target.previewFrame(n);
-      else target.applyFrame(n);
-      footage?.sync(n, v.playing, v.speed);
-      await target.settle();
-    }).then(() => null, (e: unknown) => (e instanceof Error ? e.message : String(e))).then((error) => {
-      if (mine !== applied) return;
-      if (error !== null && error !== store.get().pageError) store.set({ pageError: error });
-      document.body.dataset.applied = String(n);
-      iframe.dispatchEvent(new Event('frameapplied'));
-      const resolved=store.get().state?.resolved;
-      const segment=resolved?segmentAt(resolved,n)?.id:undefined;
-      if(error===null&&segment!==announced){announced=segment;document.dispatchEvent(new Event('studio:scene-ready'));}
-    });
+    bridge.post({ type: 'popost:apply', reqId: mine, frame: n, playing: v.playing, speed: v.speed });
   };
-  iframe.addEventListener('load', () => {
-    const mine = ++token;
-    const p = iframe.contentWindow?.__popostVideo;
-    page = undefined;
-    announced = undefined;
-    if (!p) {
-      // No __popostVideo: /page sent the list of problems instead of the video.
-      document.body.dataset.ready = 'error';
-      return;
-    }
-    const ready = p.preparePreview?.(store.get().frame) ?? p.prepare();
-    void ready.then(() => null, (e: unknown) => (e instanceof Error ? e.message : String(e))).then((error) => {
-      if (mine !== token) return;
-      page = p;
-      const resolved = store.get().state?.resolved;
+  window.addEventListener('message', (event) => {
+    if (event.source !== iframe.contentWindow || event.origin !== stageOrigin) return;
+    const msg = event.data as Record<string, unknown> | null;
+    if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
+    if (msg.type === 'popost:ready') {
+      const mine = ++token;
+      ready = false;
+      announced = undefined;
+      bridge.post({ type: 'popost:prepare', reqId: mine, frame: store.get().frame });
+    } else if (msg.type === 'popost:prepared') {
+      if (msg.reqId !== token) return;
+      const error = typeof msg.error === 'string' ? msg.error : null;
       if (error !== store.get().pageError) store.set({ pageError: error });
-      if (resolved && iframe.contentDocument) footage = nativeFootage(iframe.contentDocument, resolved, file => { if (mine === token) store.set({ pageError: file }); });
+      ready = true;
       apply();
       document.body.dataset.ready = '1';
       document.dispatchEvent(new Event('studio:page-ready'));
-    });
+    } else if (msg.type === 'popost:applied') {
+      if (msg.reqId !== applied) return;
+      const frame = typeof msg.frame === 'number' ? msg.frame : store.get().frame;
+      const error = typeof msg.error === 'string' ? msg.error : null;
+      bridge.setSlots(frame, parseSlotBoxes(msg.slots));
+      if (error !== null && error !== store.get().pageError) store.set({ pageError: error });
+      document.body.dataset.applied = String(frame);
+      iframe.dispatchEvent(new Event('frameapplied'));
+      const resolved = store.get().state?.resolved;
+      const segment = resolved ? segmentAt(resolved, frame)?.id : undefined;
+      if (error === null && segment !== announced) {
+        announced = segment;
+        document.dispatchEvent(new Event('studio:scene-ready'));
+      }
+    } else if (msg.type === 'popost:footage-error') {
+      if (typeof msg.file === 'string') store.set({ pageError: msg.file });
+    } else if (msg.type === 'popost:slot-frames') {
+      if (typeof msg.segmentId !== 'string' || !Number.isSafeInteger(msg.reqId)) return;
+      const reqId = msg.reqId as number;
+      if (!Array.isArray(msg.frames)) {
+        bridge.handleSlotFrames(reqId, msg.segmentId, null);
+        return;
+      }
+      const frames = new Map<string, number>();
+      for (const pair of msg.frames) {
+        if (Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'number' && Number.isFinite(pair[1])) {
+          frames.set(pair[0], pair[1]);
+        }
+      }
+      if (bridge.handleSlotFrames(reqId, msg.segmentId, frames)) {
+        document.dispatchEvent(new Event('studio:slots-ready'));
+      }
+    } else if (msg.type === 'popost:text-fitted') {
+      if (typeof msg.reqId === 'number') {
+        const fitted = typeof msg.fittedSize === 'number' && Number.isFinite(msg.fittedSize) ? msg.fittedSize : null;
+        bridge.handleFitResult(msg.reqId, fitted);
+      }
+    }
+  });
+  iframe.addEventListener('load', () => {
+    if (!store.get().state?.resolved) {
+      // /page sent the problem list instead of the video runtime.
+      ready = false;
+      document.body.dataset.ready = 'error';
+    }
   });
   const load = (g: number): void => {
     generation = g;
+    token++;
     applied++;
-    footage?.dispose(); footage = undefined;
-    page = undefined;
+    ready = false;
+    announced = undefined;
+    bridge.reset(g);
     document.body.dataset.ready = '';
-    iframe.src = '/page?g=' + g;
+    iframe.src = stageOrigin + '/page?g=' + g + '&shell=' + encodeURIComponent(location.origin);
   };
   return { load, apply, loaded: () => generation };
 };

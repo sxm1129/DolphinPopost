@@ -727,9 +727,14 @@ describe('tts-openai-compatible adapter', () => {
     expect(existsSync(`${outWav}.maas-job.json`)).toBe(false);
     expect(Buffer.from(readFileSync(outWav))).toEqual(wav1);
 
-    // Restore exact sidecar from Run 1, then replace refAudio bytes at the SAME path -> reqHash must invalidate
+    // Restore exact sidecar from Run 1, then replace refAudio bytes at the SAME path -> fails closed until removed
     writeFileSync(`${outWav}.maas-job.json`, savedSidecarRaw);
     writeFileSync(refAudio, Buffer.concat([VALID_M4A, Buffer.from([0x99, 0x88])]));
+    const blocked = await runTts([textFile, outWav], env, { fetchImpl, sleepImpl: async () => undefined });
+    expect(blocked.exitCode).toBe(1);
+    expect(blocked.stderr).toContain('OUTCOME_UNKNOWN');
+    expect(postCount).toBe(1);
+    rmSync(`${outWav}.maas-job.json`, { force: true });
     const third = await runTts([textFile, outWav], env, { fetchImpl, sleepImpl: async () => undefined });
     expect(third.exitCode).toBe(0);
     expect(postCount).toBe(2);
@@ -999,8 +1004,13 @@ describe('gen-openai-compatible security, retry, content hashing, and media vali
     expect(submitCount).toBe(1);
     expect(JSON.parse(run2.stdout).pending.task).toBe('vid-content-1');
 
-    // 3. Overwrite host-anchor.png at the EXACT SAME path with different bytes -> reqHash MUST change -> new POST!
+    // 3. Overwrite host-anchor.png at the EXACT SAME path -> fails closed until old receipt removed, then reqHash differs!
     writeFileSync(anchorPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xaa, 0xbb]));
+    const blocked = await runGenerator(['video', reqFile, outFile], envNoWait, { fetchImpl });
+    expect(blocked.exitCode).toBe(1);
+    expect(JSON.parse(blocked.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
+    expect(submitCount).toBe(1);
+    rmSync(`${outFile}.maas-job.json`, { force: true });
     const run3 = await runGenerator(['video', reqFile, outFile], envNoWait, { fetchImpl });
     expect(run3.exitCode).toBe(4);
     expect(submitCount).toBe(2);
@@ -1787,19 +1797,22 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
     const idemSidecar = JSON.parse(readFileSync(`${outIdem}.maas-job.json`, 'utf8')) as { reqHash: string };
     expect(capturedIdemKey).toBe(idemSidecar.reqHash);
 
-    // 4. Sidecar write failure AFTER POST still surfaces raw jobId
+    // 4. Directory sidecar fails closed BEFORE sending any paid POST (prevents EISDIR bypass)
     const outDirCollision = join(dir, 'persist-fail.mp4');
     mkdirSync(`${outDirCollision}.maas-job.json`, { recursive: true });
-    const persistFetch: typeof fetch = async () =>
-      jsonResponse({ job_id: 'vid-recover-98765', status: 'processing' }, 201);
+    let persistPostHits = 0;
+    const persistFetch: typeof fetch = async () => {
+      persistPostHits += 1;
+      return jsonResponse({ job_id: 'vid-recover-98765', status: 'processing' }, 201);
+    };
     const rPersist = await runGenerator(
       ['video', reqFile, outDirCollision],
       { ...baseEnv, POPOST_GEN_NO_WAIT: '1' },
       { fetchImpl: persistFetch },
     );
     expect(rPersist.exitCode).toBe(1);
-    expect(JSON.parse(rPersist.stdout).error.code).toBe('JOB_PERSIST_FAILED');
-    expect(JSON.parse(rPersist.stdout).error.reason).toContain('vid-recover-98765');
+    expect(JSON.parse(rPersist.stdout).error.code).toBe('OUTCOME_UNKNOWN');
+    expect(persistPostHits).toBe(0);
   });
 
   it('[R1/R2] bounds readResponseTextLimited, b64_json decoding, and combined multi-ref upload payloads', async () => {
@@ -2419,7 +2432,7 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
     expect(rVid504.exitCode).toBe(1);
     expect(JSON.parse(rVid504.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
 
-    const rVidTimeout = await runGenerator(['video', reqFile, outVid], baseEnv, {
+    const rVidTimeout = await runGenerator(['video', reqFile, join(dir, 'batch1-vid-timeout.mp4')], baseEnv, {
       fetchImpl: async () => {
         throw Object.assign(new Error('timed out'), { name: 'TimeoutError' });
       },
@@ -2446,7 +2459,7 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
 
     // Non-retryable post-dispatch download failures (403, INVALID_MEDIA_RESPONSE) and HTTP 200 non-JSON submits return OUTCOME_UNKNOWN
     const rImg403 = await runGenerator(
-      ['image', reqFile, outImg],
+      ['image', reqFile, join(dir, 'batch1-img-403.png')],
       { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1' },
       {
         fetchImpl: async (input) => {
@@ -2461,29 +2474,37 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
     expect(JSON.parse(rImg403.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
     expect(JSON.parse(rImg403.stdout).error.reason).toMatch(/HTTP_403.*signature expired/);
 
+    let htmlPosts = 0;
     const rImgHtml = await runGenerator(
-      ['image', reqFile, outImg],
+      ['image', reqFile, join(dir, 'batch1-img-html.png')],
       { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1' },
       {
         fetchImpl: async (input) => {
           if (String(input).endsWith('/v1/images/generations')) {
+            htmlPosts += 1;
             return jsonResponse({ data: [{ url: 'https://cdn.example/html.png' }] });
           }
           return new Response('<html>denied</html>', { status: 200, headers: { 'content-type': 'text/html' } });
         },
       },
     );
+    expect(htmlPosts).toBe(1);
     expect(rImgHtml.exitCode).toBe(1);
     expect(JSON.parse(rImgHtml.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
     expect(JSON.parse(rImgHtml.stdout).error.reason).toContain('INVALID_MEDIA_RESPONSE');
 
+    let b64Posts = 0;
     const rImgB64Bad = await runGenerator(
-      ['image', reqFile, outImg],
+      ['image', reqFile, join(dir, 'batch1-img-b64-bad.png')],
       { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1' },
       {
-        fetchImpl: async () => jsonResponse({ data: [{ b64_json: Buffer.from('<html>bad</html>').toString('base64') }] }),
+        fetchImpl: async () => {
+          b64Posts += 1;
+          return jsonResponse({ data: [{ b64_json: Buffer.from('<html>bad</html>').toString('base64') }] });
+        },
       },
     );
+    expect(b64Posts).toBe(1);
     expect(rImgB64Bad.exitCode).toBe(1);
     expect(JSON.parse(rImgB64Bad.stdout).error).toMatchObject({ code: 'OUTCOME_UNKNOWN', retryable: false });
     expect(JSON.parse(rImgB64Bad.stdout).error.reason).toContain('INVALID_MEDIA_RESPONSE');
@@ -2511,7 +2532,7 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
     expect(existsSync(`${outVid403}.maas-job.json`)).toBe(true);
     expect(existsSync(outVid403)).toBe(false);
 
-    const rImgNonJson = await runGenerator(['image', reqFile, outImg], baseEnv, {
+    const rImgNonJson = await runGenerator(['image', reqFile, join(dir, 'batch1-img-nonjson.png')], baseEnv, {
       fetchImpl: async () => new Response('<html>oops</html>', { status: 200 }),
     });
     expect(rImgNonJson.exitCode).toBe(1);
@@ -2892,15 +2913,16 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
     expect(dirRes.stderr).toContain('OUTCOME_UNKNOWN');
     expect(postHits).toBe(0);
 
-    // Valid sidecar with mismatched reqHash still submits fresh as designed
+    // Valid sidecar with mismatched reqHash now fails closed with OUTCOME_UNKNOWN and zero POSTs (#4)
     const mismatchOut = join(dir, 'mismatch-tts.wav');
     writeFileSync(
       `${mismatchOut}.maas-job.json`,
       JSON.stringify({ jobId: 'tts-old-1', reqHash: '0000000000000000' }),
     );
     const mismatchRes = await runTts([txtFile, mismatchOut], ttsEnv, { fetchImpl: countingFetch });
-    expect(mismatchRes.exitCode).toBe(0);
-    expect(postHits).toBe(1);
+    expect(mismatchRes.exitCode).toBe(1);
+    expect(mismatchRes.stderr).toContain('OUTCOME_UNKNOWN');
+    expect(postHits).toBe(0);
 
     // 3. Ambiguous submit / inline failures explicitly report OUTCOME_UNKNOWN guidance
     const phrase = 'outcome unknown — check upstream history before retrying';
@@ -2956,5 +2978,220 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
     expect(forbidden.exitCode).toBe(1);
     expect(forbidden.stderr).toContain('HTTP 403');
     expect(forbidden.stderr).not.toContain('OUTCOME_UNKNOWN');
+  });
+
+  it('[#2/#3/#4] persists submitting sentinels, resumes ready_to_download receipts without re-POSTing, and rejects symlink sidecars', async () => {
+    const dir = makeTempDir();
+    const reqFile = join(dir, 'img-req.json');
+    const txtFile = join(dir, 'tts.txt');
+    writeFileSync(reqFile, JSON.stringify({ prompt: 'sentinel test', seconds: 5 }));
+    writeFileSync(txtFile, 'sentinel speech');
+
+    // 1. Pre-submit `submitting` sentinel survives 504, blocks silent retry until MAAS_FORCE_RETRY=1, and clears on ECONNREFUSED/400.
+    const vidOut = join(dir, 'vid-sentinel.mp4');
+    let vidPosts = 0;
+    const r504 = await runGenerator(['video', reqFile, vidOut], baseEnv, {
+      fetchImpl: async () => {
+        vidPosts += 1;
+        return new Response('gw timeout', { status: 504 });
+      },
+    });
+    expect(r504.exitCode).toBe(1);
+    expect(JSON.parse(r504.stdout).error.code).toBe('OUTCOME_UNKNOWN');
+    expect(JSON.parse(readFileSync(`${vidOut}.maas-job.json`, 'utf8')).state).toBe('submitting');
+
+    const rBlocked = await runGenerator(['video', reqFile, vidOut], baseEnv, {
+      fetchImpl: async () => {
+        vidPosts += 1;
+        return jsonResponse({ job_id: 'should-not-send' }, 201);
+      },
+    });
+    expect(rBlocked.exitCode).toBe(1);
+    expect(JSON.parse(rBlocked.stdout).error.code).toBe('OUTCOME_UNKNOWN');
+    expect(vidPosts).toBe(1);
+
+    const rForced = await runGenerator(['video', reqFile, vidOut], { ...baseEnv, MAAS_FORCE_RETRY: '1' }, {
+      fetchImpl: async () => {
+        vidPosts += 1;
+        return new Response('bad request', { status: 400 });
+      },
+    });
+    expect(rForced.exitCode).toBe(1);
+    expect(JSON.parse(rForced.stdout).error.code).toBe('HTTP_400');
+    expect(vidPosts).toBe(2);
+    expect(existsSync(`${vidOut}.maas-job.json`)).toBe(false);
+
+    const rPreConn = await runGenerator(['video', reqFile, vidOut], baseEnv, {
+      fetchImpl: async () => {
+        vidPosts += 1;
+        const err = new Error('refused') as NodeJS.ErrnoException;
+        err.code = 'ECONNREFUSED';
+        throw err;
+      },
+    });
+    expect(rPreConn.exitCode).toBe(1);
+    expect(JSON.parse(rPreConn.stdout).error.code).toBe('ECONNREFUSED');
+    expect(vidPosts).toBe(3);
+    expect(existsSync(`${vidOut}.maas-job.json`)).toBe(false);
+
+    // 1b. Video TERMINAL_FAIL_STATES removes submitting sentinel; redirect retryable=false keeps sentinel with notice.
+    const vidRejectOut = join(dir, 'vid-term-reject.mp4');
+    const rTermReject = await runGenerator(['video', reqFile, vidRejectOut], baseEnv, {
+      fetchImpl: async () => jsonResponse({ status: 'content_filtered', error: { message: 'blocked' } }),
+    });
+    expect(rTermReject.exitCode).toBe(1);
+    expect(JSON.parse(rTermReject.stdout).error.code).toBe('CONTENT_REJECTED');
+    expect(existsSync(`${vidRejectOut}.maas-job.json`)).toBe(false);
+
+    // 2. gen.mjs image inline URL persists ready_to_download (with taskId), retries direct download ok, and falls back to polling on 403.
+    const imgDirectOut = join(dir, 'img-ready-ok.png');
+    let imgDirectPosts = 0;
+    let imgDirectFail = true;
+    const imgDirectFetch: typeof fetch = async (input) => {
+      const u = String(input);
+      if (u.endsWith('/v1/images/generations')) {
+        imgDirectPosts += 1;
+        return jsonResponse({ data: [{ url: 'https://cdn.example/img-direct.png' }] });
+      }
+      if (u === 'https://cdn.example/img-direct.png') {
+        return imgDirectFail
+          ? new Response('expired', { status: 403 })
+          : new Response(VALID_PNG, { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    const rImgNoId403 = await runGenerator(['image', reqFile, imgDirectOut], { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1' }, { fetchImpl: imgDirectFetch });
+    expect(rImgNoId403.exitCode).toBe(1);
+    expect(existsSync(`${imgDirectOut}.job.json`)).toBe(true);
+    // No jobId + 403 MUST fail closed (never re-POST)
+    const rImgNoIdRetry = await runGenerator(['image', reqFile, imgDirectOut], { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1' }, { fetchImpl: imgDirectFetch });
+    expect(rImgNoIdRetry.exitCode).toBe(1);
+    expect(JSON.parse(rImgNoIdRetry.stdout).error.code).toBe('OUTCOME_UNKNOWN');
+    expect(imgDirectPosts).toBe(1);
+    imgDirectFail = false;
+    const rImgDirectOk = await runGenerator(['image', reqFile, imgDirectOut], { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1' }, { fetchImpl: imgDirectFetch });
+    expect(rImgDirectOk.exitCode).toBe(0);
+    expect(imgDirectPosts).toBe(1);
+    expect(existsSync(`${imgDirectOut}.job.json`)).toBe(false);
+    expect(readFileSync(imgDirectOut).equals(VALID_PNG)).toBe(true);
+
+    const imgOut = join(dir, 'img-ready.png');
+    let imgPosts = 0;
+    let imgDlMode: '503' | '403' | 'ok' = '503';
+    const imgFetch: typeof fetch = async (input) => {
+      const u = String(input);
+      if (u.endsWith('/v1/images/generations')) {
+        imgPosts += 1;
+        return jsonResponse({ id: 'img-task-9', data: [{ url: 'https://cdn.example/img-9.png' }] });
+      }
+      if (u === 'https://cdn.example/img-9.png') {
+        if (imgDlMode === '503') return new Response('temp', { status: 503 });
+        if (imgDlMode === '403') return new Response('expired', { status: 403 });
+        return new Response(VALID_PNG, { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      if (u.endsWith('/v1/images/jobs/img-task-9')) {
+        return jsonResponse({ id: 'img-task-9', status: 'succeeded', data: [{ url: 'https://cdn.example/img-9-fresh.png' }] });
+      }
+      if (u === 'https://cdn.example/img-9-fresh.png') {
+        return new Response(VALID_PNG, { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    const rImgFail = await runGenerator(['image', reqFile, imgOut], { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1' }, { fetchImpl: imgFetch });
+    expect(rImgFail.exitCode).toBe(1);
+    expect(JSON.parse(readFileSync(`${imgOut}.job.json`, 'utf8'))).toMatchObject({
+      state: 'ready_to_download',
+      jobId: 'img-task-9',
+      mediaUrl: 'https://cdn.example/img-9.png',
+    });
+    imgDlMode = '403';
+    const rImgRecovered = await runGenerator(['image', reqFile, imgOut], { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1' }, { fetchImpl: imgFetch });
+    expect(rImgRecovered.exitCode).toBe(0);
+    expect(imgPosts).toBe(1);
+    expect(existsSync(`${imgOut}.job.json`)).toBe(false);
+    expect(readFileSync(imgOut).equals(VALID_PNG)).toBe(true);
+
+    // 3. tts.mjs inline audio_url preserves ready_to_download, keeps receipt on fallback poll 404/410, and resumes download with 0 second POST.
+    const ttsOut = join(dir, 'tts-ready.wav');
+    let ttsPosts = 0;
+    let ttsDlMode: '503' | '403' | 'ok' = '503';
+    const ttsFetch: typeof fetch = async (input) => {
+      const u = String(input);
+      if (u.endsWith('/v1/audio/speech')) {
+        ttsPosts += 1;
+        return jsonResponse({ id: 'tts-task-7', audio_url: 'https://cdn.example/tts-7.wav' });
+      }
+      if (u === 'https://cdn.example/tts-7.wav') {
+        if (ttsDlMode === '503') return new Response('temp', { status: 503 });
+        if (ttsDlMode === '403') return new Response('expired', { status: 403 });
+        return new Response(VALID_WAV, { status: 200, headers: { 'content-type': 'audio/wav' } });
+      }
+      if (u.endsWith('/v1/audio/jobs/tts-task-7')) {
+        return new Response('not found', { status: 404 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    const rTtsFail = await runTts([txtFile, ttsOut], { ...baseEnv, MAAS_TTS_MODEL: 'tts-demo', MAAS_RETRY_MAX_ATTEMPTS: '1' }, { fetchImpl: ttsFetch });
+    expect(rTtsFail.exitCode).toBe(1);
+    expect(JSON.parse(readFileSync(`${ttsOut}.maas-job.json`, 'utf8'))).toMatchObject({
+      state: 'ready_to_download',
+      jobId: 'tts-task-7',
+      mediaUrl: 'https://cdn.example/tts-7.wav',
+    });
+    // Fallback poll returning 404 MUST keep ready_to_download receipt (with mediaUrl) and report OUTCOME_UNKNOWN!
+    ttsDlMode = '403';
+    const rTtsFallback404 = await runTts(
+      [txtFile, ttsOut],
+      { ...baseEnv, MAAS_TTS_MODEL: 'tts-demo', MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '0' },
+      { fetchImpl: ttsFetch, sleepImpl: async () => undefined },
+    );
+    expect(rTtsFallback404.exitCode).toBe(1);
+    expect(JSON.parse(readFileSync(`${ttsOut}.maas-job.json`, 'utf8'))).toMatchObject({
+      state: 'ready_to_download',
+      jobId: 'tts-task-7',
+      mediaUrl: 'https://cdn.example/tts-7.wav',
+    });
+    ttsDlMode = 'ok';
+    const rTtsOk = await runTts([txtFile, ttsOut], { ...baseEnv, MAAS_TTS_MODEL: 'tts-demo', MAAS_RETRY_MAX_ATTEMPTS: '1' }, { fetchImpl: ttsFetch });
+    expect(rTtsOk.exitCode).toBe(0);
+    expect(ttsPosts).toBe(1);
+    expect(existsSync(`${ttsOut}.maas-job.json`)).toBe(false);
+    expect(readFileSync(ttsOut).equals(VALID_WAV)).toBe(true);
+
+    // 4. Symlink (live & dangling) sidecars fail closed with 'not a regular file' and zero POSTs across video, image, and tts.
+    const targetFile = join(dir, 'real.json');
+    writeFileSync(targetFile, JSON.stringify({ jobId: 'vid-x', reqHash: '0000000000000000' }));
+    const symVid = join(dir, 'sym.mp4');
+    symlinkSync(targetFile, `${symVid}.maas-job.json`);
+    const rSymVid = await runGenerator(['video', reqFile, symVid], baseEnv, {
+      fetchImpl: async () => {
+        throw new Error('should not POST');
+      },
+    });
+    expect(rSymVid.exitCode).toBe(1);
+    expect(JSON.parse(rSymVid.stdout).error.code).toBe('OUTCOME_UNKNOWN');
+    expect(JSON.parse(rSymVid.stdout).error.reason).toContain('not a regular file');
+
+    const symImg = join(dir, 'sym.png');
+    symlinkSync(join(dir, 'does-not-exist.json'), `${symImg}.job.json`);
+    const rSymImg = await runGenerator(['image', reqFile, symImg], baseEnv, {
+      fetchImpl: async () => {
+        throw new Error('should not POST');
+      },
+    });
+    expect(rSymImg.exitCode).toBe(1);
+    expect(JSON.parse(rSymImg.stdout).error.code).toBe('OUTCOME_UNKNOWN');
+    expect(JSON.parse(rSymImg.stdout).error.reason).toContain('not a regular file');
+
+    const symTts = join(dir, 'sym.wav');
+    symlinkSync(targetFile, `${symTts}.maas-job.json`);
+    const rSymTts = await runTts([txtFile, symTts], { ...baseEnv, MAAS_TTS_MODEL: 'tts-demo' }, {
+      fetchImpl: async () => {
+        throw new Error('should not POST');
+      },
+    });
+    expect(rSymTts.exitCode).toBe(1);
+    expect(rSymTts.stderr).toContain('OUTCOME_UNKNOWN');
+    expect(rSymTts.stderr).toContain('not a regular file');
   });
 });

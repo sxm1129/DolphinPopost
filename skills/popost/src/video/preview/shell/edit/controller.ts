@@ -103,7 +103,7 @@ export const createEditActions = (store: Store, actions: Actions): EditActions =
   };
   const run = (url: string, body?: unknown | (() => unknown), after?: Selection | null): Promise<boolean> => {
     patch({saving:true});
-    const task = queue.then(() => post(url, typeof body === 'function' ? (body as () => unknown)() : body)).then(answer => { lastSaved = settle(answer, after); return lastSaved; });
+    const task = queue.then(async () => post(url, typeof body === 'function' ? await (body as () => unknown | Promise<unknown>)() : body)).then(answer => { lastSaved = settle(answer, after); return lastSaved; });
     queue = task.catch(() => false);
     pending.add(task); void task.finally(() => {pending.delete(task);if(!pending.size)patch({saving:false});}); return task;
   };

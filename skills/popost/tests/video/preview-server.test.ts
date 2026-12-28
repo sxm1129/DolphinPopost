@@ -120,6 +120,45 @@ describe('preview server', () => {
     expect(pic.body.equals(picture)).toBe(true);
   });
 
+  it('isolates /page and HTML assets on a separate read-only stageOrigin without /api/* access', async () => {
+    const evilHtml = '<!doctype html><html><body><script>window.x=1</script></body></html>';
+    await writeFile(path.join(dir, 'evil.html'), evilHtml);
+    expect(preview?.stageUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/$/);
+    expect(new URL(preview!.stageUrl!).origin).not.toBe(new URL(url()).origin);
+
+    // Privileged shell origin sandboxes /page and /project/*.html (no scripts, no allow-same-origin).
+    for (const p of ['/page', '/project/evil.html']) {
+      const r = await get(url(), p);
+      expect(r.status, p).toBe(200);
+      expect(r.headers['content-security-policy'], p).toContain('sandbox');
+      expect(r.headers['content-security-policy'], p).not.toContain('allow-scripts');
+      expect(r.headers['content-security-policy'], p).not.toContain('allow-same-origin');
+      expect(r.headers['x-content-type-options'], p).toBe('nosniff');
+    }
+
+    // Separate stage origin injects shell origin meta, locks frame-ancestors, exposes zero /api/* routes, and is read-only.
+    const stageOrigin = preview!.stageUrl!;
+    const shellOrigin = new URL(url()).origin;
+    const stagePage = await get(stageOrigin, '/page?shell=' + encodeURIComponent(shellOrigin));
+    expect(stagePage.status).toBe(200);
+    expect(stagePage.body.toString()).toContain(`name="popost-shell-origin" content="${shellOrigin}"`);
+    expect(stagePage.headers['content-security-policy']).toContain('frame-ancestors');
+    expect(stagePage.headers['content-security-policy']).toContain(shellOrigin);
+    expect(stagePage.headers['content-security-policy']).toContain("connect-src 'none'");
+
+    const spoofed = await get(stageOrigin, '/page?shell=' + encodeURIComponent('https://evil.example'));
+    expect(spoofed.body.toString()).not.toContain('https://evil.example');
+
+    const stageEvil = await get(stageOrigin, '/project/evil.html');
+    expect(stageEvil.status).toBe(200);
+    expect(stageEvil.headers['content-security-policy']).toContain("connect-src 'none'");
+
+    for (const denied of ['/api/state', '/api/cloud/status', '/api/studio', '/reference']) {
+      expect((await get(stageOrigin, denied)).status, denied).toBe(404);
+    }
+    expect((await get(stageOrigin, '/page', {}, 'POST')).status).toBe(405);
+  });
+
   it('refuses paths outside the project directory and anything but GET and HEAD', async () => {
     for (const p of ['/project/../secret.txt', '/project/..%2fsecret.txt', '/project/assets/../../secret.txt', '/project/assets/link.txt']) {
       const r = await get(url(), p);

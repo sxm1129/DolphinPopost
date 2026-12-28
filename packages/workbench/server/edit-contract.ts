@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { extname, join } from 'node:path';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { isHybridWindowJob } from '../shared/hybrid-plan.ts';
 import { isPersonLayerKind } from '../shared/recipe.ts';
 import type { EditPreflight, EditPreflightLayerItem, JobRecord, JobPlan } from '../shared/types.ts';
@@ -67,7 +67,9 @@ export function editGeneratorReqHash(model: string, resolution: string, edit: Ed
 export type SidecarState = 'missing' | 'matching' | 'mismatched' | 'corrupt';
 
 export function inspectEditSidecar(sidecarPath: string, reqHash: string): SidecarState {
-  if (!existsSync(sidecarPath)) return 'missing';
+  const st = lstatSync(sidecarPath, { throwIfNoEntry: false });
+  if (!st) return 'missing';
+  if (!st.isFile()) return 'corrupt';
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(sidecarPath, 'utf8'));
@@ -76,6 +78,7 @@ export function inspectEditSidecar(sidecarPath: string, reqHash: string): Sideca
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'corrupt';
   const saved = parsed as RecordValue;
+  if (saved.state === 'submitting' || saved.state === 'ready_to_download') return 'corrupt';
   const savedJobId = typeof saved.jobId === 'string' ? saved.jobId.trim() : '';
   const savedReqHash = typeof saved.reqHash === 'string' ? saved.reqHash : '';
   if (!savedJobId || !savedReqHash) return 'corrupt';

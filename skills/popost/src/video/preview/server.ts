@@ -14,8 +14,8 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { Runtime } from '../../runtime';
 import { VideoUnavailableError } from '../host';
-import { resolveInside, sendFile } from './files';
-import { shellHtml } from './html';
+import { resolveInside, sendFile, SHELL_HTML_SANDBOX_POLICY } from './files';
+import { shellHtml, withShellOrigin } from './html';
 import { createEditor, PROJECT_FILE } from './edit/editor';
 import { createRenderJob } from './edit/render';
 import { editSchemas, handlePost, type EditContext } from './edit/routes';
@@ -41,7 +41,7 @@ export interface PreviewOptions extends SourceOptions {
   cloud?: boolean;
 }
 
-export interface PreviewServer { url: string; close(): Promise<void> }
+export interface PreviewServer { url: string; stageUrl?: string; close(): Promise<void> }
 
 interface EventHub { add(res: ServerResponse): void; send(event: string, data: unknown): void; close(): void }
 
@@ -69,17 +69,17 @@ const createEventHub = (): EventHub => {
   };
 };
 
-interface Context { rt: Runtime; projectDir: string; reference?: string; loader: Loader; hub: EventHub; hosts: Set<string> | undefined; edit?: EditContext; cloud?: ReturnType<typeof createVideoCloud>; entitlement?: ExportEntitlement; thumbnails?: ReturnType<typeof createThumbnails>; peaks?: Peaks }
+interface Context { rt: Runtime; projectDir: string; reference?: string; loader: Loader; hub: EventHub; hosts: Set<string> | undefined; stageHosts: Set<string> | undefined; shellOrigin: string; shellOrigins: Set<string>; stageOrigin: string; edit?: EditContext; cloud?: ReturnType<typeof createVideoCloud>; entitlement?: ExportEntitlement; thumbnails?: ReturnType<typeof createThumbnails>; peaks?: Peaks }
 
 const text = (res: ServerResponse, status: number, body: string, extra: Record<string, string> = {}): void => {
   res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', ...extra }).end(body);
 };
 
-const html = (res: ServerResponse, status: number, body: string): void => {
-  res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }).end(body);
+const html = (res: ServerResponse, status: number, body: string, extra: Record<string, string> = {}): void => {
+  res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...extra }).end(body);
 };
 
-const serveProjectFile = async (ctx: Context, req: IncomingMessage, res: ServerResponse, rawRel: string): Promise<void> => {
+const serveProjectFile = async (ctx: Context, req: IncomingMessage, res: ServerResponse, rawRel: string, sandboxHtml: boolean): Promise<void> => {
   let rel: string;
   try {
     rel = decodeURIComponent(rawRel);
@@ -88,7 +88,7 @@ const serveProjectFile = async (ctx: Context, req: IncomingMessage, res: ServerR
   }
   const file = await resolveInside(ctx.rt, ctx.projectDir, rel);
   if (!file) return text(res, 403, 'Refused: "' + rel + '" lies outside the project directory. Only files inside it are served.');
-  return sendFile(ctx.rt, req, res, file);
+  return sendFile(ctx.rt, req, res, file, { sandboxHtml });
 };
 
 /** The waveform of ?file= (a path in the project, as video.json names it): measured once, by the server, never in the page. */
@@ -104,10 +104,12 @@ const servePeaks = async (ctx: Context, req: IncomingMessage, res: ServerRespons
 const route = async (ctx: Context, req: IncomingMessage, res: ServerResponse): Promise<void> => {
   // The raw path, not a normalised URL: "/project/../x" must be refused, not quietly turned into "/x".
   const pathname = (req.url ?? '/').split('?')[0] ?? '/';
-  if (pathname === '/') return html(res, 200, shellHtml(Boolean(ctx.edit)));
+  if (pathname === '/') return html(res, 200, shellHtml(Boolean(ctx.edit), ctx.stageOrigin));
   if (pathname === '/page') {
     const { page } = await ctx.loader.load();
-    return html(res, page.status, page.html);
+    // On the privileged Studio shell origin, /page is strictly sandboxed (zero scripts, opaque origin).
+    // Interactive stage rendering loads /page from the separate read-only stageOrigin server instead.
+    return html(res, page.status, page.html, { 'content-security-policy': SHELL_HTML_SANDBOX_POLICY });
   }
   if (pathname === '/api/state') {
     const { state } = await ctx.loader.load();
@@ -146,11 +148,45 @@ const route = async (ctx: Context, req: IncomingMessage, res: ServerResponse): P
   if (pathname === '/api/events') return ctx.hub.add(res);
   if (pathname === '/reference') {
     if (!ctx.reference) return text(res, 404, 'No reference video was given. Start the preview with --reference <video file>.');
-    return sendFile(ctx.rt, req, res, ctx.reference);
+    return sendFile(ctx.rt, req, res, ctx.reference, { sandboxHtml: true });
   }
-  if (pathname.startsWith('/project/')) return serveProjectFile(ctx, req, res, pathname.slice('/project/'.length));
+  if (pathname.startsWith('/project/')) return serveProjectFile(ctx, req, res, pathname.slice('/project/'.length), true);
   if (pathname === '/favicon.ico') return void res.writeHead(204).end();
   return text(res, 404, 'Not found: ' + pathname + '. The preview serves /, /page, /project/<file>, /reference, /api/state and /api/events.');
+};
+
+const stagePolicyFor = (ctx: Context): string => {
+  const ancestors = ctx.shellOrigins.size > 0 ? [...ctx.shellOrigins].join(' ') : ctx.shellOrigin;
+  return "default-src 'self' data: blob: 'unsafe-inline'; connect-src 'none'; form-action 'none'; object-src 'none'; frame-ancestors " + ancestors;
+};
+
+const stageRoute = async (ctx: Context, req: IncomingMessage, res: ServerResponse): Promise<void> => {
+  const pathname = (req.url ?? '/').split('?')[0] ?? '/';
+  if (pathname === '/page') {
+    const { page } = await ctx.loader.load();
+    const requestedShell = new URL(req.url ?? '/page', 'http://localhost').searchParams.get('shell') ?? '';
+    const shellOrigin = ctx.shellOrigins.has(requestedShell) ? requestedShell : ctx.shellOrigin;
+    const body = page.status === 200 ? withShellOrigin(page.html, shellOrigin) : page.html;
+    return html(res, page.status, body, { 'content-security-policy': stagePolicyFor(ctx) });
+  }
+  if (pathname.startsWith('/project/')) return serveProjectFile(ctx, req, res, pathname.slice('/project/'.length), false);
+  if (pathname === '/favicon.ico') return void res.writeHead(204).end();
+  return text(res, 404, 'Not found: ' + pathname + '. The isolated stage server serves only /page and /project/<file>.');
+};
+
+const handleStage = (ctx: Context) => (req: IncomingMessage, res: ServerResponse): void => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    req.resume();
+    return text(res, 405, 'The isolated stage server is read-only: only GET and HEAD are answered.', { allow: 'GET, HEAD' });
+  }
+  if (ctx.stageHosts && !ctx.stageHosts.has((req.headers.host ?? '').toLowerCase())) {
+    req.resume();
+    return text(res, 403, 'Refused: unknown Host header.');
+  }
+  stageRoute(ctx, req, res).catch((e: unknown) => {
+    if (res.headersSent) return void res.destroy();
+    text(res, 500, 'Stage error: ' + (e instanceof Error ? e.message : String(e)));
+  });
 };
 
 /** One per server: the plan is read from the platform once for every window of the Studio. */
@@ -274,13 +310,27 @@ export const startPreview = async (rt: Runtime, opts: PreviewOptions): Promise<P
     throw e;
   });
   const hub = createEventHub();
-  const ctx: Context = { rt, projectDir, ...(sources.reference ? { reference: sources.reference } : {}), loader, hub, hosts: undefined };
+  const ctx: Context = { rt, projectDir, ...(sources.reference ? { reference: sources.reference } : {}), loader, hub, hosts: undefined, stageHosts: undefined, shellOrigin: '', shellOrigins: new Set(), stageOrigin: '' };
   const server = processes.createServer(handle(ctx));
   const address = await listen(server, opts.port ?? 0, host).catch(async (e: unknown) => {
     await hold.release();
     throw e;
   });
+  const stageServer = processes.createServer(handleStage(ctx));
+  const stageAddress = await listen(stageServer, 0, host).catch(async (e: unknown) => {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+    await hold.release();
+    throw e;
+  });
+  const shown = host.includes(':') ? '[' + host + ']' : host;
   ctx.hosts = allowedHosts(host, address.port);
+  ctx.stageHosts = allowedHosts(host, stageAddress.port);
+  ctx.shellOrigin = 'http://' + shown + ':' + address.port;
+  ctx.shellOrigins = new Set(ctx.hosts ? [...ctx.hosts].map((h) => 'http://' + h) : [ctx.shellOrigin]);
+  ctx.stageOrigin = 'http://' + shown + ':' + stageAddress.port;
   if (opts.edit && ctx.hosts) ctx.edit = await editContext(ctx, ctx.hosts);
   if(opts.edit) { ctx.cloud=createVideoCloud(rt,projectDir,async()=>withEdit(ctx,(await loader.load()).state),opts.cloud!==false);ctx.cloud.autoStart(); }
   ctx.thumbnails = createThumbnails(rt, projectDir);
@@ -289,19 +339,25 @@ export const startPreview = async (rt: Runtime, opts: PreviewOptions): Promise<P
     paths: () => loader.sources(),
     onChange: (changed) => void onSourceChange(ctx, changed).catch(() => undefined),
   });
-  const shown = host.includes(':') ? '[' + host + ']' : host;
   return {
-    url: 'http://' + shown + ':' + address.port + '/',
+    url: ctx.shellOrigin + '/',
+    stageUrl: ctx.stageOrigin + '/',
     close: async () => {
       watcher.close();
       ctx.cloud?.dispose();
       await ctx.thumbnails?.close();
       await hold.release();
       hub.close();
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-        server.closeAllConnections();
-      });
+      await Promise.all([
+        new Promise<void>((resolve) => {
+          server.close(() => resolve());
+          server.closeAllConnections();
+        }),
+        new Promise<void>((resolve) => {
+          stageServer.close(() => resolve());
+          stageServer.closeAllConnections();
+        }),
+      ]);
     },
   };
 };

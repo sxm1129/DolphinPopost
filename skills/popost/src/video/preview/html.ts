@@ -10,11 +10,21 @@ import { STUDIO_CSS, STUDIO_REFINEMENTS } from './shell/studio/style';
 export const escapeHtml = (s: string): string =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
-export const shellHtml = (edit = false): string => {
+export const shellHtml = (edit = false, stageOrigin?: string): string => {
   const js = SHELL_BUNDLE.replace(/<\/script/gi, '<\\/script');
-  return '<!doctype html>\n<html lang="en" data-mode="' + (edit ? 'edit' : 'readonly') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
+  const stageAttr = stageOrigin ? ' data-stage-origin="' + escapeHtml(stageOrigin) + '"' : '';
+  return '<!doctype html>\n<html lang="en" data-mode="' + (edit ? 'edit' : 'readonly') + '"' + stageAttr + '><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
     '<meta name="color-scheme" content="light dark"><title>Popost Video Studio</title><style>' + SHELL_CSS + (edit ? STUDIO_CSS + STUDIO_REFINEMENTS : '') + '</style></head>' +
     '<body><div id="app"></div><script>' + js + '</script></body></html>\n';
+};
+
+/** Tell the compiled /page which Studio shell origin may talk to it via postMessage. */
+export const withShellOrigin = (pageHtml: string, shellOrigin: string): string => {
+  const meta = '<meta name="popost-shell-origin" content="' + escapeHtml(shellOrigin) + '">';
+  const headAnchor = '<!doctype html>\n<html><head>';
+  return pageHtml.startsWith(headAnchor)
+    ? headAnchor + meta + pageHtml.slice(headAnchor.length)
+    : pageHtml;
 };
 
 const ERROR_CSS = ':root{color-scheme:light dark;--fg:#1d1f23;--bg:#f6f6f4;--line:#d4d4cf;--err:#b42318;--warn:#8a5a00;--muted:#5d6068}' +

@@ -33,7 +33,26 @@ describe.skipIf(!chrome)('editable scene content in Studio (Chrome)', () => {
       await expect.poll(title).toBe('After');
       await page.reload();
       await expect.poll(() => field.inputValue()).toBe('After');
-      await page.waitForFunction(() => document.querySelector<HTMLIFrameElement>('#page')?.contentDocument?.querySelector<HTMLIFrameElement>('iframe')?.contentDocument?.querySelector('[data-slot="title"]')?.textContent === 'After');
+      await expect.poll(async () => {
+        const stageFrame = page.frames().find((f) => {
+          try { return new URL(f.url()).pathname === '/page'; } catch { return false; }
+        });
+        if (!stageFrame) return null;
+        return stageFrame.evaluate(() => document.querySelector<HTMLIFrameElement>('iframe')?.contentDocument?.querySelector('[data-slot="title"]')?.textContent ?? null);
+      }, { timeout: 10_000 }).toBe('After');
+      // Runtime cross-origin isolation proof: /page and scene sub-iframes cannot read Studio shell DOM or call shell /api/*.
+      const stageFrame = page.frames().find((f) => {
+        try { return new URL(f.url()).pathname === '/page'; } catch { return false; }
+      })!;
+      expect(new URL(stageFrame.url()).origin).not.toBe(new URL(preview.url).origin);
+      const blocked = await stageFrame.evaluate(async (shellUrl) => {
+        let domBlocked = false;
+        try { void (window.parent as Window).document.body; } catch { domBlocked = true; }
+        let fetchBlocked = false;
+        try { await fetch(shellUrl + 'api/state'); } catch { fetchBlocked = true; }
+        return { domBlocked, fetchBlocked };
+      }, preview.url);
+      expect(blocked).toEqual({ domBlocked: true, fetchBlocked: true });
       const undone = await fetch(preview.url + 'api/undo', { method: 'POST' });
       expect(undone.status).toBe(200);
       await expect.poll(title).toBe('Before');

@@ -9,6 +9,7 @@ import { rememberCompare } from './compare';
 import { mountCloud } from './cloud';
 import { targetOf } from '../edit/source';
 import { sceneSlotFrames } from './scene-selection';
+import { getStageBridge } from '../stage-bridge';
 import { mountStudioTimeline } from './timeline';
 import { openExport } from './export';
 
@@ -39,11 +40,14 @@ export const mountWorkspace = (root: HTMLElement, store: Store, actions: Actions
  const scrim = h('div', { class: 'studio-drawer-scrim', on: { click: () => { closeDrawer(); closeInspector(); } } });
  const codeEditor = createCodeEditor(store, edit); const code = codeEditor.root;
  const ctx: Sidebar = { store, actions, edit, meta: { hash: '', slots: [], versions: [], comments: [] }, refresh: () => undefined };
- const draw = (): void => {
+ const syncSlots = (triggerScans: boolean): void => {
   const frame=document.querySelector<HTMLIFrameElement>('#page');
-  const valid=new Map([...new Set(ctx.meta.slots.map(s=>s.segment))].map(id=>[id,sceneSlotFrames(frame,store,id)]));
+  const valid=new Map([...new Set(ctx.meta.slots.map(s=>s.segment))].map(id=>[id,triggerScans?sceneSlotFrames(frame,store,id):getStageBridge(frame)?.getSlotFrames(id)]));
   const slots=ctx.meta.slots.filter(s=>valid.get(s.segment)?.has(s.name));
   if(JSON.stringify(slots)!==JSON.stringify(store.get().slots))store.set({slots});
+ };
+ const draw = (): void => {
+  syncSlots(true);
   // In a narrow window a button is lit only while its panel is on screen: a lit button over a hidden panel reads as broken.
   const shown = !narrow.matches || open;
   rail.querySelectorAll<HTMLButtonElement>('button').forEach(b => { const on = shown && b.dataset.panel === active; b.classList.toggle('active', on); b.setAttribute('aria-pressed', String(on)); });
@@ -132,6 +136,7 @@ export const mountWorkspace = (root: HTMLElement, store: Store, actions: Actions
  });
  document.addEventListener('studio:page-ready',draw);
  document.addEventListener('studio:scene-ready',()=>{if(active==='elements')draw();});
+ document.addEventListener('studio:slots-ready',()=>{syncSlots(false);if(active==='elements')draw();});
  update(); draw();
  return { refresh, choose, content, panel: () => active };
 };

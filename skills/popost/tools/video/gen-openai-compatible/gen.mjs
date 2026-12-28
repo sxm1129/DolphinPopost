@@ -24,7 +24,7 @@
  *   POPOST_GEN_NO_WAIT           When "1", submit/poll once and exit 4 with {"pending": ...}
  */
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import {
   DEFAULT_LOCK_STALE_MS,
   DEFAULT_MAX_DOWNLOAD_BYTES,
@@ -44,6 +44,7 @@ import {
   extractMediaUrl,
   fetchWithSafeRedirects,
   fingerprintMediaRef,
+  inspectSidecar,
   isContentRejected,
   isMainModule,
   isPrivateOrMetadataHost,
@@ -230,6 +231,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
     MAX_SAFE_TEXT_BYTES,
   );
   const sendIdempotencyKey = env.MAAS_SEND_IDEMPOTENCY_KEY === '1';
+  const allowForceRetry = env.MAAS_FORCE_RETRY === '1';
   const noWait = env.POPOST_GEN_NO_WAIT === '1';
 
   let req;
@@ -371,55 +373,32 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
 
       let imageJobId = null;
       let imageJobState = null;
-      if (existsSync(imageJobFile)) {
-        let saved;
-        let skipNonFileSidecar = false;
-        try {
-          saved = JSON.parse(readFileSync(imageJobFile, 'utf8'));
-        } catch (err) {
-          if (err && typeof err === 'object' && err.code === 'EISDIR') {
-            skipNonFileSidecar = true;
-          } else {
-            return errorResult(
-              'OUTCOME_UNKNOWN',
-              `Existing image job sidecar ${imageJobFile} is unreadable or corrupted (check upstream history or remove it explicitly before retrying): ${formatErrorDetail(err)}`,
-              false,
-              apiKey,
-            );
-          }
-        }
-        if (!skipNonFileSidecar) {
-          const savedJobId = extractJobId({ job_id: saved?.jobId });
-          if (
-            !saved ||
-            typeof saved !== 'object' ||
-            Array.isArray(saved) ||
-            typeof saved.reqHash !== 'string' ||
-            !saved.reqHash ||
-            !savedJobId
-          ) {
-            return errorResult(
-              'OUTCOME_UNKNOWN',
-              `Existing image job sidecar ${imageJobFile} is missing valid jobId/reqHash fields (check upstream history or remove it explicitly before retrying)`,
-              false,
-              apiKey,
-            );
-          }
-          if (saved.reqHash === imageHash) {
-            imageJobId = savedJobId;
-            const savedCreatedAtMs = Date.parse(saved.createdAt);
-            const savedFirstMissAtMs = Date.parse(saved.firstMissAt);
-            imageJobState = {
-              jobId: imageJobId,
-              reqHash: imageHash,
-              model: typeof saved.model === 'string' && saved.model ? saved.model : imageModel,
-              createdAt: Number.isFinite(savedCreatedAtMs) ? saved.createdAt : new Date(nowImpl()).toISOString(),
-              hasSeenJob: Boolean(saved.hasSeenJob),
-              pollMisses: nonNegativeInt(saved.pollMisses, 0),
-              ...(Number.isFinite(savedFirstMissAtMs) ? { firstMissAt: saved.firstMissAt } : {}),
-            };
-          }
-        }
+      let readyImageDownload = null;
+      const imageSidecar = inspectSidecar(imageJobFile, imageHash, { allowForceRetry });
+      if (
+        imageSidecar.state === 'invalid' ||
+        imageSidecar.state === 'corrupt' ||
+        imageSidecar.state === 'submitting' ||
+        imageSidecar.state === 'mismatch'
+      ) {
+        return errorResult('OUTCOME_UNKNOWN', imageSidecar.reason, false, apiKey);
+      }
+      if (imageSidecar.state === 'ready_to_download') {
+        readyImageDownload = imageSidecar.saved;
+      } else if (imageSidecar.state === 'resume') {
+        const saved = imageSidecar.saved;
+        imageJobId = imageSidecar.jobId;
+        const savedCreatedAtMs = Date.parse(saved.createdAt);
+        const savedFirstMissAtMs = Date.parse(saved.firstMissAt);
+        imageJobState = {
+          jobId: imageJobId,
+          reqHash: imageHash,
+          model: typeof saved.model === 'string' && saved.model ? saved.model : imageModel,
+          createdAt: Number.isFinite(savedCreatedAtMs) ? saved.createdAt : new Date(nowImpl()).toISOString(),
+          hasSeenJob: Boolean(saved.hasSeenJob),
+          pollMisses: nonNegativeInt(saved.pollMisses, 0),
+          ...(Number.isFinite(savedFirstMissAtMs) ? { firstMissAt: saved.firstMissAt } : {}),
+        };
       }
 
       const persistImageJobState = (strict) => {
@@ -435,6 +414,48 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         }
       };
 
+      if (readyImageDownload) {
+        const savedTaskId = extractJobId({ job_id: readyImageDownload.jobId });
+        if (readyImageDownload.mediaUrl) {
+          try {
+            await downloadTo(readyImageDownload.mediaUrl, outFile, 'image', nowImpl() + reqTimeoutMs);
+            removeIfExists(imageJobFile);
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                ...(savedTaskId ? { task: savedTaskId } : {}),
+              }),
+              stderr: '',
+            };
+          } catch (err) {
+            const status = err && typeof err === 'object' ? err.status : undefined;
+            if (!savedTaskId || (status !== 403 && status !== 404 && status !== 410)) {
+              return errorResult(
+                'OUTCOME_UNKNOWN',
+                `Image download retry failed (receipt preserved at ${imageJobFile}; do not re-submit automatically): ${formatErrorDetail(err)}`,
+                false,
+                apiKey,
+              );
+            }
+          }
+        }
+        if (savedTaskId) {
+          imageJobId = savedTaskId;
+          imageJobState = {
+            jobId: savedTaskId,
+            reqHash: imageHash,
+            model: typeof readyImageDownload.model === 'string' && readyImageDownload.model ? readyImageDownload.model : imageModel,
+            createdAt: typeof readyImageDownload.createdAt === 'string' && Number.isFinite(Date.parse(readyImageDownload.createdAt))
+              ? readyImageDownload.createdAt
+              : new Date(nowImpl()).toISOString(),
+            ...(readyImageDownload.mediaUrl ? { mediaUrl: readyImageDownload.mediaUrl } : {}),
+            fallbackFromReady: true,
+            hasSeenJob: false,
+            pollMisses: 0,
+          };
+        }
+      }
+
       let freshImageSubmit = false;
       let initialImageState = null;
       if (!imageJobId) {
@@ -445,6 +466,23 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
           ? { ...jsonHeaders, 'Idempotency-Key': imageHash }
           : jsonHeaders;
 
+        writeFileAtomic(
+          imageJobFile,
+          Buffer.from(
+            JSON.stringify(
+              {
+                state: 'submitting',
+                reqHash: imageHash,
+                model: imageModel,
+                pid: process.pid,
+                createdAt: new Date(nowImpl()).toISOString(),
+              },
+              null,
+              2,
+            ),
+          ),
+        );
+
         let res;
         try {
           res = await fetchSafe(`${baseUrl}/v1/images/generations`, {
@@ -454,9 +492,15 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
           });
         } catch (err) {
           if (err && typeof err === 'object' && err.retryable === false) {
-            throw err;
+            return errorResult(
+              'OUTCOME_UNKNOWN',
+              `Image submit failed (submitting sentinel preserved at ${imageJobFile}; check upstream history before removing it or retrying with MAAS_FORCE_RETRY=1): ${formatErrorDetail(err)}`,
+              false,
+              apiKey,
+            );
           }
           if (isPreConnectError(err)) {
+            removeIfExists(imageJobFile);
             return errorResult(
               err?.code || 'CONNECT_FAILED',
               `Image submit could not connect: ${err instanceof Error ? err.message : String(err)}`,
@@ -481,6 +525,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
               apiKey,
             );
           }
+          removeIfExists(imageJobFile);
           return errorResult(
             `HTTP_${res.status}`,
             `Image generation failed (${res.status}): ${safeSnippet(errText, 300, apiKey)}`,
@@ -514,6 +559,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
 
         const rawSubmitStatus = typeof data?.status === 'string' ? data.status.trim().toLowerCase() : '';
         if (TERMINAL_FAIL_STATES.has(rawSubmitStatus)) {
+          removeIfExists(imageJobFile);
           const errPayload = JSON.stringify(data?.error || data);
           const code = isContentRejected(rawSubmitStatus, errPayload) ? 'CONTENT_REJECTED' : 'IMAGE_FAILED';
           return errorResult(code, `Image generation failed: ${safeSnippet(errPayload, 300, apiKey)}`, false, apiKey);
@@ -521,18 +567,36 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         if (!ASYNC_PENDING_STATES.has(rawSubmitStatus)) {
           const { imageUrl, b64Json } = extractImageMedia(data);
           if (imageUrl) {
+            const taskId = extractJobId(data);
+            writeFileAtomic(
+              imageJobFile,
+              Buffer.from(
+                JSON.stringify(
+                  {
+                    state: 'ready_to_download',
+                    reqHash: imageHash,
+                    model: imageModel,
+                    ...(taskId ? { jobId: taskId } : {}),
+                    mediaUrl: imageUrl,
+                    createdAt: new Date(nowImpl()).toISOString(),
+                  },
+                  null,
+                  2,
+                ),
+              ),
+            );
             try {
               await downloadTo(imageUrl, outFile, 'image', nowImpl() + reqTimeoutMs);
             } catch (err) {
               return errorResult(
                 'OUTCOME_UNKNOWN',
-                `Image was generated but downloading the result failed (do not re-submit automatically): ${formatErrorDetail(err)}`,
+                `Image was generated but downloading the result failed (receipt preserved at ${imageJobFile}; do not re-submit automatically): ${formatErrorDetail(err)}`,
                 false,
                 apiKey,
               );
             }
+            removeIfExists(imageJobFile);
             const credits = extractCredits(data);
-            const taskId = extractJobId(data);
             return {
               exitCode: 0,
               stdout: JSON.stringify({
@@ -545,6 +609,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
           if (b64Json) {
             const b64Err = saveImageBase64(b64Json);
             if (b64Err) return b64Err;
+            removeIfExists(imageJobFile);
             const credits = extractCredits(data);
             const taskId = extractJobId(data);
             return {
@@ -560,7 +625,12 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
 
         const submittedId = extractJobId(data);
         if (!isAsyncImagePayload(data, submittedId)) {
-          return errorResult('NO_RESULT', `Image response contained neither url nor b64_json: ${safeSnippet(text, 200, apiKey)}`, false, apiKey);
+          return errorResult(
+            'NO_RESULT',
+            `Image response contained neither url nor b64_json (submitting sentinel preserved at ${imageJobFile}; check upstream history before removing it or retrying with MAAS_FORCE_RETRY=1): ${safeSnippet(text, 200, apiKey)}`,
+            false,
+            apiKey,
+          );
         }
         imageJobId = submittedId;
         imageJobState = {
@@ -589,6 +659,16 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
             );
             if (res.status === 410) {
               const text = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
+              if (imageJobState.fallbackFromReady) {
+                return {
+                  fatal: errorResult(
+                    'OUTCOME_UNKNOWN',
+                    `Image download fallback poll returned HTTP 410 (receipt preserved at ${imageJobFile}; check upstream history before retrying): ${safeSnippet(text, 200, apiKey)}`,
+                    false,
+                    apiKey,
+                  ),
+                };
+              }
               removeIfExists(imageJobFile);
               return {
                 fatal: errorResult(
@@ -609,6 +689,16 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
               const missAgeMs = Number.isFinite(firstMissAtMs) ? nowImpl() - firstMissAtMs : poll404GraceMs;
               const shouldDelete = imageJobState.pollMisses >= 3 && missAgeMs >= poll404GraceMs;
               if (shouldDelete) {
+                if (imageJobState.fallbackFromReady) {
+                  return {
+                    fatal: errorResult(
+                      'OUTCOME_UNKNOWN',
+                      `Image download fallback poll returned HTTP 404 (receipt preserved at ${imageJobFile}; check upstream history before retrying): ${safeSnippet(text, 200, apiKey)}`,
+                      false,
+                      apiKey,
+                    ),
+                  };
+                }
                 removeIfExists(imageJobFile);
                 return {
                   fatal: errorResult(
@@ -619,7 +709,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
                   ),
                 };
               }
-              persistImageJobState(false);
+              if (!imageJobState.fallbackFromReady) persistImageJobState(false);
               const snippet = safeSnippet(text, 200, apiKey);
               const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), nowImpl());
               const err = createHttpError(
@@ -651,10 +741,12 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
                 fatal: errorResult('BAD_RESPONSE', `Image poll response is not valid JSON: ${safeSnippet(text, 200, apiKey)}`, false, apiKey),
               };
             }
-            if (!imageJobState.hasSeenJob || imageJobState.pollMisses !== 0 || imageJobState.firstMissAt) {
+            if (!imageJobState.hasSeenJob || imageJobState.pollMisses !== 0 || imageJobState.firstMissAt || imageJobState.fallbackFromReady) {
               imageJobState.hasSeenJob = true;
               imageJobState.pollMisses = 0;
               delete imageJobState.firstMissAt;
+              delete imageJobState.fallbackFromReady;
+              delete imageJobState.mediaUrl;
               persistImageJobState(false);
             }
             return { state: parsed };
@@ -895,61 +987,36 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
 
     let jobId = null;
     let jobState = null;
-    if (existsSync(jobFile)) {
-      let saved;
-      let skipNonFileSidecar = false;
-      try {
-        saved = JSON.parse(readFileSync(jobFile, 'utf8'));
-      } catch (err) {
-        if (!quote && req.resumeOnly !== true && err && typeof err === 'object' && err.code === 'EISDIR') {
-          skipNonFileSidecar = true;
-        } else {
-          return errorResult(
-            'OUTCOME_UNKNOWN',
-            `Existing job sidecar ${jobFile} is unreadable or corrupted (check upstream history or remove it explicitly before retrying): ${formatErrorDetail(err)}`,
-            false,
-            apiKey,
-          );
-        }
-      }
-      if (!skipNonFileSidecar) {
-        const savedJobId = extractJobId({ job_id: saved?.jobId });
-        if (
-          !saved ||
-          typeof saved !== 'object' ||
-          Array.isArray(saved) ||
-          typeof saved.reqHash !== 'string' ||
-          !saved.reqHash ||
-          !savedJobId
-        ) {
-          return errorResult(
-            'OUTCOME_UNKNOWN',
-            `Existing job sidecar ${jobFile} is missing valid jobId/reqHash fields (check upstream history or remove it explicitly before retrying)`,
-            false,
-            apiKey,
-          );
-        }
-        if ((saved.quoteHash !== undefined && (typeof saved.quoteHash !== 'string' || !SHA256_HEX.test(saved.quoteHash))) ||
-            (quote && saved.quoteHash !== quoteHash) ||
-            (saved.quoteHash && saved.reqHash !== reqHash)) {
-          return errorResult('OUTCOME_UNKNOWN', 'Existing video receipt does not match this quote or input', false, apiKey);
-        }
-        if (saved.reqHash === reqHash) {
-          jobId = savedJobId;
-          const savedCreatedAtMs = Date.parse(saved.createdAt);
-          const savedFirstMissAtMs = Date.parse(saved.firstMissAt);
-          jobState = {
-            jobId,
-            reqHash,
-            ...(saved.quoteHash ? { quoteHash: saved.quoteHash } : {}),
-            model: typeof saved.model === 'string' && saved.model ? saved.model : videoModel,
-            createdAt: Number.isFinite(savedCreatedAtMs) ? saved.createdAt : new Date(nowImpl()).toISOString(),
-            hasSeenJob: Boolean(saved.hasSeenJob),
-            pollMisses: nonNegativeInt(saved.pollMisses, 0),
-            ...(Number.isFinite(savedFirstMissAtMs) ? { firstMissAt: saved.firstMissAt } : {}),
-          };
-        }
-      }
+    const videoSidecar = inspectSidecar(jobFile, reqHash, { quoteHash, allowForceRetry });
+    if (
+      videoSidecar.state === 'invalid' ||
+      videoSidecar.state === 'corrupt' ||
+      videoSidecar.state === 'submitting' ||
+      videoSidecar.state === 'mismatch' ||
+      videoSidecar.state === 'ready_to_download'
+    ) {
+      return errorResult(
+        'OUTCOME_UNKNOWN',
+        videoSidecar.reason || `Existing video receipt ${jobFile} cannot be overwritten safely`,
+        false,
+        apiKey,
+      );
+    }
+    if (videoSidecar.state === 'resume') {
+      const saved = videoSidecar.saved;
+      jobId = videoSidecar.jobId;
+      const savedCreatedAtMs = Date.parse(saved.createdAt);
+      const savedFirstMissAtMs = Date.parse(saved.firstMissAt);
+      jobState = {
+        jobId,
+        reqHash,
+        ...(saved.quoteHash ? { quoteHash: saved.quoteHash } : {}),
+        model: typeof saved.model === 'string' && saved.model ? saved.model : videoModel,
+        createdAt: Number.isFinite(savedCreatedAtMs) ? saved.createdAt : new Date(nowImpl()).toISOString(),
+        hasSeenJob: Boolean(saved.hasSeenJob),
+        pollMisses: nonNegativeInt(saved.pollMisses, 0),
+        ...(Number.isFinite(savedFirstMissAtMs) ? { firstMissAt: saved.firstMissAt } : {}),
+      };
     }
 
     const persistJobState = (strict) => {
@@ -1014,6 +1081,23 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       const submitHeaders = quote || sendIdempotencyKey
         ? { ...jsonHeaders, 'Idempotency-Key': quote?.key ?? reqHash }
         : jsonHeaders;
+      writeFileAtomic(
+        jobFile,
+        Buffer.from(
+          JSON.stringify(
+            {
+              state: 'submitting',
+              reqHash,
+              ...(quoteHash ? { quoteHash } : {}),
+              model: videoModel,
+              pid: process.pid,
+              createdAt: new Date(nowImpl()).toISOString(),
+            },
+            null,
+            2,
+          ),
+        ),
+      );
       let res;
       try {
         res = await fetchSafe(`${baseUrl}/v1/${quote ? 'video' : 'videos'}/generations`, {
@@ -1023,9 +1107,15 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         }, quote ? { maxRedirects: 0 } : {});
       } catch (err) {
         if (err && typeof err === 'object' && err.retryable === false) {
-          throw err;
+          return errorResult(
+            'OUTCOME_UNKNOWN',
+            `Video submit failed (submitting sentinel preserved at ${jobFile}; check upstream history before removing it or retrying with MAAS_FORCE_RETRY=1): ${formatErrorDetail(err)}`,
+            false,
+            apiKey,
+          );
         }
         if (isPreConnectError(err)) {
+          removeIfExists(jobFile);
           return errorResult(
             err?.code || 'CONNECT_FAILED',
             `Video submit could not connect: ${err instanceof Error ? err.message : String(err)}`,
@@ -1050,6 +1140,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
             apiKey,
           );
         }
+        removeIfExists(jobFile);
         return errorResult(
           `HTTP_${res.status}`,
           `Video submit failed (${res.status}): ${safeSnippet(errText, 300, apiKey)}`,
@@ -1080,9 +1171,21 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
           apiKey,
         );
       }
+      const rawSubmitStatus = typeof created?.status === 'string' ? created.status.trim().toLowerCase() : '';
+      if (TERMINAL_FAIL_STATES.has(rawSubmitStatus)) {
+        removeIfExists(jobFile);
+        const errPayload = JSON.stringify(created?.error || created);
+        const code = isContentRejected(rawSubmitStatus, errPayload) ? 'CONTENT_REJECTED' : 'VIDEO_FAILED';
+        return errorResult(code, `Video submit failed: ${safeSnippet(errPayload, 300, apiKey)}`, false, apiKey);
+      }
       jobId = extractJobId(created);
       if (!jobId) {
-        return errorResult('NO_JOB_ID', `Missing job_id in video submit response: ${safeSnippet(text, 200, apiKey)}`, false, apiKey);
+        return errorResult(
+          'NO_JOB_ID',
+          `Missing job_id in video submit response (submitting sentinel preserved at ${jobFile}; check upstream history before removing it or retrying with MAAS_FORCE_RETRY=1): ${safeSnippet(text, 200, apiKey)}`,
+          false,
+          apiKey,
+        );
       }
 
       jobState = {
