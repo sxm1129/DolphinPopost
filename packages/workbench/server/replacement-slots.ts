@@ -171,6 +171,14 @@ export function detachDeletedAssetFromRecipe(job: JobRecord, assetId: string): R
     delete next.audioMix.customBgmAssetId;
     changed = true;
   }
+  if (next.shotPolicies?.length) {
+    for (const sp of next.shotPolicies) {
+      if (sp.brollAssetId === assetId) {
+        delete sp.brollAssetId;
+        changed = true;
+      }
+    }
+  }
   return changed ? next : null;
 }
 

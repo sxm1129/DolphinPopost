@@ -35,7 +35,7 @@ function alpha(track: EditTrack, t: number) {
 }
 
 export function hasEditablePixels(track: EditTrack, fps: number, frames: number) {
-  if (!Number.isFinite(fps) || fps < 1 || fps > 120 || !Number.isSafeInteger(frames) || frames > 15 * fps + 1) return false;
+  if (!Number.isFinite(fps) || fps < 1 || fps > 120 || !Number.isSafeInteger(frames) || frames > 60 * fps + 1) return false;
   for (let i = 0; i < frames; i++) {
     if (alpha(track, i / fps).some(byte => byte !== 0)) return true;
   }

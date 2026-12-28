@@ -49,7 +49,9 @@ import type { UpdateJobPatch, WorkbenchDb } from './db.ts';
 import type { JobEventHub } from './event-hub.ts';
 import { countTtsChars, estimateProductionCost, listGroupedModels, redactSecret } from './maas-client.ts';
 import { refreshCaptionInput } from './caption-update.ts';
-import { resolveEditTargetAssets, validEditDuration } from './source-edit.ts';
+import { resolveEditTargetAssets, validEditDuration, validHybridEditDuration } from './source-edit.ts';
+import { buildHybridBillableUnits, buildHybridWindowPlan, isHybridWindowJob, resolveHybridShotSpans } from '../shared/hybrid-plan.ts';
+import { buildHybridEstimateOptions } from './hybrid-window-orchestrator.ts';
 import { deriveRecipeFromLegacyJob, hasStructuralRecipeChange, isPersonLayerKind, isSourceDub, requiresNarration, type ReplicationRecipe } from '../shared/recipe.ts';
 import {
   assertLayerRefCapacity,
@@ -1214,11 +1216,19 @@ function parseEditTarget(value: unknown, editing: boolean): EditTarget {
   return value as EditTarget;
 }
 
-function validateEditSettings(voice: VoiceMode, duration?: number, recipe?: ReplicationRecipe | null): void {
+function validateEditSettings(
+  voice: VoiceMode,
+  duration?: number,
+  recipe?: ReplicationRecipe | null,
+  options?: { allowHybridDuration?: boolean },
+): void {
   const allowVoiceReplace = Boolean(recipe && recipe.audioMix.mode !== 'keep_original');
   if (voice !== 'native_host' && !allowVoiceReplace) throw new HttpError(400, '原视频编辑不支持克隆旁白。');
-  if (duration !== undefined && !validEditDuration(duration)) {
-    throw new HttpError(400, '原视频编辑需要裁切为 4–15 秒。');
+  if (duration !== undefined) {
+    const ok = options?.allowHybridDuration ? validHybridEditDuration(duration) : validEditDuration(duration);
+    if (!ok) {
+      throw new HttpError(400, options?.allowHybridDuration ? '原视频编辑需要裁切为 4–60 秒。' : '原视频编辑需要裁切为 4–15 秒。');
+    }
   }
 }
 
@@ -1758,7 +1768,9 @@ async function recomputeJobEstimate(
       deps.fetchImpl,
       options.guard?.signal,
       job.anchorStrategy === 'source_edit'
-        ? { sourceEdit: true, editNarration: true, editLayers: sourceEditLayers(job.plan, job.recipe) }
+        ? isHybridWindowJob(job, job.plan)
+          ? buildHybridEstimateOptions(job, job.plan)
+          : { sourceEdit: true, editNarration: true, editLayers: sourceEditLayers(job.plan, job.recipe) }
         : isSourceDub(job.anchorStrategy, job.recipe) ? { reuseSourceVideo: true } : { includeAnchorImage },
     );
     const current = canApplySnapshot();
@@ -2482,11 +2494,19 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               sendJson(res, 404, { error: 'Job not found' });
               return;
             }
+            const shotPoliciesChanged =
+              changedRecipe &&
+              !recipeInvalidates &&
+              !isDeepStrictEqual(
+                currentJob.recipe?.shotPolicies ?? [],
+                safePatch.recipe?.shotPolicies ?? [],
+              );
             const affectsEstimate =
               !trimReallyChanged &&
               (safePatch.models !== undefined ||
                 safePatch.voiceMode !== undefined ||
-                safePatch.anchorStrategy !== undefined);
+                safePatch.anchorStrategy !== undefined ||
+                shotPoliciesChanged);
             if (affectsEstimate && updated.plan) {
               updated = await recomputeJobEstimate(deps, updated, {
                 guard: { deletingJobs, signal: op.signal },
@@ -2842,7 +2862,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               throw new HttpError(400, '一键换人仅适用于原视频编辑中的人物替换。');
             }
             if (currentJob.anchorStrategy === 'source_edit') {
-              validateEditSettings(currentJob.voiceMode, currentJob.trimEndSec - currentJob.trimStartSec, currentJob.recipe);
+              validateEditSettings(currentJob.voiceMode, currentJob.trimEndSec - currentJob.trimStartSec, currentJob.recipe, { allowHybridDuration: Boolean(currentJob.recipe) });
               if (!hasEditInput(currentJob, 'ref_video') || !hasEditInput(currentJob, 'person_image')) {
                 throw new HttpError(400, '请先上传原视频和目标图。');
               }
@@ -3060,7 +3080,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             const plan = currentJob.plan;
             const sourceEdit = currentJob.anchorStrategy === 'source_edit';
             if (sourceEdit) {
-              validateEditSettings(currentJob.voiceMode, plan.referenceDurationSec, currentJob.recipe);
+              validateEditSettings(currentJob.voiceMode, plan.referenceDurationSec, currentJob.recipe, { allowHybridDuration: Boolean(currentJob.recipe) });
               validateSourceEditPlan(plan, plan, currentJob.recipe);
               const conflict = editConflict(currentJob);
               if (conflict) throw new HttpError(400, conflict);
@@ -3084,13 +3104,19 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               throw new HttpError(400, '重做列表包含无效或重复镜头。');
             }
             const redoLayers = body.redoLayerIds === undefined ? [] : body.redoLayerIds;
-            const validLayerIds = new Set((currentJob.recipe?.layers ?? []).map((l) => l.id));
+            const validRedoIds = isHybridWindowJob(currentJob, plan)
+              ? new Set(
+                  buildHybridBillableUnits(
+                    buildHybridWindowPlan(resolveHybridShotSpans(plan), currentJob.recipe?.shotPolicies, plan.referenceDurationSec),
+                  ).map((u) => u.id),
+                )
+              : new Set((currentJob.recipe?.layers ?? []).map((l) => l.id));
             if (
               !Array.isArray(redoLayers) ||
               redoLayers.length !== new Set(redoLayers).size ||
-              redoLayers.some((id) => typeof id !== 'string' || !validLayerIds.has(id))
+              redoLayers.some((id) => typeof id !== 'string' || !validRedoIds.has(id))
             ) {
-              throw new HttpError(400, '重做图层列表包含无效或重复图层。');
+              throw new HttpError(400, isHybridWindowJob(currentJob, plan) ? '重做分段列表包含无效或重复分段 ID。' : '重做图层列表包含无效或重复图层。');
             }
             const resolved = deps.configStore.getResolved();
             const confirmedQuote = productionQuoteKey(currentJob, resolved);

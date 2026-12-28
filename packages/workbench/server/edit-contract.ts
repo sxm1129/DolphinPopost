@@ -1,16 +1,23 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { extname, join } from 'node:path';
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { isHybridWindowJob } from '../shared/hybrid-plan.ts';
 import { isPersonLayerKind } from '../shared/recipe.ts';
 import type { EditPreflight, EditPreflightLayerItem, JobRecord, JobPlan } from '../shared/types.ts';
 import { assessDirectEdit } from '../shared/portrait-model.ts';
 import type { ResolvedWorkbenchConfig as Config } from './config.ts';
+import {
+  buildHybridExecutionPlan,
+  buildHybridUnitPreviewShape,
+  buildHybridUnitWireBody,
+  validateHybridPlanConstraints,
+} from './hybrid-window-orchestrator.ts';
 import { listGroupedModels, normalizeMaasBaseUrl, readResponseTextLimited } from './maas-client.ts';
 import { supportsReferenceAudiosFromProfile } from './lip-sync-policy.ts';
 import { aggregateLayerPreflights, buildLayerExecutionSpecs } from './multi-layer-orchestrator.ts';
 import { defaultChildRunner, type ChildRunner } from './pipeline.ts';
 import { prepareLayerReferenceImages } from './product-edit.ts';
-import { effectiveSourceClipRel, sourceEditRequest } from './source-edit.ts';
+import { effectiveSourceClipRel, sourceEditRequest, validateSourceEditInputBinding } from './source-edit.ts';
 import { sha256File } from './file-hash.ts';
 
 type RecordValue = Record<string, unknown>;
@@ -146,26 +153,33 @@ function buildPreviewShape(model: string, resolution: string, edit: Edit): Retur
 
 export function checkEditProfile(
   profile: RecordValue,
-  body: ReturnType<typeof editWireBody>,
+  body: RecordValue,
   imageBytes: number | readonly number[],
   videoBytes?: number,
+  options?: { requireReferenceVideos?: boolean },
 ) {
+  const requireReferenceVideos = options?.requireReferenceVideos !== false;
   if (profile.model_name !== body.model || !Array.isArray(profile.scenarios) ||
       typeof profile.profile_revision !== 'string' || !profile.profile_revision) throw new Error('模型能力契约缺失或型号不一致。');
   const limits = fieldMap(profile.media_limits);
   const parameters = fieldMap(profile.parameters);
   const imageSizes = Array.isArray(imageBytes) ? imageBytes : [imageBytes];
   const maxImageByteActual = imageSizes.length > 0 ? Math.max(...imageSizes) : 0;
-  const imageCountActual = Math.max(1, body.reference_images.length || imageSizes.length);
+  const refImages = Array.isArray(body.reference_images) ? body.reference_images : [];
+  const refVideos = Array.isArray(body.reference_videos) ? body.reference_videos : [];
+  const imageCountActual = body.first_frame_image
+    ? Math.max(1, imageSizes.length)
+    : Math.max(requireReferenceVideos ? 1 : 0, refImages.length || imageSizes.length);
   const audioCountActual = Array.isArray(body.reference_audios) ? body.reference_audios.length : 0;
-  for (const [name, actual] of Object.entries({
-    max_images: imageCountActual,
-    max_videos: Math.max(1, body.reference_videos.length),
-    max_video_seconds: body.duration,
+  const checks: Record<string, number> = {
+    ...(imageCountActual > 0 ? { max_images: imageCountActual } : {}),
+    ...(requireReferenceVideos || refVideos.length > 0 ? { max_videos: Math.max(1, refVideos.length) } : {}),
+    ...(typeof body.duration === 'number' ? { max_video_seconds: body.duration } : {}),
     max_image_bytes: maxImageByteActual,
     ...(typeof videoBytes === 'number' ? { max_video_bytes: videoBytes } : {}),
     ...(audioCountActual > 0 ? { max_audios: audioCountActual } : {}),
-  })) {
+  };
+  for (const [name, actual] of Object.entries(checks)) {
     const max = limits[name];
     if (typeof max === 'number' && actual > max) throw new Error('参考素材超过模型限制 ' + name + '，上限 ' + max);
   }
@@ -179,12 +193,17 @@ export function checkEditProfile(
   if (!profile.scenarios.length) return '当前账号尚无已验证场景。预检仅校验已知限制与价格，服务商仍可能拒绝生成。';
   const compatible = profile.scenarios.some(raw => {
     const s = fieldMap(raw);
+    const matchesRefVideo = !requireReferenceVideos || (
+      Array.isArray(s.required_fields) && (
+        s.required_fields.includes('reference_videos') ||
+        (Array.isArray(s.optional_fields) && s.optional_fields.includes('reference_videos'))
+      )
+    );
     return Array.isArray(s.required_fields) && s.required_fields.every(k => typeof k === 'string' && Object.hasOwn(body,k)) &&
-      (s.required_fields.includes('reference_videos') ||
-        (Array.isArray(s.optional_fields) && s.optional_fields.includes('reference_videos'))) &&
+      matchesRefVideo &&
       (!Array.isArray(s.forbidden_fields) || !s.forbidden_fields.some(k => Object.hasOwn(body,k)));
   });
-  if (!compatible) throw new Error('已登记场景不支持此原片与目标图组合，请更换模型。');
+  if (!compatible) throw new Error(requireReferenceVideos ? '已登记场景不支持此原片与目标图组合，请更换模型。' : '已登记场景不支持此 AI 重拍参数组合，请更换模型。');
   return undefined;
 }
 
@@ -276,7 +295,11 @@ export class EditTickets {
     const saved = this.active.get(job.id);
     if (!saved || saved.view.ticket !== ticket || saved.binding !== this.binding(job,config,redo,redoLayers) ||
         saved.approval.expires <= Date.now()) throw new Error('预检已过期或请求发生变化，请重新预检并确认。');
-    sourceEditRequest(job, job.plan!);
+    if (isHybridWindowJob(job, job.plan!)) {
+      validateSourceEditInputBinding(job, job.plan!, { allowHybridDuration: true });
+    } else {
+      sourceEditRequest(job, job.plan!);
+    }
     this.active.delete(job.id);
     return saved.approval;
   }
@@ -293,7 +316,6 @@ export class EditTickets {
     for (const [id,item] of this.active) if (item.approval.expires <= Date.now()) this.active.delete(id);
     this.active.delete(job.id);
     const plan = job.plan!;
-    const edit = sourceEditRequest(job,plan);
     const model = job.models.video || config.defaults.video;
     const resolution = job.models.videoResolution || config.defaults.videoResolution;
     const binding = this.binding(job,config,redo,redoLayers);
@@ -317,6 +339,150 @@ export class EditTickets {
       job.recipe && job.recipe.layers.length > 0
         ? job.recipe.layers.every((l) => !isPersonLayerKind(l.kind))
         : job.editTarget === 'object';
+
+    if (isHybridWindowJob(job, plan)) {
+      const { hybridPlan } = validateHybridPlanConstraints(job, plan);
+      const zeroFeeItems: EditPreflightLayerItem[] = hybridPlan.entries
+        .filter((e) => e.policy === 'keep_original' || e.policy === 'user_broll_replace')
+        .map((e) => ({
+          layerId: `zero-${e.shotIndex}`,
+          label: e.policy === 'keep_original' ? `第 ${e.shotIndex + 1} 镜 · 保留原镜` : `第 ${e.shotIndex + 1} 镜 · 实拍替换`,
+          mode: 'cached' as const,
+        }));
+      const hasBillableUnits = hybridPlan.windowGroups.length > 0 || hybridPlan.aiReshootShotCount > 0;
+      if (!hasBillableUnits) {
+        return issue({
+          mode: 'cached',
+          strategy: 'hybrid_windows',
+          layers: zeroFeeItems,
+          warning: '全部镜头为原样保留或本地实拍替换，本次不发起付费视频生成。',
+        });
+      }
+
+      const catalog = await listGroupedModels(config.baseUrl, config.apiKey, send, signal).catch((error) => {
+        if (error instanceof Error && /^GET \/v1\/models failed with HTTP (404|405)\b/.test(error.message)) return undefined;
+        throw error;
+      });
+      const meta = catalog?.meta?.[model];
+      const maxWinSec = Math.max(
+        4,
+        ...hybridPlan.windowGroups.map((g) => Math.ceil(g.editDurationSec)),
+        ...hybridPlan.entries.filter((e) => e.policy === 'ai_reshoot').map((e) => Math.ceil(e.durationSec)),
+      );
+      const hasLocalEdit = hybridPlan.windowGroups.length > 0;
+      const assessment = assessDirectEdit(
+        isObjectOnlyEdit ? { ...meta, supportsRealPersonAssets: undefined } : meta,
+        resolution,
+        maxWinSec,
+      );
+
+      const profile = await request(config, 'integration-profile', { model }, signal, send);
+      const rawMaxImages = fieldMap(profile?.media_limits).max_images;
+      const maxGatewayImages = typeof rawMaxImages === 'number' && rawMaxImages >= 1 ? rawMaxImages : null;
+      const supportsReferenceAudios = supportsReferenceAudiosFromProfile(profile);
+
+      const execPlan = await buildHybridExecutionPlan({
+        job,
+        plan,
+        config,
+        maxGatewayImages,
+        redoUnitIds: redoLayers,
+        ffmpegBin: config.tools.ffmpegBin,
+        runner,
+        options: { cwd: job.workDir, env: process.env, signal, redact: config.apiKey },
+      });
+
+      const needsLocalEditGen = execPlan.units.some((u) => u.kind === 'local_edit_window' && u.cacheState === 'generate');
+      if (needsLocalEditGen && assessment.status === 'blocked') throw new Error(assessment.reason);
+      if (needsLocalEditGen && !profile && hasLocalEdit && assessment.direct) {
+        throw new Error('直传需要服务商预检，此接口未开放。');
+      }
+
+      const items: EditPreflightLayerItem[] = [];
+      const layerQuotes: Record<string, BoundQuote> = {};
+      let earliestExpiry = Infinity;
+
+      for (const unit of execPlan.units) {
+        if (unit.cacheState === 'disk' || unit.cacheState === 'resumable_sidecar') {
+          items.push({ layerId: unit.id, label: unit.label, mode: 'cached' });
+          continue;
+        }
+        if (!profile) {
+          items.push({
+            layerId: unit.id,
+            label: unit.label,
+            mode: 'legacy',
+            warning: unit.staleNotice ?? '该服务未提供能力契约，无法取得实时预检报价。继续将按旧接口计费。',
+          });
+          continue;
+        }
+        const imageBytes =
+          unit.kind === 'local_edit_window' && unit.edit
+            ? unit.edit.images.map((img) => statSync(img).size)
+            : unit.reshoot?.firstFrame
+              ? [statSync(unit.reshoot.firstFrame).size]
+              : [];
+        const videoBytes =
+          unit.kind === 'local_edit_window' && unit.edit ? statSync(unit.edit.videos[0]!).size : undefined;
+        const previewShape = buildHybridUnitPreviewShape(model, resolution, unit);
+        const warn = [
+          checkEditProfile(profile, previewShape, imageBytes, videoBytes, {
+            requireReferenceVideos: unit.kind === 'local_edit_window',
+          }),
+          unit.staleNotice,
+        ]
+          .filter(Boolean)
+          .join(' ') || undefined;
+        const wire = buildHybridUnitWireBody(model, resolution, unit);
+        const q = await request(config, 'generations/preflight', wire, signal, send);
+        const validated = validatePreflightQuote(q, model, profile, `「${unit.label}」`);
+        earliestExpiry = Math.min(earliestExpiry, validated.expiresMs);
+        layerQuotes[unit.id] = {
+          id: validated.quoteId,
+          expiresAt: validated.expiresAt,
+          bodyHash: hash(wire),
+          key: randomUUID(),
+        };
+        items.push({
+          layerId: unit.id,
+          label: unit.label,
+          mode: 'quoted',
+          currency: validated.currency,
+          estimated: validated.estimated,
+          reserve: validated.reserve,
+          ...(warn ? { warning: warn } : {}),
+        });
+      }
+
+      const quotedCurrencies = new Set(
+        items.filter((i) => i.mode === 'quoted' && i.currency).map((i) => i.currency!),
+      );
+      if (quotedCurrencies.size > 1) {
+        throw new Error(`混合分段返回了不一致的计价币种（${[...quotedCurrencies].join(' / ')}），已阻止降级直传，请更换统一计价的模型或分批处理。`);
+      }
+      const agg = aggregateLayerPreflights([...items, ...zeroFeeItems], 'layered_mux');
+      return issue(
+        {
+          ...agg,
+          strategy: 'hybrid_windows',
+          supportsReferenceAudios,
+          ...(agg.mode === 'cached'
+            ? { warning: '全部待生成分段均命中本地缓存，其余镜头为零费保留/实拍，本次不发起新的付费视频生成。' }
+            : {}),
+        },
+        {
+          maxGatewayImages,
+          ...(agg.mode === 'quoted'
+            ? {
+                layerQuotes,
+                expiresMs: earliestExpiry,
+              }
+            : {}),
+        },
+      );
+    }
+
+    const edit = sourceEditRequest(job,plan);
 
     // Multi-layer layered_mux preflight: uses the exact canonical spec builder as execution
     // so prompts, reference normalization/stitching, sidecars, and per-layer quotes stay bound.

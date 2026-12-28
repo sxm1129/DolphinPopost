@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { isHybridWindowJob, MAX_HYBRID_TOTAL_SEC, MIN_EDIT_WINDOW_SEC } from '../shared/hybrid-plan.ts';
 import { isPersonLayerKind } from '../shared/recipe.ts';
 import { sourceEditPrompt, type EditTrack, type JobAsset, type JobPlan, type JobRecord } from '../shared/types.ts';
 import { referencePath } from './edit-reference.ts';
@@ -35,16 +36,24 @@ export function resolveEditTargetAssets(job: Pick<JobRecord, 'assets' | 'recipe'
 export function validEditDuration(seconds: number) {
   // Fractional trim endpoints can differ from an exact second by one ULP.
   const span = Number(seconds.toFixed(6));
-  return Number.isFinite(span) && span >= 4 && span <= MAX_SINGLE_CLIP_SEC;
+  return Number.isFinite(span) && span >= MIN_EDIT_WINDOW_SEC && span <= MAX_SINGLE_CLIP_SEC;
 }
 
-export function checkEditInputs(job: JobRecord, seconds: number) {
+export function validHybridEditDuration(seconds: number) {
+  const span = Number(seconds.toFixed(6));
+  return Number.isFinite(span) && span >= MIN_EDIT_WINDOW_SEC && span <= MAX_HYBRID_TOTAL_SEC;
+}
+
+export function checkEditInputs(job: JobRecord, seconds: number, options?: { allowHybridDuration?: boolean }) {
   const allowVoiceReplace = Boolean(job.recipe && job.recipe.audioMix.mode !== 'keep_original');
   if (job.voiceMode !== 'native_host' && !allowVoiceReplace) {
     throw new Error('原视频编辑保留原声，请关闭克隆旁白。');
   }
-  if (!validEditDuration(seconds)) {
-    throw new Error(`原视频编辑需要 4–${MAX_SINGLE_CLIP_SEC} 秒的连续片段，请调整裁切范围。`);
+  const allowHybrid = options?.allowHybridDuration ?? isHybridWindowJob(job, null, seconds);
+  const ok = allowHybrid ? validHybridEditDuration(seconds) : validEditDuration(seconds);
+  if (!ok) {
+    const cap = allowHybrid ? MAX_HYBRID_TOTAL_SEC : MAX_SINGLE_CLIP_SEC;
+    throw new Error(`原视频编辑需要 ${MIN_EDIT_WINDOW_SEC}–${cap} 秒的连续片段，请调整裁切范围。`);
   }
   const images = resolveEditTargetAssets(job);
   if (images.length === 0) throw new Error('请上传要替换进去的人物或物品目标图。');
@@ -72,7 +81,7 @@ export function effectiveSourceClipRel(job: Pick<JobRecord, 'workDir' | 'recipe'
 // actual files. A retry must never send different bytes under an old approval.
 export function editInputKey(job: JobRecord, track?: EditTrack,
   ref?: JobPlan['editReference'], portraitEdit = false) {
-  checkEditInputs(job, job.trimEndSec - job.trimStartSec);
+  checkEditInputs(job, job.trimEndSec - job.trimStartSec, { allowHybridDuration: Boolean(job.recipe) });
   const targetImages = resolveEditTargetAssets(job);
   const clip = job.assets?.find(a => a.role === 'ref_clip');
   if (clip?.relPath !== 'inputs/ref-clip.mp4') throw new Error('缺少裁切原片，请重新拆解。');
@@ -105,7 +114,7 @@ export function editInputKey(job: JobRecord, track?: EditTrack,
 export function sourceEditPlan(job: JobRecord, seconds: number, shotCount: number,
   canvasWidth: number, canvasHeight: number, aspect: string, track?: EditTrack,
   editReference?: JobPlan['editReference'], portraitEdit = false, beats?: JobPlan['beats']): JobPlan {
-  checkEditInputs(job, seconds);
+  checkEditInputs(job, seconds, { allowHybridDuration: Boolean(job.recipe) });
   const singleLayer = job.recipe?.layers.length === 1 ? job.recipe.layers[0]! : null;
   const useLayerBuilder = Boolean(
     singleLayer &&
@@ -132,8 +141,8 @@ export function sourceEditPlan(job: JobRecord, seconds: number, shotCount: numbe
   };
 }
 
-export function sourceEditRequest(job: JobRecord, plan: JobPlan) {
-  checkEditInputs(job, plan.referenceDurationSec);
+export function validateSourceEditInputBinding(job: JobRecord, plan: JobPlan, options?: { allowHybridDuration?: boolean }) {
+  checkEditInputs(job, plan.referenceDurationSec, options);
   const targetImages = resolveEditTargetAssets(job);
   const conflict = editConflict({ ...job, plan });
   if (conflict) throw new Error(conflict);
@@ -143,6 +152,17 @@ export function sourceEditRequest(job: JobRecord, plan: JobPlan) {
       shot.seconds !== Math.ceil(plan.referenceDurationSec) || !shot.prompt.trim() || plan.referenceShots ||
       (!allowVoiceReplace && plan.beats.length) || plan.hasSplitScreen || plan.editInputKey !== editInputKey(job, plan.editTrack, plan.editReference, plan.portraitEdit)) {
     throw new Error('原片、目标图或编辑方案已变化，请重新拆解并确认。');
+  }
+  return { shot, targetImages };
+}
+
+export function sourceEditRequest(job: JobRecord, plan: JobPlan) {
+  if (isHybridWindowJob(job, plan)) {
+    throw new Error('混合多窗口任务需走 hybrid 编排接口，不支持单次整段编辑请求。');
+  }
+  const { shot, targetImages } = validateSourceEditInputBinding(job, plan, { allowHybridDuration: false });
+  if (!validEditDuration(plan.referenceDurationSec)) {
+    throw new Error(`原视频编辑需要 ${MIN_EDIT_WINDOW_SEC}–${MAX_SINGLE_CLIP_SEC} 秒的连续片段，请调整裁切范围。`);
   }
   const isJointMultiLayer = Boolean(
     job.recipe && job.recipe.layers.length > 1 && plan.layerStrategyResolved === 'joint_single_call',

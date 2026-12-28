@@ -33,6 +33,8 @@ import type {
   ScriptBeat,
 } from '../shared/types.ts';
 import { sourceEditLayers } from '../shared/types.ts';
+import { isHybridWindowJob } from '../shared/hybrid-plan.ts';
+import { buildHybridEstimateOptions, executeHybridWindows } from './hybrid-window-orchestrator.ts';
 import {
   assertSafeWinWrapperArgs,
   atomicWriteFsync,
@@ -61,7 +63,7 @@ import { selectSourceFrame, type WindowMeasure } from './shot-window.ts';
 import { appendWave2CtaPostQc, detectShotSpeakingOnCamera, mixWave2AudioPostRender, prepareWave2AnalyzeAssets, processReviewedDelivery } from './wave2-stage-hooks.ts';
 import { artifactHash, assessQuality, CUT_ANALYSIS_PREFIX } from './quality.ts';
 import { sha256File } from './file-hash.ts';
-import { checkEditInputs, effectiveSourceClipRel, reusablePortrait, sourceEditPlan, sourceEditRequest } from './source-edit.ts';
+import { checkEditInputs, effectiveSourceClipRel, reusablePortrait, sourceEditPlan, sourceEditRequest, validateSourceEditInputBinding } from './source-edit.ts';
 import { prepareReference } from './edit-reference.ts';
 import { assessPortraitModel, defaultVideoModel, pickSupportedVideoResolution } from '../shared/portrait-model.ts';
 import { trackSelection } from './instance-track.ts';
@@ -1853,7 +1855,7 @@ export class ReplicationPipeline {
       const clipTmpAbs = `${clipAbs}.tmp`;
       const startSec = Math.max(0, job.trimStartSec);
       const rawSpanSec = Math.max(0, job.trimEndSec - startSec);
-      if (job.anchorStrategy === 'source_edit') checkEditInputs(job, rawSpanSec);
+      if (job.anchorStrategy === 'source_edit') checkEditInputs(job, rawSpanSec, { allowHybridDuration: Boolean(job.recipe) });
       const spanSec = Math.max(3, rawSpanSec);
       if (rawSpanSec < 3) {
         this.log(
@@ -2240,6 +2242,22 @@ export class ReplicationPipeline {
         if (hasAnySpeaking && initial.shots[0]) {
           initial.shots[0].speakingOnCamera = true;
         }
+        initial.editShotSpans =
+          structured.shotRanges && structured.shotRanges.length > 0
+            ? structured.shotRanges.map((r, idx) => ({
+                shotIndex: idx,
+                fromSec: r.startSec,
+                toSec: r.endSec,
+                ...(speakingMap[idx] ? { speakingOnCamera: true } : {}),
+              }))
+            : [
+                {
+                  shotIndex: 0,
+                  fromSec: 0,
+                  toSec: refDurationSec,
+                  ...(hasAnySpeaking ? { speakingOnCamera: true } : {}),
+                },
+              ];
         if (updatedRecipe && updatedRecipe.layers.length > 1 && resolvedMulti) {
           initial.layerTracks = layerTracks;
           initial.layerPrompts = resolvedMulti.layerPrompts;
@@ -2260,8 +2278,11 @@ export class ReplicationPipeline {
         if (plan.director?.warning) this.log(jobId, 'warn', 'plan', plan.director.warning);
         const editLayers = sourceEditLayers(plan, jobForPlan.recipe);
         const totalChars = plan.beats.reduce((sum, b) => sum + countTtsChars(b.newText), 0);
+        const hybridEstimate = isHybridWindowJob(jobForPlan, plan);
+        const hybridEstOpts = hybridEstimate ? buildHybridEstimateOptions(jobForPlan, plan) : undefined;
+        const estimateOptions = hybridEstOpts ?? { sourceEdit: true, editNarration: true, editLayers };
         const estimate = await estimateProductionCost(resolved.baseUrl, resolved.apiKey, effectiveModels,
-          plan.shots, job.voiceMode, totalChars, this.fetchImpl, signal, { sourceEdit: true, editNarration: true, editLayers });
+          plan.shots, job.voiceMode, totalChars, this.fetchImpl, signal, estimateOptions);
         assertNotAborted(signal);
         this.db.updateJob(jobId, {
           models: effectiveModels,
@@ -2275,8 +2296,25 @@ export class ReplicationPipeline {
           },
         });
         this.setStage(jobId, 'awaiting_confirm', 'plan', signal);
-        const editScope = editLayers.length ? `按 ${editLayers.length} 个图层分别编辑` : '整段编辑一次';
-        this.log(jobId, 'info', 'plan', `已拆解 ${plan.shotCount} 镜。确认后将发送裁切原片（含原声）和目标图，${editScope}。`);
+        if (hybridEstOpts) {
+          const winCount = hybridEstOpts.editWindows.filter((w) => w.kind === 'local_edit').length;
+          const reshootCount = hybridEstOpts.editWindows.filter((w) => w.kind === 'ai_reshoot').length;
+          this.log(
+            jobId,
+            'info',
+            'plan',
+            `已拆解 ${plan.shotCount} 镜（混合多窗口：局部编辑 ${winCount} 段、AI 重拍 ${reshootCount} 镜）。请在步骤②核对逐镜策略与预估费用。`,
+          );
+          if (jobForPlan.recipe && jobForPlan.recipe.layers.length > 1 && plan.layerStrategyResolved === 'layered_mux') {
+            this.log(jobId, 'warn', 'plan', '混合多窗口暂不支持独立分层合成（layered_mux）；请改选「单次多图联合编辑」或缩短至 15s 以内。');
+          }
+          if (hybridEstOpts.editWindows.some((w) => w.oversize)) {
+            this.log(jobId, 'warn', 'plan', '存在超过 15s 的连续镜头；请在步骤②调整为「AI 重拍」或先拆分片段后再提交。');
+          }
+        } else {
+          const editScope = editLayers.length ? `按 ${editLayers.length} 个图层分别编辑` : '整段编辑一次';
+          this.log(jobId, 'info', 'plan', `已拆解 ${plan.shotCount} 镜。确认后将发送裁切原片（含原声）和目标图，${editScope}。`);
+        }
         return;
       }
       const personAsset = dub ? null : this.db.getAssetByRole(jobId, 'person_image');
@@ -2614,6 +2652,7 @@ export class ReplicationPipeline {
       assertNotAborted(signal);
       if (!job.plan) throw new Error('请先完成拆解与脚本规划');
       const editing = job.anchorStrategy === 'source_edit';
+      const hybridMode = Boolean(editing && isHybridWindowJob(job, job.plan));
       const dub = isSourceDub(job.anchorStrategy, job.recipe);
       if (requiresNarration(job.anchorStrategy, job.recipe) && job.voiceMode !== 'clone_narration') {
         throw new Error('当前音轨策略需要克隆旁白。');
@@ -2656,7 +2695,7 @@ export class ReplicationPipeline {
       if (redo.size !== redoClipIds.length || redoClipIds.some(id => !available.has(id))) {
         throw new Error('指定重做的镜头不存在或重复，请重新核对费用。');
       }
-      const storyboardCheck = validateStoryboardConstraints(job.plan);
+      const storyboardCheck = validateStoryboardConstraints(job.plan, { hybridSourceEdit: hybridMode });
       if (!storyboardCheck.ok) {
         throw new Error(storyboardCheck.error);
       }
@@ -2784,7 +2823,8 @@ export class ReplicationPipeline {
       mkdirSync(join(job.workDir, 'inputs'), { recursive: true });
 
       if (editing && plan.portraitEdit && !resolved.tools.vision) throw new Error('一键换人需要本地视觉环境，请恢复后重试。');
-      const rawEdit = editing ? sourceEditRequest(job, plan) : undefined;
+      const rawEdit = editing && !hybridMode ? sourceEditRequest(job, plan) : undefined;
+      if (hybridMode) validateSourceEditInputBinding(job, plan, { allowHybridDuration: true });
       const isJointMultiLayer = Boolean(
         rawEdit && job.recipe && job.recipe.layers.length > 1 && plan.layerStrategyResolved === 'joint_single_call',
       );
@@ -2917,7 +2957,7 @@ export class ReplicationPipeline {
       let multiLayerArtifacts: NonNullable<JobRecord['result']>['layerArtifacts'];
       let multiLayerRisks: NonNullable<Parameters<typeof assessQuality>[0]['portraitFrames']>['risks'];
 
-      for (let idx = 0; !dub && !multiLayered && idx < hostOutPaths.length; idx++) {
+      for (let idx = 0; !dub && !multiLayered && !hybridMode && idx < hostOutPaths.length; idx++) {
         const { shot, path: outPath } = hostOutPaths[idx]!;
         const segBeats = resolveSegmentBeats(job.plan.beats, shot, hostOutPaths.length);
         const segLines = segBeats.map((b) => unmarkCaptionText(b.newText)).filter(Boolean);
@@ -3145,7 +3185,40 @@ export class ReplicationPipeline {
         this.log(jobId, 'info', 'fill', '出海换声沿用裁切原片画面，不生成付费视频。');
       }
       let portraitFrames: Parameters<typeof assessQuality>[0]['portraitFrames'];
-      if (edit && multiLayered && job.recipe) {
+      if (hybridMode) {
+        if (approval) {
+          if (approval.expires <= Date.now()) throw new Error('报价已过期，请重新预检。');
+          const latest = this.db.getJob(jobId);
+          if (!latest || !stillConfirmed?.(latest, this.configStore.getResolved())) {
+            throw new Error('模型或方案变化，请重新预检。');
+          }
+          validateSourceEditInputBinding(latest, plan, { allowHybridDuration: true });
+        }
+        activeClipRel = 'assets/source-edit-mux.mp4';
+        activeClipAbs = join(job.workDir, 'project', activeClipRel);
+        const fps = safeFpsFromProbe(template?.canvas?.fps);
+        const hybridRes = await executeHybridWindows({
+          job,
+          plan,
+          config: resolved,
+          approval,
+          redoUnitIds: redoLayerIds,
+          outAbs: activeClipAbs,
+          width: plan.canvasWidth ?? 1280,
+          height: plan.canvasHeight ?? 720,
+          fps,
+          ffmpegBin,
+          runner: this.runner,
+          genEnv: env,
+          ffmpegEnv,
+          signal,
+          checkJobAlive: () => Boolean(this.db.getJob(jobId)),
+          onRenderStart: () => this.setStage(jobId, 'rendering', 'speech_check', signal),
+          onLog: (level, stage, message) => this.log(jobId, level, stage, message),
+        });
+        if (hybridRes.deletedMidGen) return;
+        multiLayerArtifacts = hybridRes.artifacts;
+      } else if (edit && multiLayered && job.recipe) {
         if (approval) {
           if (approval.expires <= Date.now()) throw new Error('报价已过期，请重新预检。');
           const latest = this.db.getJob(jobId);
@@ -3633,7 +3706,7 @@ export class ReplicationPipeline {
       }));
       const fillJson = {
         shots: fillShots,
-        ...(plan.referenceShots || edit || dub ? { keepCuts: true } : {}),
+        ...(plan.referenceShots || editing || dub ? { keepCuts: true } : {}),
         // One continuous bed carries the speech receipt. Following each line separately
         // would shorten a shot with a quiet tail and shift the cuts that follow it.
         ...(plan.referenceShots && job.voiceMode === 'native_host' && hasSpokenBeats

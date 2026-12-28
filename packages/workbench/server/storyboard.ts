@@ -384,6 +384,7 @@ export function validateStoryboardConstraints(
   plan: Pick<JobPlan, 'shots' | 'referenceDurationSec' | 'splitStartSec' | 'splitEndSec' | 'referenceShots'> & {
     hasSplitScreen?: boolean;
   },
+  options?: { hybridSourceEdit?: boolean },
 ): { ok: true; totalHostDurationSec: number } | { ok: false; error: string } {
   const hostShots = plan.shots.filter(isHostShot);
   const secondaryShots = plan.shots.filter((s) => isActiveSecondaryShot(s, plan.hasSplitScreen));
@@ -428,10 +429,11 @@ export function validateStoryboardConstraints(
   let totalHostTimelineSpan = 0;
   let hasTimelineSpan = false;
   for (const s of hostShots) {
-    if (!Number.isFinite(s.seconds) || s.seconds <= 0 || s.seconds > MAX_SINGLE_CLIP_SEC) {
+    const maxHostSec = options?.hybridSourceEdit && s.id === 'source-edit' ? MAX_TOTAL_DURATION_SEC : MAX_SINGLE_CLIP_SEC;
+    if (!Number.isFinite(s.seconds) || s.seconds <= 0 || s.seconds > maxHostSec) {
       return {
         ok: false,
-        error: `主视频分镜 ${s.id} 时长 ${s.seconds}s 超过单段生成上限 (${MAX_SINGLE_CLIP_SEC}s)`,
+        error: `主视频分镜 ${s.id} 时长 ${s.seconds}s 超过单段生成上限 (${maxHostSec}s)`,
       };
     }
     if (s.timelineStartSec !== undefined || s.timelineEndSec !== undefined) {
@@ -450,10 +452,10 @@ export function validateStoryboardConstraints(
         };
       }
       const span = s.timelineEndSec - s.timelineStartSec;
-      if (span > MAX_SINGLE_CLIP_SEC + 0.5) {
+      if (span > maxHostSec + 0.5) {
         return {
           ok: false,
-          error: `主视频分镜 ${s.id} 时间轴跨度 ${span.toFixed(1)}s 超过单段上限 (${MAX_SINGLE_CLIP_SEC}s)`,
+          error: `主视频分镜 ${s.id} 时间轴跨度 ${span.toFixed(1)}s 超过单段上限 (${maxHostSec}s)`,
         };
       }
       totalHostTimelineSpan += span;

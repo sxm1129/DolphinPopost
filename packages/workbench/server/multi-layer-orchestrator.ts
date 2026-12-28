@@ -358,10 +358,15 @@ export function aggregateLayerPreflights(
     new Set(items.map((i) => i.warning?.trim()).filter((w): w is string => Boolean(w))),
   );
   if (hasLegacy || quoted.length === 0 || currencies.size !== 1) {
+    const reason =
+      currencies.size > 1
+        ? `各分段/图层币种不一致（${[...currencies].join('/')}），实际费用以平台账单为准。`
+        : '部分图层处于兼容模式或缺少有效报价，实际费用以平台账单为准。';
+    const combinedWarning = Array.from(new Set([...warnings, reason])).join(' ');
     return {
       mode: 'legacy',
       strategy,
-      warning: warnings.join(' ') || '部分图层处于兼容模式或币种不一致，实际费用以平台账单为准。',
+      warning: combinedWarning,
       layers: [...items],
     };
   }

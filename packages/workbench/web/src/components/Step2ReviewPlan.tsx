@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { EDIT_RULE, MAX_PLANNED_CLIPS, productionQuoteKey, selectionContext, sourceEditLayers } from '../../../shared/types.ts';
+import { isHybridWindowJob, resolveHybridShotSpans } from '../../../shared/hybrid-plan.ts';
 import { hasStructuralRecipeChange, isSourceDub, requiresNarration, type ReplicationRecipe } from '../../../shared/recipe.ts';
 import { defaultVideoModel, pickSupportedVideoResolution, resolveVideoModel } from '../../../shared/portrait-model.ts';
 import type {
@@ -202,8 +203,15 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
     (sum, s) => sum + (Number.isFinite(s.seconds) && s.seconds > 0 ? s.seconds : 0),
     0,
   );
+  const hybridSourceEdit = isHybridWindowJob(
+    { anchorStrategy: input.anchorStrategy, recipe: input.recipe },
+    input.plan,
+  );
   const singleShotOver = input.plan.shots.some(
-    (s) => !Number.isFinite(s.seconds) || s.seconds <= 0 || s.seconds > maxClipSec,
+    (s) =>
+      !Number.isFinite(s.seconds) ||
+      s.seconds <= 0 ||
+      s.seconds > (hybridSourceEdit && s.id === 'source-edit' ? MAX_TOTAL_DURATION_SEC : maxClipSec),
   );
   const missingHostShot = hostShots.length === 0;
   const mapped = Boolean(input.plan.referenceShots?.length);
@@ -241,7 +249,8 @@ export function computeConfirmBlockers(input: ConfirmBlockersInput): {
       input.plan.shots.length !== 1 || shot?.id !== 'source-edit' ||
       input.plan.referenceShots || input.plan.hasSplitScreen || (!allowVoiceReplace && input.plan.beats.length) ||
       shot.seconds !== Math.ceil(input.plan.referenceDurationSec) ||
-      input.plan.referenceDurationSec < 4 || input.plan.referenceDurationSec > maxClipSec) {
+      input.plan.referenceDurationSec < 4 ||
+      input.plan.referenceDurationSec > (hybridSourceEdit ? MAX_TOTAL_DURATION_SEC : maxClipSec)) {
       blockers.push('请返回步骤①检查原视频与目标图，重新分析后再编辑');
     } else if (!shot.prompt.trim() || shot.prompt.length > MAX_ANCHOR_PROMPT_LEN) {
       blockers.push(`请填写 1–${MAX_ANCHOR_PROMPT_LEN} 字的整段编辑指令`);
@@ -1898,11 +1907,14 @@ export function Step2ReviewPlan({
         )}
 
       {(() => {
+        const editShotSpans = plan.editShotSpans ?? [];
         const refShots = plan.referenceShots ?? [];
         const directorScenes = plan.director?.scenes ?? [];
         const qualityShots = job.result?.quality?.shots ?? [];
         const matrixShots =
-          refShots.length > 0
+          editShotSpans.length > 0
+            ? resolveHybridShotSpans(plan)
+            : refShots.length > 0
             ? refShots.map((rs, idx) => ({
                 shotIndex: idx,
                 fromSec: rs.fromSec,

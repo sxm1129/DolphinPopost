@@ -140,49 +140,75 @@ export async function trimWindowBackToContent(params: {
   width: number;
   height: number;
   fps: number;
+  audioFromAbs?: string;
+  audioFromSec?: number;
+  muteAudio?: boolean;
   ffmpegBin: string;
   runner: ChildRunner;
   options: ChildRunOptions;
 }): Promise<{ ok: boolean; error?: string }> {
-  const { editedAbs, outAbs, offsetSec, durationSec, width, height, fps, ffmpegBin, runner, options } = params;
+  const { editedAbs, outAbs, offsetSec, durationSec, width, height, fps, audioFromAbs, audioFromSec, muteAudio, ffmpegBin, runner, options } = params;
   if (!existsSync(editedAbs)) return { ok: false, error: '待裁剪窗口文件缺失' };
   const safeW = roundEven(width);
   const safeH = roundEven(height);
   const safeFps = Math.max(12, Math.min(60, Number.isFinite(fps) && fps > 0 ? fps : 25));
   const safeDur = Math.max(0.04, durationSec);
-  const audioProbe = await probeHasAudio(editedAbs, ffmpegBin, runner, options);
-  if (!audioProbe.ok) return { ok: false, error: audioProbe.error };
-  const hasAudio = audioProbe.hasAudio;
+  const useExternalAudio = Boolean(!muteAudio && audioFromAbs && existsSync(audioFromAbs));
+  const audioProbeTarget = muteAudio ? null : (useExternalAudio ? audioFromAbs! : editedAbs);
+  let hasAudio = false;
+  if (audioProbeTarget) {
+    const audioProbe = await probeHasAudio(audioProbeTarget, ffmpegBin, runner, options);
+    if (!audioProbe.ok) return { ok: false, error: audioProbe.error };
+    hasAudio = audioProbe.hasAudio;
+  }
   mkdirSync(dirname(outAbs), { recursive: true });
   const tmpOut = `${outAbs}.${randomUUID().slice(0, 8)}.tmp.mp4`;
   try {
-    const args = hasAudio
-      ? [
-          '-y', '-loglevel', 'error',
-          '-ss', fmtSec(offsetSec),
-          '-t', fmtSec(safeDur),
-          '-i', editedAbs,
-          '-map', '0:v:0', '-map', '0:a:0',
-          '-vf', `scale=${safeW}:${safeH}:force_original_aspect_ratio=increase,crop=${safeW}:${safeH},fps=${safeFps},format=yuv420p,setsar=1`,
-          '-af', 'aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo',
-          '-c:v', 'libx264', '-crf', '18', '-preset', 'fast', '-pix_fmt', 'yuv420p',
-          '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2',
-          '-movflags', '+faststart',
-          tmpOut,
-        ]
-      : [
-          '-y', '-loglevel', 'error',
-          '-ss', fmtSec(offsetSec),
-          '-t', fmtSec(safeDur),
-          '-i', editedAbs,
-          '-f', 'lavfi', '-t', fmtSec(safeDur), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
-          '-vf', `scale=${safeW}:${safeH}:force_original_aspect_ratio=increase,crop=${safeW}:${safeH},fps=${safeFps},format=yuv420p,setsar=1`,
-          '-map', '0:v:0', '-map', '1:a:0',
-          '-c:v', 'libx264', '-crf', '18', '-preset', 'fast', '-pix_fmt', 'yuv420p',
-          '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2',
-          '-shortest', '-movflags', '+faststart',
-          tmpOut,
-        ];
+    const args =
+      hasAudio && useExternalAudio
+        ? [
+            '-y', '-loglevel', 'error',
+            '-ss', fmtSec(offsetSec),
+            '-t', fmtSec(safeDur),
+            '-i', editedAbs,
+            '-ss', fmtSec(audioFromSec ?? 0),
+            '-t', fmtSec(safeDur),
+            '-i', audioFromAbs!,
+            '-map', '0:v:0', '-map', '1:a:0',
+            '-vf', `scale=${safeW}:${safeH}:force_original_aspect_ratio=increase,crop=${safeW}:${safeH},fps=${safeFps},format=yuv420p,setsar=1`,
+            '-af', `aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur=${fmtSec(safeDur)},atrim=duration=${fmtSec(safeDur)},asetpts=PTS-STARTPTS`,
+            '-c:v', 'libx264', '-crf', '18', '-preset', 'fast', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2',
+            '-movflags', '+faststart',
+            tmpOut,
+          ]
+        : hasAudio
+          ? [
+              '-y', '-loglevel', 'error',
+              '-ss', fmtSec(offsetSec),
+              '-t', fmtSec(safeDur),
+              '-i', editedAbs,
+              '-map', '0:v:0', '-map', '0:a:0',
+              '-vf', `scale=${safeW}:${safeH}:force_original_aspect_ratio=increase,crop=${safeW}:${safeH},fps=${safeFps},format=yuv420p,setsar=1`,
+              '-af', 'aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo',
+              '-c:v', 'libx264', '-crf', '18', '-preset', 'fast', '-pix_fmt', 'yuv420p',
+              '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2',
+              '-movflags', '+faststart',
+              tmpOut,
+            ]
+          : [
+              '-y', '-loglevel', 'error',
+              '-ss', fmtSec(offsetSec),
+              '-t', fmtSec(safeDur),
+              '-i', editedAbs,
+              '-f', 'lavfi', '-t', fmtSec(safeDur), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+              '-vf', `scale=${safeW}:${safeH}:force_original_aspect_ratio=increase,crop=${safeW}:${safeH},fps=${safeFps},format=yuv420p,setsar=1`,
+              '-map', '0:v:0', '-map', '1:a:0',
+              '-c:v', 'libx264', '-crf', '18', '-preset', 'fast', '-pix_fmt', 'yuv420p',
+              '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2',
+              '-shortest', '-movflags', '+faststart',
+              tmpOut,
+            ];
     const res = await runner(ffmpegBin, args, options);
     if (res.code !== 0 || !existsSync(tmpOut) || statSync(tmpOut).size === 0) {
       return { ok: false, error: res.stderr.trim() || `ffmpeg exit ${res.code}` };

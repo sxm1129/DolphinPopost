@@ -54,6 +54,7 @@ export interface EstimateCostOptions {
   editNarration?: boolean;
   reuseSourceVideo?: boolean;
   editLayers?: readonly { label: string }[];
+  editWindows?: readonly { id: string; label: string; seconds: number; kind?: 'local_edit' | 'ai_reshoot'; oversize?: boolean }[];
   ttsText?: string;
 }
 
@@ -1340,6 +1341,9 @@ export async function estimateProductionCost(
     '预估费用基于 MaaS 平台公开模型单价估算，实际扣费以平台账单为准；本地拆解、OCR、ASR 与渲染均为免费。',
   ];
   if (sourceEdit) noteParts.push(includeNarration ? '视频输出与配音分别估算，未含原视频输入费用。' : '仅估算视频输出费用，未含原视频输入费用。');
+  if (sourceEdit && options?.editWindows?.some((w) => w.oversize)) {
+    noteParts.push('存在超过 15s 的连续镜头（当前按 15s 暂估），正式提交前请先拆分或改选 AI 重拍。');
+  }
   const seenCurrencies = new Set<string>();
   let sawUnknownCurrency = false;
   let sawNonCny = false;
@@ -1370,8 +1374,17 @@ export async function estimateProductionCost(
   }
 
   const layers = sourceEdit ? options?.editLayers : undefined;
+  const editWindows = sourceEdit ? options?.editWindows : undefined;
   let videoShots = reuseSource ? [] : shots;
-  if (sourceEdit) {
+  if (sourceEdit && editWindows !== undefined) {
+    videoShots = editWindows.map((w) => ({
+      id: w.id,
+      kind: 'host_talk' as const,
+      seconds: w.seconds,
+      aspect: shots[0]?.aspect ?? '9:16',
+      prompt: w.label,
+    }));
+  } else if (sourceEdit) {
     const clip = shots.find(s => s.id === 'source-edit' && s.kind === 'host_talk');
     videoShots = clip ? Array.from({ length: layers?.length || 1 }, () => clip) : [];
   }
@@ -1380,7 +1393,9 @@ export async function estimateProductionCost(
   let secondarySeen = 0;
   for (const [index, shot] of videoShots.entries()) {
     let label: string;
-    if (sourceEdit) {
+    if (sourceEdit && editWindows !== undefined) {
+      label = editWindows[index]?.label ?? `混合段 #${index + 1}`;
+    } else if (sourceEdit) {
       label = layers?.length ? `图层 ${index + 1} · ${layers[index]!.label} · 视频输出` : '原视频编辑输出';
     } else if (shot.kind === 'host_talk') {
       hostSeen += 1;

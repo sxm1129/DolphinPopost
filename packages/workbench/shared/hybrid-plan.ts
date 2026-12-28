@@ -1,8 +1,94 @@
 import type { ReplicationRecipe, ShotPolicy } from './recipe.ts';
+import type { JobPlan, JobRecord } from './types.ts';
 
 export const MIN_EDIT_WINDOW_SEC = 4;
 export const MAX_EDIT_WINDOW_SEC = 15;
 export const MAX_HYBRID_TOTAL_SEC = 60;
+
+export function hasNonDefaultShotPolicies(recipe?: Pick<ReplicationRecipe, 'shotPolicies'> | null): boolean {
+  return Boolean(recipe?.shotPolicies?.some((p) => p && p.policy !== 'local_edit'));
+}
+
+export function isHybridWindowJob(
+  job: Pick<JobRecord, 'anchorStrategy' | 'recipe'>,
+  plan?: Pick<JobPlan, 'referenceDurationSec'> | null,
+  durationSec?: number,
+): boolean {
+  if (job.anchorStrategy !== 'source_edit') return false;
+  const span = durationSec ?? plan?.referenceDurationSec ?? 0;
+  return (Boolean(job.recipe) && Number.isFinite(span) && span > MAX_EDIT_WINDOW_SEC + 1e-6) || hasNonDefaultShotPolicies(job.recipe);
+}
+
+export function resolveHybridShotSpans(plan: Pick<JobPlan, 'editShotSpans' | 'referenceShots' | 'director' | 'referenceDurationSec' | 'shots'>): ShotSpanInput[] {
+  if (plan.editShotSpans && plan.editShotSpans.length > 0) {
+    return plan.editShotSpans.map((s) => ({
+      shotIndex: s.shotIndex,
+      fromSec: s.fromSec,
+      toSec: s.toSec,
+      ...(s.speakingOnCamera ? { speakingOnCamera: true } : {}),
+    }));
+  }
+  if (plan.referenceShots && plan.referenceShots.length > 0) {
+    return plan.referenceShots.map((s, idx) => ({
+      shotIndex: idx,
+      fromSec: s.fromSec,
+      toSec: s.toSec,
+      cue: s.cue,
+      speakingOnCamera: plan.shots[0]?.speakingOnCamera,
+    }));
+  }
+  if (plan.director?.scenes && plan.director.scenes.length > 0) {
+    return plan.director.scenes.map((sc, idx) => ({
+      shotIndex: idx,
+      fromSec: sc.startSec,
+      toSec: sc.endSec,
+      speakingOnCamera: plan.shots[0]?.speakingOnCamera,
+    }));
+  }
+  const total = Number.isFinite(plan.referenceDurationSec) && plan.referenceDurationSec > 0
+    ? plan.referenceDurationSec
+    : 0;
+  return total > 0 ? [{ shotIndex: 0, fromSec: 0, toSec: total, speakingOnCamera: plan.shots[0]?.speakingOnCamera }] : [];
+}
+
+export interface HybridBillableUnit {
+  id: string;
+  label: string;
+  kind: 'local_edit' | 'ai_reshoot';
+  seconds: number;
+  oversize?: boolean;
+}
+
+export function buildHybridBillableUnits(plan: HybridWindowPlan): HybridBillableUnit[] {
+  const units: HybridBillableUnit[] = [];
+  for (const group of plan.windowGroups) {
+    const label =
+      group.shotIndices.length === 1
+        ? `局部编辑 第 ${group.shotIndices[0]! + 1} 镜`
+        : `局部编辑 ${group.id}（第 ${group.shotIndices.map((i) => i + 1).join('、')} 镜）`;
+    const rawSec = Math.ceil(group.editDurationSec);
+    units.push({
+      id: group.id,
+      label,
+      kind: 'local_edit',
+      seconds: Math.max(MIN_EDIT_WINDOW_SEC, Math.min(MAX_EDIT_WINDOW_SEC, rawSec)),
+      ...(group.oversize ? { oversize: true } : {}),
+    });
+  }
+  for (const entry of plan.entries) {
+    if (entry.policy !== 'ai_reshoot') continue;
+    const rawSec = Math.ceil(entry.durationSec);
+    const oversize = entry.durationSec > MAX_EDIT_WINDOW_SEC + 1e-6;
+    units.push({
+      id: `reshoot-${entry.shotIndex}`,
+      label: `AI 重拍 第 ${entry.shotIndex + 1} 镜`,
+      kind: 'ai_reshoot',
+      seconds: Math.max(MIN_EDIT_WINDOW_SEC, Math.min(MAX_EDIT_WINDOW_SEC, rawSec)),
+      ...(oversize ? { oversize: true } : {}),
+    });
+  }
+  return units;
+}
 
 export interface ShotSpanInput {
   shotIndex: number;

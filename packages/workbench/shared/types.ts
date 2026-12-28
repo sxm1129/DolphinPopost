@@ -189,6 +189,8 @@ export interface JobPlan {
   director?: DirectorPlan;
   /** Server-bound fingerprint of the trimmed source and target image for one video edit. */
   editInputKey?: string;
+  /** Server-measured shot cuts used by hybrid window orchestration on source_edit jobs. */
+  editShotSpans?: Array<{ shotIndex: number; fromSec: number; toSec: number; speakingOnCamera?: boolean }>;
   portraitEdit?: true;
   editReference?: { width: number; height: number; sha256: string };
   editTrack?: EditTrack;
@@ -255,11 +257,18 @@ export function productionQuoteKey(job: Pick<JobRecord, 'models' | 'voiceMode' |
         job.recipe.layers.map((l) => [l.id, l.kind, l.zOrder, l.refAssetIds, l.editBox, l.instruction, l.protectNote]),
       ]
     : [];
+  const shotPoliciesKey =
+    job.recipe?.shotPolicies && job.recipe.shotPolicies.length > 0
+      ? [...job.recipe.shotPolicies]
+          .sort((a, b) => a.shotIndex - b.shotIndex)
+          .map((p) => [p.shotIndex, p.policy, p.brollAssetId ?? null, p.activeLayerIds ?? null])
+      : [];
   return JSON.stringify([
     ...(job.anchorStrategy === 'source_edit' ? ['source_edit', job.plan?.editInputKey,
       ...(job.editTarget && job.editTarget !== 'auto' ? [job.editTarget, EDIT_RULE[job.editTarget]] : []),
       ...(job.editBox ? [job.editBox, sourceEditPrompt(job.editTarget, '', job.plan?.editTrack)] : []),
       ...multiLayers,
+      ...(shotPoliciesKey.length > 0 ? [shotPoliciesKey] : []),
       job.assets?.find(a => a.role === 'person_image')?.id, job.assets?.find(a => a.role === 'ref_clip')?.id] : []),
     config?.baseUrl,
     models.video || defaults?.video, models.videoResolution || defaults?.videoResolution,
@@ -598,7 +607,7 @@ export interface EditPreflight {
   narrationModel?: string;
   ticket: string;
   mode: 'quoted' | 'legacy' | 'cached';
-  strategy?: 'single' | 'layered_mux' | 'joint_single_call';
+  strategy?: 'single' | 'layered_mux' | 'joint_single_call' | 'hybrid_windows';
   layers?: EditPreflightLayerItem[];
   currency?: string;
   estimated?: string;

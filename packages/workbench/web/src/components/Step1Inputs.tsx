@@ -843,8 +843,8 @@ export function Step1Inputs({
 
   const planMeta = job.plan as PlanWithMeta | null;
   const maxClipSec = planMeta?.maxClipSec ?? 15;
-  const maxTotalSec = sourceEdit ? maxClipSec : 60;
-  const willAutoSegment = clipSec > maxClipSec && clipSec <= maxTotalSec;
+  const maxTotalSec = sourceEdit ? (job.recipe ? 60 : maxClipSec) : 60;
+  const willAutoSegment = !sourceEdit && clipSec > maxClipSec && clipSec <= maxTotalSec;
   const exceedsMaxClip = clipSec > maxTotalSec;
   const missingCloneAudio = job.voiceMode === 'clone_narration' && !refAudio;
   const editRangeInvalid = sourceEdit && (clipSec < 4 || exceedsMaxClip);
@@ -901,7 +901,7 @@ export function Step1Inputs({
       ? activeRecipe.layers.filter((l) => !l.editBox && !isPersonLayerKind(l.kind))
       : [];
   const editError = editRangeInvalid
-    ? `原视频编辑仅支持 4–${maxClipSec} 秒，请调整裁切区间`
+    ? `原视频编辑仅支持 4–${maxTotalSec} 秒${job.recipe ? '（超过 15 秒将自动按切点分段）' : ''}，请调整裁切区间`
     : sourceEdit && missingLayerRefs.length > 0
       ? `请先为「${missingLayerRefs.map((l) => l.label).join('、')}」上传目标参考图`
       : sourceEdit && !hasAnyEditRef
@@ -1032,15 +1032,22 @@ export function Step1Inputs({
   if (simple) {
     const errors = [...preflightErrors];
     if (config?.tools.vision === false) errors.push('自动定位需要本地视觉环境，请在模型与密钥设置中检查，或切换「按镜头爆款复刻」继续。');
-    if (refVideo && (clipSec < 4 || clipSec > 15)) errors.push('一键换人需要 4–15 秒，请在下方直接拖动选段至 4–15 秒。');
+    const maxEditSec = job.recipe ? 60 : 15;
+    if (refVideo && (clipSec < 4 || clipSec > maxEditSec)) {
+      errors.push(
+        job.recipe
+          ? '原视频编辑需要 4–60 秒（超过 15 秒将在步骤②按切点自动分段混合编排），请在下方直接拖动选段至 4–60 秒。'
+          : '一键换人需要 4–15 秒，请在下方直接拖动选段至 4–15 秒。',
+      );
+    }
     const showDirectorTrim = Boolean(
-      refVideo && (trimDirty || clipSec < 4 || clipSec > 15 || (job.refVideoDurationSec && job.refVideoDurationSec > 15)),
+      refVideo && (trimDirty || clipSec < 4 || clipSec > maxEditSec || (job.refVideoDurationSec && job.refVideoDurationSec > 15)),
     );
     const directorTrimControls = showDirectorTrim ? (
       <div className="wb-dir-trim">
         <div className="wb-card-title">
-          <span>快速裁切选段（目标 4–15 秒）</span>
-          <span className={clipSec < 4 || clipSec > 15 ? 'wb-badge wb-badge-err' : 'wb-badge wb-badge-ok'}>
+          <span>{job.recipe ? '快速裁切选段（目标 4–60 秒，超过 15s 自动分段）' : '快速裁切选段（目标 4–15 秒）'}</span>
+          <span className={clipSec < 4 || clipSec > maxEditSec ? 'wb-badge wb-badge-err' : 'wb-badge wb-badge-ok'}>
             当前 {clipSec.toFixed(1)}s
           </span>
         </div>
@@ -1443,7 +1450,7 @@ export function Step1Inputs({
 
         {!refVideo ? null : sourceEdit ? (
           <div className={editRangeInvalid ? 'wb-alert-err' : 'wb-muted'} role="status">
-            已选 {clipSec.toFixed(1)}s。{editRangeInvalid ? editError : '支持 4–15 秒，按整段编辑。独立分层时每层各发一次请求。'}
+            已选 {clipSec.toFixed(1)}s。{editRangeInvalid ? editError : job.recipe ? '支持 4–60 秒（超过 15 秒在步骤②按切点自动分段混合编排）。独立分层时每层各发一次请求。' : '支持 4–15 秒，按整段编辑。独立分层时每层各发一次请求。'}
           </div>
         ) : exceedsMaxClip ? (
           <div className="wb-alert-err" role="alert">
