@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -614,5 +614,208 @@ describe('S04 multi-layer orchestrator, preflight aggregation & single-layer red
     await expect(
       tickets.prepare(job, cfg, [], new AbortController().signal, mixedCurrencyFetch, undefined, vi.fn(async () => ({ code: 1, stdout: '', stderr: '' }))),
     ).rejects.toThrow(/不一致的计价币种/);
+  });
+
+  it('[Batch 2 P1-8 & P2] validates all layerQuotes before launching any worker and atomically writes fpFile', async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'wb-ml-b2-'));
+    dirs.push(workDir);
+    mkdirSync(join(workDir, 'inputs'), { recursive: true });
+    const imgPath = join(workDir, 'inputs/a.png');
+    const refClip = join(workDir, 'inputs/ref-clip.mp4');
+    writeFileSync(imgPath, 'png');
+    writeFileSync(refClip, 'mp4');
+    const recipe = createRecipeForPreset('portrait_and_product');
+    recipe.layers[0]!.refAssetIds = ['a1'];
+    recipe.layers[1]!.refAssetIds = ['a2'];
+    const mask = Buffer.from([0, ...Array<number>(325).fill(255), 69]).toString('base64');
+    const track = { label: 0, fps: 8, segmentation: 'sam2' as const, points: [{ t: 0, box: [0, 0, 1, 1] as [number, number, number, number], others: [], mask }] };
+    const job: JobRecord = {
+      id: 'j-q',
+      title: 'q',
+      status: 'awaiting_confirm',
+      stage: 'video_gen',
+      autoRun: false,
+      topic: '',
+      trimStartSec: 0,
+      trimEndSec: 4,
+      refVideoDurationSec: 4,
+      anchorStrategy: 'source_edit',
+      editTarget: 'person',
+      voiceMode: 'native_host',
+      refAudioText: '',
+      models: { llm: '', image: '', video: 'demo', videoResolution: '480P', tts: '' },
+      plan: { planVersion: '1', shotCount: 1, referenceDurationSec: 4, aspect: '16:9', hasSplitScreen: false, anchorPrompt: '', beats: [], shots: [{ id: 'source-edit', kind: 'host_talk', seconds: 4, aspect: '16:9', prompt: 'edit' }], editTrack: track, layerTracks: { 'layer-person-1': track, 'layer-product-1': track } },
+      recipe,
+      estimate: null,
+      result: null,
+      errorMessage: null,
+      workDir,
+      createdAt: '',
+      updatedAt: '',
+      assets: [
+        { id: 'a1', jobId: 'j-q', role: 'person_image', filename: 'a.png', relPath: 'inputs/a.png', mime: 'image/png', sizeBytes: 3, url: '', createdAt: '' },
+        { id: 'a2', jobId: 'j-q', role: 'layer_ref_image', filename: 'b.png', relPath: 'inputs/a.png', mime: 'image/png', sizeBytes: 3, url: '', createdAt: '' },
+      ],
+    };
+    const cfg = { baseUrl: 'https://example.invalid', apiKey: 'secret', defaults: job.models, tools: { genAdapterPath: '/fake-gen.mjs', ffmpegBin: 'ffmpeg' } } as unknown as ResolvedWorkbenchConfig;
+    const specs = await buildLayerExecutionSpecs({ job, plan: job.plan!, recipe, config: cfg, ffmpeg: 'ffmpeg', runner: vi.fn(async () => ({ code: 1, stdout: '', stderr: '' })), options: { cwd: workDir } });
+    const runner: ChildRunner = vi.fn(async () => ({ code: 0, stdout: '', stderr: '' }));
+    const partialQuotes = {
+      [specs[0]!.layer.id]: {
+        id: 'q-only-one',
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        bodyHash: 'body-1',
+        key: specs[0]!.reqHash,
+      },
+    };
+    await expect(
+      executeMultiLayerEdits({
+        job,
+        plan: job.plan!,
+        recipe,
+        specs,
+        config: cfg,
+        refClipAbs: refClip,
+        outAbs: join(workDir, 'out.mp4'),
+        width: 384,
+        height: 216,
+        fps: 8,
+        frames: 4,
+        ffmpeg: 'ffmpeg',
+        runner,
+        genEnv: process.env,
+        ffmpegEnv: process.env,
+        signal: new AbortController().signal,
+        approval: { mode: 'quoted', expires: Date.now() + 60_000, layerQuotes: partialQuotes },
+        onLog: () => {},
+      }),
+    ).rejects.toThrow(/缺少已确认的模型报价/);
+    expect(runner).not.toHaveBeenCalled();
+
+    // When all quotes are present, runner writes layer outputs and fpFile is persisted atomically.
+    const fullQuotes = {
+      ...partialQuotes,
+      [specs[1]!.layer.id]: {
+        id: 'q-two',
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        bodyHash: 'body-2',
+        key: specs[1]!.reqHash,
+      },
+    };
+    const producingRunner: ChildRunner = vi.fn(async (_cmd, args) => {
+      if (args.includes('-filter_complex') || args.includes('-i')) {
+        const out = args.at(-1)!;
+        mkdirSync(join(out, '..'), { recursive: true });
+        writeFileSync(out, 'muxed');
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      const target = args[3]!;
+      mkdirSync(join(target, '..'), { recursive: true });
+      writeFileSync(target, 'layer-video');
+      return { code: 0, stdout: '', stderr: '' };
+    });
+    // Producing runner writes fake layer bytes so both workers finish and atomically persist fpFile before muxLayers validates frame clocks.
+    await expect(
+      executeMultiLayerEdits({
+        job,
+        plan: job.plan!,
+        recipe,
+        specs,
+        config: cfg,
+        refClipAbs: refClip,
+        outAbs: join(workDir, 'out.mp4'),
+        width: 384,
+        height: 216,
+        fps: 8,
+        frames: 4,
+        ffmpeg: 'ffmpeg',
+        runner: producingRunner,
+        genEnv: process.env,
+        ffmpegEnv: process.env,
+        signal: new AbortController().signal,
+        approval: { mode: 'quoted', expires: Date.now() + 60_000, layerQuotes: fullQuotes },
+        onLog: () => {},
+      }),
+    ).rejects.toThrow(/框选轨迹/);
+    expect(readFileSync(specs[0]!.fpFile, 'utf8')).toBe(specs[0]!.fp);
+    expect(readFileSync(specs[1]!.fpFile, 'utf8')).toBe(specs[1]!.fp);
+    const dirEntries0 = (await import('node:fs')).readdirSync(join(specs[0]!.fpFile, '..'));
+    expect(dirEntries0.filter((n) => n.includes('.tmp-'))).toEqual([]);
+  });
+
+  it('[Batch 2 R1 P1] rejects prototype-key layer.id (e.g. toString) when checking layerQuotes upfront', async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'wb-ml-proto-'));
+    dirs.push(workDir);
+    mkdirSync(join(workDir, 'inputs'), { recursive: true });
+    writeFileSync(join(workDir, 'inputs/a.png'), 'png');
+    writeFileSync(join(workDir, 'inputs/ref-clip.mp4'), 'mp4');
+    const recipe = createRecipeForPreset('portrait_and_product');
+    recipe.layers[0]!.id = 'toString';
+    recipe.layers[0]!.refAssetIds = ['a1'];
+    recipe.layers[1]!.refAssetIds = ['a2'];
+    const mask = Buffer.from([0, ...Array<number>(325).fill(255), 69]).toString('base64');
+    const track = { label: 0, fps: 8, segmentation: 'sam2' as const, points: [{ t: 0, box: [0, 0, 1, 1] as [number, number, number, number], others: [], mask }] };
+    const job: JobRecord = {
+      id: 'j-proto',
+      title: 'proto',
+      status: 'awaiting_confirm',
+      stage: 'video_gen',
+      autoRun: false,
+      topic: '',
+      trimStartSec: 0,
+      trimEndSec: 4,
+      refVideoDurationSec: 4,
+      anchorStrategy: 'source_edit',
+      editTarget: 'person',
+      voiceMode: 'native_host',
+      refAudioText: '',
+      models: { llm: '', image: '', video: 'demo', videoResolution: '480P', tts: '' },
+      plan: { planVersion: '1', shotCount: 1, referenceDurationSec: 4, aspect: '16:9', hasSplitScreen: false, anchorPrompt: '', beats: [], shots: [{ id: 'source-edit', kind: 'host_talk', seconds: 4, aspect: '16:9', prompt: 'edit' }], editTrack: track, layerTracks: { toString: track, 'layer-product-1': track } },
+      recipe,
+      estimate: null,
+      result: null,
+      errorMessage: null,
+      workDir,
+      createdAt: '',
+      updatedAt: '',
+      assets: [
+        { id: 'a1', jobId: 'j-proto', role: 'person_image', filename: 'a.png', relPath: 'inputs/a.png', mime: 'image/png', sizeBytes: 3, url: '', createdAt: '' },
+        { id: 'a2', jobId: 'j-proto', role: 'layer_ref_image', filename: 'b.png', relPath: 'inputs/a.png', mime: 'image/png', sizeBytes: 3, url: '', createdAt: '' },
+      ],
+    };
+    const cfg = { baseUrl: 'https://example.invalid', apiKey: 'secret', defaults: job.models, tools: { genAdapterPath: '/fake-gen.mjs', ffmpegBin: 'ffmpeg' } } as unknown as ResolvedWorkbenchConfig;
+    const specs = await buildLayerExecutionSpecs({ job, plan: job.plan!, recipe, config: cfg, ffmpeg: 'ffmpeg', runner: vi.fn(async () => ({ code: 1, stdout: '', stderr: '' })), options: { cwd: workDir } });
+    const runner: ChildRunner = vi.fn(async () => ({ code: 0, stdout: '', stderr: '' }));
+    const nonProtoQuotes = {
+      [specs[1]!.layer.id]: {
+        id: 'q-prod',
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        bodyHash: 'body-prod',
+        key: specs[1]!.reqHash,
+      },
+    };
+    await expect(
+      executeMultiLayerEdits({
+        job,
+        plan: job.plan!,
+        recipe,
+        specs,
+        config: cfg,
+        refClipAbs: join(workDir, 'inputs/ref-clip.mp4'),
+        outAbs: join(workDir, 'out.mp4'),
+        width: 384,
+        height: 216,
+        fps: 8,
+        frames: 4,
+        ffmpeg: 'ffmpeg',
+        runner,
+        genEnv: process.env,
+        ffmpegEnv: process.env,
+        signal: new AbortController().signal,
+        approval: { mode: 'quoted', expires: Date.now() + 60_000, layerQuotes: nonProtoQuotes },
+        onLog: () => {},
+      }),
+    ).rejects.toThrow(/缺少已确认的模型报价/);
+    expect(runner).not.toHaveBeenCalled();
   });
 });

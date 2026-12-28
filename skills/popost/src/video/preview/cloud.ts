@@ -85,7 +85,7 @@ export const projectFiles = async (rt: Runtime, dir: string, source: unknown): P
   if(/\.(html?|css|js)$/i.test(path)){
    const text=await rt.fs.readText(absolute);
    const refs=[...text.matchAll(/(?:src|href)\s*=\s*["']([^"']+)["']|url\(\s*["']?([^"')]+)|(?:import\s*.*?from\s*|import\s*|import\()?["'](\.[^"']+\.(?:js|css))["']/g)].map(m=>m[1]??m[2]??m[3]??'');
-   for(const ref of refs){if(/^(?:[a-z][a-z0-9+.-]*:|#|\/\/)/i.test(ref))continue;const clean=decodeURIComponent(ref.split(/[?#]/)[0]!);if(clean)pending.push(rt.path.relative(dir,rt.path.resolve(rt.path.dirname(absolute),clean)));}
+   for(const ref of refs){if(/^(?:[a-z][a-z0-9+.-]*:|#|\/\/)/i.test(ref))continue;const raw=ref.split(/[?#]/)[0]!;let clean=raw;try{clean=decodeURIComponent(raw);}catch{/* literal % in filename */}if(clean)pending.push(rt.path.relative(dir,rt.path.resolve(rt.path.dirname(absolute),clean)));}
   }
  }
  return files.sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0);
@@ -97,7 +97,7 @@ export const createVideoCloud = (base: Runtime, dir: string, state: ()=>Promise<
  const path=rt.path.join(dir,'.studio','cloud.json');let queue=Promise.resolve();
  const scope=():string=>{const current=rt.refreshAccount?{...rt,...rt.refreshAccount()}:rt;return sha256(new PopostClient(current).baseUrl+'|'+(current.credentialScope??current.env.POPOST_API_KEY??'browser-or-device'));};
  const read=async():Promise<Saved>=>{try{return JSON.parse(await rt.fs.readText(path)) as Saved;}catch{return {projectId:rt.randomUUID()};}};
- const write=async(value:Saved):Promise<void>=>{const temp=path+'.tmp';await rt.fs.writeFile(temp,JSON.stringify(value,null,2));await rt.fs.rename(temp,path);};
+ const write=async(value:Saved):Promise<void>=>{const temp=path+'.'+rt.randomUUID()+'.tmp';try{await rt.fs.writeFile(temp,JSON.stringify(value,null,2));await rt.fs.rename(temp,path);}catch(err){await rt.fs.rm(temp).catch(()=>undefined);throw err;}};
  const saved=async():Promise<Saved>=>{let value:Saved|undefined;const run=queue.then(async()=>{value=await read();if(!await rt.fs.stat(path))await write(value);});queue=run.catch(()=>{});await run;return value!;};
  const snapshot=async()=>{const s=await state();if(!s.source||!s.resolved)throw new Error('Fix the project before saving it to the cloud.');const own=await projectFiles(rt,dir,s.source),film=await filmFile(rt,dir).catch(()=>undefined);const files=film&&!own.some(f=>f.path===FILM_PATH)?[...own,film]:own;return {state:s,files,fingerprint:sha256(JSON.stringify([s.source,files.map(f=>[f.path,f.hash])]))};};
  const push=async(client:PopostClient,force:boolean,lang:'zh'|'en'):Promise<void>=>{

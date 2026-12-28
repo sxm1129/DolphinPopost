@@ -14,6 +14,7 @@ assertSupportedNodeVersion();
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const ORPHAN_TEMP_RE = /(?:\.upload-[^/\\]+\.tmp$|^anchor-req-.*\.json$|^cloned-preview-.*\.txt$|\.tmp$)/i;
+const PAID_ANCHOR_TMP_RE = /^host-anchor\.png\.gen-[0-9a-f]{16}\.tmp$/;
 
 function sweepOrphanTempFiles(rootDir: string, maxDepth = 6): number {
   let removed = 0;
@@ -32,7 +33,7 @@ function sweepOrphanTempFiles(rootDir: string, maxDepth = 6): number {
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
         walk(fullPath, depth + 1);
-      } else if (entry.isFile() && ORPHAN_TEMP_RE.test(entry.name)) {
+      } else if (entry.isFile() && ORPHAN_TEMP_RE.test(entry.name) && !PAID_ANCHOR_TMP_RE.test(entry.name)) {
         try {
           rmSync(fullPath, { force: true });
           removed += 1;

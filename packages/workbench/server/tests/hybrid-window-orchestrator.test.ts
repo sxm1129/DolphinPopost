@@ -992,4 +992,72 @@ describe('hybrid window orchestration (S09-S12)', () => {
     expect(units).toHaveLength(2);
     expect(units.map((u) => u.id)).toEqual(['win-1', 'win-2']);
   });
+
+  it('[Batch 2 P1-7] binds job.topic into productionQuoteKey (source_edit only) and EditTickets.take()', async () => {
+    const f = createFixtureJob({
+      durationSec: 10,
+      spans: [
+        { shotIndex: 0, fromSec: 0, toSec: 5 },
+        { shotIndex: 1, fromSec: 5, toSec: 10 },
+      ],
+      policies: [
+        { shotIndex: 0, policy: 'local_edit' },
+        { shotIndex: 1, policy: 'ai_reshoot' },
+      ],
+    });
+    const baseKey = productionQuoteKey(f.job, f.config);
+    const alteredTopicKey = productionQuoteKey({ ...f.job, topic: '全新改写的带货主题' }, f.config);
+    expect(alteredTopicKey).not.toBe(baseKey);
+
+    const legacyJob = { ...f.job, anchorStrategy: 'faithful_bg' as const };
+    expect(productionQuoteKey({ ...legacyJob, topic: 'B' }, f.config)).toBe(
+      productionQuoteKey({ ...legacyJob, topic: 'A' }, f.config),
+    );
+
+    const send: typeof fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith('/v1/models')) return Response.json({ data: [{ id: 'vid-edit-a', output_modality: 'video', resolutions: ['720P'], supports_real_person_assets: true }] });
+      if (u.endsWith('/v1/video/integration-profile')) {
+        return Response.json({
+          data: {
+            model_name: 'vid-edit-a',
+            profile_revision: 'rev-1',
+            media_limits: { max_images: 3, max_videos: 1, max_video_seconds: 15 },
+            parameters: { duration: { minimum: 4, maximum: 15 } },
+            scenarios: [
+              { required_fields: ['model', 'prompt', 'reference_videos'], optional_fields: ['reference_images'] },
+              { required_fields: ['model', 'prompt', 'first_frame_image'] },
+            ],
+          },
+        });
+      }
+      if (u.endsWith('/v1/video/generations/preflight')) {
+        return Response.json({
+          data: {
+            model_name: 'vid-edit-a',
+            profile_revision: 'rev-1',
+            quote_id: 'q-topic',
+            expires_at: new Date(Date.now() + 60_000).toISOString(),
+            currency: 'CNY',
+            estimated_cost_amount: '1.00',
+            reserve_amount: '1.00',
+          },
+        });
+      }
+      throw new Error(`unexpected ${u}`);
+    };
+    const stubRunner: ChildRunner = async (_cmd, args) => {
+      const out = args.at(-1)!;
+      if (out.endsWith('.mp4')) {
+        mkdirSync(join(out, '..'), { recursive: true });
+        writeFileSync(out, Buffer.alloc(256, 4));
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    const tickets = new EditTickets();
+    const view = await tickets.prepare(f.job, f.config, [], new AbortController().signal, send, [], stubRunner);
+    expect(() =>
+      tickets.take({ ...f.job, topic: '确认后偷偷篡改主题' }, f.config, [], view.ticket, []),
+    ).toThrow(/预检已过期或请求发生变化/);
+  });
 });

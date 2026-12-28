@@ -4,7 +4,8 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { createRecipeForPreset } from '../../shared/recipe.ts';
 import { ConfigStore } from '../config.ts';
 import { visionPy } from './vision-python.ts';
 import { WorkbenchDb } from '../db.ts';
@@ -225,6 +226,90 @@ print(json.dumps({"count": len(cut_frames), "max_cut": max(cut_frames)}))
       expect(data.job.estimate?.items.some((i) => i.clipId === 'host-talk')).toBe(true);
       expect(data.job.estimate?.items.some((i) => i.clipId === 'broll')).toBe(false);
       expect(data.job.estimate?.items).toHaveLength(1);
+    } finally {
+      server.close();
+      await studioPool.closeAll();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('[Batch 2 P2] closes live Studio session before refreshCaptionInput when captionErase.boxes changes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-caption-close-'));
+    const db = new WorkbenchDb(join(dir, 'wb.db'));
+    const configStore = new ConfigStore({
+      workbenchHome: dir,
+      env: { HOME: dir, MAAS_API_KEY: 'test-key', MAAS_BASE_URL: 'https://maas.example.invalid' },
+    });
+    const hub = new JobEventHub();
+    const fetchImpl: typeof fetch = async () => new Response(JSON.stringify({ data: [] }), { headers: { 'content-type': 'application/json' } });
+    const pipeline = new ReplicationPipeline({ db, configStore, hub, fetchImpl });
+    const queue = new JobQueue(2);
+    const studioPool = new StudioProcessPool(60_000, 5_000);
+    const closeSpy = vi.spyOn(studioPool, 'closeJobAndWait');
+    const handler = createRequestHandler({ db, configStore, hub, pipeline, queue, studioPool, fetchImpl });
+    const server = createServer(handler);
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      const recipe = createRecipeForPreset('portrait_swap');
+      const job = db.createJob({
+        id: 'job-cap-close',
+        title: 'cap-close',
+        topic: 'coffee',
+        language: 'zh-CN',
+        voiceMode: 'native_host',
+        anchorStrategy: 'source_edit',
+        autoRun: false,
+        trimStartSec: 0,
+        trimEndSec: 8,
+        refAudioText: '',
+        models: { llm: '', image: '', video: 'vid-demo', videoResolution: '720P', tts: '' },
+        workDir: join(dir, 'job-cap'),
+      });
+      mkdirSync(job.workDir, { recursive: true });
+      db.updateJob(job.id, {
+        status: 'awaiting_confirm',
+        stage: 'plan',
+        recipe,
+        plan: {
+          planVersion: 'v1',
+          aspect: '9:16',
+          canvasWidth: 1080,
+          canvasHeight: 1920,
+          referenceDurationSec: 8,
+          maxClipSec: 15,
+          shotCount: 1,
+          hasSplitScreen: false,
+          anchorPrompt: 'host portrait',
+          beats: [],
+          shots: [{ id: 'source-edit', kind: 'host_talk' as const, seconds: 8, aspect: '9:16', prompt: 'host' }],
+        },
+      });
+      const updatedRecipe = {
+        ...recipe,
+        captionErase: {
+          ...recipe.captionErase,
+          boxes: [{
+            id: 'cap-1',
+            role: 'caption',
+            startFrame: 0,
+            endFrame: 24,
+            rect: [0.1, 0.8, 0.8, 0.12] as [number, number, number, number],
+            text: '字幕',
+            erase: true,
+          }],
+        },
+      };
+      const res = await fetch(`${baseUrl}/api/jobs/${job.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json', origin: baseUrl },
+        body: JSON.stringify({ recipe: updatedRecipe }),
+      });
+      expect(closeSpy).toHaveBeenCalledWith(job.id);
+      // refreshCaptionInput requires ref clip + vision; either 409 (clean refusal) or 200 is valid as long as Studio was closed first.
+      expect([200, 409]).toContain(res.status);
     } finally {
       server.close();
       await studioPool.closeAll();

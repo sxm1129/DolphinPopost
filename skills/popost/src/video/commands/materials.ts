@@ -69,14 +69,24 @@ export const characterOf = async (rt: Runtime, dir: string, id: string): Promise
 };
 
 /** The generator with the budget left and the clips the user approved one by one added to the environment of each call. */
-const budgeted = (generator: Generator, wallet: Wallet | undefined, approve: readonly string[]): Generator => ({
+const budgeted = (generator: Generator, wallet: Wallet | undefined, approve: readonly string[], spend: CallSpend): Generator => ({
   make: async (kind, request, out, env) => {
     const made = await generator.make(kind, request, out, {
       ...env,
       ...(wallet ? { POPOST_GEN_MAX_CREDITS: String(wallet.left) } : {}),
       ...(approve.length ? { POPOST_GEN_APPROVE: approve.join(',') } : {}),
     });
-    wallet?.pay(made.chargedCredits ?? made.credits ?? 0);
+    const alreadyPaid = spend.paid.get(out) ?? 0;
+    const incremental =
+      made.chargedCredits !== undefined
+        ? Math.max(0, made.chargedCredits)
+        : alreadyPaid > 0
+          ? 0
+          : Math.max(0, made.credits ?? 0);
+    if (incremental > 0) wallet?.pay(incremental);
+    if (alreadyPaid > 0 && made.chargedCredits === undefined) {
+      return { ...made, chargedCredits: 0 };
+    }
     return made;
   },
 });
@@ -287,9 +297,10 @@ export const materials = command(
     const spend = newSpend();
     // The first clips of sittings that come in during this command: the rest of each sitting is sent by the next one.
     const fresh = new Set<string>();
-    const paid = paying(budgeted(generator, wallet, args.list('approve-unplanned')), wallet, spend);
+    const preserved = new Map<string, string>();
+    const paid = paying(budgeted(generator, wallet, args.list('approve-unplanned'), spend), wallet, spend);
     const r = await allRuns(rt, () => makeMaterials(rt, {
-      requests, dir, generator: paid, plan: wallet !== undefined, submitOnly: true, fresh,
+      requests, dir, generator: paid, plan: wallet !== undefined, submitOnly: true, fresh, preserved,
       product: { ...limits, paying: !pricedOnly }, frames: frameSupport, provider: route, policy,
       // The template's beats give spoken lines their times; a video with a music track of its own gets clips without music.
       ...(times ? { times } : {}), ...(modes ? { modes } : {}), music: musicTrack,

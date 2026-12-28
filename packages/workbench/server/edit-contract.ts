@@ -290,7 +290,7 @@ export class EditTickets {
   private active = new Map<string, { view: EditPreflight; binding: string; approval: EditApproval }>();
 
   private binding(job: JobRecord, config: Config, redo: readonly string[], redoLayers: readonly string[] = []) {
-    return hash([job.id, job.plan, job.recipe, job.models, job.estimate, job.voiceMode,
+    return hash([job.id, job.topic, job.plan, job.recipe, job.models, job.estimate, job.voiceMode,
       job.assets?.find(a => a.role === 'ref_audio')?.id, job.refAudioText, config.baseUrl, config.apiKey, config.defaults, redo, redoLayers]);
   }
 
@@ -402,7 +402,7 @@ export class EditTickets {
       }
 
       const items: EditPreflightLayerItem[] = [];
-      const layerQuotes: Record<string, BoundQuote> = {};
+      const layerQuotes: Record<string, BoundQuote> = Object.create(null);
       let earliestExpiry = Infinity;
 
       for (const unit of execPlan.units) {
@@ -525,7 +525,7 @@ export class EditTickets {
       }
 
       const items: EditPreflightLayerItem[] = [];
-      const layerQuotes: Record<string, BoundQuote> = {};
+      const layerQuotes: Record<string, BoundQuote> = Object.create(null);
       let earliestExpiry = Infinity;
 
       for (const spec of specs) {

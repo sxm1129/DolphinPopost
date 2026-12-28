@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   isPersonLayerKind,
@@ -20,10 +20,12 @@ import {
   type PortraitRisk,
 } from '../shared/types.ts';
 import type { ResolvedWorkbenchConfig } from './config.ts';
+import { atomicWriteFsync } from './config.ts';
 import {
   editFingerprint,
   editGeneratorReqHash,
   inspectEditSidecar,
+  type BoundQuote,
   type EditApproval,
   type EditPayload,
 } from './edit-contract.ts';
@@ -486,6 +488,37 @@ export async function executeMultiLayerEdits(params: ExecuteMultiLayerParams): P
     }
   }
 
+function getOwnedLayerQuote(
+  layerQuotes: Record<string, BoundQuote> | undefined,
+  layerId: string,
+): BoundQuote | undefined {
+  if (!layerQuotes || !Object.hasOwn(layerQuotes, layerId)) return undefined;
+  const q = layerQuotes[layerId];
+  if (
+    !q ||
+    typeof q !== 'object' ||
+    typeof q.id !== 'string' ||
+    q.id.length === 0 ||
+    typeof q.key !== 'string' ||
+    q.key.length === 0 ||
+    typeof q.bodyHash !== 'string' ||
+    q.bodyHash.length === 0 ||
+    typeof q.expiresAt !== 'string' ||
+    q.expiresAt.length === 0
+  ) {
+    return undefined;
+  }
+  return q;
+}
+
+  // Validate quotes upfront before launching any concurrent paid worker.
+  for (const spec of toRun) {
+    const isResumeOnly = spec.cacheState === 'resumable_sidecar' || approval?.mode === 'cached';
+    if (!isResumeOnly && approval?.mode === 'quoted' && !getOwnedLayerQuote(approval.layerQuotes, spec.layer.id)) {
+      throw new Error(`图层「${spec.layer.label}」缺少已确认的模型报价，请重新预检。`);
+    }
+  }
+
   const genAc = new AbortController();
   const onOuterAbort = () => genAc.abort();
   signal.throwIfAborted();
@@ -504,7 +537,7 @@ export async function executeMultiLayerEdits(params: ExecuteMultiLayerParams): P
       const reqPath = `${spec.outPath}.req.json`;
       const isResumeOnly = spec.cacheState === 'resumable_sidecar' || approval?.mode === 'cached';
       const layerQuote =
-        !isResumeOnly && approval?.mode === 'quoted' ? approval.layerQuotes?.[spec.layer.id] : undefined;
+        !isResumeOnly && approval?.mode === 'quoted' ? getOwnedLayerQuote(approval.layerQuotes, spec.layer.id) : undefined;
       if (!isResumeOnly && approval?.mode === 'quoted' && !layerQuote) {
         throw new Error(`图层「${spec.layer.label}」缺少已确认的模型报价，请重新预检。`);
       }
@@ -520,7 +553,7 @@ export async function executeMultiLayerEdits(params: ExecuteMultiLayerParams): P
         ...(isResumeOnly ? { resumeOnly: true } : {}),
         ...(layerQuote ? { maasQuote: layerQuote } : {}),
       };
-      writeFileSync(reqPath, JSON.stringify(payload, null, 2), { mode: 0o600 });
+      atomicWriteFsync(reqPath, JSON.stringify(payload, null, 2), 0o600);
 
       const dest =
         spec.cacheState === 'resumable_sidecar' && spec.resumeTargetPath
@@ -546,7 +579,7 @@ export async function executeMultiLayerEdits(params: ExecuteMultiLayerParams): P
         const produced = res.code === 0 && existsSync(dest) && statSync(dest).size > 0;
         if (produced) {
           if (dest !== spec.outPath) renameSync(dest, spec.outPath);
-          writeFileSync(spec.fpFile, spec.fp, { mode: 0o600 });
+          atomicWriteFsync(spec.fpFile, spec.fp, 0o600);
           artifacts[spec.layer.id] = {
             label: spec.layer.label,
             sha256: sha256File(spec.outPath),

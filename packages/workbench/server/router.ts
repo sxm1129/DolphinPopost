@@ -2464,6 +2464,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               )
             ) {
               if (currentJob.plan && safePatch.recipe) {
+                await deps.studioPool.closeJobAndWait(jobId);
+                currentJob = requireLiveEditableJob(jobId, op);
+                assertSelectionCurrent();
                 const context = selectionContext(currentJob);
                 try {
                   Object.assign(safePatch, await refreshCaptionInput(currentJob, safePatch.recipe,

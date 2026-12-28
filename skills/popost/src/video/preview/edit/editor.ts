@@ -82,7 +82,7 @@ export const editText = async (rt: Runtime, text: string, op: EditOp, dir: strin
 };
 
 /** dir: the project directory, absolute. */
-export const createEditor = async (rt: Runtime, dir: string): Promise<Editor> => {
+export const createEditor = async (rt: Runtime, dir: string, opts?: { onSnapshotSync?: () => void }): Promise<Editor> => {
   const file = rt.path.join(dir, PROJECT_FILE);
   const original = await readText(rt, file);
   let current = original;
@@ -165,7 +165,7 @@ export const createEditor = async (rt: Runtime, dir: string): Promise<Editor> =>
 
   return {
     replace: (source, base) => serial(() => replace(source, base)),
-    snapshot: () => serial(async () => { await sync(); return current ?? ''; }),
+    snapshot: () => serial(async () => { if (await sync()) opts?.onSnapshotSync?.(); return current ?? ''; }),
     apply: (op) => serial(() => apply(op)),
     undo: () => serial(() => travel(true)),
     redo: () => serial(() => travel(false)),

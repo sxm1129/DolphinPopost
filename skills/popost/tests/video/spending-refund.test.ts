@@ -96,6 +96,75 @@ describe('a clip that fails after it was paid', () => {
     expect(picked.data.materials[0].failure).toMatchObject({ code: 'UPSTREAM_ERROR', refundedCredits: 25 });
     expect([stub.calls('POST', '/videos/generations').length, api.balance]).toEqual([1, 500]);
   });
+
+  it('[Batch 2 P1-6] does not double-charge wallet or chargedCredits when a pending clip finishes without chargedCredits', async () => {
+    const s = await scene();
+    let callsA = 0;
+    const seenMax: Array<{ file: string; max: string | undefined }> = [];
+    const customPrograms: LocalPrograms = {
+      parallelism: 1,
+      tempDir: async (prefix) => {
+        const dir = '/tmp/' + prefix + 'b2';
+        await s.rt.fs.mkdir(dir);
+        return dir;
+      },
+      run: async (argv, options = {}) => {
+        if (argv.slice(0, 3).join(' ') === 'popost video generate') {
+          const reqPath = argv[4] as string;
+          const outPath = argv[5] as string;
+          const file = options.env?.POPOST_GEN_FILE ?? '';
+          seenMax.push({ file, max: options.env?.POPOST_GEN_MAX_CREDITS });
+          void reqPath;
+          if (file === 'assets/a.mp4') {
+            callsA += 1;
+            if (callsA === 1) {
+              return {
+                code: 4,
+                stdout: new TextEncoder().encode(JSON.stringify({ pending: { task: 't-a', state: 'queued', chargedCredits: 100 } })),
+                stderr: 'queued',
+              };
+            }
+            await s.rt.fs.writeFile(outPath, 'video-a-bytes');
+            // Intentionally omit chargedCredits to simulate an external/legacy adapter returning only nominal credits on completion.
+            return {
+              code: 0,
+              stdout: new TextEncoder().encode(JSON.stringify({ credits: 100, task: 't-a' })),
+              stderr: '',
+            };
+          }
+          await s.rt.fs.writeFile(outPath, 'video-b-bytes');
+          return {
+            code: 0,
+            stdout: new TextEncoder().encode(JSON.stringify({ credits: 50, task: 't-b' })),
+            stderr: '',
+          };
+        }
+        if (argv.includes('framecrc')) return { code: 0, stdout: new Uint8Array(), stderr: '  Stream #0:0: Video: h264, yuv420p, 180x320, 30 fps, 30 tbr\n' };
+        return { code: 1, stdout: new Uint8Array(), stderr: 'unexpected ' + argv[0] };
+      },
+    };
+    const rt: TestRuntime = {
+      ...s.rt,
+      programs: customPrograms,
+      sleep: async () => undefined,
+      env: { ...s.rt.env, POPOST_GEN_CMD: 'popost video generate' },
+    };
+    await rt.fs.mkdir(PROJECT);
+    await rt.fs.writeFile(PROJECT + '/requests.json', JSON.stringify([
+      { file: 'assets/a.mp4', prompt: 'clip a', seconds: 5 },
+      { file: 'assets/b.mp4', prompt: 'clip b', seconds: 5 },
+    ]));
+    const res = await materials(rt, '--no-anchor', '--confirm', '--max-credits', '150');
+    expect(res.code, JSON.stringify(res.data)).toBe(0);
+    expect(res.data.made).toBe(2);
+    // 100 (a submitted) + 0 (a completed without chargedCredits) + 50 (b) = 150, NOT 250!
+    expect(res.data.chargedCredits).toBe(150);
+    const maxForB = seenMax.find((x) => x.file === 'assets/b.mp4')?.max;
+    expect(maxForB).toBe('50');
+    const aCalls = seenMax.filter((x) => x.file === 'assets/a.mp4').map((x) => x.max);
+    expect(aCalls[0]).toBe('150');
+    expect(aCalls[1]).toBe('0');
+  });
 });
 
 describe('Wallet.refund', () => {

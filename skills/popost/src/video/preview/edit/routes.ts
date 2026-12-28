@@ -31,6 +31,8 @@ export interface EditContext {
   /** Opens the pricing page of the configured site in the system browser; the request chooses the language only. */
   openPricing?: (lang: unknown) => Promise<{ opened: boolean; url: string }>;
   render: RenderJob;
+  /** Compiled timeline frame count for the snapshot being rendered, including follow-timed segments, for synchronous range checks on /api/render. */
+  totalFrames?: (source: unknown) => Promise<number | undefined>;
   /** Origins a request from the page itself carries: "http://127.0.0.1:<port>" and the other loopback names. */
   origins: ReadonlySet<string>;
   /** After a write: reads the state again, tells the open pages, and returns it. */
@@ -135,11 +137,16 @@ export const handlePost = async (ctx: EditContext, pathname: string, req: Incomi
     {
       try {
         snapshot = await ctx.editor.snapshot();
-        const source = JSON.parse(snapshot) as { canvas: { width: number; height: number }; segments: { frames: number }[] };
+        const source = JSON.parse(snapshot) as { canvas: { width: number; height: number }; segments: { frames?: number }[] };
         const selected = readExportSettings(value, source.canvas, await ctx.exportAccess?.() ?? { premium: false, verified: false });
         if (body.trim()) settings = selected;
-        const total = source.segments.reduce((n, s) => n + s.frames, 0);
-        if ((selected.to ?? total) > total || (selected.from ?? 0) >= (selected.to ?? total)) throw new Error('Export range is outside the timeline.');
+        const hasExactTotal = source.segments.every((s) => typeof s.frames === 'number' && Number.isFinite(s.frames));
+        const total = hasExactTotal ? source.segments.reduce((n, s) => n + s.frames!, 0) : await ctx.totalFrames?.(source);
+        if (typeof total === 'number' && Number.isFinite(total)) {
+          if ((selected.to ?? total) > total || (selected.from ?? 0) >= (selected.to ?? total)) throw new Error('Export range is outside the timeline.');
+        } else if (selected.from !== undefined && selected.to !== undefined && selected.from >= selected.to) {
+          throw new Error('Export range is outside the timeline.');
+        }
       } catch (e) { return refuse(res, 422, e instanceof Error ? e.message : String(e), 'Review the export settings or unlock the required resolution.'); }
     }
     if (!ctx.render.start(settings, snapshot)) return refuse(res, 409, 'A render is already running.', 'Wait for it to end; its progress shows in the page.');

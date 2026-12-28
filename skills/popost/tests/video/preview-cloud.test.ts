@@ -127,4 +127,19 @@ describe('video cloud serialization',()=>{
   cloud.dispose();
  });
 
+ it('[Batch 2 P2] handles literal percent signs in scene asset paths and cleans up UUID temp files on rename failure',async()=>{
+  const rt=createTestRuntime({env:{POPOST_API_KEY:'video-test-key'},files:{'/work/P/assets/100%sale.png':'pct-bytes','/work/P/scenes/s.html':'<img src="../assets/100%sale.png">'}});
+  const files=await projectFiles(rt,'/work/P',{segments:[{base:{scene:'scenes/s.html'}}]});
+  expect(files.map(f=>f.path)).toEqual(['assets/100%sale.png','scenes/s.html']);
+
+  const failRenameRt={...rt,fs:{...rt.fs,rename:async()=>{throw new Error('rename blocked');}}};
+  const p:Project={version:1,canvas:{width:320,height:180,fps:30},materials:[],segments:[{id:'a',frames:30,base:{color:'#111111'}}],tracks:[]};
+  const state:PreviewState={generation:0,project:{dir:'/work/P',name:'Video'},source:p,resolved:resolve(p),problems:[],measure:null,referenceMeasure:null,score:null,notes:null,reference:null,messages:[]};
+  const cloud=createVideoCloud(failRenameRt,'/work/P',async()=>state);
+  await expect(cloud.push({lang:'zh'})).rejects.toThrow('rename blocked');
+  const entries=await rt.fs.readdir('/work/P/.studio');
+  expect(entries.filter(n=>n.endsWith('.tmp'))).toEqual([]);
+  cloud.dispose();
+ });
+
 });

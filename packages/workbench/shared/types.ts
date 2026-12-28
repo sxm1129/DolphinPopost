@@ -245,7 +245,7 @@ export interface CostEstimate {
 
 /** Include unpriced requests: switching models or voice mode also needs fresh confirmation. */
 export function productionQuoteKey(job: Pick<JobRecord, 'models' | 'voiceMode' | 'estimate'> &
-  Partial<Pick<JobRecord, 'anchorStrategy' | 'plan' | 'assets' | 'editTarget' | 'editBox' | 'recipe' | 'refAudioText'>>,
+  Partial<Pick<JobRecord, 'topic' | 'anchorStrategy' | 'plan' | 'assets' | 'editTarget' | 'editBox' | 'recipe' | 'refAudioText'>>,
   config?: Pick<WorkbenchPublicConfig, 'defaults' | 'baseUrl'> | null): string {
   const { models, estimate, voiceMode } = job;
   const defaults = config?.defaults;
@@ -264,7 +264,7 @@ export function productionQuoteKey(job: Pick<JobRecord, 'models' | 'voiceMode' |
           .map((p) => [p.shotIndex, p.policy, p.brollAssetId ?? null, p.activeLayerIds ?? null])
       : [];
   return JSON.stringify([
-    ...(job.anchorStrategy === 'source_edit' ? ['source_edit', job.plan?.editInputKey,
+    ...(job.anchorStrategy === 'source_edit' ? ['source_edit', job.topic ?? '', job.plan?.editInputKey,
       ...(job.editTarget && job.editTarget !== 'auto' ? [job.editTarget, EDIT_RULE[job.editTarget]] : []),
       ...(job.editBox ? [job.editBox, sourceEditPrompt(job.editTarget, '', job.plan?.editTrack)] : []),
       ...multiLayers,

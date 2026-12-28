@@ -358,4 +358,56 @@ describe.skipIf(!chrome || !ffmpeg)('render from the page', () => {
     // .cache: the shots the render keeps for the next one (render/chunks.ts).
     expect((await readdir(dir)).sort()).toEqual(['.cache', 'out.mp4', 'video.json']);
   });
+
+  it('[Batch 2 P2] validates /api/render range against compiled totalFrames for follow-timed segments', async () => {
+    const followRoot = await mkdtemp(path.join(tmpdir(), 'preview-render-follow-'));
+    const followDir = path.join(followRoot, 'project');
+    let followServer: PreviewServer | undefined;
+    try {
+      await mkdir(path.join(followDir, 'assets'), { recursive: true });
+      const { runFfmpegOk } = await import('../../src/video/media/ffmpeg');
+      const { createHash: mkHash } = await import('node:crypto');
+      const talkPath = path.join(followDir, 'assets', 'talk.mp4');
+      await runFfmpegOk(rt, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=navy:s=180x320:r=30:d=2', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2', '-shortest', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', talkPath]);
+      const sha = mkHash('sha256').update(await readFile(talkPath)).digest('hex');
+      await writeFile(talkPath + '.speech.json', JSON.stringify({
+        version: 1, mode: 'native', speaker: 'host', text: 'Hi.', language: 'en-US',
+        lines: [{ speaker: 'host', text: 'Hi.', at: 0.1, to: 1.0, beat: 1 }],
+        measured: { words: [{ text: 'Hi', start: 0.1, end: 1.0 }] },
+        videoSha256: sha,
+      }));
+      await writeFile(path.join(followDir, 'video.json'), JSON.stringify({
+        version: 1,
+        canvas: { width: 180, height: 320, fps: 30 },
+        materials: [{ id: 'talk', kind: 'video', file: 'assets/talk.mp4' }],
+        segments: [{ id: 'a', follow: { tail: 0 }, base: { material: 'talk' } }],
+        tracks: [],
+      }, null, 2));
+      followServer = await startPreview(rt, { projectDir: followDir, edit: true });
+      const over = await call(followServer.url, 'POST', '/api/render', JSON.stringify({ from: 0, to: 999999 }));
+      expect(over.status).toBe(422);
+      expect(over.body.toString('utf8')).toContain('outside the timeline');
+      const inverted = await call(followServer.url, 'POST', '/api/render', JSON.stringify({ from: 10, to: 5 }));
+      expect(inverted.status).toBe(422);
+
+      // External edit shrinking follow segment to a shorter fixed frame count must immediately affect /api/render (no stale loader cache).
+      const beforeGen = (await state(followServer.url)).generation;
+      await writeFile(path.join(followDir, 'video.json'), JSON.stringify({
+        version: 1,
+        canvas: { width: 180, height: 320, fps: 30 },
+        materials: [{ id: 'talk', kind: 'video', file: 'assets/talk.mp4' }],
+        segments: [{ id: 'a', follow: { tail: 0 }, base: { material: 'talk' } }, { id: 'b', frames: 1, base: { color: '#000000' } }],
+        tracks: [],
+      }, null, 2));
+      const shrunk = await call(followServer.url, 'POST', '/api/render', JSON.stringify({ from: 0, to: 999999 }));
+      expect(shrunk.status).toBe(422);
+      expect(shrunk.body.toString('utf8')).toContain('outside the timeline');
+      // snapshot() observed the external change, so loader generation must advance instead of staying stuck on old cache.
+      const afterGen = (await state(followServer.url)).generation;
+      expect(afterGen).toBeGreaterThan(beforeGen);
+    } finally {
+      await followServer?.close();
+      await rm(followRoot, { recursive: true, force: true });
+    }
+  });
 });

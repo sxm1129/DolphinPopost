@@ -411,4 +411,89 @@ console.log(JSON.stringify({ credits: 45, task: '1' }));
     expect(r.problems[0]?.message).toContain('Nothing was charged');
     expect(existsSync(path.join(dir, 'assets', 'a.mp4'))).toBe(false);
   });
+
+  it('[Batch 2 P1-5] preserves paid partial media when post-processing fails after generator succeeds, and removes partial when generator fails', async () => {
+    const dir = path.join(root, 'preserve-partial');
+    await mkdir(path.join(dir, 'assets'), { recursive: true });
+    const failingRenameRt = {
+      ...rt,
+      fs: {
+        ...rt.fs,
+        rename: async (from: string, to: string) => {
+          if (from.endsWith('keep.mp4.partial.mp4')) throw new Error('disk rename error');
+          return rt.fs.rename(from, to);
+        },
+      },
+    };
+    const okGen: Generator = {
+      make: async (_kind, _req, out) => {
+        await writeFile(out, 'paid-video-bytes');
+        return { credits: 25, chargedCredits: 25 };
+      },
+    };
+    const kept = await makeMaterials(failingRenameRt, {
+      requests: [{ file: 'assets/keep.mp4', prompt: 'a desk', seconds: 5 }],
+      dir,
+      generator: okGen,
+      provider: 'external',
+    });
+    const partialKeep = path.join(dir, 'assets', 'keep.mp4.partial.mp4');
+    expect(kept.materials[0]?.made).toBe(false);
+    expect(kept.materials[0]?.error).toContain(`Paid media was preserved at ${partialKeep}`);
+    expect(kept.materials[0]?.error).toContain('disk rename error');
+    expect(existsSync(partialKeep)).toBe(true);
+    expect(await readFile(partialKeep, 'utf8')).toBe('paid-video-bytes');
+    expect(existsSync(path.join(dir, 'assets', 'keep.mp4.material.json'))).toBe(false);
+
+    // A second makeMaterials call sharing `preserved` (as allRuns does when a sibling is pending) must NOT overwrite or re-generate `partial`.
+    const sharedPreserved = new Map<string, string>();
+    let genCalls = 0;
+    const onceGen: Generator = {
+      make: async (_kind, _req, out) => {
+        genCalls += 1;
+        await writeFile(out, 'paid-once-bytes');
+        return { credits: 25, chargedCredits: 25 };
+      },
+    };
+    const failRenameOnceRt = {
+      ...rt,
+      fs: {
+        ...rt.fs,
+        rename: async (from: string, to: string) => {
+          if (from.endsWith('once.mp4.partial.mp4')) throw new Error('disk full');
+          return rt.fs.rename(from, to);
+        },
+      },
+    };
+    const firstRun = await makeMaterials(failRenameOnceRt, {
+      requests: [{ file: 'assets/once.mp4', prompt: 'a cup', seconds: 5 }],
+      dir,
+      generator: onceGen,
+      preserved: sharedPreserved,
+    });
+    const secondRun = await makeMaterials(failRenameOnceRt, {
+      requests: [{ file: 'assets/once.mp4', prompt: 'a cup', seconds: 5 }],
+      dir,
+      generator: onceGen,
+      preserved: sharedPreserved,
+    });
+    expect(genCalls).toBe(1);
+    expect(firstRun.materials[0]?.error).toContain('Paid media was preserved');
+    expect(secondRun.materials[0]?.error).toBe(firstRun.materials[0]?.error);
+    expect(existsSync(path.join(dir, 'assets', 'once.mp4.partial.mp4'))).toBe(true);
+
+    const failGen: Generator = {
+      make: async (_kind, _req, out) => {
+        await writeFile(out, 'incomplete-bytes');
+        throw new Error('upstream aborted');
+      },
+    };
+    const dropped = await makeMaterials(rt, {
+      requests: [{ file: 'assets/drop.mp4', prompt: 'a lamp', seconds: 5 }],
+      dir,
+      generator: failGen,
+    });
+    expect(dropped.materials[0]?.error).toBe('upstream aborted');
+    expect(existsSync(path.join(dir, 'assets', 'drop.mp4.partial.mp4'))).toBe(false);
+  });
 });

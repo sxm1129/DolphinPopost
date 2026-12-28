@@ -613,7 +613,7 @@ export const makeMaterials = async (rt: Runtime, o: MaterialsRun): Promise<Mater
 
 type MaterialsRun = Parameters<typeof makeMaterialsIn>[1] & { /** The language of the program's own prompt sentences; default: the project's (production/language.json). */ lang?: string; /** How the model in use takes prompts (prompt-lang.ts); default "user". */ policy?: PromptPolicy };
 
-const makeMaterialsIn = async (rt: Runtime, o: { requests: MaterialRequest[]; dir: string; generator: Generator; anchor?: boolean; picture?: AnchorPicture; plan?: boolean; /** The product rules' view of the run: the model's reference limits, and whether files are paid for now (product/requests.ts). */ product?: { limits?: ReferenceLimits; unread?: string; paying?: boolean }; times?: BeatTimes; music?: boolean; modes?: ModeContext; frames?: boolean; provider?: MaterialProvider; submitOnly?: boolean; onStep?: (file: string, done: number, total: number) => void; /** The first clips of sittings that came in during this command (one set across its runs): the rest of their sittings wait for the next command. */ fresh?: Set<string> }): Promise<MaterialsReport> => {
+const makeMaterialsIn = async (rt: Runtime, o: { requests: MaterialRequest[]; dir: string; generator: Generator; anchor?: boolean; picture?: AnchorPicture; plan?: boolean; /** The product rules' view of the run: the model's reference limits, and whether files are paid for now (product/requests.ts). */ product?: { limits?: ReferenceLimits; unread?: string; paying?: boolean }; times?: BeatTimes; music?: boolean; modes?: ModeContext; frames?: boolean; provider?: MaterialProvider; submitOnly?: boolean; onStep?: (file: string, done: number, total: number) => void; /** The first clips of sittings that came in during this command (one set across its runs): the rest of their sittings wait for the next command. */ fresh?: Set<string>; /** Paid partial outputs preserved after post-processing failed during this command, preventing allRuns from overwriting or re-generating them. */ preserved?: Map<string, string> }): Promise<MaterialsReport> => {
   const replication = await materialReplicationProblems(rt, o.dir, o.requests);
   if (replication.problems.some(p => p.level === 'error')) return { materials: [], credits: 0, chargedCredits: 0, problems: replication.problems };
   if (replication.forbidNewSpeech) o = { ...o, requests: o.requests.map(r => ({ ...r, prompt: r.prompt + pl(' Do not add dialogue, voice-over, spoken narration or lip-synced speech. Preserve the requested music, effects and ambience; absence of narration does not mean silence.', ' 不要添加对白、画外音、旁白或对口型的语音。保留所要求的音乐、音效和环境声；没有旁白不等于没有声音。') })) };
@@ -683,6 +683,7 @@ const makeMaterialsIn = async (rt: Runtime, o: { requests: MaterialRequest[]; di
   const leadBefore = (r: MaterialRequest): string | undefined => { const s = sittingOf(r); const lead = s ? leadOf(s) : undefined; return lead !== r.file ? lead : undefined; };
   const leads = new Set([...sittings.values()].flatMap((s) => leadOf(s) ?? []));
   const fresh = o.fresh ?? new Set<string>();
+  const preserved = o.preserved ?? new Map<string, string>();
   const order = inOrder(o.requests, first, (r) => [r.continues, leadBefore(r)].filter((f): f is string => f !== undefined));
   const anchorFile = first >= 0 ? (o.requests[first] as MaterialRequest).file : undefined;
   // One voice per speaker who has none: their first clip is made first and gives it to their later clips (voice-clips.ts).
@@ -764,6 +765,12 @@ const makeMaterialsIn = async (rt: Runtime, o: { requests: MaterialRequest[]; di
       if (previous !== JSON.stringify(shown.receipt, null, 2)) { materials.push({ ...entry, error: 'Existing file was not made with the product sheet as it stands (' + receiptFile(asked.file) + ' is missing or differs): it was made without the product\'s pictures, or the sheet changed since. Keep it and choose a new output filename for this request.' }); continue; }
     }
     if (!(await exists(target))) {
+      const keptErr = preserved.get(asked.file);
+      if (keptErr !== undefined) {
+        absent.set(asked.file, 'failed');
+        materials.push({ ...entry, error: keptErr });
+        continue;
+      }
       const failed = needs.find((f) => absent.get(f) === 'failed');
       if (failed) {
         absent.set(asked.file, 'failed');
@@ -788,6 +795,7 @@ const makeMaterialsIn = async (rt: Runtime, o: { requests: MaterialRequest[]; di
       await rt.fs.mkdir(rt.path.dirname(target));
       const partial = target + '.partial' + rt.path.extname(target);
       let receiptAbs: string | undefined;
+      let generatorSucceeded = false;
       try {
         const r0 = sat ? await inSitting(sat, original.file, priceOnly) : asked;
         // The anchor is the last in the order of reference pictures (product, cast, the request's own, anchor): it is left out when the model has no room for it.
@@ -809,6 +817,7 @@ const makeMaterialsIn = async (rt: Runtime, o: { requests: MaterialRequest[]; di
         if(made.credits!==undefined)entry={...entry,credits:made.credits};
         if (charged !== undefined) entry = { ...entry, chargedCredits: charged };
         if (!(await exists(partial))) throw new Error('The generator finished without writing the file.');
+        generatorSucceeded = true;
         if (sent) { const limitation = await finalizeSpeech(rt, partial, sent, o.dir, target); if (limitation) said.push(asked.file + ': ' + limitation); }
         // A silent clip is never heard: a model that made a sound track anyway loses it here.
         const stripped = mode === 'silent' && (await probe(rt, partial).then((p) => p.hasAudio, () => false)) ? await stripSound(rt, partial) : false;
@@ -835,20 +844,28 @@ const makeMaterialsIn = async (rt: Runtime, o: { requests: MaterialRequest[]; di
         entry = { ...entry, made: true, ...(priceOnly ? { unanchored: true as const, waitsFor: priced } : {}) };
         if (leads.has(asked.file)) fresh.add(asked.file);
       } catch (e) {
-        await rt.fs.rm(partial);
+        if (!generatorSucceeded) {
+          await rt.fs.rm(partial);
+          for (const ext of ['.speech.wav', '.speech.json']) await rt.fs.rm(partial + ext);
+        }
         if (receiptAbs) {
           await rt.fs.rm(receiptAbs);
           await rt.fs.rm(receiptAbs + '.tmp');
         }
-        for(const ext of ['.speech.wav','.speech.json'])await rt.fs.rm(partial+ext);
         if (e instanceof StillMaking) {
           absent.set(asked.file, 'pending');
           const charged = e.pending.chargedCredits;
           materials.push({ ...entry, pending: true, ...(e.pending.task ? { task: e.pending.task } : {}), ...(charged !== undefined ? { chargedCredits: charged } : {}), ...(e.pending.fitted ? { fitted: inProject(rt, o.dir, e.pending.fitted) } : {}) });
           continue;
         }
+        const rawErr = e instanceof Error ? e.message : String(e);
+        const partialPreserved = generatorSucceeded && (await exists(partial));
+        const errorText = partialPreserved
+          ? `Paid media was preserved at ${partial}; post-processing failed (${rawErr}). Inspect or recover the preserved file instead of re-generating.`
+          : rawErr;
+        if (partialPreserved) preserved.set(asked.file, errorText);
         absent.set(asked.file, e instanceof ConfirmNeeded ? 'priced' : 'failed');
-        materials.push({ ...entry, error: e instanceof Error ? e.message : String(e), ...(e instanceof ConfirmNeeded ? { confirm: e.confirm } : {}), ...(e instanceof GenerationFailed ? { failure: withSound(e.failure, (asked.audios?.length ?? 0) > 0) } : {}), ...(priceOnly ? { waiting: true as const, waitsFor: priced, ...awaits() } : {}) });
+        materials.push({ ...entry, error: errorText, ...(e instanceof ConfirmNeeded ? { confirm: e.confirm } : {}), ...(e instanceof GenerationFailed ? { failure: withSound(e.failure, (asked.audios?.length ?? 0) > 0) } : {}), ...(priceOnly ? { waiting: true as const, waitsFor: priced, ...awaits() } : {}) });
         continue;
       }
     }

@@ -30,6 +30,7 @@ import { prepareReference, savedReference } from './reference';
 import { createThumbnails } from './thumbnails';
 import { createPeaks, type Peaks } from './peaks';
 import { holdFootage } from '../cache/holds';
+import { buildPage } from '../compile/index';
 
 export interface PreviewOptions extends SourceOptions {
   /** 0 or absent: any free port. */
@@ -281,7 +282,14 @@ const allowedHosts = (host: string, port: number): Set<string> | undefined => {
 
 /** The edit routes' context: the session's editor, the render job, and how to reload after a write. */
 const editContext = async (ctx: Context, hosts: ReadonlySet<string>): Promise<EditContext> => ({
-  editor: await createEditor(ctx.rt, ctx.projectDir),
+  editor: await createEditor(ctx.rt, ctx.projectDir, {
+    onSnapshotSync: () => {
+      ctx.cloud?.scheduleAutoPush();
+      const generation = ctx.loader.bump();
+      void ctx.loader.load().catch(() => undefined);
+      ctx.hub.send(RELOAD_EVENT, { generation });
+    },
+  }),
   // The render route decides on a plan read just now: a user who has just paid is not refused by an answer of minutes ago.
   exportAccess: () => entitlementOf(ctx).status('en', true),
   openPricing: (lang) => entitlementOf(ctx).openPricing(entitlementLang(lang)),
@@ -293,6 +301,10 @@ const editContext = async (ctx: Context, hosts: ReadonlySet<string>): Promise<Ed
     return studioAction(ctx.rt, ctx.projectDir, ctx.edit.editor, withEdit(ctx, state), path, body);
   },
   render: createRenderJob(ctx.rt, ctx.projectDir, (info) => ctx.hub.send(RENDER_EVENT, info)),
+  totalFrames: async (source) => {
+    const built = await buildPage(ctx.rt, ctx.projectDir, { source, timelineOnly: true });
+    return built.resolved?.frames;
+  },
   origins: new Set([...hosts].map((h) => 'http://' + h)),
   reloaded: async () => {
     ctx.cloud?.scheduleAutoPush();
