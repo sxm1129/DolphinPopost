@@ -224,9 +224,12 @@ def track(request, detect=None):
     try:
         width, height = capture.get(cv.CAP_PROP_FRAME_WIDTH), capture.get(cv.CAP_PROP_FRAME_HEIGHT)
         fps = capture.get(cv.CAP_PROP_FPS)
-        count = round(capture.get(cv.CAP_PROP_FRAME_COUNT))
-        if not 1 <= fps <= 1000 or count < 1:
+        raw_count = capture.get(cv.CAP_PROP_FRAME_COUNT)
+        if (not math.isfinite(fps) or not math.isfinite(raw_count) or not math.isfinite(width)
+                or not math.isfinite(height) or width <= 0 or height <= 0
+                or not 1 <= fps <= 1000 or raw_count < 1):
             return {"error": "unavailable"}
+        count = round(raw_count)
         if count > max_sec*fps + .5 or any(m[0]*fps > count for m in marks):
             return {"error": "invalid"}
         # The source-edit trim is CFR. Include the exact frame displayed at

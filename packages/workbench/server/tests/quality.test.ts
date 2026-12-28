@@ -911,3 +911,21 @@ it('retains the paired source frame when an output face comparison rounded down 
   });
   expect(quality.issues).toMatchObject([{ shot: 1, atSec: 3 / 24, outputAtSec: 2 / 24, provenance: 'face' }]);
 });
+
+it('[Batch 3 R1] preserves product provenance on aspectDrift > 0.22 when product OCR is unavailable', async () => {
+  const { run, job, success } = sourceEditFixture();
+  job.editTarget = 'object';
+  job.plan!.shots[0]!.prompt = '只换商品';
+  job.editBox = { assetId: 'source', atSec: .125, x: .2, y: .1, w: .2, h: .3 };
+  job.plan!.editTrack = { label: 1, fps: 24,
+    points: Array.from({ length: 48 }, (_, i) => ({ t: i / 8, box: [.2, .1, .2, .3], others: [] })) };
+  const { quality } = await run(success, {
+    vision: async spans => spans.map((_, index) => ({
+      index, ...match, subject: .72, editMatch: { before: .52, after: .89 },
+      instance: { total: 16, tracked: 16, samples: 8, before: .4, after: .8, improved: .875,
+        changed: .5, others: 0, collateral: 0, outside: .001, targetFound: true, interrupted: false,
+        product: { available: false, matchedRatio: 0, missingKeywords: [], aspectDrift: 0.3 } },
+    })),
+  });
+  expect(quality.issues.some(i => i.provenance === 'product' && i.reason.includes('商品比例'))).toBe(true);
+});

@@ -1,11 +1,19 @@
 """Optional local offline Demucs stem splitter. Never downloads model weights."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+MODEL_CKPT_PREFIXES = {
+    "htdemucs": ("955717e8",),
+}
+MIN_CKPT_BYTES = 1_000_000
+INCOMPLETE_SUFFIXES = (".part", ".tmp", ".download", ".partial")
 
 
 def _emit(payload):
@@ -23,6 +31,10 @@ def main():
         _emit({"ok": False, "error": "invalid"})
         return 0
 
+    if not SAFE_MODEL_RE.fullmatch(model):
+        _emit({"ok": False, "error": "invalid_model"})
+        return 0
+
     if not src.is_file():
         _emit({"ok": False, "error": "missing_input"})
         return 0
@@ -38,10 +50,32 @@ def main():
 
     torch_home = Path(os.environ.get("TORCH_HOME", str(Path.home() / ".cache/torch")))
     ckpt_dir = torch_home / "hub" / "checkpoints"
-    has_local_ckpt = ckpt_dir.is_dir() and any(
-        p.is_file() and (model in p.name or "955717e8" in p.name)
-        for p in ckpt_dir.iterdir()
-    )
+    required_prefixes = MODEL_CKPT_PREFIXES.get(model)
+    if not required_prefixes:
+        _emit({"ok": False, "error": "unavailable"})
+        return 0
+
+    def _has_prefix_ckpt(prefix, entries):
+        for p in entries:
+            try:
+                name_lower = p.name.lower()
+                if (
+                    p.is_file()
+                    and name_lower.endswith(".th")
+                    and not name_lower.endswith(INCOMPLETE_SUFFIXES)
+                    and p.name.startswith(prefix)
+                    and p.stat().st_size >= MIN_CKPT_BYTES
+                ):
+                    return True
+            except OSError:
+                continue
+        return False
+
+    try:
+        entries = list(ckpt_dir.iterdir()) if ckpt_dir.is_dir() else []
+    except OSError:
+        entries = []
+    has_local_ckpt = bool(entries) and all(_has_prefix_ckpt(prefix, entries) for prefix in required_prefixes)
     if not has_local_ckpt:
         _emit({"ok": False, "error": "unavailable"})
         return 0

@@ -1,5 +1,6 @@
 """ROI keyframe LaMa hard-caption eraser (<=24 inferences / <=60s CPU) with OpenCV fallback."""
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -121,7 +122,8 @@ def main():
         _emit({"ok": False, "error": "open_failed"})
         return 0
 
-    fps = cap.get(cv.CAP_PROP_FPS) or 25.0
+    raw_fps = cap.get(cv.CAP_PROP_FPS)
+    fps = float(raw_fps) if math.isfinite(raw_fps) and 1.0 <= raw_fps <= 1000.0 else 25.0
     width = int(cap.get(cv.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv.CAP_PROP_FRAME_HEIGHT))
     if width < 2 or height < 2:
@@ -138,6 +140,8 @@ def main():
         return 0
 
     start_time = monotonic()
+    max_wall_sec = max(max_sec + 30.0, max_sec * 1.5)
+    timed_out = False
     lama_calls = 0
     keyframe_interval = max(1, int(round(fps * 0.75)))
     cached_key = None  # (roi_bounds, mask_bytes, plate_obj, clean_roi, last_frame_idx)
@@ -146,6 +150,9 @@ def main():
     replaced = False
     try:
         while True:
+            if monotonic() - start_time >= max_wall_sec:
+                timed_out = True
+                break
             ok, frame = cap.read()
             if not ok:
                 break
@@ -224,7 +231,7 @@ def main():
 
             writer.write(frame)
             frame_idx += 1
-        if frame_idx > 0 and tmp_path.is_file():
+        if not timed_out and frame_idx > 0 and tmp_path.is_file():
             writer.release()
             os.replace(tmp_path, dst)
             replaced = True
@@ -234,6 +241,9 @@ def main():
         if not replaced:
             tmp_path.unlink(missing_ok=True)
 
+    if timed_out:
+        _emit({"ok": False, "error": "timeout"})
+        return 0
     if not replaced:
         _emit({"ok": False, "error": "empty_output"})
         return 0

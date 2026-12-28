@@ -63,8 +63,13 @@ def _wrap_text(draw, text, font, max_width):
 def main():
     try:
         req = json.loads(sys.argv[1])
-        width = max(320, int(req["width"]))
-        height = max(240, int(req["height"]))
+        raw_w, raw_h = req["width"], req["height"]
+        if isinstance(raw_w, bool) or isinstance(raw_h, bool):
+            raise ValueError("bool dimension")
+        width = max(320, int(raw_w))
+        height = max(240, int(raw_h))
+        if width > 3840 or height > 3840 or width * height > 3840 * 2160:
+            raise ValueError("dimension limit exceeded")
         out_path = Path(req["output"]).resolve()
         title = str(req.get("title") or "").strip()[:60]
         subtitle = str(req.get("subtitle") or "").strip()[:120]

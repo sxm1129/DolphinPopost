@@ -178,6 +178,16 @@ describe('S03 product edit flow, multi-image contract & product OCR review', () 
     checkInstance({ ...ev, targetFound: false, samples: 0 }, [], noYoloReview);
     expect(noYoloReview.some((m) => m.includes('包装关键文字'))).toBe(true);
     expect(noYoloReview.some((m) => m.includes('比例'))).toBe(true);
+
+    // [Batch 3 P1-9] When OCR did not run (available=false), do NOT report fake OCR warnings,
+    // while still reporting real measured aspectDrift > 0.22.
+    const noOcrReview: string[] = [];
+    checkInstance({
+      ...ev,
+      product: { available: false, matchedRatio: 0, missingKeywords: [], aspectDrift: 0.3 },
+    }, [], noOcrReview);
+    expect(noOcrReview.some((m) => m.includes('包装关键文字'))).toBe(false);
+    expect(noOcrReview.some((m) => m.includes('比例'))).toBe(true);
   });
 
   it('[R1 regressions] allows joint_single_call multi-layer editConflict, blocks unreplaced attire contradiction, and resolves layer_ref_image in subjectAnchor', async () => {

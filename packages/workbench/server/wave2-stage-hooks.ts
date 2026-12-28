@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { copyFileSync, existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { ReplicationRecipe } from '../shared/recipe.ts';
 import type { JobPlan, JobRecord, JobResult } from '../shared/types.ts';
 import {
@@ -258,11 +258,22 @@ export async function mixWave2AudioPostRender(params: {
 }
 
 function resolveCtaImageInside(workDir: string, relPath: string): string | undefined {
+  if (!relPath || isAbsolute(relPath)) return undefined;
   const root = resolve(workDir);
   const abs = resolve(root, relPath);
   const rel = relative(root, abs);
-  if (!rel || rel.startsWith('..') || !existsSync(abs)) return undefined;
-  return abs;
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return undefined;
+  try {
+    const st = lstatSync(abs);
+    if (st.isSymbolicLink() || !st.isFile()) return undefined;
+    const realRoot = realpathSync(root);
+    const realAbs = realpathSync(abs);
+    const realRel = relative(realRoot, realAbs);
+    if (!realRel || realRel.startsWith('..') || isAbsolute(realRel)) return undefined;
+    return realAbs;
+  } catch {
+    return undefined;
+  }
 }
 
 export async function appendWave2CtaPostQc(params: {

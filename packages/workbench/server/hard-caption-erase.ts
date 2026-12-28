@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { ReplicationRecipe } from '../shared/recipe.ts';
 import type { EditRect, JobResult } from '../shared/types.ts';
@@ -10,6 +11,37 @@ import { sha256File } from './file-hash.ts';
 import type { ChildRunOptions, ChildRunner } from './pipeline.ts';
 
 export type CaptionEraseBox = ReplicationRecipe['captionErase']['boxes'][number];
+
+function withBoundedSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(Math.max(1000, timeoutMs));
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+async function runWithTimeout(
+  runner: ChildRunner,
+  cmd: string,
+  args: readonly string[],
+  options: ChildRunOptions | undefined,
+  timeoutMs: number,
+): Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }> {
+  try {
+    return await runner(cmd, args, { ...options, signal: withBoundedSignal(options?.signal, timeoutMs) });
+  } catch (err) {
+    if (options?.signal?.aborted) throw err;
+    return { code: 1, stdout: '', stderr: err instanceof Error ? err.message : 'timeout', timedOut: true };
+  }
+}
+
+function lamaModelStamp(lamaModelPath: string | null | undefined, homeDir?: string): string {
+  const target = lamaModelPath || join(homeDir || homedir(), '.cache/popost/lama_fp32.onnx');
+  try {
+    if (!existsSync(target)) return 'absent';
+    const st = statSync(target);
+    return `${target}:${st.ino}:${st.size}:${Math.trunc(st.mtimeMs)}:${Math.trunc(st.ctimeMs)}`;
+  } catch {
+    return 'unreadable';
+  }
+}
 
 interface RawTextCue {
   text?: string;
@@ -134,7 +166,15 @@ export async function runHardCaptionErase(params: {
   const rawVideoAbs = join(workDir, 'inputs/ref-clip-clean.raw.mp4');
   const keyFile = join(workDir, 'inputs/ref-clip-clean.key');
   const cacheKey = createHash('sha256')
-    .update(JSON.stringify({ version: 2, sha: sha256File(inputClipAbs), activeBoxes, preferLama, maxInferences, maxSec, lama: Boolean(tools.lamaModelPath) }))
+    .update(JSON.stringify({
+      version: 3,
+      sha: sha256File(inputClipAbs),
+      activeBoxes,
+      preferLama,
+      maxInferences,
+      maxSec,
+      lama: lamaModelStamp(tools.lamaModelPath, options.env?.HOME),
+    }))
     .digest('hex')
     .slice(0, 20);
   if (existsSync(outAbs) && statSync(outAbs).size > 0 && existsSync(keyFile)) {
@@ -152,7 +192,9 @@ export async function runHardCaptionErase(params: {
   }
 
   mkdirSync(dirname(outAbs), { recursive: true });
-  const pyRes = await runner(
+  const pyTimeoutMs = Math.ceil((Math.max(maxSec + 30, maxSec * 1.5) + 30) * 1000);
+  const pyRes = await runWithTimeout(
+    runner,
     tools.vision.python,
     [
       '-I',
@@ -167,6 +209,7 @@ export async function runHardCaptionErase(params: {
       }),
     ],
     options,
+    pyTimeoutMs,
   );
   const parsed = parseLastJsonObject<{
     ok?: boolean;
@@ -174,6 +217,7 @@ export async function runHardCaptionErase(params: {
     keyframesUsed?: number;
     elapsedSec?: number;
     fallbackReason?: string;
+    error?: string;
   }>(pyRes.stdout);
 
   if (pyRes.code !== 0 || !parsed?.ok || !existsSync(rawVideoAbs) || statSync(rawVideoAbs).size === 0) {
@@ -185,15 +229,35 @@ export async function runHardCaptionErase(params: {
         erasedCount: 0,
         keyframesUsed: 0,
         elapsedSec: 0,
-        fallbackReason: '本地硬字幕擦除失败，已回退原画面继续流程。',
+        fallbackReason:
+          pyRes.timedOut || parsed?.error === 'timeout'
+            ? '本地硬字幕擦除超时，已回退原画面继续流程。'
+            : '本地硬字幕擦除失败，已回退原画面继续流程。',
       },
     };
   }
 
   // Re-encode mp4v output to H.264 yuv420p and remux the original audio stream intact.
+  // Never use bare -shortest here: a shorter audio stream (e.g. 1s audio on a 3s clip) would truncate video frames.
+  // Apply -t as an input option on inputClipAbs so only excess trailing audio is trimmed without capping video frames.
   const tmpOut = `${outAbs}.tmp-${randomUUID().slice(0, 8)}.mp4`;
   try {
-    const muxRes = await runner(
+    const probeRunner: ChildRunner = (cmd, args, opts) =>
+      runWithTimeout(runner, cmd, args, opts, 15_000).then((r) => ({ code: r.code, stdout: r.stdout, stderr: r.stderr }));
+    const rawProbe = await probeMediaSummary(rawVideoAbs, tools.ffmpegBin, probeRunner, options);
+    const srcProbe = await probeMediaSummary(inputClipAbs, tools.ffmpegBin, probeRunner, options);
+    const inputAudioLimit =
+      rawProbe.ok &&
+      srcProbe.ok &&
+      srcProbe.hasAudio &&
+      rawProbe.durationSec !== null &&
+      srcProbe.durationSec !== null &&
+      rawProbe.durationSec > 0 &&
+      srcProbe.durationSec > rawProbe.durationSec + 0.05
+        ? ['-t', (rawProbe.durationSec + 0.001).toFixed(3)]
+        : [];
+    const muxRes = await runWithTimeout(
+      runner,
       tools.ffmpegBin,
       [
         '-y',
@@ -201,6 +265,7 @@ export async function runHardCaptionErase(params: {
         'error',
         '-i',
         rawVideoAbs,
+        ...inputAudioLimit,
         '-i',
         inputClipAbs,
         '-map',
@@ -220,6 +285,7 @@ export async function runHardCaptionErase(params: {
         tmpOut,
       ],
       options,
+      60_000,
     );
     if (muxRes.code === 0 && existsSync(tmpOut) && statSync(tmpOut).size > 0) {
       renameSync(tmpOut, outAbs);
@@ -268,7 +334,9 @@ export async function appendEndCardCtaTail(params: {
   const durationSec = Math.max(1, Math.min(5, Number.isFinite(cta.durationSec) ? cta.durationSec : 2));
   const safeW = Math.max(320, Math.round(width / 2) * 2);
   const safeH = Math.max(240, Math.round(height / 2) * 2);
-  const probe = await probeMediaSummary(mainMp4Abs, tools.ffmpegBin, runner, options);
+  const probeRunner: ChildRunner = (cmd, args, opts) =>
+    runWithTimeout(runner, cmd, args, opts, 15_000).then((r) => ({ code: r.code, stdout: r.stdout, stderr: r.stderr }));
+  const probe = await probeMediaSummary(mainMp4Abs, tools.ffmpegBin, probeRunner, options);
   const probedFps = probe.ok && probe.fps ? probe.fps : fps;
   const mainHasAudio = probe.ok ? probe.hasAudio : true;
   const mainDuration = probe.ok && probe.durationSec ? probe.durationSec : 0;
@@ -284,7 +352,8 @@ export async function appendEndCardCtaTail(params: {
   const tmpFinal = `${finalMp4Abs}.cta-${randomUUID().slice(0, 8)}.mp4`;
   mkdirSync(dirname(cardPng), { recursive: true });
   try {
-    const pngRes = await runner(
+    const pngRes = await runWithTimeout(
+      runner,
       pythonBin,
       [
         '-I',
@@ -299,13 +368,15 @@ export async function appendEndCardCtaTail(params: {
         }),
       ],
       options,
+      30_000,
     );
     const pngParsed = parseLastJsonObject<{ ok?: boolean }>(pngRes.stdout);
     if (pngRes.code !== 0 || !pngParsed?.ok || !existsSync(cardPng)) {
       return { ok: false, ctaTailSec: 0 };
     }
 
-    const tailRes = await runner(
+    const tailRes = await runWithTimeout(
+      runner,
       tools.ffmpegBin,
       [
         '-y',
@@ -341,6 +412,7 @@ export async function appendEndCardCtaTail(params: {
         tailMp4,
       ],
       options,
+      30_000,
     );
     if (tailRes.code !== 0 || !existsSync(tailMp4)) {
       return { ok: false, ctaTailSec: 0 };
@@ -365,7 +437,8 @@ export async function appendEndCardCtaTail(params: {
           '-filter_complex',
           `[0:v]scale=${safeW}:${safeH},fps=${safeFps},format=yuv420p,setsar=1[v0];[1:v]scale=${safeW}:${safeH},fps=${safeFps},format=yuv420p,setsar=1[v1];[2:a]aformat=sample_rates=48000:channel_layouts=stereo[a0];[1:a]aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo[a1];[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]`,
         ];
-    const concatRes = await runner(
+    const concatRes = await runWithTimeout(
+      runner,
       tools.ffmpegBin,
       [
         ...concatArgs,
@@ -380,6 +453,7 @@ export async function appendEndCardCtaTail(params: {
         tmpFinal,
       ],
       options,
+      60_000,
     );
     if (concatRes.code === 0 && existsSync(tmpFinal) && statSync(tmpFinal).size > 0) {
       renameSync(tmpFinal, finalMp4Abs);
@@ -389,5 +463,6 @@ export async function appendEndCardCtaTail(params: {
   } finally {
     rmSync(tmpFinal, { force: true });
     rmSync(tailMp4, { force: true });
+    rmSync(cardPng, { force: true });
   }
 }

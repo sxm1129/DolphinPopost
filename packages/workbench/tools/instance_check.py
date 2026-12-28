@@ -267,9 +267,10 @@ def inspect_track(regions, track, window, reference, output, motion=None, *, det
                     out_ar = (bw * fw) / float(bh * fh)
                     drifts.append(abs(out_ar - ref_ar) / max(ref_ar, 1e-6))
             if drifts:
+                # No local OCR is executed here; report available=False honestly while keeping measured aspectDrift.
                 detail["product"] = dict(
-                    available=True,
-                    matchedRatio=1.0,
+                    available=False,
+                    matchedRatio=0.0,
                     missingKeywords=[],
                     aspectDrift=number(float(np.median(drifts))),
                 )

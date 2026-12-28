@@ -289,4 +289,55 @@ describe('Wave 2 stage hooks, Transcript frame conversion & source_edit clean/vo
     expect(updated.result.studioModifiedAt).toBeUndefined();
     expect(updated.result.studioExportAvailable).toBeUndefined();
   });
+
+  it('[Batch 3] refuses symlinked CTA imageAssetId escaping workDir in appendWave2CtaPostQc', async () => {
+    const { symlinkSync } = await import('node:fs');
+    const dir = mkdtempSync(join(tmpdir(), 'wb-cta-sym-'));
+    const outsideDir = mkdtempSync(join(tmpdir(), 'wb-cta-out-'));
+    dirs.push(dir, outsideDir);
+    mkdirSync(join(dir, 'inputs'), { recursive: true });
+    mkdirSync(join(dir, 'project/out'), { recursive: true });
+    const secretImg = join(outsideDir, 'secret.png');
+    writeFileSync(secretImg, 'outside-bytes');
+    symlinkSync(secretImg, join(dir, 'inputs/evil-link.png'));
+    const finalAbs = join(dir, 'project/out/final.mp4');
+    writeFileSync(finalAbs, 'mp4-bytes');
+
+    const dub = createRecipeForPreset('overseas_dub');
+    dub.captionErase.endCardCta = { enabled: true, title: '测试', subtitle: '', durationSec: 2, imageAssetId: 'evil-img' };
+    const job = makeSourceEditJob(dir, dub);
+    job.assets = [
+      { id: 'evil-img', jobId: job.id, role: 'layer_ref_image', filename: 'evil-link.png', relPath: 'inputs/evil-link.png', mime: 'image/png', sizeBytes: 13, url: '', createdAt: '' },
+    ];
+    const plan = {
+      planVersion: 'v1',
+      referenceDurationSec: 1,
+      shotCount: 1,
+      hasSplitScreen: false,
+      beats: [],
+      anchorPrompt: '',
+      shots: [{ id: 's1', kind: 'host_talk' as const, seconds: 1, aspect: '16:9', prompt: 'p' }],
+      canvasWidth: 640,
+      canvasHeight: 360,
+    };
+
+    const ctaCalls: string[] = [];
+    const spyRunner = async (_cmd: string, args: readonly string[]) => {
+      if (args.some((a) => a.includes('render_cta_card.py'))) {
+        ctaCalls.push(args[2] ?? '');
+      }
+      return { code: 1, stdout: '', stderr: 'stop-after-check' };
+    };
+    await appendWave2CtaPostQc({
+      job,
+      plan,
+      recipe: dub,
+      finalAbs,
+      tools: { ...tools, vision: { python: process.execPath, models: [] } as unknown as typeof tools.vision },
+      runner: spyRunner,
+      options: { cwd: dir },
+    });
+    expect(ctaCalls).toHaveLength(1);
+    expect(JSON.parse(ctaCalls[0]!)).not.toHaveProperty('imagePath');
+  });
 });

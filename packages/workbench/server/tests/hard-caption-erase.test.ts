@@ -215,7 +215,305 @@ describe('S08 hard-caption erase (ref/text.json reuse) & post-QC end-card CTA', 
         ], { encoding: 'utf8' }).trim(),
       );
       expect(silentDur).toBeCloseTo(3.0, 1);
+      expect(existsSync(join(workDir, 'project/out/cta-card.png'))).toBe(false);
     },
     25_000,
   );
+
+  it.runIf(Boolean(tools.vision?.python))(
+    '[Batch 3] hardens Python tools: instance_check honest OCR, separate_audio guard, speaking_check corrupt ONNX/NaN fps, erase_captions NaN fps, track_edit inf frames, render_cta_card dim cap',
+    () => {
+      const workDir = mkdtempSync(join(tmpdir(), 'wb-b3-py-'));
+      dirs.push(workDir);
+      const toolsDir = join(tools.repoRoot, 'packages/workbench/tools');
+      const py = tools.vision!.python;
+
+      // 1. separate_audio: rejects flag-injection model name and ignores partial/tiny checkpoints.
+      const fakeTorch = join(workDir, 'torch');
+      const ckptDir = join(fakeTorch, 'hub/checkpoints');
+      mkdirSync(ckptDir, { recursive: true });
+      const dummyIn = join(workDir, 'in.wav');
+      writeFileSync(dummyIn, 'wav');
+      writeFileSync(join(ckptDir, '955717e8.th.part'), Buffer.alloc(1_500_000, 1));
+      writeFileSync(join(ckptDir, '955717e8.th'), Buffer.alloc(100, 1));
+      const badModelOut = execFileSync(
+        py,
+        ['-I', join(toolsDir, 'separate_audio.py'), JSON.stringify({ input: dummyIn, vocals: join(workDir, 'v.wav'), bgm: join(workDir, 'b.wav'), model: '--bad' })],
+        { encoding: 'utf8', env: { ...process.env, TORCH_HOME: fakeTorch } },
+      ).trim();
+      expect(JSON.parse(badModelOut)).toEqual({ ok: false, error: 'invalid_model' });
+      const partialOut = execFileSync(
+        py,
+        ['-I', join(toolsDir, 'separate_audio.py'), JSON.stringify({ input: dummyIn, vocals: join(workDir, 'v.wav'), bgm: join(workDir, 'b.wav') })],
+        { encoding: 'utf8', env: { ...process.env, TORCH_HOME: fakeTorch } },
+      ).trim();
+      expect(JSON.parse(partialOut)).toEqual({ ok: false, error: 'unavailable' });
+      // [Batch 3 R1] Valid htdemucs weights must NOT satisfy a different requested model (mdx_extra),
+      // and htdemucs_6s.th must NOT satisfy htdemucs via substring match.
+      writeFileSync(join(ckptDir, '955717e8-872229c6.th'), Buffer.alloc(1_500_000, 1));
+      const wrongModelOut = execFileSync(
+        py,
+        ['-I', join(toolsDir, 'separate_audio.py'), JSON.stringify({ input: dummyIn, vocals: join(workDir, 'v.wav'), bgm: join(workDir, 'b.wav'), model: 'mdx_extra' })],
+        { encoding: 'utf8', env: { ...process.env, TORCH_HOME: fakeTorch } },
+      ).trim();
+      expect(JSON.parse(wrongModelOut)).toEqual({ ok: false, error: 'unavailable' });
+      const otherTorch = join(workDir, 'torch-sub');
+      mkdirSync(join(otherTorch, 'hub/checkpoints'), { recursive: true });
+      writeFileSync(join(otherTorch, 'hub/checkpoints/htdemucs_6s.th'), Buffer.alloc(1_500_000, 1));
+      const substrOut = execFileSync(
+        py,
+        ['-I', join(toolsDir, 'separate_audio.py'), JSON.stringify({ input: dummyIn, vocals: join(workDir, 'v.wav'), bgm: join(workDir, 'b.wav'), model: 'htdemucs' })],
+        { encoding: 'utf8', env: { ...process.env, TORCH_HOME: otherTorch } },
+      ).trim();
+      expect(JSON.parse(substrOut)).toEqual({ ok: false, error: 'unavailable' });
+
+      // 2. render_cta_card: rejects oversized dimensions above 3840x2160 pixel cap and booleans.
+      const overDim = execFileSync(
+        py,
+        ['-I', join(toolsDir, 'render_cta_card.py'), JSON.stringify({ width: 99999, height: 99999, output: join(workDir, 'huge.png') })],
+        { encoding: 'utf8' },
+      ).trim();
+      expect(JSON.parse(overDim)).toEqual({ ok: false, error: 'invalid' });
+      const boolDim = execFileSync(
+        py,
+        ['-I', join(toolsDir, 'render_cta_card.py'), JSON.stringify({ width: true, height: 480, output: join(workDir, 'bool.png') })],
+        { encoding: 'utf8' },
+      ).trim();
+      expect(JSON.parse(boolDim)).toEqual({ ok: false, error: 'invalid' });
+
+      // 3. speaking_check: handles corrupt ONNX + NaN fps cleanly (no crash/traceback).
+      const fakeModel = join(workDir, 'bad.onnx');
+      const fakeClip = join(workDir, 'clip.mp4');
+      writeFileSync(fakeModel, 'not-an-onnx');
+      writeFileSync(fakeClip, 'stub');
+      const speakOut = execFileSync(
+        py,
+        [
+          '-I',
+          '-c',
+          `import sys, json, pathlib
+sys.path.insert(0, ${JSON.stringify(toolsDir)})
+import speaking_check as sc
+sc.YUNET_MODEL = pathlib.Path(${JSON.stringify(fakeModel)})
+class Cap:
+    def isOpened(self): return True
+    def get(self, p):
+        if p == sc.cv.CAP_PROP_FPS: return float('nan')
+        if p == sc.cv.CAP_PROP_FRAME_WIDTH: return 1920
+        if p == sc.cv.CAP_PROP_FRAME_HEIGHT: return 1080
+        return 0
+    def release(self): pass
+sc.cv.VideoCapture = lambda *_a, **_k: Cap()
+sys.argv = ['speaking_check.py', json.dumps({'clip': ${JSON.stringify(fakeClip)}, 'shots': [{'fromSec': 0, 'toSec': 1}], 'speech': []})]
+sc.main()`,
+        ],
+        { encoding: 'utf8' },
+      ).trim();
+      expect(JSON.parse(speakOut)).toEqual({ ok: false, error: 'model_load_failed' });
+      // [Batch 3 R1] NaN width/height and t * fps overflow must not crash.
+      const nanDimOut = execFileSync(
+        py,
+        [
+          '-I',
+          '-c',
+          `import sys, json, pathlib
+sys.path.insert(0, ${JSON.stringify(toolsDir)})
+import speaking_check as sc
+sc.YUNET_MODEL = pathlib.Path(${JSON.stringify(fakeModel)})
+class Cap:
+    def isOpened(self): return True
+    def get(self, p):
+        if p == sc.cv.CAP_PROP_FRAME_WIDTH: return float('nan')
+        if p == sc.cv.CAP_PROP_FRAME_HEIGHT: return 1080
+        return 25.0
+    def release(self): pass
+sc.cv.VideoCapture = lambda *_a, **_k: Cap()
+sys.argv = ['speaking_check.py', json.dumps({'clip': ${JSON.stringify(fakeClip)}, 'shots': [], 'speech': []})]
+sc.main()`,
+        ],
+        { encoding: 'utf8' },
+      ).trim();
+      expect(JSON.parse(nanDimOut)).toEqual({ ok: false, error: 'bad_dimensions' });
+      const overflowOut = execFileSync(
+        py,
+        [
+          '-I',
+          '-c',
+          `import sys, json, pathlib
+sys.path.insert(0, ${JSON.stringify(toolsDir)})
+import speaking_check as sc
+sc.YUNET_MODEL = pathlib.Path(${JSON.stringify(fakeModel)})
+class Det:
+    def detect(self, _f): return (0, None)
+class Cap:
+    def isOpened(self): return True
+    def get(self, p):
+        if p == sc.cv.CAP_PROP_FPS: return 25.0
+        if p == sc.cv.CAP_PROP_FRAME_WIDTH: return 320
+        if p == sc.cv.CAP_PROP_FRAME_HEIGHT: return 240
+        return 0
+    def set(self, *_a): pass
+    def read(self): return False, None
+    def release(self): pass
+sc.cv.VideoCapture = lambda *_a, **_k: Cap()
+sc.cv.FaceDetectorYN.create = lambda *_a, **_k: Det()
+sys.argv = ['speaking_check.py', json.dumps({'clip': ${JSON.stringify(fakeClip)}, 'shots': [{'fromSec': 0, 'toSec': 1e308}, {'fromSec': None, 'toSec': 1}], 'speech': [{'start': 0, 'end': 1}]})]
+sc.main()`,
+        ],
+        { encoding: 'utf8' },
+      ).trim();
+      expect(JSON.parse(overflowOut)).toEqual({
+        ok: true,
+        shots: [
+          { shotIndex: 0, speakingOnCamera: false },
+          { shotIndex: 1, speakingOnCamera: false },
+        ],
+      });
+
+      // 4. track_edit: rejects inf frame count cleanly without OverflowError.
+      mkdirSync(join(workDir, 'inputs'), { recursive: true });
+      writeFileSync(join(workDir, 'inputs/ref-clip.mp4'), 'stub');
+      const trackOut = execFileSync(
+        py,
+        [
+          '-I',
+          '-c',
+          `import sys, json
+sys.path.insert(0, ${JSON.stringify(toolsDir)})
+import track_edit as te
+class Cap:
+    def get(self, p):
+        if p == te.cv.CAP_PROP_FRAME_COUNT: return float('inf')
+        if p == te.cv.CAP_PROP_FPS: return 25.0
+        return 320
+    def release(self): pass
+te.cv.VideoCapture = lambda *_a, **_k: Cap()
+print(json.dumps(te.track({'target': 'person', 'atSec': 0, 'x': 0.1, 'y': 0.1, 'w': 0.3, 'h': 0.3}, detect=lambda _f: [])))`,
+        ],
+        { cwd: workDir, encoding: 'utf8' },
+      ).trim();
+      expect(JSON.parse(trackOut)).toEqual({ error: 'unavailable' });
+      // [Batch 3 R1] NaN frame width must return unavailable instead of propagating to usable_heads.
+      const trackNanWOut = execFileSync(
+        py,
+        [
+          '-I',
+          '-c',
+          `import sys, json
+sys.path.insert(0, ${JSON.stringify(toolsDir)})
+import track_edit as te
+class Cap:
+    def get(self, p):
+        if p == te.cv.CAP_PROP_FRAME_WIDTH: return float('nan')
+        if p == te.cv.CAP_PROP_FRAME_COUNT: return 100.0
+        if p == te.cv.CAP_PROP_FPS: return 25.0
+        return 320
+    def release(self): pass
+te.cv.VideoCapture = lambda *_a, **_k: Cap()
+print(json.dumps(te.track({'target': 'person', 'atSec': 0, 'x': 0.1, 'y': 0.1, 'w': 0.3, 'h': 0.3}, detect=lambda _f: [])))`,
+        ],
+        { cwd: workDir, encoding: 'utf8' },
+      ).trim();
+      expect(JSON.parse(trackNanWOut)).toEqual({ error: 'unavailable' });
+
+      // 5. instance_check: honest product OCR (available=False, matchedRatio=0.0) with real aspectDrift.
+      const icOut = execFileSync(
+        py,
+        [
+          '-I',
+          '-c',
+          `import sys, json, numpy as np
+sys.path.insert(0, ${JSON.stringify(toolsDir)})
+import instance_check as ic
+class R:
+    image = np.zeros((100, 100, 3), dtype=np.uint8)
+    objects = []
+    def detect(self, img): return [(1, 0.9, (10, 10, 60, 110))]
+    def encode(self, imgs): return np.ones((len(imgs), 4), dtype=np.float32)
+ic.target_crop = lambda *_a, **_k: np.zeros((100, 50, 3), dtype=np.uint8)
+ref = [(0.0, np.zeros((100, 100, 3), dtype=np.uint8))]
+track = {'label': 1, 'points': [{'t': 0.0, 'box': [0.1, 0.1, 0.5, 0.5], 'others': []}]}
+win = {'reference': {'from': 0.0, 'to': 1.0}, 'other': {'from': 0.0, 'to': 1.0}, 'edit': {'target': 'object'}}
+print(json.dumps(ic.inspect_track(R(), track, win, ref, ref)))`,
+        ],
+        { encoding: 'utf8' },
+      ).trim();
+      const icReport = JSON.parse(icOut) as { product: { available: boolean; matchedRatio: number; missingKeywords: string[]; aspectDrift: number } };
+      expect(icReport.product.available).toBe(false);
+      expect(icReport.product.matchedRatio).toBe(0);
+      expect(icReport.product.missingKeywords).toEqual([]);
+      expect(icReport.product.aspectDrift).toBeGreaterThan(0.22);
+
+      // 6. erase_captions: handles NaN fps cleanly without crashing int(round(fps * 0.75)).
+      const dummySrc = join(workDir, 'src.mp4');
+      writeFileSync(dummySrc, 'stub');
+      const eraseOut = execFileSync(
+        py,
+        [
+          '-I',
+          '-c',
+          `import sys, json
+sys.path.insert(0, ${JSON.stringify(toolsDir)})
+import erase_captions as ec
+class Cap:
+    def isOpened(self): return True
+    def get(self, p):
+        if p == ec.cv.CAP_PROP_FPS: return float('nan')
+        if p == ec.cv.CAP_PROP_FRAME_WIDTH: return 64
+        if p == ec.cv.CAP_PROP_FRAME_HEIGHT: return 64
+        return 0
+    def read(self): return False, None
+    def release(self): pass
+class W:
+    def isOpened(self): return True
+    def write(self, _f): pass
+    def release(self): pass
+ec.cv.VideoCapture = lambda *_a, **_k: Cap()
+ec.cv.VideoWriter = lambda *_a, **_k: W()
+sys.argv = ['erase_captions.py', json.dumps({'input': ${JSON.stringify(dummySrc)}, 'output': ${JSON.stringify(join(workDir, 'out.mp4'))}, 'boxes': [{'startFrame': 0, 'endFrame': 1, 'rect': [0.1, 0.8, 0.5, 0.1]}], 'preferLama': False})]
+ec.main()`,
+        ],
+        { encoding: 'utf8' },
+      ).trim();
+      expect(JSON.parse(eraseOut)).toEqual({ ok: false, error: 'empty_output' });
+    },
+  );
+
+  it('[Batch 3 R1] degrades gracefully on internal runner timeout while rethrowing caller cancellation', async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'wb-b3-timeout-'));
+    dirs.push(workDir);
+    mkdirSync(join(workDir, 'inputs'), { recursive: true });
+    const srcMp4 = join(workDir, 'inputs/ref-clip.mp4');
+    writeFileSync(srcMp4, 'video-bytes');
+
+    const fakeTimeoutRunner = async () => {
+      throw new DOMException('timed out', 'TimeoutError');
+    };
+    const degraded = await runHardCaptionErase({
+      inputClipAbs: srcMp4,
+      workDir,
+      boxes: [{ id: 'b1', role: 'caption', startFrame: 0, endFrame: 10, rect: [0.1, 0.8, 0.5, 0.1], text: 'hi', erase: true }],
+      tools,
+      runner: fakeTimeoutRunner,
+      options: { cwd: workDir },
+    });
+    expect(degraded.ok).toBe(false);
+    expect(degraded.report.fallbackReason).toContain('超时');
+
+    const ac = new AbortController();
+    ac.abort(new Error('user cancelled'));
+    await expect(
+      runHardCaptionErase({
+        inputClipAbs: srcMp4,
+        workDir,
+        boxes: [{ id: 'b1', role: 'caption', startFrame: 0, endFrame: 10, rect: [0.1, 0.8, 0.5, 0.1], text: 'hi', erase: true }],
+        tools,
+        runner: async (_cmd, _args, opts) => {
+          opts?.signal?.throwIfAborted();
+          return { code: 0, stdout: '', stderr: '' };
+        },
+        options: { cwd: workDir, signal: ac.signal },
+      }),
+    ).rejects.toThrow('user cancelled');
+  });
 });
