@@ -5,6 +5,10 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Project } from '../src/core/project';
 import { createNodeRuntime } from '../src/node-runtime';
+import { PopostClient, downloadResult } from '../src/providers/api';
+import { downloadUrl } from '../src/providers/base';
+import { registryGet } from '../src/update/check';
+import { createTestRuntime } from '../src/testing/memory';
 import { readProjectFile } from '../src/render/offline';
 import { originAllowed } from '../src/editor/request-security';
 import { serveProject } from '../src/editor/server';
@@ -175,5 +179,66 @@ describe('cloud save boundaries', () => {
       ac.abort();
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('blocks plaintext http, metadata/private hosts (incl. hex IPv6-mapped), and unsafe redirects without blocking fcdn.*', async () => {
+    const seenRedirect: string[] = [];
+    const rt = createTestRuntime({
+      env: { POPOST_API_KEY: 'test-key' },
+      fetchHandler: async (req) => {
+        seenRedirect.push(`${req.method} ${req.url} ${req.redirect}`);
+        if (req.url === 'https://cdn.example/redir-loopback-v4') {
+          return new Response('', { status: 302, headers: { location: 'https://127.0.0.1:9999/secret' } });
+        }
+        if (req.url === 'https://cdn.example/redir-loopback-v6') {
+          return new Response('', { status: 302, headers: { location: 'https://[::ffff:127.0.0.1]:9999/secret' } });
+        }
+        if (req.url === 'https://cdn.example/redir-http') {
+          return new Response('', { status: 302, headers: { location: 'http://cdn.example/plain.png' } });
+        }
+        if (req.url === 'https://cdn.example/redir-rel') {
+          return new Response('', { status: 302, headers: { location: '/final.png' } });
+        }
+        if (req.url.startsWith('https://cdn.example/hop-')) {
+          const n = Number(req.url.split('-').pop());
+          return new Response('', { status: 302, headers: { location: `/hop-${n + 1}` } });
+        }
+        if (req.url === 'https://cdn.example/final.png' || req.url === 'https://fcdn.popost.ai/img.png') {
+          return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'image/png' } });
+        }
+        return new Response(JSON.stringify({ success: true, data: { ok: true } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+    });
+
+    await expect(downloadUrl(rt, 'http://169.254.169.254/latest/meta-data/', '/work/a.bin')).rejects.toThrow(/https/i);
+    await expect(downloadUrl(rt, 'https://169.254.169.254/latest/meta-data/', '/work/a.bin')).rejects.toThrow(/not allowed/i);
+    await expect(downloadUrl(rt, 'https://[::ffff:169.254.169.254]/latest/meta-data/', '/work/a.bin')).rejects.toThrow(/not allowed/i);
+    await expect(downloadUrl(rt, 'https://[::ffff:a9fe:a9fe]/latest/meta-data/', '/work/a.bin')).rejects.toThrow(/not allowed/i);
+    await expect(downloadUrl(rt, 'https://metadata.google.internal/computeMetadata/', '/work/a.bin')).rejects.toThrow(/not allowed/i);
+    await expect(downloadUrl(rt, 'https://cdn.example/redir-loopback-v4', '/work/a.bin')).rejects.toThrow(/loopback/i);
+    await expect(downloadUrl(rt, 'https://cdn.example/redir-loopback-v6', '/work/a.bin')).rejects.toThrow(/not allowed|loopback/i);
+    await expect(downloadUrl(rt, 'https://cdn.example/redir-http', '/work/a.bin')).rejects.toThrow(/https/i);
+    await expect(downloadUrl(rt, 'https://cdn.example/hop-0', '/work/a.bin')).rejects.toThrow(/redirect/i);
+    await downloadUrl(rt, 'https://fcdn.popost.ai/img.png', '/work/fcdn.bin');
+    expect(await rt.fs.readFile('/work/fcdn.bin')).toEqual(new Uint8Array([1, 2, 3]));
+    await downloadUrl(rt, 'https://cdn.example/redir-rel', '/work/rel.bin');
+    expect(await rt.fs.readFile('/work/rel.bin')).toEqual(new Uint8Array([1, 2, 3]));
+    expect(seenRedirect.some((line) => line === 'GET https://fcdn.popost.ai/img.png manual')).toBe(true);
+
+    await expect(downloadResult(rt, 'https://169.254.169.254/latest/meta-data/', '/work/b.bin')).rejects.toThrow(/private|metadata/i);
+    await expect(downloadResult(rt, 'https://[::ffff:169.254.169.254]/latest/meta-data/', '/work/b.bin')).rejects.toThrow(/private|metadata/i);
+    await expect(downloadResult(rt, 'https://cdn.example/redir-loopback-v4', '/work/b.bin')).rejects.toThrow(/loopback/i);
+    await expect(downloadResult(rt, 'https://cdn.example/redir-loopback-v6', '/work/b.bin')).rejects.toThrow(/private|metadata|loopback/i);
+    await expect(downloadResult(rt, 'https://cdn.example/redir-http', '/work/b.bin')).rejects.toThrow(/https/i);
+    expect(await downloadResult(rt, 'https://fcdn.popost.ai/img.png', '/work/fcdn2.bin')).toEqual(new Uint8Array([1, 2, 3]));
+    expect(seenRedirect.some((line) => line === 'GET https://cdn.example/redir-loopback-v4 manual')).toBe(true);
+
+    await expect(registryGet(rt, 'https://cdn.example/redir-loopback-v6')).rejects.toThrow(/https|loopback/i);
+    await expect(registryGet(rt, 'https://[::ffff:7f00:1]:8443/x')).rejects.toThrow(/https|loopback/i);
+
+    // Ensure PopostClient.request sets redirect: 'error' in API-key mode too (not only device mode).
+    const client = new PopostClient(rt);
+    await client.request('GET', '/me');
+    expect(seenRedirect.at(-1)).toMatch(/^GET https:\/\/popost\.ai\/api\/open\/v1\/me error$/);
   });
 });

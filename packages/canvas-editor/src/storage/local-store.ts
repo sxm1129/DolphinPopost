@@ -166,19 +166,23 @@ export function createLocalStore(boot: LocalBoot, options: LocalStoreOptions = {
   }
 
   async function downloadAll(content: string, ctx: { rev: string }): Promise<{ rev: string }> {
-    const saved = await save(content, { rev: ctx.rev, force: true });
-    const response = await fetchImpl(EXPORT_ALL_URL, { cache: 'no-store' });
-    if (!response.ok) {
-      let message: string | undefined;
-      try {
-        message = ((await response.json()) as ServerReply).error;
-      } catch {
-        /* body is not JSON */
+    const saved = await save(content, { rev: ctx.rev });
+    try {
+      const response = await fetchImpl(EXPORT_ALL_URL, { cache: 'no-store' });
+      if (!response.ok) {
+        let message: string | undefined;
+        try {
+          message = ((await response.json()) as ServerReply).error;
+        } catch {
+          /* body is not JSON */
+        }
+        throw new Error(message || '下载失败');
       }
-      throw new Error(message || '下载失败');
+      saveBlob(await response.blob(), IMAGES_ZIP_NAME);
+      return { rev: saved.rev };
+    } catch (error) {
+      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { savedRev: saved.rev });
     }
-    saveBlob(await response.blob(), IMAGES_ZIP_NAME);
-    return { rev: saved.rev };
   }
 
   return { mode: 'local', load, save, initial, preview, fontPalette, fontCSS, uploadImage, downloadAll, ...(boot.cloud ? { cloud: createCloudAdapter(boot.cloud.mode, fetchImpl) } : {}) };

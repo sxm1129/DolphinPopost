@@ -20,18 +20,36 @@ export const NO_SLIDE_MESSAGE = '图文内容需要包含 .slide 结构';
 export const UNSAFE_MESSAGE = '仅允许静态图文 HTML，不允许脚本或嵌入内容';
 
 const FORBIDDEN_TAGS = new Set(['script', 'iframe', 'object', 'embed', 'base', 'form']);
-const URL_ATTRS = new Set(['href', 'src', 'xlink:href']);
+const URL_ATTRS = new Set(['href', 'src', 'action', 'formaction', 'poster', 'xlink:href']);
+const STATIC_CSP =
+  "default-src 'none'; img-src data: blob: https: http:; style-src 'unsafe-inline'; font-src data: https: http:";
 
 function attrName(a: { name: string; prefix?: string }): string {
   return a.prefix ? `${a.prefix}:${a.name}` : a.name;
 }
 
+function isUnsafeUrl(value: string): boolean {
+  const normalized = value.replace(/[\t\n\r]/g, '').replace(/^[\u0000- ]+/, '');
+  return /^(?:javascript|vbscript):/i.test(normalized) || /^data:\s*text\/html\b/i.test(normalized);
+}
+
+function isUnsafeMeta(el: P5Element): boolean {
+  if (el.tagName !== 'meta') return false;
+  const httpEquiv = el.attrs.find((a) => a.name.toLowerCase() === 'http-equiv')?.value.trim().toLowerCase();
+  if (httpEquiv === 'refresh') return true;
+  if (httpEquiv === 'content-security-policy') {
+    const content = el.attrs.find((a) => a.name.toLowerCase() === 'content')?.value.trim();
+    return content !== STATIC_CSP;
+  }
+  return false;
+}
+
 function isUnsafe(el: P5Element): boolean {
   if (FORBIDDEN_TAGS.has(el.tagName)) return true;
-  if (el.tagName === 'meta' && el.attrs.some((a) => a.name === 'http-equiv' && a.value.toLowerCase() === 'refresh')) return true;
+  if (isUnsafeMeta(el)) return true;
   return el.attrs.some((a) => {
-    const name = attrName(a);
-    return /^on/i.test(name) || (URL_ATTRS.has(name) && /^\s*javascript:/i.test(a.value));
+    const name = attrName(a).toLowerCase();
+    return name.startsWith('on') || name === 'srcdoc' || (URL_ATTRS.has(name) && isUnsafeUrl(a.value));
   });
 }
 

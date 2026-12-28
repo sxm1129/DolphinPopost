@@ -24,7 +24,7 @@ import { msg } from '../i18n';
 import type { Runtime } from '../runtime';
 import { VERSION } from '../version';
 import { DEFAULT_KEY_ENV, DEFAULT_KEY_PAGE, DEFAULT_PRICING_PAGE, describeError, num } from './api-errors';
-import { isRecord } from './base';
+import { isLoopbackHost, isPrivateOrMetadataHost, isRecord } from './base';
 import { AmbiguousSubmitError, ImageProviderError, PopostApiError } from './errors';
 import { taskHeaders } from './task';
 import { timeoutSignal } from './time';
@@ -56,12 +56,8 @@ export const sniffImageMime = (head: Uint8Array): string | null => {
   return null;
 };
 
-const isLoopback = (host: string): boolean => {
-  const bare = host.replace(/^\[|\]$/g, '');
-  if (bare === 'localhost' || bare === '::1') return true;
-  const m = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
-  return m !== null && m.slice(1).every((octet) => Number(octet) <= 255);
-};
+const MAX_DOWNLOAD_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 /** https for real services; http only for loopback. */
 export const checkUrl = (url: string, what: string): string => {
@@ -72,8 +68,12 @@ export const checkUrl = (url: string, what: string): string => {
     parsed = null;
   }
   if (!parsed || !parsed.hostname) throw new PopostApiError(msg(`${what} is not a valid address`, `${what} 不是合法地址`), { code: 'BAD_URL' });
+  const loopback = isLoopbackHost(parsed.hostname);
+  if (!loopback && isPrivateOrMetadataHost(parsed.hostname)) {
+    throw new PopostApiError(msg(`${what} points to a disallowed private or metadata host`, `${what} 指向不允许访问的私网或元数据地址`), { code: 'BAD_URL' });
+  }
   if (parsed.protocol === 'https:') return url;
-  if (parsed.protocol === 'http:' && isLoopback(parsed.hostname)) return url;
+  if (parsed.protocol === 'http:' && loopback) return url;
   throw new PopostApiError(msg(`${what} must be an https address (http is allowed only for loopback tests)`, `${what} 必须是 https 地址（http 仅允许本机回环测试）`), { code: 'BAD_URL' });
 };
 
@@ -232,7 +232,7 @@ export class PopostClient {
     const signal = timeoutSignal(this.rt, wait * 1000);
     const url = this.url(path, query);
     try {
-      const response = await this.rt.fetch(url, { method, headers, ...(device ? {redirect:'error' as const} : {}), body: body === undefined ? undefined : JSON.stringify(body), signal });
+      const response = await this.rt.fetch(url, { method, headers, redirect: 'error', body: body === undefined ? undefined : JSON.stringify(body), signal });
       const raw = await this.readBody(response, ambiguous, hint);
       return this.parse(response.status, raw, ambiguous, hint, this.retryAfter(response.headers.get('retry-after')), key);
     } catch (error) {
@@ -394,23 +394,43 @@ export interface DownloadLabels {
   readonly retry?: string;
 }
 
-/** Downloads a picture the platform returned (https, no Authorization) and writes it to `dest`. */
+/** Downloads a picture the platform returned (https, no Authorization, safe manual redirects) and writes it to `dest`. */
 export const downloadResult = async (rt: Runtime, url: string, dest: string, maxBytes = MAX_DOWNLOAD_BYTES, timeoutSec = 120, labels: DownloadLabels = {}): Promise<Uint8Array> => {
   const { what = msg('the result image', '结果图'), retry = msg('the task record is kept; run download again later', '任务记录仍在，可稍后重试 download') } = labels;
-  checkUrl(url, msg(`the address of ${what}`, `${what}地址`));
+  const label = msg(`the address of ${what}`, `${what}地址`);
+  let current = new URL(checkUrl(url, label));
+  const initialLoopback = isLoopbackHost(current.hostname);
+  const signal = timeoutSignal(rt, timeoutSec * 1000);
   let data: Uint8Array;
   try {
-    const response = await rt.fetch(url, { headers: { 'User-Agent': userAgent() }, signal: timeoutSignal(rt, timeoutSec * 1000) });
-    if (!response.ok) {
+    let response: Response | undefined;
+    for (let hop = 0; hop <= MAX_DOWNLOAD_REDIRECTS; hop += 1) {
+      response = await rt.fetch(current.href, { headers: { 'User-Agent': userAgent() }, redirect: 'manual', signal });
+      if (!REDIRECT_STATUSES.has(response.status)) break;
       await response.body?.cancel().catch(() => undefined);
-      throw new PopostApiError(msg(`Downloading ${what} failed (HTTP ${response.status}); ${retry}`, `${what}下载失败（HTTP ${response.status}）；${retry}`), { code: 'DOWNLOAD_FAILED', status: response.status });
+      const location = response.headers.get('location');
+      if (!location || hop === MAX_DOWNLOAD_REDIRECTS) {
+        throw new PopostApiError(msg(`Downloading ${what} failed (too many or invalid redirects); ${retry}`, `${what}下载失败（重定向过多或无效）；${retry}`), { code: 'DOWNLOAD_FAILED' });
+      }
+      const next = new URL(checkUrl(new URL(location, current.href).href, label));
+      if (current.protocol === 'https:' && next.protocol === 'http:') {
+        throw new PopostApiError(msg(`Downloading ${what} failed (redirect from https to http refused); ${retry}`, `${what}下载失败（拒绝从 https 重定向到 http）；${retry}`), { code: 'BAD_URL' });
+      }
+      if (!initialLoopback && isLoopbackHost(next.hostname)) {
+        throw new PopostApiError(msg(`Downloading ${what} failed (redirect to loopback refused); ${retry}`, `${what}下载失败（拒绝重定向到本机回环地址）；${retry}`), { code: 'BAD_URL' });
+      }
+      current = next;
+    }
+    if (!response || !response.ok) {
+      await response?.body?.cancel().catch(() => undefined);
+      throw new PopostApiError(msg(`Downloading ${what} failed (HTTP ${response?.status ?? 0}); ${retry}`, `${what}下载失败（HTTP ${response?.status ?? 0}）；${retry}`), { code: 'DOWNLOAD_FAILED', status: response?.status });
     }
     data = await readCapped(response, maxBytes);
   } catch (error) {
     if (error instanceof PopostApiError) throw error;
     const limit = maxBytes / 1048576;
     if (error instanceof TooLarge) throw new PopostApiError(msg(`${what} is larger than the ${limit} MiB download limit`, `${what}超过 ${limit} MiB 下载上限`), { code: 'TOO_LARGE' });
-    const reason = networkReason(error, url);
+    const reason = networkReason(error, current.href);
     throw new PopostApiError(msg(`Downloading ${what} failed (${reason}); ${retry}`, `${what}下载失败（${reason}）；${retry}`), { code: 'DOWNLOAD_FAILED' });
   }
   await rt.fs.writeFile(dest, data);

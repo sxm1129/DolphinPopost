@@ -21,10 +21,25 @@ describe('makeStaticHtml', () => {
     expect(out).toContain('<b>t</b>');
   });
 
-  it('keeps an existing CSP meta, any letter case', () => {
-    const out = makeStaticHtml(`<html><head><meta http-equiv="content-security-policy" content="default-src *"></head><body></body></html>`);
+  it('replaces any existing CSP meta and strips refresh, form, srcdoc, vbscript, and tabbed javascript urls', () => {
+    const out = makeStaticHtml(
+      `<html><head><meta http-equiv="content-security-policy" content="default-src * 'unsafe-inline'">` +
+        `<meta http-equiv=" refresh" content="0;url=https://evil.example"></head>` +
+        `<body><form action="https://evil.example"><input></form>` +
+        `<a href="java&#x09;script:alert(1)">tab</a>` +
+        `<a href="vbscript:msgbox(1)">vb</a>` +
+        `<a href="data:text/html,<script>1</script>">dh</a>` +
+        `<div srcdoc="<script>1</script>">sd</div></body></html>`,
+    );
     expect(out.match(/<meta /g)).toHaveLength(1);
-    expect(out).toContain('default-src *');
+    expect(out).toContain(META);
+    expect(out).not.toContain('default-src *');
+    expect(out.toLowerCase()).not.toContain('refresh');
+    expect(out.toLowerCase()).not.toContain('<form');
+    expect(out.toLowerCase()).not.toContain('srcdoc');
+    expect(out.toLowerCase()).not.toContain('script:');
+    expect(out.toLowerCase()).not.toContain('vbscript:');
+    expect(out.toLowerCase()).not.toContain('data:text/html');
     expect(out.startsWith('<!DOCTYPE')).toBe(false);
   });
 

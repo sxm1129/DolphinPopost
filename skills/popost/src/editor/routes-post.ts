@@ -57,23 +57,25 @@ const canvasPreview = async (ctx: Ctx): Promise<ApiResponse> => {
   }
 };
 
-const importProject = async (ctx: Ctx): Promise<ApiResponse> => {
-  const { rt } = ctx;
-  const id = rt.randomUUID().replaceAll('-', '').slice(0, 10);
-  const dest = rt.path.join(rt.path.dirname(ctx.state.root), `popost-import-${id}`);
-  const zip = rt.path.join(ctx.state.root, STATE_DIR, `import-${id}.zip`);
-  try {
-    await rt.fs.writeFile(zip, ctx.req.body);
-    const result = await runSubcommand(rt, ['unpack', '--file', zip, '--dir', dest]);
-    if (result.code !== 0) return jsonResponse(ctx.req, 400, { ok: false, error: String(result.json?.error ?? msg('unpack failed', '解包失败')) });
-    ctx.state.root = dest;
-    return jsonResponse(ctx.req, 200, { ok: true, project: dest });
-  } catch (error) {
-    return failure(ctx, error, 'bad-only');
-  } finally {
-    await rt.fs.rm(zip);
-  }
-};
+const importProject = (ctx: Ctx): Promise<ApiResponse> =>
+  ctx.locked(async () => {
+    const { rt } = ctx;
+    const id = rt.randomUUID().replaceAll('-', '').slice(0, 10);
+    const dest = rt.path.join(rt.path.dirname(ctx.state.root), `popost-import-${id}`);
+    const zip = rt.path.join(ctx.state.root, STATE_DIR, `import-${id}.zip`);
+    try {
+      await rt.fs.writeFile(zip, ctx.req.body);
+      const result = await runSubcommand(rt, ['unpack', '--file', zip, '--dir', dest]);
+      if (result.code !== 0) return jsonResponse(ctx.req, 400, { ok: false, error: String(result.json?.error ?? msg('unpack failed', '解包失败')) });
+      ctx.state.root = dest;
+      ctx.state.previews.clear();
+      return jsonResponse(ctx.req, 200, { ok: true, project: dest });
+    } catch (error) {
+      return failure(ctx, error, 'bad-only');
+    } finally {
+      await rt.fs.rm(zip);
+    }
+  });
 
 const importImage = (ctx: Ctx): Promise<ApiResponse> =>
   ctx.locked(async () => {

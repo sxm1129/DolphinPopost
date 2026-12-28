@@ -111,36 +111,162 @@ const readCappedBytes = async (response: Response, limit: number): Promise<Uint8
   return out;
 };
 
-/** http(s) download with response size cap; non-http(s) schemes (including file://) are refused. */
-export const downloadUrl = async (rt: Runtime, url: string, dest: string, timeoutSec = 120): Promise<void> => {
+const MAX_DOWNLOAD_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const METADATA_HOSTS = new Set(['metadata.google.internal', 'metadata.goog']);
+
+const normalizeHost = (host: string): string => host.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+
+const parseIpv4Octets = (ip: string): [number, number, number, number] | null => {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return null;
+  const parts = m.slice(1).map(Number);
+  if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return parts as [number, number, number, number];
+};
+
+const isPrivateOrMetadataIpv4 = (octets: [number, number, number, number]): boolean => {
+  const [a, b] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+};
+
+const expandIpv6Groups = (raw: string): number[] | null => {
+  let addr = raw;
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon >= 0 && addr.slice(lastColon + 1).includes('.')) {
+    const octets = parseIpv4Octets(addr.slice(lastColon + 1));
+    if (!octets) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out: number[] = [];
+    for (const token of tokens) {
+      if (!/^[0-9a-f]{1,4}$/i.test(token)) return null;
+      out.push(parseInt(token, 16));
+    }
+    return out;
+  };
+  const left = parsePart(halves[0] ?? '');
+  if (!left) return null;
+  if (halves.length === 1) return left.length === 8 ? left : null;
+  const right = parsePart(halves[1] ?? '');
+  if (!right) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+};
+
+export const isLoopbackHost = (host: string): boolean => {
+  const bare = normalizeHost(host);
+  if (bare === 'localhost' || bare === '::1') return true;
+  const v4 = parseIpv4Octets(bare);
+  if (v4) return v4[0] === 127;
+  if (bare.includes(':')) {
+    const g = expandIpv6Groups(bare);
+    if (!g) return false;
+    return g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1;
+  }
+  return false;
+};
+
+export const isPrivateOrMetadataHost = (host: string): boolean => {
+  const bare = normalizeHost(host);
+  if (!bare) return true;
+  if (METADATA_HOSTS.has(bare)) return true;
+  const v4 = parseIpv4Octets(bare);
+  if (v4) return isPrivateOrMetadataIpv4(v4);
+  if (bare.includes(':')) {
+    const g = expandIpv6Groups(bare);
+    if (!g) return true;
+    const isAllZero = g.every((v) => v === 0);
+    if (isAllZero) return true;
+    // ::1 loopback
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1) return true;
+    // fe80::/10 link-local, fc00::/7 ULA
+    if ((g[0]! & 0xffc0) === 0xfe80 || (g[0]! & 0xfe00) === 0xfc00) return true;
+    // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96)
+    const isV4Mapped = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff;
+    const isV4Compat = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+    if (isV4Mapped || isV4Compat) {
+      const embedded: [number, number, number, number] = [(g[6]! >> 8) & 0xff, g[6]! & 0xff, (g[7]! >> 8) & 0xff, g[7]! & 0xff];
+      return isPrivateOrMetadataIpv4(embedded);
+    }
+  }
+  return false;
+};
+
+const validateDownloadTarget = (rawUrl: string): URL => {
   let parsed: URL;
   try {
-    parsed = new URL(url);
+    parsed = new URL(rawUrl);
   } catch {
-    throw new ImageProviderError(msg(`invalid download URL: ${url}`, `下载链接无效: ${url}`));
+    throw new ImageProviderError(msg(`invalid download URL: ${rawUrl}`, `下载链接无效: ${rawUrl}`));
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     const scheme = parsed.protocol.replace(/:$/, '');
     throw new ImageProviderError(msg(`references with the scheme ${scheme} cannot be downloaded directly`, `不支持直接下载的引用协议: ${scheme}`));
   }
+  const loopback = isLoopbackHost(parsed.hostname);
+  if (parsed.protocol === 'http:' && !loopback) {
+    throw new ImageProviderError(msg('download URL must use https (http is allowed only for loopback)', '下载链接必须使用 https（http 仅允许本机回环地址）'));
+  }
+  if (!loopback && isPrivateOrMetadataHost(parsed.hostname)) {
+    throw new ImageProviderError(msg(`download URL host ${parsed.hostname} is not allowed`, `不允许下载私网或元数据地址: ${parsed.hostname}`));
+  }
+  return parsed;
+};
+
+/** https download (loopback http allowed) with safe manual redirects, SSRF host guards, and response size cap. */
+export const downloadUrl = async (rt: Runtime, url: string, dest: string, timeoutSec = 120): Promise<void> => {
+  const initial = validateDownloadTarget(url);
+  const initialLoopback = isLoopbackHost(initial.hostname);
   const signal = timeoutSignal(rt, timeoutSec * 1000);
-  let response: Response;
+  let current = initial;
+  let response: Response | undefined;
   try {
-    response = await rt.fetch(url, { headers: { 'User-Agent': 'social-post-studio/1.0' }, signal });
+    for (let hop = 0; hop <= MAX_DOWNLOAD_REDIRECTS; hop += 1) {
+      response = await rt.fetch(current.href, { headers: { 'User-Agent': 'social-post-studio/1.0' }, redirect: 'manual', signal });
+      if (!REDIRECT_STATUSES.has(response.status)) break;
+      await response.body?.cancel().catch(() => undefined);
+      const location = response.headers.get('location');
+      if (!location || hop === MAX_DOWNLOAD_REDIRECTS) {
+        throw new ImageProviderError(msg('download failed: too many or invalid redirects', '下载失败：重定向过多或无效'));
+      }
+      const next = validateDownloadTarget(new URL(location, current.href).href);
+      if (current.protocol === 'https:' && next.protocol === 'http:') {
+        throw new ImageProviderError(msg('download redirect from https to http is refused', '拒绝从 https 重定向到 http'));
+      }
+      if (!initialLoopback && isLoopbackHost(next.hostname)) {
+        throw new ImageProviderError(msg('download redirect to loopback host is refused', '拒绝重定向到本机回环地址'));
+      }
+      current = next;
+    }
   } catch (error) {
-    const reason = networkReason(error, url);
+    if (error instanceof ImageProviderError) throw error;
+    const reason = networkReason(error, current.href);
     throw new ImageProviderError(msg(`download failed: ${reason}`, `下载失败：${reason}`));
   }
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new ImageProviderError(msg(`download failed: HTTP ${response.status}`, `下载失败 HTTP ${response.status}`));
+  if (!response || !response.ok) {
+    await response?.body?.cancel().catch(() => undefined);
+    throw new ImageProviderError(msg(`download failed: HTTP ${response?.status ?? 0}`, `下载失败 HTTP ${response?.status ?? 0}`));
   }
   let bytes: Uint8Array;
   try {
     bytes = await readCappedBytes(response, MAX_DOWNLOAD_BYTES);
   } catch (error) {
     if (error instanceof ImageProviderError) throw error;
-    const reason = networkReason(error, url);
+    const reason = networkReason(error, current.href);
     throw new ImageProviderError(msg(`download failed: ${reason}`, `下载失败：${reason}`));
   }
   await rt.fs.writeFile(dest, bytes);

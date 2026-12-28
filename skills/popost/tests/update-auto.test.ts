@@ -220,7 +220,7 @@ describe('the background update', () => {
     working(m, NEWER_PATCH);
     const r = await m.cli(...m.spawned[0]!.argv.slice(2));
     expect(r.code).toBe(0);
-    expect(m.programs.calls[0]).toContain(`popost@${NEWER_PATCH}`); // not "latest": the version that was checked
+    expect(m.programs.calls[1]).toContain(`popost@${NEWER_PATCH}`); // not latest // not "latest": the version that was checked
     expect(m.programs.calls.flat()).not.toContain('popost@latest');
     expect(m.programs.calls.at(-1)).toEqual([NODE, `${ROOT}/dist/cli.js`, 'install', '--existing']);
     expect((await installed(m)).version).toBe(NEWER_PATCH);
@@ -274,7 +274,7 @@ describe('the background update', () => {
     m.registry.deprecated.set(NEWER_PATCH, 'do not use');
     working(m, NEWER_PATCH);
     expect((await m.cli(...m.spawned[0]!.argv.slice(2))).code).toBe(1);
-    expect(m.programs.calls.map(stepOf)).toEqual(['view']); // nothing downloaded
+    expect(m.programs.calls.map(stepOf)).toEqual(['registry', 'view']); // nothing downloaded
     expect((await m.state<{ reason: string }>('attempt.json'))!.reason).toContain('marks popost');
     expect(await m.state('attempt.json')).toMatchObject({ status: 'failed', reported: true }); // not told as a failure
     expect((await m.cli(...ANY)).stderr).toBe('');

@@ -8,7 +8,7 @@
  *    file's sha512 must be the registry's `dist.integrity`, and the registry's signature over it must be valid
  *    (update/verify.ts). The automatic update also stops here for a version the registry marks as deprecated.
  * 2. npm installs that file and its dependencies into the staging directory:
- *    `npm install -g --prefix <global node_modules>/.popost-update-<id> <the file>`. A download that fails, a check
+ *    `npm install -g --ignore-scripts --prefix <global node_modules>/.popost-update-<id> <the file>`. A download that fails, a check
  *    that fails, a registry that is down, a full disk or an npm that runs longer than ten minutes ends here, with the
  *    installation untouched. Then the staged package is checked: it is `popost` in that version, and its command line
  *    starts under this Node (`--version`).
@@ -32,6 +32,7 @@ import { errorText } from '../core/util';
 import { msg } from '../i18n';
 import type { ProgramResult, Runtime } from '../runtime';
 import { VERSION } from '../version';
+import { httpUrl } from './check';
 import { PACKAGE_NAME, REFRESH_COMMAND, type InstallKind } from './install-kind';
 import { NPM_INSTALL_TIMEOUT_MS, NPM_QUERY_TIMEOUT_MS, npmCommand } from './npm';
 import { safeDetail, safeText } from './report';
@@ -87,7 +88,7 @@ export const updatePlan = async (rt: Runtime, target: GlobalInstall, spec: strin
     view: [...npmBase, 'view', `${PACKAGE_NAME}@${wanted}`, 'name', 'version', 'deprecated', 'dist', '--json', '--loglevel=error'],
     pack: (version) => [...npmBase, 'pack', `${PACKAGE_NAME}@${version}`, '--pack-destination', packDir, '--json', '--loglevel=error'],
     tarball,
-    npm: (version) => [...npmBase, 'install', '-g', '--prefix', staging, tarball(version), ...QUIET],
+    npm: (version) => [...npmBase, 'install', '-g', '--ignore-scripts', '--prefix', staging, tarball(version), ...QUIET],
     verify: [node, rt.path.join(staged, 'dist', 'cli.js'), '--version'],
     install: [node, rt.path.join(target.root, 'dist', 'cli.js'), 'install', '--existing'],
   };
@@ -158,6 +159,16 @@ interface Staged {
  * version that is not newer than the running one is returned without anything downloaded.
  */
 const stage = async (rt: Runtime, plan: UpdatePlan, spec: string, cwd: string, background: boolean): Promise<Staged | { reason: string; deprecated?: boolean }> => {
+  const registry = await npmRegistry(rt, plan.npmBase, cwd);
+  const safeRegistry = httpUrl(registry);
+  if (!safeRegistry) {
+    return {
+      reason: msg(
+        `the registry ${registry} must use https (plain http is allowed only for loopback)`,
+        `registry ${registry} 必须使用 https（明文 http 仅允许本机回环地址）`,
+      ),
+    };
+  }
   const viewed = await runStep(rt, plan.view, cwd, NPM_QUERY_TIMEOUT_MS);
   if ('reason' in viewed) return viewed;
   if (viewed.code !== 0) return { reason: npmFailure(rt, viewed.code, viewed.stderr) };
@@ -183,7 +194,7 @@ const stage = async (rt: Runtime, plan: UpdatePlan, spec: string, cwd: string, b
   }
   if (found !== release.integrity)
     return { reason: msg(`the downloaded popost ${version} does not match the registry's integrity (expected ${release.integrity.slice(0, 23)}…, got ${found.slice(0, 23)}…); nothing was installed`, `下载到的 popost ${version} 与 registry 的校验值不符（应为 ${release.integrity.slice(0, 23)}…，实际 ${found.slice(0, 23)}…）；没有安装任何东西`) };
-  const signature = await checkSignature(rt, await npmRegistry(rt, plan.npmBase, cwd), release);
+  const signature = await checkSignature(rt, safeRegistry, release);
   if (!signature.ok) return { reason: signature.reason };
   const installed = await runStep(rt, plan.npm(version), cwd, NPM_INSTALL_TIMEOUT_MS);
   if ('reason' in installed) return installed;

@@ -18,7 +18,7 @@
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { msg } from '../i18n';
 import type { Runtime } from '../runtime';
-import { DEFAULT_REGISTRY, httpUrl, registryGet, registryUrl } from './check';
+import { DEFAULT_REGISTRY, httpUrl, rawConfiguredRegistry, registryGet, registryUrl, stripQuotes } from './check';
 import { PACKAGE_NAME } from './install-kind';
 import { NPM_QUERY_TIMEOUT_MS } from './npm';
 import { parseVersion } from './semver';
@@ -66,17 +66,22 @@ export const fileIntegrity = async (rt: Runtime, file: string): Promise<string> 
 export const npmRegistry = async (rt: Runtime, npm: readonly string[], cwd: string): Promise<string> => {
   try {
     const result = await rt.programs!.run([...npm, 'config', 'get', 'registry'], { cwd, timeoutMs: NPM_QUERY_TIMEOUT_MS });
-    const said = httpUrl(new TextDecoder().decode(result.stdout).trim());
+    const raw = stripQuotes(new TextDecoder().decode(result.stdout));
+    const said = httpUrl(raw);
     if (result.code === 0 && said) return said;
+    // Keep an explicit plaintext remote http:// registry so callers fail closed instead of substituting DEFAULT_REGISTRY.
+    if (result.code === 0 && /^http:\/\//i.test(raw)) return raw;
   } catch {
-    // npm did not say: the registry the update check uses
+    // npm did not say: check configured env/.npmrc before falling back
   }
+  const configured = await rawConfiguredRegistry(rt);
+  if (configured && /^http:\/\//i.test(configured) && !httpUrl(configured)) return configured;
   return registryUrl(rt);
 };
 
 const isOfficial = (registry: string): boolean => registry.replace(/\/+$/, '') === DEFAULT_REGISTRY;
 
-/** The registry's key list: the keys, `none` when it has no list, `unreachable` when it could not be asked. */
+/** The registry's key list: the keys, `none` when it explicitly lacks a key list, `unreachable` on transient/invalid responses. */
 const registryKeys = async (rt: Runtime, registry: string): Promise<readonly RegistryKey[] | 'none' | 'unreachable'> => {
   let response: Response;
   try {
@@ -84,14 +89,17 @@ const registryKeys = async (rt: Runtime, registry: string): Promise<readonly Reg
   } catch {
     return 'unreachable';
   }
-  if (response.status >= 500) return 'unreachable';
-  if (!response.ok) return 'none';
+  if (response.status === 404 || response.status === 405 || response.status === 410 || response.status === 501) return 'none';
+  if (response.status >= 500 || response.status === 408 || response.status === 429) return 'unreachable';
+  if (!response.ok) return 'unreachable';
   try {
     const data = (await response.json()) as { keys?: unknown };
-    const keys = (Array.isArray(data?.keys) ? data.keys : []).filter((entry): entry is RegistryKey => typeof entry?.keyid === 'string' && typeof entry?.key === 'string');
-    return keys.length ? keys : 'none';
+    if (!Array.isArray(data?.keys)) return 'unreachable';
+    if (data.keys.length === 0) return 'none';
+    const keys = data.keys.filter((entry): entry is RegistryKey => typeof entry?.keyid === 'string' && typeof entry?.key === 'string');
+    return keys.length ? keys : 'unreachable';
   } catch {
-    return 'none';
+    return 'unreachable';
   }
 };
 
@@ -112,16 +120,26 @@ export type SignatureCheck = { readonly ok: true; readonly checked: 'integrity+s
 
 /** Step 2 above, for a release whose integrity was already matched against the downloaded file. */
 export const checkSignature = async (rt: Runtime, registry: string, release: Release): Promise<SignatureCheck> => {
-  const official = isOfficial(registry);
-  const listed = await registryKeys(rt, registry);
+  const safeRegistry = httpUrl(registry);
+  if (!safeRegistry) {
+    return {
+      ok: false,
+      reason: msg(
+        `the registry ${registry} must use https (plain http is allowed only for loopback)`,
+        `registry ${registry} 必须使用 https（明文 http 仅允许本机回环地址）`,
+      ),
+    };
+  }
+  const official = isOfficial(safeRegistry);
+  const listed = await registryKeys(rt, safeRegistry);
   const keys = Array.isArray(listed) ? listed : official && listed === 'unreachable' ? NPM_REGISTRY_KEYS : undefined;
   if (!keys) {
-    if (!official) return { ok: true, checked: 'integrity' }; // the user's own registry, without a key list
-    return { ok: false, reason: msg(`the signing keys of ${registry} could not be read, so the signature of popost ${release.version} cannot be checked`, `无法读取 ${registry} 的签名公钥，所以不能校验 popost ${release.version} 的签名`) };
+    if (!official && listed === 'none') return { ok: true, checked: 'integrity' }; // the user's own HTTPS registry, without a key list
+    return { ok: false, reason: msg(`the signing keys of ${safeRegistry} could not be read, so the signature of popost ${release.version} cannot be checked`, `无法读取 ${safeRegistry} 的签名公钥，所以不能校验 popost ${release.version} 的签名`) };
   }
   if (!release.signatures.length)
-    return { ok: false, reason: msg(`${registry} gives no registry signature for popost ${release.version}`, `${registry} 没有给出 popost ${release.version} 的 registry 签名`) };
+    return { ok: false, reason: msg(`${safeRegistry} gives no registry signature for popost ${release.version}`, `${safeRegistry} 没有给出 popost ${release.version} 的 registry 签名`) };
   if (!signedBy(keys, release))
-    return { ok: false, reason: msg(`the registry signature of popost ${release.version} is not valid for the keys of ${registry}`, `popost ${release.version} 的 registry 签名与 ${registry} 的公钥不符`) };
+    return { ok: false, reason: msg(`the registry signature of popost ${release.version} is not valid for the keys of ${safeRegistry}`, `popost ${release.version} 的 registry 签名与 ${safeRegistry} 的公钥不符`) };
   return { ok: true, checked: 'integrity+signature' };
 };

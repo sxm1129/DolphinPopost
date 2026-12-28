@@ -10,6 +10,7 @@
  * `npm install`, with npm's registry, proxy and sign-in settings) and one from this process for the registry's signing
  * keys, `GET <registry>/-/npm/v1/keys` (update/verify.ts).
  */
+import { isLoopbackHost, isPrivateOrMetadataHost } from '../providers/base';
 import type { Runtime } from '../runtime';
 import { VERSION } from '../version';
 import { PACKAGE_NAME } from './install-kind';
@@ -20,14 +21,39 @@ export const DEFAULT_REGISTRY = 'https://registry.npmjs.org';
 /** One request may take this long; a command never waits for it (update/session.ts). */
 export const REQUEST_TIMEOUT_MS = 2500;
 
+export const stripQuotes = (value: string | undefined): string => (value ?? '').trim().replace(/^["']|["']$/g, '');
+
 export const httpUrl = (value: string | undefined): string | undefined => {
-  const text = (value ?? '').trim().replace(/^["']|["']$/g, '');
+  const text = stripQuotes(value);
   if (!/^https?:\/\//i.test(text) || text.includes('${')) return undefined;
   try {
-    return new URL(text).href.replace(/\/+$/, '');
+    const parsed = new URL(text);
+    const loopback = isLoopbackHost(parsed.hostname);
+    if (parsed.protocol === 'http:' && !loopback) return undefined;
+    if (!loopback && isPrivateOrMetadataHost(parsed.hostname)) return undefined;
+    return parsed.href.replace(/\/+$/, '');
   } catch {
     return undefined;
   }
+};
+
+/** Raw registry configured in env or ~/.npmrc (preserving plaintext remote http:// so updates fail closed). */
+export const rawConfiguredRegistry = async (rt: Runtime): Promise<string | undefined> => {
+  const envRaw = stripQuotes(rt.env.npm_config_registry) || stripQuotes(rt.env.NPM_CONFIG_REGISTRY);
+  if (envRaw) return envRaw;
+  if (rt.homeDir !== undefined) {
+    try {
+      const file = rt.path.join(rt.homeDir, '.npmrc');
+      if (await rt.fs.stat(file)) {
+        const line = /^\s*registry\s*=\s*(.+?)\s*$/m.exec(await rt.fs.readText(file))?.[1];
+        const fileRaw = stripQuotes(line);
+        if (fileRaw) return fileRaw;
+      }
+    } catch {
+      // an unreadable .npmrc: fall through
+    }
+  }
+  return undefined;
 };
 
 /**
@@ -35,32 +61,39 @@ export const httpUrl = (value: string | undefined): string | undefined => {
  * then the official one. A mirror people configure for npm so serves the check too, as it will serve the install.
  */
 export const registryUrl = async (rt: Runtime): Promise<string> => {
-  const fromEnv = httpUrl(rt.env.npm_config_registry) ?? httpUrl(rt.env.NPM_CONFIG_REGISTRY);
-  if (fromEnv) return fromEnv;
-  if (rt.homeDir !== undefined) {
-    try {
-      const file = rt.path.join(rt.homeDir, '.npmrc');
-      if (await rt.fs.stat(file)) {
-        const line = /^\s*registry\s*=\s*(.+?)\s*$/m.exec(await rt.fs.readText(file))?.[1];
-        const fromFile = httpUrl(line);
-        if (fromFile) return fromFile;
-      }
-    } catch {
-      // an unreadable .npmrc: the official registry
-    }
-  }
-  return DEFAULT_REGISTRY;
+  const raw = await rawConfiguredRegistry(rt);
+  return httpUrl(raw) ?? DEFAULT_REGISTRY;
 };
 
-/** The request with its own time limit, joined to the caller's abort signal. */
+const MAX_REGISTRY_REDIRECTS = 5;
+const REGISTRY_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/** The request with its own time limit, joined to the caller's abort signal, with safe manual redirect validation. */
 export const registryGet = async (rt: Runtime, url: string, signal?: AbortSignal, timeoutMs = REQUEST_TIMEOUT_MS): Promise<Response> => {
+  const initial = httpUrl(url);
+  if (!initial) throw new Error('registry URL must use https (http is allowed only for loopback)');
+  const initialLoopback = isLoopbackHost(new URL(initial).hostname);
   const limit = new AbortController();
   const stop = () => limit.abort();
   const timer = setTimeout(stop, timeoutMs);
   signal?.addEventListener('abort', stop, { once: true });
   if (signal?.aborted) stop();
   try {
-    return await rt.fetch(url, { headers: { accept: 'application/json' }, signal: limit.signal, redirect: 'follow' });
+    let current = new URL(initial);
+    for (let hop = 0; hop <= MAX_REGISTRY_REDIRECTS; hop += 1) {
+      const response = await rt.fetch(current.href, { headers: { accept: 'application/json' }, signal: limit.signal, redirect: 'manual' });
+      if (!REGISTRY_REDIRECT_STATUSES.has(response.status)) return response;
+      await response.body?.cancel().catch(() => undefined);
+      const location = response.headers.get('location');
+      if (!location || hop === MAX_REGISTRY_REDIRECTS) throw new Error('registry redirect limit exceeded or missing location');
+      const nextSafe = httpUrl(new URL(location, current.href).href);
+      if (!nextSafe) throw new Error('registry redirect target must use https (http is allowed only for loopback)');
+      const next = new URL(nextSafe);
+      if (current.protocol === 'https:' && next.protocol === 'http:') throw new Error('registry redirect from https to http refused');
+      if (!initialLoopback && isLoopbackHost(next.hostname)) throw new Error('registry redirect to loopback refused');
+      current = next;
+    }
+    throw new Error('registry redirect limit exceeded');
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', stop);

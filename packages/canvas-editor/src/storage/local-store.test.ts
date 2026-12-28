@@ -122,7 +122,7 @@ describe('local store', () => {
     expect(calls.find((c) => c.url === '/api/font-install')!.body).toEqual({ roles: 'inter,cjk-sans', resourceOnly: true, canvasRev: 'rev1' });
   });
 
-  it('downloadAll: forced save, then export zip saved as popost-images.zip', async () => {
+  it('downloadAll: non-forced save, then export zip saved as popost-images.zip; 409 surfaces ConflictError', async () => {
     const created: Blob[] = [];
     vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => {
       created.push(b as Blob);
@@ -142,10 +142,19 @@ describe('local store', () => {
     expect(await store.downloadAll(content, { rev: 'rev1' })).toEqual({ rev: 'rev5' });
     const order = calls.map((c) => `${c.method} ${c.url}`);
     expect(order.indexOf('POST /api/project')).toBeLessThan(order.indexOf('GET /api/export?page=all'));
-    expect((calls.find((c) => c.method === 'POST')!.body as { force: boolean }).force).toBe(true);
+    expect((calls.find((c) => c.method === 'POST')!.body as { force: boolean }).force).toBe(false);
     expect(names).toEqual(['popost-images.zip']);
     expect(await created[0]!.text()).toBe('ZIPDATA');
     click.mockRestore();
+
+    const conflicted = make({
+      ...base,
+      'POST /api/project': () => json({ ok: false, error: '工程已被修改' }, 409),
+      'GET /api/export?page=all': () => new Response('ZIPDATA', { headers: { 'Content-Type': 'application/zip' } }),
+    });
+    const doc = await conflicted.store.load();
+    await expect(conflicted.store.downloadAll(doc.content, { rev: 'rev1' })).rejects.toBeInstanceOf(ConflictError);
+    expect(conflicted.calls.some((c) => c.url === '/api/export?page=all')).toBe(false);
   });
 
   it('downloadAll surfaces the server error of the export', async () => {

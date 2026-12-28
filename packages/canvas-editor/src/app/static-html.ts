@@ -5,8 +5,9 @@ import type { DefaultTreeAdapterMap } from 'parse5';
 type Node = DefaultTreeAdapterMap['node'];
 type Element = DefaultTreeAdapterMap['element'];
 
-const REMOVED_TAGS = new Set(['script', 'noscript', 'object', 'embed', 'iframe', 'frame', 'base']);
-const URL_ATTRS = new Set(['href', 'src', 'action', 'formaction', 'xlink:href']);
+const REMOVED_TAGS = new Set(['script', 'noscript', 'object', 'embed', 'iframe', 'frame', 'base', 'form']);
+const URL_ATTRS = new Set(['href', 'src', 'action', 'formaction', 'poster', 'xlink:href']);
+const FORBIDDEN_HTTP_EQUIV = new Set(['content-security-policy', 'refresh']);
 
 export const STATIC_CSP =
   "default-src 'none'; img-src data: blob: https: http:; style-src 'unsafe-inline'; font-src data: https: http:";
@@ -15,21 +16,24 @@ function attrName(a: { name: string; prefix?: string }): string {
   return a.prefix ? `${a.prefix}:${a.name}` : a.name;
 }
 
+function isUnsafeUrl(value: string): boolean {
+  const normalized = value.replace(/[\t\n\r]/g, '').replace(/^[\u0000- ]+/, '');
+  return /^(?:javascript|vbscript):/i.test(normalized) || /^data:\s*text\/html\b/i.test(normalized);
+}
+
+function isForbiddenMeta(el: Element): boolean {
+  return (
+    el.tagName === 'meta' &&
+    el.attrs.some((a) => a.name.toLowerCase() === 'http-equiv' && FORBIDDEN_HTTP_EQUIV.has(a.value.trim().toLowerCase()))
+  );
+}
+
 function cleanAttrs(el: Element): void {
   el.attrs = el.attrs.filter((a) => {
     const name = attrName(a).toLowerCase();
-    if (name.startsWith('on')) return false;
-    return !(URL_ATTRS.has(name) && /^\s*javascript:/i.test(a.value));
+    if (name.startsWith('on') || name === 'srcdoc') return false;
+    return !(URL_ATTRS.has(name) && isUnsafeUrl(a.value));
   });
-}
-
-function hasCsp(head: Element): boolean {
-  return head.childNodes.some(
-    (n) =>
-      defaultTreeAdapter.isElementNode(n) &&
-      n.tagName === 'meta' &&
-      n.attrs.some((a) => a.name === 'http-equiv' && a.value.toLowerCase() === 'content-security-policy'),
-  );
 }
 
 function clean(node: Node): void {
@@ -42,14 +46,15 @@ function clean(node: Node): void {
 function scrub(children: Node[]): void {
   for (let i = children.length - 1; i >= 0; i--) {
     const child = children[i] as Node;
-    if (defaultTreeAdapter.isElementNode(child) && REMOVED_TAGS.has(child.tagName)) children.splice(i, 1);
-    else clean(child);
+    if (defaultTreeAdapter.isElementNode(child) && (REMOVED_TAGS.has(child.tagName) || isForbiddenMeta(child))) {
+      children.splice(i, 1);
+    } else clean(child);
   }
 }
 
 /**
- * Remove scripts, embeds, handlers and `javascript:` URLs, and add a restrictive CSP meta unless the
- * document already carries one, so the downloaded file can never run injected code.
+ * Remove scripts, embeds, forms, handlers, forbidden meta directives, and unsafe URLs, and always
+ * prepend our restrictive CSP meta so the downloaded file can never weaken policy or run injected code.
  */
 export function makeStaticHtml(source: string): string {
   const doc = parse(source, { scriptingEnabled: false });
@@ -57,16 +62,20 @@ export function makeStaticHtml(source: string): string {
   if (!root) return source;
   cleanAttrs(root);
   scrub(root.childNodes);
-  const head = root.childNodes.find((n): n is Element => defaultTreeAdapter.isElementNode(n) && n.tagName === 'head');
-  if (head && !hasCsp(head)) {
-    const meta = defaultTreeAdapter.createElement('meta', html.NS.HTML, [
-      { name: 'http-equiv', value: 'Content-Security-Policy' },
-      { name: 'content', value: STATIC_CSP },
-    ]);
-    const first = head.childNodes[0];
-    if (first) defaultTreeAdapter.insertBefore(head, meta, first);
-    else defaultTreeAdapter.appendChild(head, meta);
+  let head = root.childNodes.find((n): n is Element => defaultTreeAdapter.isElementNode(n) && n.tagName === 'head');
+  if (!head) {
+    head = defaultTreeAdapter.createElement('head', html.NS.HTML, []);
+    const firstRootChild = root.childNodes[0];
+    if (firstRootChild) defaultTreeAdapter.insertBefore(root, head, firstRootChild);
+    else defaultTreeAdapter.appendChild(root, head);
   }
+  const meta = defaultTreeAdapter.createElement('meta', html.NS.HTML, [
+    { name: 'http-equiv', value: 'Content-Security-Policy' },
+    { name: 'content', value: STATIC_CSP },
+  ]);
+  const first = head.childNodes[0];
+  if (first) defaultTreeAdapter.insertBefore(head, meta, first);
+  else defaultTreeAdapter.appendChild(head, meta);
   const hasDoctype = doc.childNodes.some((n) => defaultTreeAdapter.isDocumentTypeNode(n));
   return (hasDoctype ? '<!DOCTYPE html>\n' : '') + serializeOuter(root);
 }

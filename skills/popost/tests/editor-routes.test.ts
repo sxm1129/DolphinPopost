@@ -267,14 +267,18 @@ describe('POST routes', () => {
     expect(unknown.status).toBe(400);
   });
 
-  it('imports a project ZIP into a new directory and serves that project from then on', async () => {
+  it('imports a project ZIP into a new directory, clears stale previews, and serves that project from then on', async () => {
     const { rt, state } = await editorFixture();
+    const preview = bodyJson(await post(rt, state, '/api/canvas-preview', { content: '<div class="slide">old</div>' })).url as string;
+    expect(state.previews.has(preview)).toBe(true);
     const zip = (await get(rt, state, '/api/project-bundle')).body as Uint8Array;
     const imported = await post(rt, state, '/api/import-project', zip);
     expect(imported.status, bodyText(imported)).toBe(200);
     const dest = String(bodyJson(imported).project);
     expect(dest).toMatch(/^\/work\/popost-import-[0-9a-f]{10}$/);
     expect(state.root).toBe(dest);
+    expect(state.previews.size).toBe(0);
+    expect((await get(rt, state, preview)).status).toBe(404);
     expect(await rt.fs.stat(`${dest}/pages/p1.html`)).not.toBeNull();
     expect(await mountedCount(rt, '/work/P/.popost-editor')).toBe(0);
     const bad = await post(rt, state, '/api/import-project', new TextEncoder().encode('not a zip'));

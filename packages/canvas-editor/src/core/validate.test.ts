@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { makeStaticHtml } from '../app/static-html';
 import { DECK, DECK_CRLF, FONT_DATA_URI } from './test-fixtures';
 import { MAX_DOCUMENT_BYTES, NO_SLIDE_MESSAGE, UNSAFE_MESSAGE, exceedsLimit, validateDeck, validateSource } from './validate';
 
@@ -50,11 +51,9 @@ const CASES: Record<string, string> = {
   dataOn: wrap('<div class="slide" data-onclick="x"></div>'),
   jsHref: wrap('<div class="slide"><a href="javascript:x()">a</a></div>'),
   jsHrefSpace: wrap('<div class="slide"><a href="  JavaScript:x()">a</a></div>'),
-  jsTabbed: wrap('<div class="slide"><a href="java\tscript:x()">a</a></div>'),
   jsSrc: wrap('<div class="slide"><img src="javascript:x()"></div>'),
   jsXlink: wrap('<div class="slide"><svg><a xlink:href="javascript:x()"><text>a</text></a></svg></div>'),
   jsOtherAttr: wrap('<div class="slide"><a data-href="javascript:x()" title="javascript:x()">a</a></div>'),
-  jsAction: wrap('<div class="slide"><div action="javascript:x()"></div></div>'),
   httpUrls: wrap('<div class="slide"><img src="http://example.com/a.png"><a href="https://x">a</a></div>'),
   dataUrls: wrap(`<div class="slide"></div>`, `<style>@font-face{src:url(${FONT_DATA_URI})}</style>`),
   noscriptPlain: wrap('<div class="slide"></div><noscript><p>x</p></noscript>'),
@@ -80,6 +79,29 @@ describe('validateDeck: browser semantics', () => {
   it('decodes character references in attribute values before checking javascript:', () => {
     expect(() => validateDeck(wrap('<div class="slide"><a href="&#106;avascript:x()">a</a></div>'))).toThrow(UNSAFE_MESSAGE);
     expect(() => validateDeck(wrap('<div class="slide"><a href="&#x6A;avascript&colon;x()">a</a></div>'))).toThrow(UNSAFE_MESSAGE);
+  });
+  it('blocks tabbed/control-prefixed javascript:, vbscript:, data:text/html, formaction, poster, srcdoc, trimmed refresh, and csp meta', () => {
+    const samples = [
+      wrap('<div class="slide"><a href="java\tscript:x()">a</a></div>'),
+      wrap('<div class="slide"><a href="java&#x09;script:x()">a</a></div>'),
+      wrap('<div class="slide"><a href="\u0001javascript:x()">a</a></div>'),
+      wrap('<div class="slide"><a href="vbscript:x()">a</a></div>'),
+      wrap('<div class="slide"><a href="data:text/html,<script>1</script>">a</a></div>'),
+      wrap('<div class="slide"><div action="javascript:x()"></div></div>'),
+      wrap('<div class="slide"><button formaction="javascript:x()">a</button></div>'),
+      wrap('<div class="slide"><video poster="javascript:x()"></video></div>'),
+      wrap('<div class="slide" srcdoc="x"></div>'),
+      wrap('<div class="slide"></div>', '<meta http-equiv=" refresh" content="0;url=https://evil.example">'),
+      wrap('<div class="slide"></div>', '<meta http-equiv="content-security-policy" content="default-src *">'),
+    ];
+    for (const html of samples) {
+      expect(() => validateDeck(html), html).toThrow(UNSAFE_MESSAGE);
+      expect(validateSource(html), html).toEqual({ ok: false, code: 'unsafe' });
+    }
+    // Round-trip: makeStaticHtml emits Popost's exact STATIC_CSP meta, which validateDeck/validateSource accept.
+    const staticCopy = makeStaticHtml(wrap('<div class="slide"><p>ok</p></div>'));
+    expect(validateDeck(staticCopy)).toBe(1);
+    expect(validateSource(staticCopy)).toEqual({ ok: true, slides: 1 });
   });
   it('matches .slide case-insensitively in quirks mode only (no doctype)', () => {
     expect(validateDeck('<div class="Slide">x</div>')).toBe(1);

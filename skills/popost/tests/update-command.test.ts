@@ -16,7 +16,7 @@ const steps = (staging: string, spec: string, version: string) => {
     pack: [NODE, NPM_CLI, 'pack', `popost@${version}`, '--pack-destination', `${staging}/pack`, '--json', '--loglevel=error'],
     file,
     registry: [NODE, NPM_CLI, 'config', 'get', 'registry'],
-    npm: [NODE, NPM_CLI, 'install', '-g', '--prefix', staging, file, ...QUIET],
+    npm: [NODE, NPM_CLI, 'install', '-g', '--ignore-scripts', '--prefix', staging, file, ...QUIET],
     version: [NODE, `${staging}/lib/node_modules/popost/dist/cli.js`, '--version'],
   };
 };
@@ -25,7 +25,7 @@ const expectRun = (m: Machine, spec = 'popost@latest', version = NEWER_PATCH) =>
   const staging = stagingOf(m.programs.calls.find((argv) => stepOf(argv) === 'npm-install')!);
   expect(staging).toMatch(new RegExp(`^${MODULES}/\\.popost-update-[0-9a-f]{8}$`));
   const run = steps(staging, spec, version);
-  expect(m.programs.calls).toEqual([run.view, run.pack, run.registry, run.npm, run.version, INSTALL]);
+  expect(m.programs.calls).toEqual([run.registry, run.view, run.pack, run.npm, run.version, INSTALL]);
 };
 
 describe('popost update --check', () => {
@@ -127,7 +127,7 @@ describe('popost update', () => {
       expect((await m.cli('update')).code).toBe(0);
       expect(m.rt.json()).toMatchObject({ ok: true, version: VERSION, updated: false });
       expect(await installed(m)).toEqual({ version: VERSION, cli: 'cli', entries: ['npm', 'popost'] });
-      expect(m.programs.calls.map(stepOf)).toEqual(['view', 'skill-install']); // nothing was downloaded
+      expect(m.programs.calls.map(stepOf)).toEqual(['registry', 'view', 'skill-install']); // nothing was downloaded
     }
   });
 
@@ -138,7 +138,7 @@ describe('popost update', () => {
       return { code: 243, stderr: 'npm ERR! code EACCES\nnpm ERR! syscall mkdir\n' };
     });
     expect((await m.cli('update')).code).toBe(1);
-    expect(m.programs.calls.map(stepOf)).toEqual(['view', 'pack', 'registry', 'npm-install']); // nothing after it
+    expect(m.programs.calls.map(stepOf)).toEqual(['registry', 'view', 'pack', 'npm-install']); // nothing after it
     const out = m.rt.json();
     expect(out).toMatchObject({ ok: false, current: VERSION, manual: 'npm install -g popost@latest && popost install --existing' });
     expect(out.error).toContain('cannot be written by this user');
@@ -178,13 +178,13 @@ describe('popost update', () => {
       const m = machine({ latest: NEWER_PATCH });
       working(m, NEWER_PATCH);
       m.registry.tampered = true;
-      await refused(m, `the downloaded popost ${NEWER_PATCH} does not match the registry's integrity`, ['view', 'pack']);
+      await refused(m, `the downloaded popost ${NEWER_PATCH} does not match the registry's integrity`, ['registry', 'view', 'pack']);
     });
 
     it('says so when npm itself finds the download does not match (EINTEGRITY)', async () => {
       const m = machine({ latest: NEWER_PATCH });
       workingExcept(m, NEWER_PATCH, 'pack', () => ({ code: 1, stderr: `npm ERR! code EINTEGRITY\nnpm ERR! sha512-${'A'.repeat(86)}== integrity checksum failed when using sha512: wanted sha512-${'A'.repeat(86)}== but got sha512-${'B'.repeat(86)}==. (6973662 bytes)\n\nnpm ERR! A complete log of this run can be found in:\nnpm ERR!     ${HOME}/.npm/_logs/2026-12-02T14_51_53_823Z-debug-0.log\n` }));
-      await refused(m, 'npm refused the download: it does not match the registry\'s integrity (EINTEGRITY)', ['view', 'pack']);
+      await refused(m, 'npm refused the download: it does not match the registry\'s integrity (EINTEGRITY)', ['registry', 'view', 'pack']);
       expect(m.rt.json().error).not.toContain('_logs');
     });
 
@@ -192,7 +192,7 @@ describe('popost update', () => {
       const m = machine({ latest: NEWER_PATCH });
       working(m, NEWER_PATCH);
       m.registry.integrity = false;
-      await refused(m, 'names no sha512 integrity', ['view']);
+      await refused(m, 'names no sha512 integrity', ['registry', 'view']);
     });
 
     it.each([
@@ -202,18 +202,18 @@ describe('popost update', () => {
       const m = machine({ latest: NEWER_PATCH });
       working(m, NEWER_PATCH);
       m.registry.signature = signature;
-      await refused(m, text, ['view', 'pack', 'registry']);
+      await refused(m, text, ['registry', 'view', 'pack']);
     });
 
     it('refuses with the official registry when its key list is missing; uses npm\'s published keys when it cannot be reached', async () => {
       const none = machine({ latest: NEWER_PATCH });
       working(none, NEWER_PATCH);
       none.registry.keys = 'none';
-      await refused(none, 'signing keys of https://registry.npmjs.org could not be read', ['view', 'pack', 'registry']);
+      await refused(none, 'signing keys of https://registry.npmjs.org could not be read', ['registry', 'view', 'pack']);
       const offline = machine({ latest: NEWER_PATCH });
       working(offline, NEWER_PATCH);
       offline.registry.keys = 'unreachable'; // the test key is not one of npm's: the signature does not hold
-      await refused(offline, 'is not valid for the keys', ['view', 'pack', 'registry']);
+      await refused(offline, 'is not valid for the keys', ['registry', 'view', 'pack']);
     });
 
     it('checks the integrity only for a registry of the user\'s own that has no key list, and the signature when it has one', async () => {
@@ -226,11 +226,47 @@ describe('popost update', () => {
       const tampered = machine({ latest: NEWER_PATCH });
       working(tampered, NEWER_PATCH);
       Object.assign(tampered.registry, { url: 'https://mirror.example/npm/', keys: 'none', tampered: true });
-      await refused(tampered, 'does not match the registry\'s integrity', ['view', 'pack']);
+      await refused(tampered, 'does not match the registry\'s integrity', ['registry', 'view', 'pack']);
       const signing = machine({ latest: NEWER_PATCH });
       working(signing, NEWER_PATCH);
       Object.assign(signing.registry, { url: 'https://company.example/', signature: 'missing' });
-      await refused(signing, 'https://company.example gives no registry signature', ['view', 'pack', 'registry']);
+      await refused(signing, 'https://company.example gives no registry signature', ['registry', 'view', 'pack']);
+      const unreachable = machine({ latest: NEWER_PATCH });
+      working(unreachable, NEWER_PATCH);
+      Object.assign(unreachable.registry, { url: 'https://mirror.example/', keys: 'unreachable', signature: 'missing' });
+      await refused(unreachable, 'signing keys of https://mirror.example could not be read', ['registry', 'view', 'pack']);
+      const plainHttp = machine({ latest: NEWER_PATCH });
+      working(plainHttp, NEWER_PATCH);
+      Object.assign(plainHttp.registry, { url: 'http://mirror.example/npm/', keys: 'none', signature: 'missing' });
+      await refused(plainHttp, 'must use https', ['registry']);
+      const quotedHttp = machine({ latest: NEWER_PATCH });
+      working(quotedHttp, NEWER_PATCH);
+      Object.assign(quotedHttp.registry, { url: '"http://mirror.example/npm/"', keys: 'none', signature: 'missing' });
+      await refused(quotedHttp, 'must use https', ['registry']);
+      const envHttp = machine({ latest: NEWER_PATCH, env: { npm_config_registry: 'http://mirror.example/npm/' } });
+      working(envHttp, NEWER_PATCH);
+      envHttp.programs.run = async () => ({ code: 1, stdout: new Uint8Array(), stderr: '' });
+      await refused(envHttp, 'must use https', ['registry']);
+
+      // 501 key-list endpoint yields 'none' (integrity allowed), while malformed 200 JSON ({}) fails closed.
+      const r501 = machine({ latest: NEWER_PATCH });
+      working(r501, NEWER_PATCH);
+      Object.assign(r501.registry, { url: 'https://mirror.example/', signature: 'missing' });
+      const origFetch501 = r501.rt.fetch;
+      (r501.rt as { fetch: typeof fetch }).fetch = async (input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).includes('/-/npm/v1/keys') ? new Response('not implemented', { status: 501 }) : origFetch501(input, init);
+      expect((await r501.cli('update')).code).toBe(0);
+      expect(r501.rt.json()).toMatchObject({ ok: true, version: NEWER_PATCH, checked: 'integrity' });
+
+      const badKeysJson = machine({ latest: NEWER_PATCH });
+      working(badKeysJson, NEWER_PATCH);
+      Object.assign(badKeysJson.registry, { url: 'https://mirror.example/', signature: 'missing' });
+      const origFetchBad = badKeysJson.rt.fetch;
+      (badKeysJson.rt as { fetch: typeof fetch }).fetch = async (input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).includes('/-/npm/v1/keys')
+          ? new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+          : origFetchBad(input, init);
+      await refused(badKeysJson, 'signing keys of https://mirror.example could not be read', ['registry', 'view', 'pack']);
     });
 
     it('ends an npm that does not finish, and says so', async () => {
@@ -238,7 +274,7 @@ describe('popost update', () => {
       workingExcept(m, NEWER_PATCH, 'pack', () => {
         throw Object.assign(new Error('npm did not end within 600 s and was stopped'), { code: 'ETIMEDOUT' });
       });
-      await refused(m, 'npm did not finish within 10 minutes and was stopped', ['view', 'pack']);
+      await refused(m, 'npm did not finish within 10 minutes and was stopped', ['registry', 'view', 'pack']);
       expect(m.programs.options.find((o) => o.step === 'pack')).toMatchObject({ timeoutMs: 600_000 });
     });
   });

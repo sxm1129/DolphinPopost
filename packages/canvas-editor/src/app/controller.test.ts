@@ -676,6 +676,44 @@ describe('downloadAll and export', () => {
     expect(store.saves.at(-1)!.rev).toBe('77');
   });
 
+  it('sets conflict state instead of forcing overwrite when local downloadAll returns 409', async () => {
+    const { c, store, notices } = await setup({ mode: 'local' });
+    const calls = { count: 0 };
+    store.downloadAll = async () => {
+      calls.count += 1;
+      throw new ConflictError('stale');
+    };
+    await c.downloadAll();
+    expect(c.getSnapshot().conflict).toBe(true);
+    expect(c.getSnapshot().saveState).toBe('dirty');
+    expect(notices.some((n) => n.key === 'downloadFailed')).toBe(false);
+    // Subsequent downloadAll short-circuits while conflict remains unresolved.
+    await c.downloadAll();
+    expect(calls.count).toBe(1);
+  });
+
+  it('deduplicates concurrent downloadAll calls and keeps savedRev when export fails after save', async () => {
+    const { c, store } = await setup({ mode: 'local' });
+    let release!: () => void;
+    const gate = new Promise<void>((res) => { release = res; });
+    const calls = { count: 0 };
+    store.downloadAll = async () => {
+      calls.count += 1;
+      await gate;
+      throw Object.assign(new Error('export 500'), { savedRev: 'rev-saved' });
+    };
+    const p1 = c.downloadAll();
+    const p2 = c.downloadAll();
+    release();
+    await Promise.all([p1, p2]);
+    expect(calls.count).toBe(1);
+    expect(c.getSnapshot().conflict).toBe(false);
+    // Next save must carry rev-saved instead of the stale pre-download rev.
+    c.apply({ kind: 'setStyle', id: idByAttr(c, 'title'), props: { color: 'green' } });
+    await c.save();
+    expect(store.saves.at(-1)!.rev).toBe('rev-saved');
+  });
+
   it('downloads a static copy named after the document', async () => {
     const { c } = await setup();
     const blobs: Blob[] = [];
