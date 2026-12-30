@@ -34,6 +34,48 @@ describe('sanitizeHtml', () => {
     expect(html).toBe('<style data-x="1">.a{background:}.b{color:red}</style>');
   });
 
+  it('[Batch 7a] blocks obfuscated CSS escapes, comments, image-set(), SVG data URIs, and expressions without over-decoding \\\\68', () => {
+    expect(cleanCss('@\\69 mport "https://evil.test/a.css"; .ok{color:red}')).toBe(' .ok{color:red}');
+    expect(cleanCss('@im/**/port "a;b.css"; .ok{color:red}')).toBe(' .ok{color:red}');
+    expect(cleanCss('.a{background:u\\72l("\\68 ttps://evil.test/x")}')).toBe('.a{background:}');
+    expect(cleanCss('.a{background:u/**/rl("https://evil.test/x")}')).toBe('.a{background:}');
+    expect(cleanCss('.a{background:url("  data:image/svg+xml,<svg/>")}')).toBe('.a{background:}');
+    expect(cleanCss('.a{background:url("  data:text/html,<script>")}')).toBe('.a{background:}');
+    expect(cleanCss('.a{background:url("  javascript:alert(1)")}')).toBe('.a{background:}');
+    expect(cleanCss('.a{background:url("  \\6a avascript:alert(1)")}')).toBe('.a{background:}');
+    expect(cleanCss('.a{background:url("  vb\\73 cript:msgbox(1)")}')).toBe('.a{background:}');
+    expect(cleanCss('.a{background:j\\61vascript:alert(1);color:red}')).toBe('.a{background:;color:red}');
+    expect(cleanCss('.a{background:vb/**/script:msgbox(1)}')).toBe('.a{background:}');
+    expect(cleanCss('.a{background:image-set("https://evil.test/a.png" 1x)}')).toBe('.a{background:}');
+    expect(cleanCss('.a{background:-webkit-image-set(u\\72l("\\68 ttps://evil.test/a.png") 1x, "data:image/svg+xml,<svg/>" 2x, "../img/ok.png" 3x)}')).toBe(
+      '.a{background:-webkit-image-set("../img/ok.png" 3x)}',
+    );
+    expect(cleanCss('.a{background:image-\\73 et("https://evil.test/a.png" 1x, "data:image/png;base64,AA" 2x)}')).toBe(
+      '.a{background:image-set("data:image/png;base64,AA" 2x)}',
+    );
+    expect(cleanCss('.a{width:expr\\65ssion(foo(bar));color:red}')).toBe('.a{width:;color:red}');
+    expect(cleanCss('.a{color:red}/* unclosed @import "https://evil.test/a.css"')).toBe('.a{color:red}');
+
+    // Single-pass CSS escape decoding: \\68 becomes literal \68, NOT h.
+    expect(cleanCss('.a{content:"\\\\68"}')).toBe('.a{content:"\\\\68"}');
+    expect(cleanCss('.a{background:url("\\\\68 ttps://evil.test/x")}')).toBe('.a{background:url("\\\\68 ttps://evil.test/x")}');
+    expect(cleanCss('.a{background:url("\\\\6a avascript:alert(1)")}')).toBe('.a{background:url("\\\\6a avascript:alert(1)")}');
+
+    // Safe data URLs (image & font) and relative paths are preserved.
+    expect(cleanCss('.a{background:url("data:image/png;base64,AA");src:url("data:font/woff2;base64,BB");b:url("../img/a.png")}')).toBe(
+      '.a{background:url("data:image/png;base64,AA");src:url("data:font/woff2;base64,BB");b:url("../img/a.png")}',
+    );
+    expect(cleanCss('.a::after{content:"/* @import url(https://evil.test/x) */"}')).toBe(
+      '.a::after{content:"/* @import url(https://evil.test/x) */"}',
+    );
+
+    // htmlparser2 decodes HTML entities in attributes before cleanCss / isUnsafeUrl run.
+    const fromEntities = sanitizeHtml(
+      '<img src="&#106;avascript:alert(1)"><div style="background:u&#x72;l(&#x22;  https://evil.test/x &#x22;)"></div>',
+    );
+    expect(fromEntities).not.toMatch(/javascript|evil\.test|alert\(/i);
+  });
+
   it('escapes text, closes void elements and keeps SVG self-closing tags', () => {
     expect(sanitizeHtml('<p>a &amp; b &lt; c</p><br><svg><path d="M0"/></svg>')).toBe('<p>a &amp; b &lt; c</p><br/><svg><path d="M0"></path></svg>');
   });

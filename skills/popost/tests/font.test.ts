@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { Project } from '../src/core/project';
 import { sha256 } from '../src/core/util';
+import { installProject } from '../src/fonts/install';
 import { loadLibrary } from '../src/fonts/palette';
 import { MAX_FONT_ASSET_BYTES, readFontAsset } from '../src/fonts/source';
 import { createTestRuntime, mountPackageFiles, runCli, SKILL_ROOT, type FetchHandler } from '../src/testing/memory';
@@ -505,6 +506,65 @@ describe('font install from the public font bucket', () => {
     }
     expect(await rt.fs.readText('/work/P/css/serif-a.css')).toBe(originalCss);
     expect(await rt.fs.readdir('/work/P/fonts')).toEqual(['serif-a']);
+    expect(await rt.fs.readdir('/work/P/css')).toEqual(['chosen.css', 'serif-a.css']);
+  });
+
+  it('preserves backup when css rename and rollback rename both fail, and cleans backup when rollback succeeds', async () => {
+    const role = demoRole('serif-a');
+    const { rt } = await runtimeWith([role]);
+    await newProject(rt, 'P');
+    await installProject(rt, 'serif-a', 'P');
+    const originalCss = await rt.fs.readText('/work/P/css/serif-a.css');
+
+    // Case 1: css rename fails, rollback succeeds -> original role restored, no backup/staging left behind.
+    const origRename = rt.fs.rename.bind(rt.fs);
+    const rollbackOkRt = {
+      ...rt,
+      fs: {
+        ...rt.fs,
+        rename: async (from: string, to: string) => {
+          if (from.includes('.serif-a.css.staging-') && to.endsWith('/css/serif-a.css')) {
+            throw new Error('css rename failed');
+          }
+          await origRename(from, to);
+        },
+      },
+    };
+    await expect(installProject(rollbackOkRt, 'serif-a', 'P')).rejects.toThrow('css rename failed');
+    for (const [name, data] of Object.entries(role.files)) {
+      expect(await rt.fs.readFile(`/work/P/fonts/serif-a/${name}`)).toEqual(data);
+    }
+    expect(await rt.fs.readText('/work/P/fonts/serif-a/LICENSE')).toBe(role.license);
+    expect(await rt.fs.readText('/work/P/css/serif-a.css')).toBe(originalCss);
+    expect(await rt.fs.readdir('/work/P/fonts')).toEqual(['serif-a']);
+    expect(await rt.fs.readdir('/work/P/css')).toEqual(['chosen.css', 'serif-a.css']);
+
+    // Case 2: css rename fails AND rollback rename fails -> backup directory MUST be preserved and original error rethrown.
+    const rollbackFailRt = {
+      ...rt,
+      fs: {
+        ...rt.fs,
+        rename: async (from: string, to: string) => {
+          if (from.includes('.serif-a.css.staging-') && to.endsWith('/css/serif-a.css')) {
+            throw new Error('css rename failed');
+          }
+          if (from.includes('.serif-a.backup-') && to.endsWith('/fonts/serif-a')) {
+            throw new Error('rollback rename failed');
+          }
+          await origRename(from, to);
+        },
+      },
+    };
+    await expect(installProject(rollbackFailRt, 'serif-a', 'P')).rejects.toThrow('css rename failed');
+    const fontEntries = await rt.fs.readdir('/work/P/fonts');
+    const backups = fontEntries.filter((name) => name.startsWith('.serif-a.backup-'));
+    expect(backups).toHaveLength(1);
+    expect(fontEntries.filter((name) => name.includes('.staging-'))).toEqual([]);
+    for (const [name, data] of Object.entries(role.files)) {
+      expect(await rt.fs.readFile(`/work/P/fonts/${backups[0]}/${name}`)).toEqual(data);
+    }
+    expect(await rt.fs.readText(`/work/P/fonts/${backups[0]}/LICENSE`)).toBe(role.license);
+    expect(await rt.fs.readText('/work/P/css/serif-a.css')).toBe(originalCss);
     expect(await rt.fs.readdir('/work/P/css')).toEqual(['chosen.css', 'serif-a.css']);
   });
 });

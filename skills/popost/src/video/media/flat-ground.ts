@@ -14,6 +14,7 @@ import { materialReceiptFile, readMaterialReceipt } from '../generate/provenance
 import { decodeFrames, readColour } from './decode';
 import { evenGround } from './even-ground';
 import { probe, runFfmpegOk } from './ffmpeg';
+import { assertDistinctVideoPaths } from './motion-guide';
 
 export type Rgb = readonly [number, number, number];
 
@@ -102,6 +103,7 @@ export interface FlatGround { measured: string; spread: number; /** Levels of so
 
 /** Writes a copy of a clip whose flat ground is exactly `to`. Throws RangeError when the ground is not flat, or not near that colour. */
 export const flattenGround = async (rt: Runtime, o: { clip: string; out: string; to: Rgb }): Promise<FlatGround> => {
+  await assertDistinctVideoPaths(rt, o.clip, o.out);
   const p = await probe(rt, o.clip), colour = await readColour(rt, o.clip, p);
   const every = Math.max(1, Math.floor((p.duration * p.fps) / LOOK.frames));
   const look = async (file: string) => decodeFrames(rt, file, { width: LOOK.width, every, gray: false });
@@ -110,23 +112,31 @@ export const flattenGround = async (rt: Runtime, o: { clip: string; out: string;
   await rt.fs.mkdir(rt.path.dirname(o.out));
   const tmp = o.out + '.gain-' + rt.randomUUID();
   const even = await evening(rt, o.clip, color, o.to, p.fps, tmp);
-  if (spread > FLAT && !even) throw new RangeError('The ground of this clip is not flat: around its edge it varies by ' + spread + ' levels of 255 (hard light, a horizon or a shadow), so it cannot be set to one colour. Make the clip again from a picture of the empty page: popost video ground picture, named as "firstFrame" in the request.');
-  const brightnessRatio = brightness(o.to) / Math.max(1, brightness(color));
-  const own = matchBrightness(color, o.to);
-  const tooFar = distance(color, o.to) > REACH
-    && (!even || brightnessRatio > GAIN.max || brightnessRatio < GAIN.min || distance(own, o.to) > REACH);
-  if (tooFar) {
+  try {
+    if (spread > FLAT && !even) throw new RangeError('The ground of this clip is not flat: around its edge it varies by ' + spread + ' levels of 255 (hard light, a horizon or a shadow), so it cannot be set to one colour. Make the clip again from a picture of the empty page: popost video ground picture, named as "firstFrame" in the request.');
+    const brightnessRatio = brightness(o.to) / Math.max(1, brightness(color));
+    const own = matchBrightness(color, o.to);
+    const tintOutOfRange = even ? even.tint.some((v) => v < GAIN.min || v > GAIN.max) : false;
+    const tooFar = tintOutOfRange || (distance(color, o.to) > REACH
+      && (!even || brightnessRatio > GAIN.max || brightnessRatio < GAIN.min || distance(own, o.to) > REACH));
+    if (tooFar) {
+      throw new RangeError('The ground of this clip is ' + toHex(color) + ', too far from ' + toHex(o.to) + ' to be corrected without changing the colours of what stands on it. Make the clip from a picture of the empty page in that colour (popost video ground picture), or give the page the clip\'s colour.');
+    }
+    const gain = (even ? even.tint : color.map((v, i) => (o.to[i] as number) / Math.max(1, v))).map(clampGain) as unknown as Rgb;
+    // Apply per-channel tint inside gbrp blend (c0=G, c1=B, c2=R) before the single [0, 255] clamp so bright channels do not clip early.
+    const gainExpr = (g: number): string => "'clip(A*B/" + ONE + '*' + g.toFixed(4) + ",0,255)'";
+    const chain = '[0:v]scale=in_color_matrix=' + colour.matrix + ':in_range=' + colour.range + ':flags=accurate_rnd+full_chroma_int,format=gbrp,'
+      + (even
+        ? 'null[lit];[2:v]scale=' + p.width + ':' + p.height + ':flags=bicubic,format=gbrp[gain];[lit][gain]blend=shortest=1:c0_expr=' + gainExpr(gain[1]) + ':c1_expr=' + gainExpr(gain[2]) + ':c2_expr=' + gainExpr(gain[0]) + ','
+        : 'colorchannelmixer=rr=' + gain[0].toFixed(4) + ':gg=' + gain[1].toFixed(4) + ':bb=' + gain[2].toFixed(4) + ',')
+      + 'format=rgba,colorkey=' + ff(o.to) + ':' + KEY.similarity + ':' + KEY.blend + '[subject];'
+      // format=rgb: the default mixes in YUV with another matrix (4 levels off), and planar RGB (gbrp) drops the keyed layer altogether.
+      + '[1:v]format=rgba[page];[page][subject]overlay=shortest=1:format=rgb,format=rgb24,scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p[v]';
+    await runFfmpegOk(rt, ['-y', '-loglevel', 'error', '-i', o.clip, '-f', 'lavfi', '-i', 'color=c=' + ff(o.to) + ':s=' + p.width + 'x' + p.height + ':r=' + p.fps + ',format=rgba', ...(even?.inputs ?? []), '-filter_complex', chain,
+      '-map', '[v]', '-map', '0:a?', '-c:a', 'copy', '-c:v', 'libx264', '-crf', '14', '-preset', 'medium', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv', '-movflags', '+faststart', o.out]);
+  } finally {
     if (even) await rt.fs.rm(tmp);
-    throw new RangeError('The ground of this clip is ' + toHex(color) + ', too far from ' + toHex(o.to) + ' to be corrected without changing the colours of what stands on it. Make the clip from a picture of the empty page in that colour (popost video ground picture), or give the page the clip\'s colour.');
   }
-  const gain = (even ? even.tint : color.map((v, i) => (o.to[i] as number) / Math.max(1, v))).map(clampGain) as unknown as Rgb;
-  const chain = '[0:v]scale=in_color_matrix=' + colour.matrix + ':in_range=' + colour.range + ':flags=accurate_rnd+full_chroma_int,format=gbrp,'
-    + (even ? 'null[lit];[2:v]scale=' + p.width + ':' + p.height + ':flags=bicubic,format=gbrp[gain];[lit][gain]blend=shortest=1:all_expr=\'min(255,A*B/' + ONE + ')\',' : '')
-    + 'colorchannelmixer=rr=' + gain[0].toFixed(4) + ':gg=' + gain[1].toFixed(4) + ':bb=' + gain[2].toFixed(4) + ',format=rgba,colorkey=' + ff(o.to) + ':' + KEY.similarity + ':' + KEY.blend + '[subject];'
-    // format=rgb: the default mixes in YUV with another matrix (4 levels off), and planar RGB (gbrp) drops the keyed layer altogether.
-    + '[1:v]format=rgba[page];[page][subject]overlay=shortest=1:format=rgb,format=rgb24,scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p[v]';
-  await runFfmpegOk(rt, ['-y', '-loglevel', 'error', '-i', o.clip, '-f', 'lavfi', '-i', 'color=c=' + ff(o.to) + ':s=' + p.width + 'x' + p.height + ':r=' + p.fps + ',format=rgba', ...(even?.inputs ?? []), '-filter_complex', chain,
-    '-map', '[v]', '-map', '0:a?', '-c:a', 'copy', '-c:v', 'libx264', '-crf', '14', '-preset', 'medium', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv', '-movflags', '+faststart', o.out]).finally(() => (even ? rt.fs.rm(tmp) : undefined));
   const made = await look(o.out);
   const before = even?.subject ?? subjectShare(seen.frames, color), after = subjectShare(made.frames, o.to);
   if (before > 0.005 && after < before * 0.7) {

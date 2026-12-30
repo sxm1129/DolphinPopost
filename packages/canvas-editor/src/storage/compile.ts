@@ -64,9 +64,286 @@ export function relative(url: string, base: string, origin: string): string {
   return '../' + resolved.pathname.slice(1) + resolved.search + resolved.hash;
 }
 
-/** Rewrite every `url(...)` of a CSS text with `relative()`. */
+const isCssWs = (ch: string | undefined): boolean => ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f';
+const isCssIdentChar = (ch: string | undefined): boolean => {
+  if (ch === undefined) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    code >= 0x80 ||
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    ch === '_' ||
+    ch === '-'
+  );
+};
+
+const decodeCssEscapes = (input: string): string =>
+  input.replace(
+    /\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\n\r\f])|([\s\S]))/g,
+    (_all, hex: string | undefined, newline: string | undefined, ch: string | undefined) => {
+      if (hex !== undefined) {
+        const code = parseInt(hex, 16);
+        return code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? '\ufffd' : String.fromCodePoint(code);
+      }
+      if (newline !== undefined) return '';
+      return ch ?? '';
+    },
+  );
+
+const escapeCssDoubleQuoted = (value: string): string =>
+  value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '\\d ').replace(/\n/g, '\\a ').replace(/\f/g, '\\c ');
+
+const stripCommentsMapped = (css: string): { text: string; map: number[] } => {
+  let text = '';
+  const map: number[] = [];
+  let quote = '';
+  for (let i = 0; i < css.length; i++) {
+    const ch = css[i];
+    if (ch === '\\' && i + 1 < css.length) {
+      if (css[i + 1] === '\r' && css[i + 2] === '\n') {
+        text += '\\\r\n';
+        map.push(i, i + 1, i + 2);
+        i += 2;
+      } else {
+        text += ch + css[i + 1];
+        map.push(i, i + 1);
+        i++;
+      }
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = '';
+      text += ch;
+      map.push(i);
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      text += ch;
+      map.push(i);
+      continue;
+    }
+    if (ch === '/' && css[i + 1] === '*') {
+      const end = css.indexOf('*/', i + 2);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+    text += ch;
+    map.push(i);
+  }
+  return { text, map };
+};
+
+const readCssString = (css: string, start: number): { raw: string; end: number } => {
+  const quote = css[start];
+  let i = start + 1;
+  while (i < css.length) {
+    const ch = css[i];
+    if (ch === '\\' && i + 1 < css.length) {
+      i += css[i + 1] === '\r' && css[i + 2] === '\n' ? 3 : 2;
+      continue;
+    }
+    if (ch === quote) return { raw: css.slice(start + 1, i), end: i + 1 };
+    i++;
+  }
+  return { raw: css.slice(start + 1), end: css.length };
+};
+
+const readCssIdent = (css: string, start: number): { value: string; end: number } => {
+  let i = start;
+  let value = '';
+  while (i < css.length) {
+    const ch = css[i];
+    if (ch === '\\') {
+      if (i + 1 >= css.length || css[i + 1] === '\n' || css[i + 1] === '\r' || css[i + 1] === '\f') break;
+      const hex = /^\\([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?/.exec(css.slice(i));
+      if (hex) {
+        const code = parseInt(hex[1], 16);
+        value += code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? '\ufffd' : String.fromCodePoint(code);
+        i += hex[0].length;
+        continue;
+      }
+      value += css[i + 1];
+      i += 2;
+      continue;
+    }
+    if (!isCssIdentChar(ch)) break;
+    value += ch;
+    i++;
+  }
+  return { value, end: i };
+};
+
+const findMatchingParen = (css: string, openParen: number): number => {
+  let depth = 0;
+  let i = openParen;
+  while (i < css.length) {
+    const ch = css[i];
+    if (ch === '\\' && i + 1 < css.length) {
+      i += css[i + 1] === '\r' && css[i + 2] === '\n' ? 3 : 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      i = readCssString(css, i).end;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+    i++;
+  }
+  return css.length;
+};
+
+const parseUrlCall = (css: string, openParen: number): { rawInner: string; end: number } => {
+  let i = openParen + 1;
+  while (i < css.length && isCssWs(css[i])) i++;
+  if (i < css.length && (css[i] === '"' || css[i] === "'")) {
+    const str = readCssString(css, i);
+    let end = str.end;
+    while (end < css.length && isCssWs(css[end])) end++;
+    if (end < css.length && css[end] === ')') return { rawInner: str.raw, end: end + 1 };
+    return { rawInner: str.raw, end: findMatchingParen(css, openParen) };
+  }
+  let j = i;
+  while (j < css.length) {
+    const ch = css[j];
+    if (ch === '\\' && j + 1 < css.length) {
+      j += css[j + 1] === '\r' && css[j + 2] === '\n' ? 3 : 2;
+      continue;
+    }
+    if (ch === ')') return { rawInner: css.slice(i, j), end: j + 1 };
+    j++;
+  }
+  return { rawInner: css.slice(i), end: css.length };
+};
+
+const rewriteCssImageSet = (fn: string, css: string, openParen: number, base: string, origin: string): { text: string; end: number } => {
+  const end = findMatchingParen(css, openParen);
+  const closeIdx = end > openParen + 1 && css[end - 1] === ')' ? end - 1 : end;
+  const inner = css.slice(openParen + 1, closeIdx);
+  let out = '';
+  let depth = 0;
+  let i = 0;
+  while (i < inner.length) {
+    const ch = inner[i];
+    if (ch === '"' || ch === "'") {
+      const str = readCssString(inner, i);
+      if (depth === 0) {
+        const rewritten = relative(decodeCssEscapes(str.raw).trim(), base, origin);
+        out += `"${escapeCssDoubleQuoted(rewritten)}"`;
+      } else {
+        out += inner.slice(i, str.end);
+      }
+      i = str.end;
+      continue;
+    }
+    if (ch === '\\' && (i + 1 >= inner.length || inner[i + 1] === '\n' || inner[i + 1] === '\r' || inner[i + 1] === '\f')) {
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '\\' || isCssIdentChar(ch)) {
+      const ident = readCssIdent(inner, i);
+      const lower = ident.value.toLowerCase();
+      if (inner[ident.end] === '(') {
+        if (lower === 'url') {
+          const call = parseUrlCall(inner, ident.end);
+          const rewritten = relative(decodeCssEscapes(call.rawInner).trim(), base, origin);
+          out += `url("${escapeCssDoubleQuoted(rewritten)}")`;
+          i = call.end;
+          continue;
+        }
+        if (lower === 'image-set' || lower === '-webkit-image-set') {
+          const nested = rewriteCssImageSet(lower, inner, ident.end, base, origin);
+          out += nested.text;
+          i = nested.end;
+          continue;
+        }
+        depth++;
+        out += inner.slice(i, ident.end + 1);
+        i = ident.end + 1;
+        continue;
+      }
+      out += inner.slice(i, ident.end);
+      i = ident.end;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')' && depth > 0) depth--;
+    out += ch;
+    i++;
+  }
+  return { text: `${fn}(${out}${closeIdx < end ? ')' : ''}`, end };
+};
+
+/** Rewrite every `url(...)`, `image-set(...)`, `-webkit-image-set(...)` and `@import "..."` of a CSS text with `relative()`. */
 export function cssURLs(css: string, base: string, origin: string): string {
-  return css.replace(/url\(\s*(['"]?)([^)'"\s]+)\1\s*\)/gi, (_all, _quote: string, url: string) => `url("${relative(url, base, origin)}")`);
+  const { text, map } = stripCommentsMapped(css);
+  if (!text.length) return css;
+  let out = '';
+  let origCursor = 0;
+  let i = 0;
+  const emitReplacement = (start: number, end: number, replacement: string) => {
+    const origStart = map[start]!;
+    const origEnd = map[end - 1]! + 1;
+    out += css.slice(origCursor, origStart) + replacement;
+    origCursor = origEnd;
+  };
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      i = readCssString(text, i).end;
+      continue;
+    }
+    if (ch === '@') {
+      const ident = readCssIdent(text, i + 1);
+      if (ident.value.toLowerCase() === 'import') {
+        let j = ident.end;
+        while (j < text.length && isCssWs(text[j])) j++;
+        if (j < text.length && (text[j] === '"' || text[j] === "'")) {
+          const str = readCssString(text, j);
+          const rewritten = relative(decodeCssEscapes(str.raw).trim(), base, origin);
+          emitReplacement(i, str.end, `@import "${escapeCssDoubleQuoted(rewritten)}"`);
+          i = str.end;
+          continue;
+        }
+      }
+      i = ident.end;
+      continue;
+    }
+    if (ch === '\\' && (i + 1 >= text.length || text[i + 1] === '\n' || text[i + 1] === '\r' || text[i + 1] === '\f')) {
+      i++;
+      continue;
+    }
+    if (ch === '\\' || isCssIdentChar(ch)) {
+      const ident = readCssIdent(text, i);
+      const lower = ident.value.toLowerCase();
+      if (text[ident.end] === '(') {
+        if (lower === 'url') {
+          const call = parseUrlCall(text, ident.end);
+          const rewritten = relative(decodeCssEscapes(call.rawInner).trim(), base, origin);
+          emitReplacement(i, call.end, `url("${escapeCssDoubleQuoted(rewritten)}")`);
+          i = call.end;
+          continue;
+        }
+        if (lower === 'image-set' || lower === '-webkit-image-set') {
+          const rewritten = rewriteCssImageSet(lower, text, ident.end, base, origin);
+          emitReplacement(i, rewritten.end, rewritten.text);
+          i = rewritten.end;
+          continue;
+        }
+      }
+      i = ident.end;
+      continue;
+    }
+    i++;
+  }
+  return out + css.slice(origCursor);
 }
 
 /* ------------------------------------------------------------------------------------------ */

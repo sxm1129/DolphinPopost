@@ -7,7 +7,7 @@
 import { unzipSync, zipSync, type ZipOptions, type Zippable } from 'fflate';
 import { Project, MANIFEST_NAME } from '../core/project';
 import { pyUnquote } from '../core/pyjson';
-import { isFile, isInside, relPosix, sha256, walkFiles, writeAtomic } from '../core/util';
+import { isFile, isInside, relPosix, sha256, walkFiles } from '../core/util';
 import { msg } from '../i18n';
 import type { Runtime } from '../runtime';
 import { ValueError } from './errors';
@@ -69,7 +69,9 @@ const resolveRealInside = async (
   }
 };
 
-/** True when `target` (or its deepest existing ancestor) resolves inside `root` via `realpath`. */
+const isEnoent = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
+
+/** True when `target` (and every component below `root`) resolves inside `root` without dangling symlinks or loops. */
 const isRealTargetInside = async (rt: Runtime, root: string, target: string): Promise<boolean> => {
   const absRoot = rt.path.resolve(root);
   const absTarget = rt.path.resolve(absRoot, target);
@@ -87,9 +89,13 @@ const isRealTargetInside = async (rt: Runtime, root: string, target: string): Pr
       const realProbe = await rt.fs.realpath(probe);
       return isInside(rt, realRoot, realProbe);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') return false;
+      if (!isEnoent(error)) return false;
       const parent = rt.path.dirname(probe);
       if (parent === probe) return false;
+      const name = rt.path.basename(probe);
+      // A dangling symlink fails realpath with ENOENT while still appearing in its parent directory.
+      const entries = await rt.fs.readdir(parent).catch((re: unknown) => (isEnoent(re) ? undefined : null));
+      if (entries === null || (entries !== undefined && entries.includes(name))) return false;
       probe = parent;
     }
   }
@@ -211,7 +217,13 @@ const payload = (rt: Runtime, path: string, data: Uint8Array): [Uint8Array, ZipO
 export const exportProject = async (project: Project, out?: string): Promise<string> => {
   const { rt } = project;
   const target = out ? fromCwd(rt, out) : rt.path.join(project.exportsDir, 'project.popost.zip');
-  if (!out && (!(await isRealTargetInside(rt, project.root, target)) || !(await isRealTargetInside(rt, project.root, `${target}.tmp`))))
+  const tmp = `${target}.${rt.randomUUID()}.tmp`;
+  if (
+    !out &&
+    (!(await isRealTargetInside(rt, project.root, target)) ||
+      !(await isRealTargetInside(rt, project.root, `${target}.tmp`)) ||
+      !(await isRealTargetInside(rt, project.root, tmp)))
+  )
     throw new ValueError(msg('export path outside project', '导出路径在工程目录之外'));
   const entries = await collectEntries(project);
   await addLicenses(project, entries);
@@ -226,7 +238,13 @@ export const exportProject = async (project: Project, out?: string): Promise<str
   }
   for (const [rel, path] of await runtimeFiles(rt)) zippable[rel] = payload(rt, rel, await rt.fs.readFile(path));
   zippable['OPEN.txt'] = payload(rt, 'OPEN.txt', new TextEncoder().encode(openTxt()));
-  await writeAtomic(rt, target, zipSync(zippable));
+  try {
+    await rt.fs.writeFile(tmp, zipSync(zippable));
+    await rt.fs.rename(tmp, target);
+  } catch (error) {
+    await rt.fs.rm(tmp).catch(() => undefined);
+    throw error;
+  }
   return target;
 };
 

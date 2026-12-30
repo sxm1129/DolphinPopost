@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { Project } from '../src/core/project';
 import { sha256 } from '../src/core/util';
 import { exportProject, importProject } from '../src/workflow/project-bundle';
-import { symlinkNames } from '../src/workflow/zip-inspect';
+import { assertSafeArchive, symlinkNames } from '../src/workflow/zip-inspect';
 import { createDiskRuntime } from '../src/testing/disk';
 import { runCli, type TestRuntime } from '../src/testing/memory';
 import { newProject, newRuntime, pageHtml, PNG_1X1 } from './workflow-helpers';
@@ -223,7 +223,8 @@ describe('unpack', () => {
     expect((await runCli(rt, ['unpack', '--file', 'nope.zip', '--dir', 'new'])).code).toBe(2);
     expect(rt.json().error).toBe('file not found: nope.zip');
     await rt.fs.writeFile('/work/text.zip', 'hello');
-    expect((await runCli(rt, ['unpack', '--file', 'text.zip', '--dir', 'new'])).code).toBe(1);
+    expect((await runCli(rt, ['unpack', '--file', 'text.zip', '--dir', 'new'])).code).toBe(2);
+    expect(rt.json().error).toBe('invalid project archive');
     expect(await rt.fs.stat('/work/new')).toBeNull();
   });
 
@@ -276,6 +277,32 @@ describe('unpack', () => {
 
     // Forged ZIP64 EOCD + locator hiding a symlink entry (fflate parses ZIP64; zip-inspect must refuse)
     await refuses(withZip64SymlinkCd(base, 'link'), 'unsupported ZIP64 project archive');
+
+    // Compact 98-byte forged ZIP64 header with totalEntries=0xffffffff must fail before fflate.unzipSync loops
+    const makeCraftedZip64 = (useClassicSentinels: boolean): Uint8Array => {
+      const buf = new Uint8Array(98);
+      const v = new DataView(buf.buffer);
+      v.setUint32(0, 0x06064b50, true);
+      v.setBigUint64(4, 44n, true);
+      v.setBigUint64(24, 0xffffffffn, true);
+      v.setBigUint64(32, 0xffffffffn, true);
+      v.setUint32(56, 0x07064b50, true);
+      v.setBigUint64(64, 0n, true);
+      v.setUint32(72, 1, true);
+      v.setUint32(76, 0x06054b50, true);
+      if (useClassicSentinels) {
+        v.setUint16(84, 0xffff, true);
+        v.setUint16(86, 0xffff, true);
+        v.setUint32(88, 0xffffffff, true);
+        v.setUint32(92, 0xffffffff, true);
+      }
+      return buf;
+    };
+    for (const useClassicSentinels of [true, false]) {
+      const crafted = makeCraftedZip64(useClassicSentinels);
+      expect(() => assertSafeArchive(crafted, 'social-studio-project.json')).toThrow('unsupported ZIP64 project archive');
+      await refuses(crafted, 'unsupported ZIP64 project archive');
+    }
 
     // ZIP64 sentinels in EOCD
     for (const [offset, size, value] of [
@@ -376,6 +403,54 @@ describe('package symlink containment (real disk)', () => {
       await fsp.symlink(outside, project.exportsDir);
       await expect(exportProject(project)).rejects.toThrow('export path outside project');
       await expect(fsp.stat(nodePath.join(outside, 'project.popost.zip'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+      // 7. Dangling project.popost.zip.tmp symlink pointing outside project must be rejected without writing outside
+      await fsp.rm(project.exportsDir, { recursive: true, force: true });
+      await fsp.mkdir(project.exportsDir, { recursive: true });
+      const outsideTmpTarget = nodePath.join(outside, 'pwned.zip');
+      const danglingTmp = nodePath.join(project.exportsDir, 'project.popost.zip.tmp');
+      await fsp.symlink(outsideTmpTarget, danglingTmp);
+      await expect(exportProject(project)).rejects.toThrow('export path outside project');
+      await expect(fsp.stat(outsideTmpTarget)).rejects.toMatchObject({ code: 'ENOENT' });
+
+      // 8. Dangling target symlink project.popost.zip pointing outside project must also be rejected
+      await fsp.rm(danglingTmp);
+      const outsideZipTarget = nodePath.join(outside, 'pwned-target.zip');
+      await fsp.symlink(outsideZipTarget, nodePath.join(project.exportsDir, 'project.popost.zip'));
+      await expect(exportProject(project)).rejects.toThrow('export path outside project');
+      await expect(fsp.stat(outsideZipTarget)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await rt.cleanup();
+    }
+  });
+
+  it('rejects dangling symlinks inside importProject destination via isRealTargetInside', async () => {
+    const rt = await createDiskRuntime();
+    try {
+      const outside = nodePath.join(rt.dir, 'outside');
+      const outsideFile = nodePath.join(outside, 'pwned.html');
+      await fsp.mkdir(outside, { recursive: true });
+      const dest = nodePath.join(rt.dir, 'dest');
+      const archive = zipSync({
+        'social-studio-project.json': encode(JSON.stringify({ version: 2, pages: [] })),
+        'pages/p1.html': encode('<p>x</p>'),
+      });
+      // Inject a dangling symlink at dest/pages/p1.html right after mkdir(dest) runs inside importProject.
+      const origMkdir = rt.fs.mkdir.bind(rt.fs);
+      const wrappedFs = {
+        ...rt.fs,
+        mkdir: async (p: string) => {
+          await origMkdir(p);
+          if (nodePath.resolve(p) === nodePath.resolve(dest)) {
+            await fsp.mkdir(nodePath.join(dest, 'pages'), { recursive: true });
+            await fsp.symlink(outsideFile, nodePath.join(dest, 'pages', 'p1.html'));
+          }
+        },
+      };
+      const wrappedRt = { ...rt, fs: wrappedFs };
+      await expect(importProject(wrappedRt, archive, dest)).rejects.toThrow('unsafe archive path');
+      await expect(fsp.stat(outsideFile)).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(fsp.stat(dest)).rejects.toMatchObject({ code: 'ENOENT' });
     } finally {
       await rt.cleanup();
     }

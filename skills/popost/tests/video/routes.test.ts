@@ -11,7 +11,9 @@ import { readElements } from '../../src/video/elements/read';
 import { checkRequests, type MaterialRequest } from '../../src/video/generate/index';
 import { readMusicPlan } from '../../src/video/music/provenance';
 import type { Matter } from '../../src/video/elements/types';
+import { InputsPending } from '../../src/video/inputs/record';
 import { openRoutes, routeFillProblems } from '../../src/video/template/routes';
+import { chosenRoutes, holdRoutes, routeHash, ROUTES_FILE, type RoutesRecord } from '../../src/video/template/routes-record';
 import { templateFrom } from '../../src/video/template/structure';
 import type { Template, TemplateLayer } from '../../src/video/template/types';
 import type { Box, Measure } from '../../src/video/types';
@@ -161,5 +163,51 @@ describe('popost video routes, and the fill that waits for it', () => {
     if (hand) hand.content = 'a hand that holds a product';
     await put('tpl/template.json', t);
     expect((await fill({ scene: 'scenes/a.html' })).code).toBe(3);
+  });
+});
+
+describe('routeHash and chosenRoutes person/recommended safety', () => {
+  const base = templateFrom({ measure: MEASURE, name: 'x', label: 'x', hash: 'x' });
+  const word = layer('word', 'title', [0.2, 0.4, 0.4, 0.2], 'flat');
+  const makeTemplate = (kind: 'object' | 'person'): Template => ({
+    ...base,
+    shots: base.shots.map((s, k) => (k === 0
+      ? { ...s, elements: { layout: 'a word with a hand', design: [ground, word, { ...layer('hand', kind, [0.5, 0.4, 0.5, 0.4], 'live'), worksOn: ['word'] }] as TemplateLayer[], content: [], dropped: [] } }
+      : s)),
+  });
+  const makeRecord = (shot: number, method: 'follow' | 'clip', shown: string): RoutesRecord => ({
+    version: 1, by: 'agent', quote: 'test', at: '2026-12-30T00:00:00.000Z', shots: { [String(shot)]: { method, shown } },
+  });
+
+  it('invalidates routeHash and pauses holdRoutes when kind changes from object to person', async () => {
+    const objectRoute = openRoutes(makeTemplate('object'))[0]!;
+    const personTemplate = makeTemplate('person');
+    const personRoute = openRoutes(personTemplate)[0]!;
+    expect([objectRoute.recommended, objectRoute.person]).toEqual(['follow', undefined]);
+    expect([personRoute.recommended, personRoute.person]).toEqual(['clip', true]);
+    expect(routeHash(personRoute)).not.toBe(routeHash(objectRoute));
+    expect(routeHash({ ...objectRoute, recommended: 'clip', person: true })).not.toBe(routeHash({ ...objectRoute, recommended: 'clip' }));
+
+    const oldRecord = makeRecord(objectRoute.shot, 'follow', routeHash(objectRoute));
+    expect(chosenRoutes([personRoute], oldRecord)).toEqual({});
+
+    await put('person-hold/' + ROUTES_FILE, oldRecord);
+    const pending = await holdRoutes(rt, at('person-hold'), personTemplate, { project: 'person-hold', template: 'tpl' }).catch((e: unknown) => e);
+    expect(pending).toBeInstanceOf(InputsPending);
+    expect((pending as InputsPending).block.confirm).toMatchObject({ reason: 'routes', shots: [{ shot: 1, recommended: 'clip' }] });
+  });
+
+  it('refuses follow on a person shot even when routes.json matches routeHash', () => {
+    const personRoute = openRoutes(makeTemplate('person'))[0]!;
+    expect(personRoute.person).toBe(true);
+    expect(chosenRoutes([personRoute], makeRecord(personRoute.shot, 'follow', routeHash(personRoute)))).toEqual({});
+    expect(chosenRoutes([personRoute], makeRecord(personRoute.shot, 'clip', routeHash(personRoute)))).toEqual({ 1: 'clip' });
+  });
+
+  it('invalidates routeHash when recommended changes', () => {
+    const followRoute = openRoutes(makeTemplate('object'))[0]!;
+    const clipRoute = { ...followRoute, recommended: 'clip' as const };
+    expect(routeHash(clipRoute)).not.toBe(routeHash(followRoute));
+    expect(chosenRoutes([clipRoute], makeRecord(followRoute.shot, 'follow', routeHash(followRoute)))).toEqual({});
   });
 });

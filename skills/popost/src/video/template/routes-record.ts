@@ -14,7 +14,7 @@ export const ROUTES_FILE = 'production/routes.json';
 export interface RouteDecision { method: Method; shown: string }
 export interface RoutesRecord { version: 1; by: 'user' | 'agent' | 'unattended'; quote: string; at: string; shots: Record<string, RouteDecision> }
 
-export const routeHash = (r: ShotRoute): string => sha256(JSON.stringify([r.shot, r.layout, r.live]));
+export const routeHash = (r: ShotRoute): string => sha256(JSON.stringify([r.shot, r.layout, r.live, Boolean(r.person), r.recommended]));
 
 export const readRoutes = async (rt: Runtime, dir: string): Promise<RoutesRecord | undefined> => {
   const data = await rt.fs.readText(rt.path.join(dir, ROUTES_FILE)).then((t) => JSON.parse(t) as Partial<RoutesRecord> | null, () => undefined);
@@ -25,7 +25,7 @@ export const readRoutes = async (rt: Runtime, dir: string): Promise<RoutesRecord
 export const chosenRoutes = (routes: readonly ShotRoute[], record: RoutesRecord | undefined): Record<string, Method> =>
   Object.fromEntries(routes.flatMap((r) => {
     const d = record?.shots[String(r.shot)];
-    return d && d.shown === routeHash(r) && METHODS.includes(d.method) ? [[String(r.shot), d.method]] : [];
+    return d && d.shown === routeHash(r) && METHODS.includes(d.method) && !(d.method === 'follow' && Boolean(r.person)) ? [[String(r.shot), d.method]] : [];
   }));
 
 export const writeRoutes = async (rt: Runtime, dir: string, routes: readonly ShotRoute[], o: { by: RoutesRecord['by']; quote: string; methods: Readonly<Record<string, Method>> }): Promise<RoutesRecord> => {

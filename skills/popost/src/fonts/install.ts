@@ -46,6 +46,8 @@ const installFiles = async (rt: Runtime, lib: FontLibrary, role: FontRole, proje
   const cssHash = typeof role.cssSha256 === 'string' && role.cssSha256.trim() ? role.cssSha256.trim() : undefined;
   let movedOld = false;
   let movedNew = false;
+  let committed = false;
+  let restored = false;
   try {
     await rt.fs.mkdir(stage);
     let hasError = false;
@@ -82,14 +84,20 @@ const installFiles = async (rt: Runtime, lib: FontLibrary, role: FontRole, proje
     await rt.fs.rename(stage, target);
     movedNew = true;
     await rt.fs.rename(cssStage, cssTarget);
+    committed = true;
   } catch (error) {
     if (movedNew) await rt.fs.rm(target).catch(() => undefined);
-    if (movedOld) await rt.fs.rename(backup, target).catch(() => undefined);
+    if (movedOld) {
+      restored = await rt.fs.rename(backup, target).then(
+        () => true,
+        () => false,
+      );
+    }
     throw error;
   } finally {
     await rt.fs.rm(stage).catch(() => undefined);
     await rt.fs.rm(cssStage).catch(() => undefined);
-    if (movedNew || !movedOld) await rt.fs.rm(backup).catch(() => undefined);
+    if (!movedOld || committed || restored) await rt.fs.rm(backup).catch(() => undefined);
   }
 };
 

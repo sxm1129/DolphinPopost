@@ -40,6 +40,31 @@ describe('url rewriting', () => {
       'a{b:url("../x.png")} c{d:url("../y.png")} e{f:url("data:image/png;base64,AA")}',
     );
   });
+
+  it('[Batch 7a] rejects escaped, commented, padded, @import, and image-set external CSS URLs while rewriting safe image-set', () => {
+    const extErr = '本地工程不能依赖站外资源，请先导入图片和字体。';
+    expect(() => cssURLs('a{b:u\\72l(\\68 ttps://evil.test/x.png)}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('a{b:url(" https://evil.test/x ")}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('a{b:u/**/rl("https://evil.test/x")}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('a{b:image-set("https://evil.test/a.png" 1x, "img/b.png" 2x)}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('a{b:-webkit-image-set(u\\72l("\\68 ttps://evil.test/a.png") 1x)}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('a{b:image-\\73 et("  \\68 ttps://evil.test/a.png" 1x)}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('@\\69 mport "\\68 ttps://evil.test/a.css";', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('@im/**/port "https://evil.test/a.css";', base, ORIGIN)).toThrow(extErr);
+
+    expect(cssURLs('a{b:image-set("img/a.png" 1x, url(../assets/b.png) 2x, "img/c.png" type("image/png") 3x)}', base, ORIGIN)).toBe(
+      'a{b:image-set("../pages/img/a.png" 1x, url("../assets/b.png") 2x, "../pages/img/c.png" type("image/png") 3x)}',
+    );
+    expect(cssURLs('a{b:-webkit-image-set("data:image/png;base64,AA" 1x, "img/b.png" 2x)}', base, ORIGIN)).toBe(
+      'a{b:-webkit-image-set("data:image/png;base64,AA" 1x, "../pages/img/b.png" 2x)}',
+    );
+    // Literal escaped backslash must not over-decode into an external scheme; comments keep harmless CSS intact.
+    expect(cssURLs('a{margin:1px/*c*/2px;b:url("\\\\68 ttps://evil.test/x")}', base, ORIGIN)).toContain('margin:1px/*c*/2px');
+    expect(cssURLs('/* url(https://evil.test/ignored.png) */ .ok{color:red}', base, ORIGIN)).toBe('/* url(https://evil.test/ignored.png) */ .ok{color:red}');
+    // Escaped spaces and parens inside unquoted url() stay intact as one URL.
+    expect(cssURLs('a{b:url(../img/my\\ photo.png)}', base, ORIGIN)).toBe('a{b:url("../img/my%20photo.png")}');
+    expect(() => cssURLs('a{b:url(https://evil.test/a\\)b.png)}', base, ORIGIN)).toThrow(extErr);
+  });
 });
 
 describe('selectorList', () => {

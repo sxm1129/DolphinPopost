@@ -5,6 +5,7 @@
  */
 import { printJson } from '../../core/util';
 import { blankPicture, flattenGround, parseHex, toHex, type Rgb } from '../media/flat-ground';
+import { assertDistinctVideoPaths } from '../media/motion-guide';
 import { command, userPath, VideoCommandError, type Commands } from './shared';
 
 const SIDES: Readonly<Record<string, [number, number]>> = { '16:9': [1280, 720], '9:16': [720, 1280], '1:1': [960, 960], '4:3': [1112, 834], '3:4': [834, 1112], '21:9': [1470, 630] };
@@ -44,7 +45,8 @@ const clip = command(
   },
   async (args, rt) => {
     const from = userPath(rt, args.req('clip')), out = userPath(rt, args.req('out'));
-    if (!/\.mp4$/i.test(out) || rt.path.resolve(out) === rt.path.resolve(from)) throw new VideoCommandError('--out is another .mp4 file than the clip; it is ' + out + '.');
+    if (!/\.mp4$/i.test(out)) throw new VideoCommandError('--out is another .mp4 file than the clip; it is ' + out + '.');
+    await assertDistinctVideoPaths(rt, from, out).catch((e: unknown) => { throw e instanceof RangeError ? new VideoCommandError(e.message) : e; });
     const r = await flattenGround(rt, { clip: from, out, to: colorOf(args.req('to')) }).catch((e: unknown) => { throw e instanceof RangeError ? new VideoCommandError(e.message) : e; });
     printJson(rt, { ok: true, file: out, ...r, next: 'Look at frames of it where the subject is largest and where it leaves: its edges must be whole. Fill the shot with this file, not with the clip as it came.' });
   },
