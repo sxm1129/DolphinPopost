@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeStaticHtml, STATIC_CSP } from './app/static-html';
-import { inlineStandaloneDocument, prepareLocalStageHtml } from './export-deck';
+import { EXPORT_STAGE_TIMEOUT_MS, inlineStandaloneDocument, loadExportStage, prepareLocalStageHtml } from './export-deck';
 
 describe('prepareLocalStageHtml', () => {
   it('replaces STATIC_CSP injected by makeStaticHtml with a single local export CSP allowing style-src self', () => {
@@ -71,5 +71,61 @@ describe('inlineStandaloneDocument', () => {
     expect(html).toContain('src="https://cdn.example.com/assets/logo.png"');
     expect(html).not.toContain('../assets/hero.png');
     expect(requested.some((u) => u.includes('logo.png'))).toBe(false);
+  });
+});
+
+describe('loadExportStage', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    document.querySelectorAll('iframe').forEach((el) => el.remove());
+  });
+
+  it('times out a hung iframe and removes it from the DOM', async () => {
+    vi.useFakeTimers();
+    const pending = loadExportStage('<!doctype html><html><body><div class="slide">Hang</div></body></html>');
+    const assertion = expect(pending).rejects.toThrow(/timed out/i);
+    const frame = document.querySelector('iframe');
+    expect(frame).not.toBeNull();
+    // Neutralize happy-dom's async srcdoc load so the iframe truly hangs.
+    if (frame) frame.onload = null;
+    await vi.advanceTimersByTimeAsync(EXPORT_STAGE_TIMEOUT_MS);
+    await assertion;
+    expect(document.querySelectorAll('iframe')).toHaveLength(0);
+  });
+
+  it('removes the iframe when frame.onerror fires', async () => {
+    const pending = loadExportStage('<!doctype html><html><body><div class="slide">Error</div></body></html>');
+    const frame = document.querySelector('iframe');
+    expect(frame).not.toBeNull();
+    frame?.onerror?.(new Event('error'));
+    await expect(pending).rejects.toThrow(/failed to load/i);
+    expect(document.querySelectorAll('iframe')).toHaveLength(0);
+  });
+
+  it('removes the iframe when post-load fonts.ready rejects', async () => {
+    const origCreate = document.createElement.bind(document);
+    const createSpy = vi.spyOn(document, 'createElement').mockImplementation((tagName: string, options?: ElementCreationOptions) => {
+      const el = origCreate(tagName, options);
+      if (tagName.toLowerCase() === 'iframe') {
+        Object.defineProperty(el, 'contentDocument', {
+          configurable: true,
+          get: () => ({
+            fonts: { ready: Promise.reject(new Error('font load failed')) },
+            images: [],
+          }),
+        });
+      }
+      return el;
+    });
+    try {
+      const pending = loadExportStage('<!doctype html><html><body><div class="slide">Fonts</div></body></html>');
+      const frame = document.querySelector('iframe');
+      expect(frame).not.toBeNull();
+      frame?.onload?.(new Event('load'));
+      await expect(pending).rejects.toThrow('font load failed');
+      expect(document.querySelectorAll('iframe')).toHaveLength(0);
+    } finally {
+      createSpy.mockRestore();
+    }
   });
 });

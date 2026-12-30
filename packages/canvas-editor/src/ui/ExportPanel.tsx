@@ -16,6 +16,24 @@ import { useToast } from './toasts';
 
 const LOCKED: readonly Format[] = ['svg', 'psd', 'pdf'];
 
+const normalizeProgress = (
+  completed: unknown,
+  total: unknown,
+  fraction: unknown,
+): { completed: number; total: number; fraction: number } | null => {
+  if (
+    typeof completed !== 'number' || !Number.isFinite(completed) ||
+    typeof total !== 'number' || !Number.isFinite(total) ||
+    typeof fraction !== 'number' || !Number.isFinite(fraction)
+  ) return null;
+  const safeTotal = Math.max(0, Math.round(total));
+  return {
+    completed: Math.min(safeTotal, Math.max(0, Math.round(completed))),
+    total: safeTotal,
+    fraction: Math.min(1, Math.max(0, fraction)),
+  };
+};
+
 type SelectMenu = { kind: 'format' | 'scale'; anchor: HTMLButtonElement; focusOptions: boolean };
 
 export function ExportPanel({ controller, snap, customName, onNameChange, onClose, local, onBusyChange }: {
@@ -82,8 +100,10 @@ export function ExportPanel({ controller, snap, customName, onNameChange, onClos
     const onProgress = (event: MessageEvent) => {
       if (!isFromHost(event, 'popost-workspace')) return;
       const data = event.data;
-      if (data.type !== 'export-progress' || data.id !== hostProject()) return;
-      setProgress({ completed: data.completed, total: data.total, fraction: data.fraction });
+      const projectId = hostProject();
+      if (data.type !== 'export-progress' || !projectId || data.id !== projectId) return;
+      const next = normalizeProgress(data.completed, data.total, data.fraction);
+      if (next) setProgress(next);
     };
     window.addEventListener('message', onProgress);
     return () => window.removeEventListener('message', onProgress);
@@ -171,7 +191,10 @@ export function ExportPanel({ controller, snap, customName, onNameChange, onClos
         scale: format === 'html' ? 1 : scale,
       };
       if (local) {
-        await exportDeck(options, (completed, total, fraction) => setProgress({ completed, total, fraction }), true);
+        await exportDeck(options, (completed, total, fraction) => {
+          const next = normalizeProgress(completed, total, fraction);
+          if (next) setProgress(next);
+        }, true);
       } else {
         await projectRequest('export', options, 300_000);
       }

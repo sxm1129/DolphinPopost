@@ -23,7 +23,12 @@ interface Call {
 function server(handlers: Record<string, (call: Call) => Response | Promise<Response>>): { fetch: typeof fetch; calls: Call[] } {
   const calls: Call[] = [];
   const impl = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const call: Call = { method: init?.method ?? 'GET', url: String(input), body: init?.body ? JSON.parse(String(init.body)) : undefined, cache: init?.cache };
+    const call: Call = {
+      method: init?.method ?? 'GET',
+      url: String(input),
+      body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+      cache: init?.cache,
+    };
     calls.push(call);
     const handler = handlers[`${call.method} ${call.url}`];
     return handler ? handler(call) : json({ ok: false, error: 'not found' }, 404);
@@ -120,6 +125,152 @@ describe('local store', () => {
     const result = await store.fontCSS(['inter', 'cjk-sans'], { rev: 'rev1' });
     expect(result).toEqual({ css: { inter: '@font-face{}', 'cjk-sans': '@font-face{cjk}' }, rev: 'rev9' });
     expect(calls.find((c) => c.url === '/api/font-install')!.body).toEqual({ roles: 'inter,cjk-sans', resourceOnly: true, canvasRev: 'rev1' });
+  });
+
+  it('save: preserves savedRev when follow-up GET /api/project fails', async () => {
+    let getCount = 0;
+    const { store } = make({
+      ...base,
+      'GET /api/project': () => {
+        getCount += 1;
+        return getCount === 1
+          ? json({ ok: true, manifest: manifest(), canvasRev: 'rev1' })
+          : new Response('<html><body>502 Bad Gateway</body></html>', { status: 502, headers: { 'Content-Type': 'text/html' } });
+      },
+      'POST /api/project': () => json({ ok: true, canvasRev: 'rev2' }),
+    });
+    const { content } = await store.load();
+    await expect(store.save(content, { rev: 'rev1' })).rejects.toMatchObject({
+      status: 502,
+      savedRev: 'rev2',
+      message: expect.stringContaining('502 Bad Gateway'),
+    });
+  });
+
+  it('save: uses manifest from POST response without issuing follow-up GET', async () => {
+    const postManifest = {
+      pages: [{ id: 'p1', name: 'One', width: 1080, height: 1350, role: 'summary', htmlPath: 'pages/p1.html', html: pageHtml('One') }],
+    };
+    const { store, calls } = make({
+      ...base,
+      'POST /api/project': () => json({ ok: true, canvasRev: 'rev2', manifest: postManifest }),
+    });
+    const { content } = await store.load();
+    expect(await store.save(content, { rev: 'rev1' })).toEqual({ rev: 'rev2' });
+    expect(calls.filter((c) => c.method === 'GET' && c.url === '/api/project')).toHaveLength(1);
+    expect(await store.save(content, { rev: 'rev2' })).toEqual({ rev: 'rev2' });
+    const lastBody = calls.filter((c) => c.method === 'POST').at(-1)!.body as { pages: Array<{ role: string }> };
+    expect(lastBody.pages[0]!.role).toBe('summary');
+  });
+
+  it('save: does not mix manifest from a newer revision or stale concurrent GET', async () => {
+    const coverManifest = {
+      pages: [{ id: 'p1', name: 'One', width: 1080, height: 1350, role: 'cover', htmlPath: 'pages/p1.html', html: pageHtml('One') }],
+    };
+    const newerManifest = {
+      pages: [{ id: 'p1', name: 'One', width: 1080, height: 1350, role: 'other', htmlPath: 'pages/p1.html', html: pageHtml('One') }],
+    };
+    let getCount = 0;
+    let deferNextGet = false;
+    let releaseStaleGet!: (response: Response) => void;
+    const { store, calls } = make({
+      ...base,
+      'GET /api/project': () => {
+        getCount += 1;
+        if (deferNextGet) {
+          deferNextGet = false;
+          return new Promise<Response>((resolve) => { releaseStaleGet = resolve; });
+        }
+        if (getCount === 1) return json({ ok: true, manifest: coverManifest, canvasRev: 'rev1' });
+        if (getCount === 2) return json({ ok: true, manifest: newerManifest, canvasRev: 'rev3' });
+        return json({ ok: true, manifest: newerManifest, canvasRev: 'rev4' });
+      },
+      'POST /api/project': () => json({ ok: true, canvasRev: 'rev2' }),
+    });
+    const { content } = await store.load();
+    expect(await store.save(content, { rev: 'rev1' })).toEqual({ rev: 'rev2' });
+    // Second save must still use coverManifest's role rather than rev3's manifest.
+    await store.save(content, { rev: 'rev2' });
+    const secondPost = calls.filter((c) => c.method === 'POST').at(-1)!.body as { pages: Array<{ role: string }> };
+    expect(secondPost.pages[0]!.role).toBe('cover');
+
+    // A stale GET from an earlier load must not overwrite a newer completed load.
+    deferNextGet = true;
+    const staleLoad = store.load();
+    await store.load();
+    releaseStaleGet(json({ ok: true, manifest: coverManifest, canvasRev: 'rev1' }));
+    await staleLoad;
+    await store.save(content, { rev: 'rev4' });
+    const thirdPost = calls.filter((c) => c.method === 'POST').at(-1)!.body as { pages: Array<{ role: string }> };
+    expect(thirdPost.pages[0]!.role).toBe('other');
+  });
+
+  it('fontCSS: preserves savedRev when a secondary stylesheet fetch fails', async () => {
+    const { store } = make({
+      'POST /api/font-install': () => json({ ok: true, installed: {}, canvasRev: 'rev9' }),
+      'GET /css/inter.css': () => new Response('@font-face{}'),
+      'GET /css/cjk-sans.css': () => new Response('missing', { status: 503 }),
+    });
+    await expect(store.fontCSS(['inter', 'cjk-sans'], { rev: 'rev1' })).rejects.toMatchObject({
+      status: 503,
+      savedRev: 'rev9',
+      message: '字体样式无法读取',
+    });
+
+    const failing = make({
+      'POST /api/font-install': () => json({ ok: true, installed: {}, canvasRev: 'rev10' }),
+      'GET /css/inter.css': () => Promise.reject(new TypeError('network down')),
+    });
+    await expect(failing.store.fontCSS(['inter'], { rev: 'rev9' })).rejects.toMatchObject({
+      savedRev: 'rev10',
+      message: 'network down',
+    });
+  });
+
+  it('readJsonSafe: reports HTTP status and snippet for non-JSON error bodies and non-object JSON', async () => {
+    const html502 = () => new Response('<html>\n  <body>502 Bad Gateway</body>\n</html>', { status: 502, headers: { 'Content-Type': 'text/html' } });
+    const cloudServer = server({
+      'GET /api/project': html502,
+      'POST /api/import-image': html502,
+      'GET /api/cloud/status': html502,
+    });
+    const cloudStore = createLocalStore({ ...boot, cloud: { mode: 'anonymous' } }, { fetch: cloudServer.fetch, origin: ORIGIN });
+
+    for (const op of [
+      () => cloudStore.load(),
+      () => cloudStore.uploadImage!(new File(['x'], 'a.png', { type: 'image/png' }), { rev: 'rev1' }),
+      () => cloudStore.cloud!.status(),
+    ]) {
+      const err = await op().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(HttpError);
+      expect(err).not.toBeInstanceOf(SyntaxError);
+      expect(err).toMatchObject({ status: 502, message: 'HTTP 502: <html> <body>502 Bad Gateway</body> </html>' });
+    }
+
+    const empty504 = make({ 'GET /api/project': () => new Response('', { status: 504 }) });
+    await expect(empty504.store.load()).rejects.toMatchObject({ status: 504, message: 'HTTP 504' });
+
+    const nonJson409 = make({
+      ...base,
+      'POST /api/project': () => new Response('plain conflict', { status: 409 }),
+    });
+    const doc = await nonJson409.store.load();
+    await expect(nonJson409.store.save(doc.content, { rev: 'rev1' })).rejects.toBeInstanceOf(ConflictError);
+
+    const nullJson = make({ 'GET /api/project': () => new Response('null', { status: 200 }) });
+    await expect(nullJson.store.load()).rejects.toMatchObject({ status: 200, message: expect.stringContaining('unexpected JSON') });
+
+    const export502 = make({
+      ...base,
+      'POST /api/project': () => json({ ok: true, canvasRev: 'rev5' }),
+      'GET /api/export?page=all': html502,
+    });
+    const exportDoc = await export502.store.load();
+    await expect(export502.store.downloadAll(exportDoc.content, { rev: 'rev1' })).rejects.toMatchObject({
+      status: 502,
+      savedRev: 'rev5',
+      message: expect.stringContaining('502 Bad Gateway'),
+    });
   });
 
   it('downloadAll: non-forced save, then export zip saved as popost-images.zip; 409 surfaces ConflictError', async () => {

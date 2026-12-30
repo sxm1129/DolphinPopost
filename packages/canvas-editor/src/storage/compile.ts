@@ -292,6 +292,21 @@ function pageDocument(doc: Document, node: HTMLElement): string {
   return dedupeFontFaces(html);
 }
 
+function parsePositiveFinite(value: unknown): number | undefined {
+  if (typeof value === 'string') {
+    if (value.trim() === '') return undefined;
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+  }
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function resolveDimension(raw: string | undefined, previous: number | undefined, fallback: number, label: string): number {
+  const resolved = parsePositiveFinite(raw) ?? parsePositiveFinite(previous) ?? parsePositiveFinite(fallback);
+  if (resolved === undefined) throw new Error(`无效的页面${label}`);
+  return resolved;
+}
+
 /** Top-level `.slide` elements (not nested in another `.slide`) become the pages of the project. */
 export function splitProject(content: string, ctx: SplitContext): SplitPage[] {
   const doc = parse(content);
@@ -302,8 +317,14 @@ export function splitProject(content: string, ctx: SplitContext): SplitPage[] {
   return slides.map((node, i) => {
     const id = uniquePageId(node, used, newPageId);
     const previous = ctx.previousPages.find((p) => p.id === id);
-    const width = Number(node.dataset.popostWidth || previous?.width || ctx.defaultSize.width);
-    const height = Number(node.dataset.popostHeight || previous?.height || ctx.defaultSize.height);
+    const width = resolveDimension(node.dataset.popostWidth, previous?.width, ctx.defaultSize.width, '宽度');
+    const height = resolveDimension(node.dataset.popostHeight, previous?.height, ctx.defaultSize.height, '高度');
+    if (node.dataset.popostWidth !== undefined && parsePositiveFinite(node.dataset.popostWidth) === undefined) {
+      node.dataset.popostWidth = String(width);
+    }
+    if (node.dataset.popostHeight !== undefined && parsePositiveFinite(node.dataset.popostHeight) === undefined) {
+      node.dataset.popostHeight = String(height);
+    }
     node.style.width = width + 'px';
     node.style.height = height + 'px';
     return { id, name: node.dataset.popostName || `Page ${i + 1}`, width, height, role: previous?.role || 'content', html: pageDocument(doc, node) };

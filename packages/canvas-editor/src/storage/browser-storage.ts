@@ -89,10 +89,24 @@ function migrateLegacyRecords(records: IDBObjectStore, loaded: Map<string, unkno
 }
 
 export function initStorage(): Promise<void> {
-  initialization ??= (async () => {
-    database = await openDatabase();
-    await loadAllRecords();
-  })();
+  if (!initialization) {
+    const start = (async () => {
+      const db = await openDatabase();
+      database = db;
+      try {
+        await loadAllRecords();
+      } catch (error) {
+        db.close();
+        if (database === db) database = undefined;
+        throw error;
+      }
+    })();
+    const guarded: Promise<void> = start.catch((error: unknown) => {
+      if (initialization === guarded) initialization = undefined;
+      throw error;
+    });
+    initialization = guarded;
+  }
   return initialization;
 }
 

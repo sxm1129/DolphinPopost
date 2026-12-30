@@ -1,4 +1,4 @@
-import { useRef, useState, type PointerEvent } from 'react';
+import { useEffect, useRef, useState, type PointerEvent } from 'react';
 import type { EditorController } from '../contracts';
 import type { CropRequest } from './PageDesign';
 import { frameElement } from './frame-dom';
@@ -51,7 +51,20 @@ export function PageResize({ request, controller, scale, onClose }: {
   const maxY = Math.max(0, current.height - request.height);
   const [offset, setOffset] = useState({ x: Math.round(maxX / 2), y: Math.round(maxY / 2) });
   const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
-  useDismissable(true, onClose);
+  const genRef = useRef(0);
+  const applyingRef = useRef(false);
+  const [applying, setApplying] = useState(false);
+  useEffect(() => () => {
+    genRef.current += 1;
+    applyingRef.current = false;
+  }, [request.pageId, request.width, request.height]);
+  const cancel = () => {
+    genRef.current += 1;
+    applyingRef.current = false;
+    setApplying(false);
+    onClose();
+  };
+  useDismissable(true, cancel);
   const move = (event: PointerEvent<HTMLDivElement>) => {
     if (!event.currentTarget.hasPointerCapture(event.pointerId) || !drag.current) return;
     const start = drag.current;
@@ -60,33 +73,49 @@ export function PageResize({ request, controller, scale, onClose }: {
       y: Math.round(Math.max(0, Math.min(maxY, start.top + (event.clientY - start.y) / scale))),
     });
   };
-  const [applying, setApplying] = useState(false);
   const apply = async () => {
-    if (applying) return;
+    if (applyingRef.current) return;
+    const gen = ++genRef.current;
+    applyingRef.current = true;
     setApplying(true);
-    const { pageId, width, height } = request;
-    const children = controller.index().elements.get(pageId)?.children ?? [];
-    const shifts = offset.x === 0 && offset.y === 0 ? [] : children.flatMap((id) => {
-      const node = frameElement(id);
-      const css = node?.ownerDocument.defaultView?.getComputedStyle(node);
-      if (!css || css.display === 'none' || node?.tagName === 'STYLE') return [];
-      const transform = css.transform === 'none' ? '' : ` ${css.transform}`;
-      return [{ kind: 'setStyle' as const, id, props: { transform: `translate(${-offset.x}px, ${-offset.y}px)${transform}` } }];
-    });
-    const background = await preservedBackground(frameElement(pageId), current, { width, height }, offset);
-    if (controller.getSnapshot().currentPageId !== pageId) { onClose(); return; }
-    controller.applyBatch([
-      { kind: 'setAttr', id: pageId, name: 'data-popost-width', value: String(width) },
-      { kind: 'setAttr', id: pageId, name: 'data-popost-height', value: String(height) },
-      { kind: 'setStyle', id: pageId, props: { width: `${width}px`, height: `${height}px`, overflow: 'hidden', ...background } },
-      ...shifts,
-    ], 'resize page');
-    onClose();
+    try {
+      const { pageId, width, height } = request;
+      const children = controller.index().elements.get(pageId)?.children ?? [];
+      const shifts = offset.x === 0 && offset.y === 0 ? [] : children.flatMap((id) => {
+        const node = frameElement(id);
+        const css = node?.ownerDocument.defaultView?.getComputedStyle(node);
+        if (!css || css.display === 'none' || node?.tagName === 'STYLE') return [];
+        const transform = css.transform === 'none' ? '' : ` ${css.transform}`;
+        return [{ kind: 'setStyle' as const, id, props: { transform: `translate(${-offset.x}px, ${-offset.y}px)${transform}` } }];
+      });
+      const background = await preservedBackground(frameElement(pageId), current, { width, height }, offset);
+      if (genRef.current !== gen) return;
+      if (controller.getSnapshot().currentPageId !== pageId) {
+        genRef.current += 1;
+        applyingRef.current = false;
+        onClose();
+        return;
+      }
+      controller.applyBatch([
+        { kind: 'setAttr', id: pageId, name: 'data-popost-width', value: String(width) },
+        { kind: 'setAttr', id: pageId, name: 'data-popost-height', value: String(height) },
+        { kind: 'setStyle', id: pageId, props: { width: `${width}px`, height: `${height}px`, overflow: 'hidden', ...background } },
+        ...shifts,
+      ], 'resize page');
+      genRef.current += 1;
+      applyingRef.current = false;
+      onClose();
+    } finally {
+      if (genRef.current === gen) {
+        applyingRef.current = false;
+        setApplying(false);
+      }
+    }
   };
   return (
     <div className="page-resize-layer">
       <div className="page-resize-actions">
-        <button type="button" className="btn" onClick={onClose}>{t('design.cancel')}</button>
+        <button type="button" className="btn" onClick={cancel}>{t('design.cancel')}</button>
         <button type="button" className="btn primary" disabled={applying} onClick={() => void apply()}>{t('design.apply')}</button>
         <span>{request.width} × {request.height} px</span>
       </div>

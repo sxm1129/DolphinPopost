@@ -27,7 +27,7 @@ import { createIdSource } from '../core/ids';
 import { blockKind, DEFAULT_PAGE_SIZE, detectPages, pageOf, pageRoots, selectableBlocks } from '../core/pages';
 import { getAttr, parseIndex, textContent } from '../core/source';
 import { composeSplices } from '../core/splices';
-import { exceedsLimit, validateSource } from '../core/validate';
+import { validateSource } from '../core/validate';
 import { DownloadError } from '../host/download';
 import { selectFont, UNKNOWN_FONT_ERROR } from '../fonts/palette';
 import type { PaletteRole } from '../fonts/palette';
@@ -58,6 +58,12 @@ const defaultSchedule = (fn: () => void): void => {
 };
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const isConflictError = (error: unknown): boolean =>
+  error instanceof ConflictError || (error as { status?: number } | null)?.status === 409;
+const savedRevOf = (error: unknown): string | null => {
+  const savedRev = (error as { savedRev?: unknown } | null)?.savedRev;
+  return typeof savedRev === 'string' && savedRev ? savedRev : null;
+};
 
 function sameRects(a: Readonly<Record<NodeId, Rect>>, b: Readonly<Record<NodeId, Rect>>): boolean {
   const keys = Object.keys(a);
@@ -105,6 +111,7 @@ class Controller implements EditorHandle {
   private frameOff: (() => void) | null = null;
   private mounted = false;
   private mountToken = 0;
+  private loadGen = 0;
 
   private overflowBase: readonly NodeId[] | null = null;
   private measureQueued = false;
@@ -212,6 +219,7 @@ class Controller implements EditorHandle {
   async reload(): Promise<void> {
     if (this.snap.editingTextId) this.endTextEdit(false);
     while (this.savePromise) await this.savePromise;
+    if (this.disposed) return;
     const pos = this.snap.pages.findIndex((p) => p.id === this.snap.currentPageId);
     await this.loadDocument(pos < 0 ? 0 : pos);
   }
@@ -219,15 +227,17 @@ class Controller implements EditorHandle {
   externalChange = async (): Promise<void> => {
     if (!this.ready) return;
     while (this.savePromise) await this.savePromise;
+    if (this.disposed || !this.ready) return;
     if (this.snap.editingTextId || this.idx.source !== this.savedSource) this.set({ conflict: true });
     else await this.reload();
   };
 
   /** `keepPage`: page position to keep (reload) or null (first load). */
   private async loadDocument(keepPage: number | null): Promise<void> {
+    const gen = ++this.loadGen;
     try {
       const doc = await this.store.load();
-      if (this.disposed) return;
+      if (this.disposed || gen !== this.loadGen) return;
       const index = parseIndex(doc.content, this.ids);
       const pages = detectPages(index, { ratio: this.params.ratio });
       if (pages.length === 0) throw new Error(ERROR_NO_PAGES);
@@ -256,7 +266,7 @@ class Controller implements EditorHandle {
       });
       this.remount();
     } catch (error) {
-      if (this.disposed) return;
+      if (this.disposed || gen !== this.loadGen) return;
       this.set({ docState: 'error', error: messageOf(error) });
     }
   }
@@ -665,40 +675,70 @@ class Controller implements EditorHandle {
   /* Save                                                                                     */
   /* ---------------------------------------------------------------------------------------- */
 
+  private async runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    while (this.savePromise) await this.savePromise;
+    let resolveDone!: () => void;
+    const gate = new Promise<void>((r) => {
+      resolveDone = r;
+    });
+    this.savePromise = gate;
+    try {
+      return await fn();
+    } finally {
+      if (this.savePromise === gate) this.savePromise = null;
+      resolveDone();
+    }
+  }
+
+  private adoptSavedRev(error: unknown, revBefore: string, allowConflict = false): boolean {
+    const savedRev = savedRevOf(error);
+    if (savedRev === null || this.rev !== revBefore || (!allowConflict && this.snap.conflict)) return false;
+    this.rev = savedRev;
+    return true;
+  }
+
   save = async (opts: { force?: boolean } = {}): Promise<void> => {
-    if (!this.ready) return;
+    if (!this.ready || this.disposed) return;
     const force = opts.force === true;
     this.commitTextEdit();
     if (this.snap.conflict && !force) return;
-    while (this.savePromise) await this.savePromise;
-    if (!force && this.idx.source === this.savedSource) return;
-    if (this.snap.conflict && !force) return;
-    const run = this.runSave(force);
-    this.savePromise = run;
-    try {
-      await run;
-    } finally {
-      if (this.savePromise === run) this.savePromise = null;
-    }
+    if (!this.savePromise && !force && this.idx.source === this.savedSource) return;
+    await this.runSerialized(async () => {
+      if (this.disposed || !this.ready) return;
+      if (!force && this.idx.source === this.savedSource) return;
+      if (this.snap.conflict && !force) return;
+      await this.runSave(force);
+    });
   };
 
   private async runSave(force: boolean): Promise<void> {
     const content = this.idx.source;
-    if (exceedsLimit(content)) {
+    const validation = validateSource(content);
+    if (!validation.ok) {
       this.set({ saveState: 'error' });
-      this.notify('error', 'saveFailed', 'too-large');
+      this.notify('error', 'saveFailed', validation.code);
       return;
     }
+    const revBefore = this.rev;
+    const loadGenBefore = this.loadGen;
     this.set({ saveState: 'saving' });
     try {
-      const result = await this.store.save(content, { rev: this.rev, force });
-      this.rev = result.rev;
-      this.savedSource = content;
-      this.set({ saveState: this.idx.source === content ? 'saved' : 'dirty', conflict: false });
+      const result = await this.store.save(content, { rev: revBefore, force });
+      if (this.disposed || this.loadGen !== loadGenBefore) return;
+      if (this.rev === revBefore && (force || !this.snap.conflict)) {
+        this.rev = result.rev;
+        this.savedSource = content;
+        this.set({ saveState: this.idx.source === content ? 'saved' : 'dirty', conflict: false });
+      }
     } catch (error) {
-      const conflict = error instanceof ConflictError || (error as { status?: number } | null)?.status === 409;
-      if (conflict) this.set({ saveState: 'dirty', conflict: true });
-      else {
+      if (this.disposed || this.loadGen !== loadGenBefore) return;
+      if (isConflictError(error)) {
+        this.set({ saveState: 'dirty', conflict: true });
+      } else if (this.adoptSavedRev(error, revBefore, force)) {
+        this.savedSource = content;
+        this.set({ saveState: this.idx.source === content ? 'saved' : 'dirty', conflict: false });
+        this.notify('error', 'saveFailed', messageOf(error));
+      } else {
         this.set({ saveState: 'error' });
         this.notify('error', 'saveFailed', messageOf(error));
       }
@@ -735,9 +775,33 @@ class Controller implements EditorHandle {
 
   uploadImage: EditorController['uploadImage'] = async (file) => {
     if (!this.store.uploadImage) throw new Error('Project asset upload unavailable');
-    const result = await this.store.uploadImage(file, { rev: this.rev });
-    this.rev = result.rev;
-    return result.image;
+    const upload = this.store.uploadImage;
+    return this.runSerialized(async () => {
+      if (this.disposed) throw new Error('Editor disposed');
+      if (this.snap.conflict) {
+        this.set({ saveState: 'dirty', conflict: true });
+        throw new ConflictError('Document has unresolved conflict');
+      }
+      const revBefore = this.rev;
+      const loadGenBefore = this.loadGen;
+      try {
+        const result = await upload(file, { rev: revBefore });
+        if (this.disposed || this.loadGen !== loadGenBefore) return result.image;
+        if (this.rev === revBefore && !this.snap.conflict) {
+          this.rev = result.rev;
+        }
+        return result.image;
+      } catch (error) {
+        if (!this.disposed && this.loadGen === loadGenBefore) {
+          if (isConflictError(error)) {
+            this.set({ saveState: 'dirty', conflict: true });
+          } else {
+            this.adoptSavedRev(error, revBefore);
+          }
+        }
+        throw error;
+      }
+    });
   };
 
   downloadAll = async (): Promise<void> => {
@@ -820,36 +884,66 @@ class Controller implements EditorHandle {
   };
 
   applyFont = async (roleId: string, targetIds: NodeId[]): Promise<void> => {
-    if (!this.ready) return;
+    if (!this.ready || this.disposed) return;
     this.commitTextEdit();
+    let roles: PaletteRole[];
     try {
-      const roles = (await this.fontPalette()).roles as PaletteRole[];
-      const role = roles.find((r) => r.id === roleId);
-      if (!role) throw new Error(UNKNOWN_FONT_ERROR);
+      roles = (await this.fontPalette()).roles as PaletteRole[];
+    } catch (error) {
+      if (!this.disposed) this.notify('error', 'fontFailed', messageOf(error));
+      return;
+    }
+    if (this.disposed || !this.ready) return;
+    const role = roles.find((r) => r.id === roleId);
+    if (!role) {
+      this.notify('error', 'fontFailed', UNKNOWN_FONT_ERROR);
+      return;
+    }
+    await this.runSerialized(async () => {
+      if (this.disposed || !this.ready) return;
+      if (this.snap.conflict) {
+        this.set({ saveState: 'dirty', conflict: true });
+        return;
+      }
+      this.commitTextEdit();
       const targets = targetIds.filter((id) => this.idx.elements.has(id));
       if (targets.length === 0) return;
       const text = targets.map((id) => textContent(this.idx, id)).join('\n');
       const choice = selectFont(roles, role.family, text);
-      const embedded = await this.store.fontCSS(choice.needed.map((r) => r.id), { rev: this.rev });
-      this.rev = embedded.rev;
-      const ops: EditOp[] = choice.needed.map((r) => {
-        const css = embedded.css[r.id];
-        if (css === undefined) throw new Error(`Missing font CSS: ${r.id}`);
-        return { kind: 'upsertFontStyle', key: r.id, css };
-      });
-      for (const id of targets.filter((t) => this.idx.elements.has(t))) {
-        ops.push({ kind: 'setStyle', id, props: { 'font-family': choice.stack } });
+      const revBefore = this.rev;
+      const loadGenBefore = this.loadGen;
+      try {
+        const embedded = await this.store.fontCSS(choice.needed.map((r) => r.id), { rev: revBefore });
+        if (this.disposed || this.loadGen !== loadGenBefore) return;
+        if (this.rev === revBefore && !this.snap.conflict) {
+          this.rev = embedded.rev;
+        }
+        const ops: EditOp[] = choice.needed.map((r) => {
+          const css = embedded.css[r.id];
+          if (css === undefined) throw new Error(`Missing font CSS: ${r.id}`);
+          return { kind: 'upsertFontStyle', key: r.id, css };
+        });
+        for (const id of targets.filter((t) => this.idx.elements.has(t))) {
+          ops.push({ kind: 'setStyle', id, props: { 'font-family': choice.stack } });
+        }
+        this.runOps(ops, 'font');
+      } catch (error) {
+        if (this.disposed || this.loadGen !== loadGenBefore) return;
+        if (isConflictError(error)) {
+          this.set({ saveState: 'dirty', conflict: true });
+          return;
+        }
+        this.adoptSavedRev(error, revBefore);
+        this.notify('error', 'fontFailed', messageOf(error));
       }
-      this.runOps(ops, 'font');
-    } catch (error) {
-      this.notify('error', 'fontFailed', messageOf(error));
-    }
+    });
   };
 
   /* ---------------------------------------------------------------------------------------- */
 
   dispose(): void {
     this.disposed = true;
+    this.loadGen++;
     this.mountToken++;
     this.mounted = false;
     this.frameOff?.();

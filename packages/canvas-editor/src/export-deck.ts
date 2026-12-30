@@ -82,26 +82,66 @@ export const prepareLocalStageHtml = (source: string, origin: string): string =>
   return (hasDoctype ? '<!DOCTYPE html>\n' : '') + serializeOuter(root);
 };
 
-export const loadExportStage = async (html: string, local = false): Promise<{ frame: HTMLIFrameElement; doc: Document }> => {
+export const EXPORT_STAGE_TIMEOUT_MS = 30_000;
+
+export const loadExportStage = async (
+  html: string,
+  local = false,
+  timeoutMs = EXPORT_STAGE_TIMEOUT_MS,
+): Promise<{ frame: HTMLIFrameElement; doc: Document }> => {
   const frame = document.createElement('iframe');
   frame.setAttribute('sandbox', 'allow-same-origin');
   frame.setAttribute('aria-hidden', 'true');
   frame.tabIndex = -1;
   frame.style.cssText = STAGE_STYLE;
-  const loaded = new Promise<void>((resolve) => {
-    frame.onload = () => resolve();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
+  let ready = false;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('Export stage timed out'));
+    }, timeoutMs);
   });
-  frame.srcdoc = local ? prepareLocalStageHtml(html, location.origin) : html;
-  document.body.append(frame);
-  await loaded;
-  const doc = frame.contentDocument;
-  if (!doc) {
-    frame.remove();
-    throw new Error('stage unavailable');
+  try {
+    const loaded = new Promise<void>((resolve, reject) => {
+      frame.onload = () => {
+        if (!settled) resolve();
+      };
+      frame.onerror = () => {
+        if (!settled) reject(new Error('Export stage failed to load'));
+      };
+    });
+    const prepare = async (): Promise<{ frame: HTMLIFrameElement; doc: Document }> => {
+      frame.srcdoc = local ? prepareLocalStageHtml(html, location.origin) : html;
+      document.body.append(frame);
+      await loaded;
+      if (settled) throw new Error('Export stage timed out');
+      const doc = frame.contentDocument;
+      if (!doc) throw new Error('stage unavailable');
+      if (doc.fonts?.ready) await doc.fonts.ready;
+      if (settled) throw new Error('Export stage timed out');
+      await Promise.all([...doc.images].map((image) => image.decode().catch(() => undefined)));
+      if (settled) throw new Error('Export stage timed out');
+      return { frame, doc };
+    };
+    const prepared = prepare();
+    // Avoid unhandled rejection if timeout settles the race before `prepare()` rejects.
+    void prepared.catch(() => undefined);
+    const stage = await Promise.race([prepared, timeout]);
+    ready = true;
+    return stage;
+  } finally {
+    settled = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    frame.onload = null;
+    frame.onerror = null;
+    if (!ready) frame.remove();
   }
-  await doc.fonts.ready;
-  await Promise.all([...doc.images].map((image) => image.decode().catch(() => undefined)));
-  return { frame, doc };
 };
 
 const MAX_RENDER_PIXELS = 64_000_000;

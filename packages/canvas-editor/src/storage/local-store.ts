@@ -12,6 +12,41 @@ export class HttpError extends Error {
   }
 }
 
+/** Error augmented with the revision already committed by a preceding server write. */
+export type SavedRevError = Error & { savedRev: string };
+
+function attachSavedRev(error: unknown, savedRev: string): SavedRevError {
+  const err = error instanceof Error ? error : new Error(String(error));
+  return Object.assign(err, { savedRev });
+}
+
+function formatBodySnippet(text: string): string {
+  const compact = text.replace(/\s+/g, ' ').trim();
+  if (!compact) return '';
+  return compact.length > 120 ? compact.slice(0, 117) + '...' : compact;
+}
+
+function invalidJsonError(response: Response, text: string, reason: string): HttpError {
+  const snippet = formatBodySnippet(text);
+  const label = response.ok ? `HTTP ${response.status} (${reason})` : `HTTP ${response.status}`;
+  return new HttpError(snippet ? `${label}: ${snippet}` : label, response.status);
+}
+
+/** Parse a JSON object response body safely, reporting HTTP status and a short snippet for non-JSON bodies (e.g. 502/504 HTML). */
+async function readJsonSafe<T>(response: Response): Promise<T> {
+  const text = await response.text();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw invalidJsonError(response, text, 'invalid JSON');
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw invalidJsonError(response, text, 'unexpected JSON');
+  }
+  return parsed as T;
+}
+
 export interface LocalStoreOptions {
   fetch?: typeof fetch;
   origin?: string;
@@ -24,6 +59,7 @@ interface ProjectReply {
 
 interface SaveReply {
   canvasRev: string;
+  manifest?: ProjectManifest;
 }
 
 interface InitialReply {
@@ -58,7 +94,7 @@ function createCloudAdapter(mode: CloudAdapter['mode'], fetchImpl: typeof fetch)
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: 'no-store',
     });
-    return { status: response.status, data: (await response.json()) as Record<string, unknown> };
+    return { status: response.status, data: await readJsonSafe<Record<string, unknown>>(response) };
   };
   const failure = (reply: { status: number; data: Record<string, unknown> }): HttpError =>
     Object.assign(new HttpError(typeof reply.data.error === 'string' ? reply.data.error : `HTTP ${reply.status}`, reply.status), typeof reply.data.code === 'string' ? { code: reply.data.code } : {});
@@ -90,6 +126,7 @@ export function createLocalStore(boot: LocalBoot, options: LocalStoreOptions = {
   const origin = options.origin ?? window.location.origin;
   const path = `pages/${boot.projectId}.html`;
   let current: ProjectReply | undefined;
+  let currentGen = 0;
 
   async function request<T>(url: string, body?: unknown): Promise<T> {
     const response = await fetchImpl(url, {
@@ -98,7 +135,7 @@ export function createLocalStore(boot: LocalBoot, options: LocalStoreOptions = {
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: 'no-store',
     });
-    const data = (await response.json()) as T & ServerReply;
+    const data = await readJsonSafe<T & ServerReply>(response);
     if (!response.ok || data.ok === false) throw new HttpError(data.error || `HTTP ${response.status}`, response.status);
     return data;
   }
@@ -113,10 +150,12 @@ export function createLocalStore(boot: LocalBoot, options: LocalStoreOptions = {
   };
 
   async function load(): Promise<LoadedDoc> {
-    current = await request<ProjectReply>('/api/project');
+    const gen = ++currentGen;
+    const loaded = await request<ProjectReply>('/api/project');
     await request('/api/canvas-initial');
-    const content = await compileProject(current.manifest, env);
-    return { content, rev: current.canvasRev, name: boot.name, path };
+    if (gen === currentGen) current = loaded;
+    const content = await compileProject(loaded.manifest, env);
+    return { content, rev: loaded.canvasRev, name: boot.name, path };
   }
 
   async function save(content: string, opts: { rev: string; force?: boolean }): Promise<{ rev: string }> {
@@ -128,7 +167,17 @@ export function createLocalStore(boot: LocalBoot, options: LocalStoreOptions = {
       if (error instanceof HttpError && error.status === 409) throw new ConflictError(error.message);
       throw error;
     }
-    current = await request<ProjectReply>('/api/project');
+    const gen = ++currentGen;
+    if (result.manifest) {
+      current = { manifest: result.manifest, canvasRev: result.canvasRev };
+      return { rev: result.canvasRev };
+    }
+    try {
+      const latest = await request<ProjectReply>('/api/project');
+      if (gen === currentGen && latest.canvasRev === result.canvasRev) current = latest;
+    } catch (error) {
+      throw attachSavedRev(error, result.canvasRev);
+    }
     return { rev: result.canvasRev };
   }
 
@@ -145,13 +194,17 @@ export function createLocalStore(boot: LocalBoot, options: LocalStoreOptions = {
 
   async function fontCSS(roleIds: string[], ctx: { rev: string }): Promise<{ css: Record<string, string>; rev: string }> {
     const installed = await request<SaveReply>('/api/font-install', { roles: roleIds.join(','), resourceOnly: true, canvasRev: ctx.rev });
-    const css: Record<string, string> = {};
-    for (const roleId of roleIds) {
-      const response = await fetchImpl(`/css/${roleId}.css`, { cache: 'no-store' });
-      if (!response.ok) throw new Error('字体样式无法读取');
-      css[roleId] = await response.text();
+    try {
+      const css: Record<string, string> = {};
+      for (const roleId of roleIds) {
+        const response = await fetchImpl(`/css/${roleId}.css`, { cache: 'no-store' });
+        if (!response.ok) throw new HttpError('字体样式无法读取', response.status);
+        css[roleId] = await response.text();
+      }
+      return { css, rev: installed.canvasRev };
+    } catch (error) {
+      throw attachSavedRev(error, installed.canvasRev);
     }
-    return { css, rev: installed.canvasRev };
   }
 
   async function uploadImage(file: File, ctx: { rev: string }): Promise<{ image: ProjectImage; rev: string }> {
@@ -160,7 +213,7 @@ export function createLocalStore(boot: LocalBoot, options: LocalStoreOptions = {
       headers: { 'Content-Type': 'application/octet-stream', 'X-Popost-Canvas-Rev': ctx.rev },
       body: file,
     });
-    const data = (await response.json()) as ServerReply & { asset: { path: string }; width: number; height: number; canvasRev: string };
+    const data = await readJsonSafe<ServerReply & { asset: { path: string }; width: number; height: number; canvasRev: string }>(response);
     if (!response.ok || data.ok === false) throw new HttpError(data.error || `HTTP ${response.status}`, response.status);
     return { image: { src: '/' + data.asset.path, name: file.name, width: data.width, height: data.height }, rev: data.canvasRev };
   }
@@ -170,18 +223,13 @@ export function createLocalStore(boot: LocalBoot, options: LocalStoreOptions = {
     try {
       const response = await fetchImpl(EXPORT_ALL_URL, { cache: 'no-store' });
       if (!response.ok) {
-        let message: string | undefined;
-        try {
-          message = ((await response.json()) as ServerReply).error;
-        } catch {
-          /* body is not JSON */
-        }
-        throw new Error(message || '下载失败');
+        const data = await readJsonSafe<ServerReply>(response);
+        throw new HttpError(data.error || '下载失败', response.status);
       }
       saveBlob(await response.blob(), IMAGES_ZIP_NAME);
       return { rev: saved.rev };
     } catch (error) {
-      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { savedRev: saved.rev });
+      throw attachSavedRev(error, saved.rev);
     }
   }
 

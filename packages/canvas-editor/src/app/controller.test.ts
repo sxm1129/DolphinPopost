@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ConflictError } from '../contracts';
-import type { EditorSnapshot, HostParams, Notice } from '../contracts';
+import type { DocStore, EditorSnapshot, HostParams, Notice } from '../contracts';
 import { DownloadError } from '../host/download';
 import { createEditorController, ERROR_NO_PAGES } from './index';
 import type { EditorHandle } from './index';
@@ -603,6 +603,191 @@ describe('save', () => {
     await c.save();
     expect(c.getSnapshot().saveState).toBe('saved');
   });
+
+  it('runs validateSource before calling store.save and fails closed on unsafe or invalid HTML', async () => {
+    const { c, store, notices } = await setup();
+    const title = idByAttr(c, 'title');
+    c.apply({ kind: 'setInnerHTML', id: title, html: '<img src="x" onerror="alert(1)">' });
+    await c.save();
+    expect(store.saves).toHaveLength(0);
+    expect(c.getSnapshot().saveState).toBe('error');
+    expect(notices.at(-1)).toEqual({ kind: 'error', key: 'saveFailed', detail: 'unsafe' });
+
+    c.apply({ kind: 'replaceDocument', source: '<p>no slide here</p>' });
+    await c.save({ force: true });
+    expect(store.saves).toHaveLength(0);
+    expect(c.getSnapshot().saveState).toBe('error');
+    expect(notices.at(-1)).toEqual({ kind: 'error', key: 'saveFailed', detail: 'no-slide' });
+  });
+
+  it('adopts savedRev when save throws after committing (including force save)', async () => {
+    const { c, store, notices } = await setup({ mode: 'local' });
+    c.apply({ kind: 'setStyle', id: idByAttr(c, 'title'), props: { color: 'blue' } });
+    store.saveError = Object.assign(new Error('follow-up GET 502'), { savedRev: 'rev-post' });
+    await c.save();
+    expect(c.getSnapshot().conflict).toBe(false);
+    expect(c.getSnapshot().saveState).toBe('saved');
+    expect(notices.at(-1)).toEqual({ kind: 'error', key: 'saveFailed', detail: 'follow-up GET 502' });
+
+    // Force save when already conflicted also adopts savedRev and clears conflict.
+    c.apply({ kind: 'setStyle', id: idByAttr(c, 'title'), props: { color: 'green' } });
+    await c.externalChange();
+    expect(c.getSnapshot().conflict).toBe(true);
+    store.rev = 'rev-post';
+    store.saveError = Object.assign(new Error('follow-up GET 503'), { savedRev: 'rev-force' });
+    await c.save({ force: true });
+    expect(store.saves.at(-1)).toMatchObject({ rev: 'rev-post', force: true });
+    expect(c.getSnapshot().conflict).toBe(false);
+    expect(c.getSnapshot().saveState).toBe('saved');
+
+    store.saveError = null;
+    c.apply({ kind: 'setStyle', id: idByAttr(c, 'title'), props: { color: 'pink' } });
+    await c.save();
+    expect(store.saves.at(-1)!.rev).toBe('rev-force');
+  });
+});
+
+describe('uploadImage and concurrency', () => {
+  const makeFile = () => new File(['png'], 'pic.png', { type: 'image/png' });
+
+  it('serializes uploadImage with save without poisoning the queue on failure', async () => {
+    const { c, store } = await setup({ mode: 'local' });
+    const uploadRevs: string[] = [];
+    let releaseSave!: () => void;
+    store.saveGate = new Promise((r) => (releaseSave = r));
+    const s = store as DocStore;
+    s.uploadImage = async (_file, ctx) => {
+      uploadRevs.push(ctx.rev);
+      return { image: { src: '/assets/pic.png', name: 'pic.png' }, rev: '3' };
+    };
+
+    c.apply({ kind: 'setStyle', id: idByAttr(c, 'title'), props: { color: 'blue' } });
+    const saveP = c.save();
+    const uploadP = c.uploadImage!(makeFile());
+    // uploadImage must wait until the in-flight save finishes and advances rev to '2'.
+    expect(uploadRevs).toEqual([]);
+    releaseSave();
+    await Promise.all([saveP, uploadP]);
+    expect(uploadRevs).toEqual(['2']);
+
+    // Next save must use rev '3' returned by uploadImage.
+    store.saveGate = null;
+    store.rev = '3';
+    c.apply({ kind: 'setStyle', id: idByAttr(c, 'title'), props: { color: 'green' } });
+    await c.save();
+    expect(store.saves.at(-1)!.rev).toBe('3');
+    expect(c.getSnapshot().saveState).toBe('saved');
+
+    // A failing uploadImage must not poison the queue for subsequent saves.
+    s.uploadImage = async () => {
+      throw new Error('upload failed');
+    };
+    await expect(c.uploadImage!(makeFile())).rejects.toThrow('upload failed');
+    c.apply({ kind: 'setStyle', id: idByAttr(c, 'title'), props: { color: 'pink' } });
+    await c.save();
+    expect(store.saves.at(-1)!.rev).toBe('4');
+    expect(c.getSnapshot().saveState).toBe('saved');
+  });
+
+  it('handles uploadImage 409 as conflict without overwriting rev, and adopts savedRev on non-409 error', async () => {
+    const { c, store } = await setup({ mode: 'local' });
+    const s = store as DocStore;
+    s.uploadImage = async () => {
+      throw Object.assign(new ConflictError('stale upload'), { savedRev: 'bad-conflict-rev' });
+    };
+    await expect(c.uploadImage!(makeFile())).rejects.toThrow('stale upload');
+    expect(c.getSnapshot()).toMatchObject({ conflict: true, saveState: 'dirty' });
+
+    // Resolving via force save must still send the pre-conflict rev '1', not 'bad-conflict-rev'.
+    store.rev = '1';
+    c.apply({ kind: 'setStyle', id: idByAttr(c, 'title'), props: { color: 'blue' } });
+    await c.save({ force: true });
+    expect(store.saves.at(-1)).toMatchObject({ rev: '1', force: true });
+
+    // Non-409 error carrying savedRev advances rev for the next save.
+    s.uploadImage = async () => {
+      throw Object.assign(new Error('response lost'), { savedRev: '99' });
+    };
+    await expect(c.uploadImage!(makeFile())).rejects.toThrow('response lost');
+    expect(c.getSnapshot().conflict).toBe(false);
+    store.rev = '99';
+    c.apply({ kind: 'setStyle', id: idByAttr(c, 'title'), props: { color: 'green' } });
+    await c.save();
+    expect(store.saves.at(-1)!.rev).toBe('99');
+  });
+
+  it('guards uploadImage against dispose while queued or in flight', async () => {
+    const { c, store } = await setup({ mode: 'local' });
+    let releaseSave!: () => void;
+    store.saveGate = new Promise((r) => (releaseSave = r));
+    const uploadSpy = vi.fn(async () => ({ image: { src: '/assets/a.png', name: 'a.png' }, rev: '77' }));
+    (store as DocStore).uploadImage = uploadSpy;
+
+    c.apply({ kind: 'setStyle', id: idByAttr(c, 'title'), props: { color: 'blue' } });
+    const saveP = c.save();
+    const queuedUpload = c.uploadImage!(makeFile());
+    c.dispose();
+    releaseSave();
+    await saveP;
+    await expect(queuedUpload).rejects.toThrow('disposed');
+    expect(uploadSpy).not.toHaveBeenCalled();
+
+    const env2 = await setup({ mode: 'local' });
+    let releaseUpload!: () => void;
+    (env2.store as DocStore).uploadImage = async () => {
+      await new Promise<void>((r) => (releaseUpload = r));
+      throw new ConflictError('late 409');
+    };
+    const inFlight = env2.c.uploadImage!(makeFile());
+    await flush();
+    env2.c.dispose();
+    releaseUpload();
+    await expect(inFlight).rejects.toThrow('late 409');
+    expect(env2.c.getSnapshot().conflict).toBe(false);
+  });
+});
+
+describe('loadDocument race safety', () => {
+  it('ignores an earlier slower load resolving or rejecting after a newer load', async () => {
+    const { c, store } = await setup({ start: false });
+    const resolvers: Array<{ resolve: (doc: { content: string; rev: string; name: string; path: string }) => void; reject: (err: Error) => void }> = [];
+    store.load = () =>
+      new Promise((resolve, reject) => {
+        resolvers.push({ resolve, reject });
+      });
+
+    const first = c.start();
+    const second = c.reload();
+    expect(resolvers).toHaveLength(2);
+
+    // Newer load finishes first with rev '20'.
+    resolvers[1]!.resolve({ content: DOC.replace('Hello', 'Newest'), rev: '20', name: 'New', path: 'p1.html' });
+    await second;
+    expect(c.index().source).toContain('Newest');
+    expect(c.getSnapshot()).toMatchObject({ docState: 'ready', name: 'New' });
+
+    // Stale first load resolves late with rev '1' — must be ignored.
+    resolvers[0]!.resolve({ content: DOC.replace('Hello', 'Stale'), rev: '1', name: 'Old', path: 'p1.html' });
+    await first;
+    expect(c.index().source).toContain('Newest');
+    expect(c.getSnapshot()).toMatchObject({ docState: 'ready', name: 'New' });
+
+    // Verify rev remained '20' (not overwritten by '1').
+    store.rev = '20';
+    c.apply({ kind: 'setStyle', id: idByAttr(c, 'title'), props: { color: 'blue' } });
+    await c.save();
+    expect(store.saves.at(-1)!.rev).toBe('20');
+
+    // Stale rejection after a newer load must not flip docState to error.
+    const r3 = c.reload();
+    const r4 = c.reload();
+    resolvers[3]!.resolve({ content: DOC.replace('Hello', 'Latest'), rev: '22', name: 'Latest', path: 'p1.html' });
+    await r4;
+    resolvers[2]!.reject(new Error('stale failure'));
+    await r3;
+    expect(c.getSnapshot()).toMatchObject({ docState: 'ready', name: 'Latest' });
+    expect(c.index().source).toContain('Latest');
+  });
 });
 
 describe('reset and code panel', () => {
@@ -771,6 +956,72 @@ describe('fonts', () => {
     await c.applyFont('nope', [idByAttr(c, 'title')]);
     expect(notices.at(-1)!.key).toBe('fontFailed');
     expect(c.getSnapshot().canUndo).toBe(false);
+  });
+
+  it('serializes applyFont with save, handles 409 without clobbering rev, adopts savedRev, and checks disposed', async () => {
+    const { c, store, notices } = await setup({ mode: 'local' });
+    const title = idByAttr(c, 'title');
+    const fontRevs: string[] = [];
+    let releaseSave!: () => void;
+    store.saveGate = new Promise((r) => (releaseSave = r));
+    store.fontCSS = async (roleIds, ctx) => {
+      fontRevs.push(ctx.rev);
+      return { css: Object.fromEntries(roleIds.map((id) => [id, `/* ${id} */`])), rev: '10' };
+    };
+
+    c.apply({ kind: 'setStyle', id: title, props: { color: 'blue' } });
+    const saveP = c.save();
+    const fontP = c.applyFont('inter', [title]);
+    await flush();
+    expect(fontRevs).toEqual([]);
+    releaseSave();
+    await Promise.all([saveP, fontP]);
+    expect(fontRevs).toEqual(['2']);
+
+    // Next save must carry rev '10'.
+    store.saveGate = null;
+    store.rev = '10';
+    await c.save();
+    expect(store.saves.at(-1)!.rev).toBe('10');
+
+    // 409 sets conflict without overwriting rev or poisoning the queue or emitting fontFailed.
+    const fontFailedBefore = notices.filter((n) => n.key === 'fontFailed').length;
+    store.fontCSS = async () => {
+      throw Object.assign(new ConflictError('font conflict'), { savedRev: 'bad-font-rev' });
+    };
+    await c.applyFont('inter', [title]);
+    expect(c.getSnapshot()).toMatchObject({ conflict: true, saveState: 'dirty' });
+    expect(notices.filter((n) => n.key === 'fontFailed')).toHaveLength(fontFailedBefore);
+    c.apply({ kind: 'setStyle', id: title, props: { color: 'green' } });
+    await c.save({ force: true });
+    expect(store.saves.at(-1)!.rev).toBe('11');
+
+    // Non-409 fontCSS error carrying savedRev advances rev for the next save.
+    store.fontCSS = async () => {
+      throw Object.assign(new Error('css fetch 502'), { savedRev: '42' });
+    };
+    await c.applyFont('inter', [title]);
+    expect(c.getSnapshot().conflict).toBe(false);
+    expect(notices.at(-1)).toEqual({ kind: 'error', key: 'fontFailed', detail: 'css fetch 502' });
+    store.rev = '42';
+    c.apply({ kind: 'setStyle', id: title, props: { color: 'pink' } });
+    await c.save();
+    expect(store.saves.at(-1)!.rev).toBe('42');
+
+    // Disposed while fontCSS is in flight must not mutate conflict or emit notices.
+    const env2 = await setup({ mode: 'local' });
+    let releaseFont!: () => void;
+    env2.store.fontCSS = async () => {
+      await new Promise<void>((r) => (releaseFont = r));
+      throw new ConflictError('late font 409');
+    };
+    const pending = env2.c.applyFont('inter', [idByAttr(env2.c, 'title')]);
+    await flush();
+    env2.c.dispose();
+    releaseFont();
+    await pending;
+    expect(env2.c.getSnapshot().conflict).toBe(false);
+    expect(env2.notices).toHaveLength(0);
   });
 });
 

@@ -189,10 +189,40 @@ describe('setAttr', () => {
     }
   });
 
-  it('never sends dangerous attribute values to the live frame', () => {
+  it('rejects srcdoc and dangerous URL values (including obfuscated schemes and srcset)', () => {
     const s = session('<a href="x">t</a>');
-    const r = run(s, { kind: 'setAttr', id: s.byTag('a').id, name: 'href', value: ' JaVa\nScript:alert(1)' });
-    expect(r.live).toEqual([{ kind: 'attr', id: s.byTag('a').id, name: 'href', value: null }]);
+    const id = s.byTag('a').id;
+    expectEditError(() => s.apply({ kind: 'setAttr', id, name: 'srcdoc', value: '<p>x</p>' }), 'invalid-op');
+    expectEditError(() => s.apply({ kind: 'setAttr', id, name: 'srcdoc', value: null }), 'invalid-op');
+    const badUrls = [
+      ' JaVa\nScript:alert(1)',
+      'vb\tscript:msgbox(1)',
+      '\u0001javascript:alert(1)',
+      'data: text/html,<script>1</script>',
+      '&#106;ava&#x09;script&colon;alert(1)',
+      'data&#58;&#x09;text/html;base64,PHNjcmlwdD4=',
+    ];
+    for (const attr of ['href', 'src', 'action', 'formaction', 'poster', 'xlink:href']) {
+      for (const bad of badUrls) {
+        expectEditError(() => s.apply({ kind: 'setAttr', id, name: attr, value: bad }), 'invalid-op');
+      }
+    }
+    for (const badSrcset of [
+      'ok.png 1x, javascript:alert(1) 2x',
+      'ja\tvascript:alert(1) 1x',
+      'data:text/html,hi 1x',
+      'data: text/html,hi 1x',
+      'vbscript:msgbox(1) 1x',
+      'ok\u0001.png 1x',
+      '&#106;avascript:alert(1) 1x',
+    ]) {
+      expectEditError(() => s.apply({ kind: 'setAttr', id, name: 'srcset', value: badSrcset }), 'invalid-op');
+    }
+    // Safe values and removing URL/srcset attributes remain allowed.
+    run(s, { kind: 'setAttr', id, name: 'src', value: 'data:image/png;base64,AAAA' });
+    run(s, { kind: 'setAttr', id, name: 'srcset', value: 'data:image/png;base64,AAAA 1x, https://example.com/b.png 2x' });
+    run(s, { kind: 'setAttr', id, name: 'srcset', value: null });
+    expect(s.source()).toBe('<a href="x" src="data:image/png;base64,AAAA">t</a>');
   });
 
   it('keeps the element id', () => {

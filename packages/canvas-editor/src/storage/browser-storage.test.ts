@@ -115,4 +115,44 @@ describe('browser-storage', () => {
     await expect(s.flushStorage()).resolves.toBeUndefined();
     window.removeEventListener('popost-storage-error', listener);
   });
+
+  it('retries initStorage after a transient open failure and allows concurrent callers to recover', async () => {
+    const s = await freshModule();
+    const openSpy = vi.spyOn(indexedDB, 'open').mockImplementationOnce(() => {
+      const req = { error: new Error('transient open error') } as unknown as IDBOpenDBRequest;
+      queueMicrotask(() => req.onerror?.(new Event('error')));
+      return req;
+    });
+    try {
+      const first = s.initStorage();
+      const concurrent = s.initStorage();
+      await expect(first).rejects.toThrow('transient open error');
+      await expect(concurrent).rejects.toThrow('transient open error');
+      await expect(s.initStorage()).resolves.toBeUndefined();
+      s.writeStored('recovered', { ok: true });
+      await s.flushStorage();
+      expect(await rawRead('recovered')).toEqual({ ok: true });
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it('closes the opened database and retries initStorage when loadAllRecords fails', async () => {
+    const s = await freshModule();
+    const closeSpy = vi.spyOn(IDBDatabase.prototype, 'close');
+    const cursorSpy = vi.spyOn(IDBObjectStore.prototype, 'openCursor').mockImplementationOnce(() => {
+      throw new Error('scan aborted');
+    });
+    try {
+      await expect(s.initStorage()).rejects.toThrow('scan aborted');
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      await expect(s.initStorage()).resolves.toBeUndefined();
+      s.writeStored('after-abort', 42);
+      await s.flushStorage();
+      expect(await rawRead('after-abort')).toBe(42);
+    } finally {
+      cursorSpy.mockRestore();
+      closeSpy.mockRestore();
+    }
+  });
 });

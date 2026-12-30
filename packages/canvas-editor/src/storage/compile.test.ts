@@ -145,4 +145,36 @@ describe('splitProject', () => {
     const id = splitProject('<div class="slide"></div>', { ...ctx, newPageId: undefined })[0]!.id;
     expect(id).toMatch(/^p-[0-9a-f]{12}$/);
   });
+
+  it('falls back cleanly when page dimensions are NaN, non-finite, zero, negative, or blank', () => {
+    const content =
+      '<div class="slide" data-popost-page="p1" data-popost-width="abc" data-popost-height="-100"></div>' +
+      '<div class="slide" data-popost-page="p2" data-popost-width="Infinity" data-popost-height="0"></div>' +
+      '<div class="slide" data-popost-page="p3" data-popost-width="   " data-popost-height="-Infinity"></div>' +
+      '<div class="slide" data-popost-page="p4" data-popost-width="NaN" data-popost-height="200.5"></div>';
+    const pages = splitProject(content, {
+      ...ctx,
+      previousPages: [
+        { id: 'p1', width: 800, height: 900 },
+        { id: 'p2', width: Number.NaN, height: 0 },
+      ],
+    });
+    expect(pages.map((p) => [p.id, p.width, p.height])).toEqual([
+      ['p1', 800, 900],
+      ['p2', 1080, 1350],
+      ['p3', 1080, 1350],
+      ['p4', 1080, 200.5],
+    ]);
+    expect(pages[0]!.html).toContain('data-popost-width="800"');
+    expect(pages[0]!.html).toContain('data-popost-height="900"');
+    expect(pages[0]!.html).toContain('width: 800px; height: 900px');
+    expect(pages[1]!.html).toContain('data-popost-width="1080"');
+    expect(pages[1]!.html).toContain('data-popost-height="1350"');
+  });
+
+  it('throws when no positive finite width or height can be resolved', () => {
+    expect(() => splitProject('<div class="slide" data-popost-width="abc"></div>', { previousPages: [], defaultSize: { width: Number.NaN, height: 1350 } })).toThrow('无效的页面宽度');
+    expect(() => splitProject('<div class="slide"></div>', { previousPages: [], defaultSize: { width: 1080, height: 0 } })).toThrow('无效的页面高度');
+    expect(() => splitProject('<div class="slide" data-popost-height="-5"></div>', { previousPages: [], defaultSize: { width: 1080, height: Number.POSITIVE_INFINITY } })).toThrow('无效的页面高度');
+  });
 });

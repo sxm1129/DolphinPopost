@@ -31,21 +31,145 @@ const attempt = async <T>(fn: () => T | Promise<T>): Promise<Outcome<T>> => {
 
 const parse = (html: string): Document => new DOMParser().parseFromString(html, 'text/html');
 
-/** Elements the editor's static-document contract (`validateDeck`) refuses; a page that has them is exported without. */
-const FORBIDDEN = 'script,iframe,object,embed,base,form,meta[http-equiv]';
-const SCRIPT_URL = /^\s*javascript:/i;
+/**
+ * Elements and attributes refused by `validateDeck` / `editor/sanitize.ts`; pages are exported without them.
+ * External `http(s):` / `//` URLs in `src`, `href`, `poster`, and CSS `url(...)` are intentionally preserved here so
+ * `compileProject` can reject them with its external-resource error instead of silently dropping them.
+ */
+const FORBIDDEN = 'script,iframe,object,embed,applet,base,form,meta[http-equiv]';
+const ACTIVE_ATTRS = new Set(['srcdoc', 'formaction', 'action']);
+const URL_ATTRS = new Set(['href', 'src', 'xlink:href', 'poster']);
+const EXTERNAL_CHECK_SKIP = new Set(['href', 'src', 'poster']);
+const UNSAFE_PROTOCOL = /^(javascript|vbscript|data):/i;
+const SAFE_DATA_IMAGE = /^data:image\/(?:png|jpeg|jpg|gif|webp);/i;
+const SAFE_CSS_DATA_URL =
+  /^data:(?:image\/(?:png|jpeg|jpg|gif|webp)|font\/(?:woff2?|ttf|otf|eot)|application\/(?:font-woff2?|x-font-(?:ttf|otf|woff)|vnd\.ms-fontobject));/i;
+const EXTERNAL_URL = /^(https?:)?\/\//i;
+
+const decodeHtmlEntities = (raw: string): string =>
+  raw.replace(/&#x([0-9a-f]+);?|&#(\d+);?|&(colon|tab|newline|amp);/gi, (match, hex: string | undefined, dec: string | undefined, named: string | undefined) => {
+    if (hex !== undefined || dec !== undefined) {
+      const code = parseInt(hex ?? dec!, hex !== undefined ? 16 : 10);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    }
+    const key = named!.toLowerCase();
+    if (key === 'colon') return ':';
+    if (key === 'tab') return '\t';
+    if (key === 'newline') return '\n';
+    if (key === 'amp') return '&';
+    return match;
+  });
+
+const normalizeUrl = (raw: string): string => decodeHtmlEntities(raw).replace(/[\u0000-\u0020\u007f]+/g, '');
+
+const isUnsafeUrl = (raw: string, rejectExternal: boolean): boolean => {
+  const norm = normalizeUrl(raw);
+  if (!norm) return false;
+  if (rejectExternal && EXTERNAL_URL.test(norm)) return true;
+  return UNSAFE_PROTOCOL.test(norm) && !SAFE_DATA_IMAGE.test(norm);
+};
+
+const isUnsafeCssUrl = (raw: string): boolean => {
+  const norm = normalizeUrl(raw);
+  if (!norm) return false;
+  return UNSAFE_PROTOCOL.test(norm) && !SAFE_CSS_DATA_URL.test(norm);
+};
+
+const splitSrcset = (raw: string): string[] => {
+  const out: string[] = [];
+  let i = 0;
+  while (i < raw.length) {
+    while (i < raw.length && /[\s,]/.test(raw[i]!)) i++;
+    if (i >= raw.length) break;
+    const start = i;
+    let seenDataComma = false;
+    let urlEnd = start;
+    while (urlEnd < raw.length && !/\s/.test(raw[urlEnd]!)) {
+      if (raw[urlEnd] === ',') {
+        if (/^data:/i.test(raw.slice(start, urlEnd)) && !seenDataComma) {
+          seenDataComma = true;
+          urlEnd++;
+          continue;
+        }
+        break;
+      }
+      urlEnd++;
+    }
+    if (seenDataComma && (urlEnd === raw.length || /\s/.test(raw[urlEnd]!)) && raw[urlEnd - 1] === ',') {
+      i = urlEnd;
+      continue;
+    }
+    let end = urlEnd;
+    while (end < raw.length && raw[end] !== ',') end++;
+    out.push(raw.slice(start, end).trim());
+    i = end + 1;
+  }
+  return out;
+};
+
+const cleanSrcset = (raw: string): string => {
+  const kept: string[] = [];
+  for (const part of splitSrcset(raw)) {
+    const match = part.match(/^(\S+)([\s\S]*)$/);
+    if (!match) continue;
+    const candidateUrl = match[1]!;
+    if (/[\u0000-\u001f\u007f]/.test(candidateUrl) || isUnsafeUrl(candidateUrl, true)) continue;
+    kept.push(part);
+  }
+  return kept.join(', ');
+};
+
+const cleanCss = (css: string): string =>
+  css
+    .replace(/@import[^;]*;?/gi, '')
+    .replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi, (all, dq: string | undefined, sq: string | undefined, bare: string | undefined) =>
+      isUnsafeCssUrl(dq ?? sq ?? bare ?? '') ? '' : all,
+    )
+    .replace(/expression\([^)]*\)|(?:javascript|vbscript):[^;]*/gi, '');
+
+const sanitizeRoot = (root: ParentNode): void => {
+  root.querySelectorAll(FORBIDDEN).forEach((node) => node.remove());
+  for (const element of root.querySelectorAll('*')) {
+    const tag = element.tagName.toLowerCase();
+    if (tag === 'style') {
+      for (const name of element.getAttributeNames()) {
+        const lower = name.toLowerCase();
+        if (lower !== 'id' && lower !== 'type' && lower !== 'media' && !lower.startsWith('data-')) {
+          element.removeAttribute(name);
+        }
+      }
+      const raw = element.textContent ?? '';
+      const cleaned = cleanCss(raw);
+      if (cleaned !== raw) element.textContent = cleaned;
+    } else {
+      for (const name of element.getAttributeNames()) {
+        const lower = name.toLowerCase();
+        const value = element.getAttribute(name) ?? '';
+        if (lower.startsWith('on') || ACTIVE_ATTRS.has(lower)) {
+          element.removeAttribute(name);
+        } else if (lower === 'srcset') {
+          const cleaned = cleanSrcset(value);
+          if (cleaned) element.setAttribute(name, cleaned);
+          else element.removeAttribute(name);
+        } else if (lower === 'style') {
+          const cleaned = cleanCss(value);
+          if (cleaned !== value) element.setAttribute(name, cleaned);
+        } else if (URL_ATTRS.has(lower) && isUnsafeUrl(value, !EXTERNAL_CHECK_SKIP.has(lower))) {
+          element.removeAttribute(name);
+        }
+      }
+    }
+    if (tag === 'template') {
+      const content = (element as HTMLTemplateElement).content;
+      if (content) sanitizeRoot(content);
+    }
+  }
+};
 
 /** The page without active content: what the editor accepts as a deck. */
 const stripActive = (html: string): string => {
   const doc = parse(html);
-  doc.querySelectorAll(FORBIDDEN).forEach((node) => node.remove());
-  for (const element of doc.querySelectorAll('*')) {
-    for (const name of element.getAttributeNames()) {
-      const value = element.getAttribute(name) ?? '';
-      const url = name === 'href' || name === 'src' || name === 'xlink:href' || name === 'poster';
-      if (/^on/i.test(name) || (url && SCRIPT_URL.test(value))) element.removeAttribute(name);
-    }
-  }
+  sanitizeRoot(doc);
   return '<!doctype html>' + doc.documentElement.outerHTML;
 };
 

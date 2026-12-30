@@ -6,11 +6,13 @@ import { createEditorController } from '../app';
 import { FakeFrame, FakeStore, flush } from '../app/fakes';
 import type { HostParams } from '../contracts';
 import { dismissTop, hasDismissable } from './dismiss';
+import { ExportPanel } from './ExportPanel';
 import { FormatToolbar } from './FormatToolbar';
 import { specifiedBoxLayout } from './frame-dom';
+import * as projectTools from '../host/project-tools';
 import { I18nProvider } from './i18n';
 import { parseColorWithAlpha, toHexWithAlpha } from './logic/colors';
-import { preservedBackground } from './PageResize';
+import { PageResize, preservedBackground } from './PageResize';
 import { ColorSwatches } from './panels/ColorSwatches';
 import { Topbar } from './Topbar';
 import { ToastProvider } from './toasts';
@@ -356,5 +358,150 @@ describe('Canvas Editor UX P2 regressions', () => {
     } finally {
       iframe.remove();
     }
+  });
+
+  it('PageResize cancel, unmount, or page change during pending decode does not commit stale resize state', async () => {
+    const controller = createEditorController({ store: new FakeStore(), frame: new FakeFrame(), params: PARAMS });
+    await controller.start();
+    await flush();
+    const pageId = controller.getSnapshot().currentPageId!;
+    const frameNode = document.createElement('iframe');
+    frameNode.id = 'frame';
+    frameNode.srcdoc = `<!doctype html><html><body><div data-pp-id="${pageId}" style="background-image:url('https://example.com/bg.jpg');background-size:cover;background-position:50% 50%;width:600px;height:600px;"></div></body></html>`;
+    document.body.append(frameNode);
+    const applyBatchSpy = vi.spyOn(controller, 'applyBatch');
+    const OriginalImage = globalThis.Image;
+    let resolveDecode!: () => void;
+    class DeferredImage {
+      naturalWidth = 1000;
+      naturalHeight = 1000;
+      src = '';
+      decode = () => new Promise<void>((resolve) => { resolveDecode = resolve; });
+    }
+    vi.stubGlobal('Image', DeferredImage);
+    const onClose = vi.fn();
+    try {
+      // Cancel while decode is pending (even if parent does not unmount synchronously).
+      await act(async () => {
+        root.render(
+          <I18nProvider lang="en">
+            <PageResize request={{ pageId, width: 400, height: 400 }} controller={controller} scale={1} onClose={onClose} />
+          </I18nProvider>,
+        );
+      });
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('.page-resize-actions .btn.primary')!.click();
+      });
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('.page-resize-actions .btn:not(.primary)')!.click();
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        resolveDecode();
+        await flush();
+      });
+      expect(applyBatchSpy).not.toHaveBeenCalled();
+      expect(onClose).toHaveBeenCalledTimes(1);
+
+      // Unmount while decode is pending.
+      onClose.mockClear();
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('.page-resize-actions .btn.primary')!.click();
+      });
+      await act(async () => {
+        root.render(<div />);
+      });
+      await act(async () => {
+        resolveDecode();
+        await flush();
+      });
+      expect(applyBatchSpy).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Switch page while decode is pending.
+      await act(async () => {
+        root.render(
+          <I18nProvider lang="en">
+            <PageResize request={{ pageId, width: 400, height: 400 }} controller={controller} scale={1} onClose={onClose} />
+          </I18nProvider>,
+        );
+      });
+      const origGetSnapshot = controller.getSnapshot.bind(controller);
+      const snapSpy = vi.spyOn(controller, 'getSnapshot');
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('.page-resize-actions .btn.primary')!.click();
+      });
+      snapSpy.mockImplementation(() => ({ ...origGetSnapshot(), currentPageId: 'other-page' }));
+      await act(async () => {
+        resolveDecode();
+        await flush();
+      });
+      expect(applyBatchSpy).not.toHaveBeenCalled();
+      expect(onClose).toHaveBeenCalledTimes(1);
+      snapSpy.mockRestore();
+    } finally {
+      vi.stubGlobal('Image', OriginalImage);
+      frameNode.remove();
+    }
+  });
+
+  it('ExportPanel ignores NaN/Infinity host progress and clamps out-of-range values', async () => {
+    const controller = createEditorController({ store: new FakeStore(), frame: new FakeFrame(), params: PARAMS });
+    await controller.start();
+    await flush();
+    vi.spyOn(projectTools, 'hostProject').mockReturnValue('proj-1');
+    vi.spyOn(projectTools, 'projectRequest').mockImplementation(() => new Promise(() => undefined));
+
+    const noop = () => undefined;
+    await act(async () => {
+      root.render(
+        <I18nProvider lang="en">
+          <ToastProvider>
+            <ExportPanel local={false} controller={controller} snap={controller.getSnapshot()} customName="Deck" onNameChange={noop} onClose={noop} />
+          </ToastProvider>
+        </I18nProvider>,
+      );
+    });
+
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('.export-start')!.click();
+    });
+
+    const sendProgress = async (completed: unknown, total: unknown, fraction: unknown) => {
+      await act(async () => {
+        window.dispatchEvent(new MessageEvent('message', {
+          source: window.parent,
+          origin: window.location.origin,
+          data: { source: 'popost-workspace', type: 'export-progress', id: 'proj-1', completed, total, fraction },
+        }));
+      });
+    };
+    const bar = () => document.querySelector<HTMLElement>('.export-start > i');
+    const label = () => document.querySelector<HTMLElement>('.export-start > span')?.textContent ?? '';
+
+    await sendProgress(1, 4, 0.5);
+    expect(bar()?.style.width).toBe('50%');
+    expect(label()).toContain('50%');
+    expect(label()).toContain('1/4');
+
+    // Non-finite messages must be ignored without corrupting the last valid progress.
+    await sendProgress(2, 4, Number.NaN);
+    await sendProgress(2, 4, Number.POSITIVE_INFINITY);
+    await sendProgress(Number.NEGATIVE_INFINITY, 4, 0.75);
+    await sendProgress(2, Number.POSITIVE_INFINITY, 0.75);
+    expect(bar()?.style.width).toBe('50%');
+    expect(label()).toContain('50%');
+    expect(label()).toContain('1/4');
+
+    // Out-of-range finite values clamp to [0, 1] and [0, total].
+    await sendProgress(-3, 4, -0.5);
+    expect(bar()?.style.width).toBe('0%');
+    expect(label()).toContain('0%');
+    expect(label()).toContain('0/4');
+
+    await sendProgress(9, 4, 1.8);
+    expect(bar()?.style.width).toBe('100%');
+    expect(label()).toContain('100%');
+    expect(label()).toContain('4/4');
   });
 });
