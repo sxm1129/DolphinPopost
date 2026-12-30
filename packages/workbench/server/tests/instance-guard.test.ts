@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expect, it } from 'vitest';
+import { createRecipeForPreset } from '../../shared/recipe.ts';
 import { trackAt, type EditTrack } from '../../shared/types.ts';
 import { detectTools } from '../config.ts';
 import { hasEditablePixels, muxEdit } from '../instance-guard.ts';
@@ -262,4 +263,51 @@ assert not patch[32,143,3] and not patch[veto].any()
 print("ok")
 `, join(tools.repoRoot,'packages/workbench/tools')], { encoding: 'utf8' });
   expect(result.trim()).toBe('ok');
+});
+
+it('[Batch 6d] passes clean sourceClip to track_edit.py only when captionErase is enabled and ref-clip-clean.mp4 is non-empty', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'wb-clean-track-'));
+  try {
+    mkdirSync(join(cwd, 'inputs'), { recursive: true });
+    writeFileSync(join(cwd, 'inputs/ref-clip.mp4'), 'raw');
+    const cleanPath = join(cwd, 'inputs/ref-clip-clean.mp4');
+    const sent: Array<Record<string, unknown>> = [];
+    const runner = async (_cmd: string, args: readonly string[]) => {
+      sent.push(JSON.parse(args[2]!) as Record<string, unknown>);
+      return { code: 0, stdout: JSON.stringify(track), stderr: '' };
+    };
+    const baseJob = {
+      workDir: cwd,
+      trimStartSec: 4,
+      trimEndSec: 7,
+      editTarget: 'person' as const,
+      anchorStrategy: 'source_edit' as const,
+      editBox: { assetId: 'src', atSec: 4.5, x: .14, y: .15, w: .25, h: .72 },
+      assets: [{ id: 'src', role: 'ref_video' as const }],
+    } as JobRecord;
+    const enabledRecipe = createRecipeForPreset('portrait_swap');
+    enabledRecipe.captionErase.enabled = true;
+    const disabledRecipe = createRecipeForPreset('portrait_swap');
+    disabledRecipe.captionErase.enabled = false;
+
+    // Missing clean clip -> omit sourceClip (track_edit.py defaults to inputs/ref-clip.mp4)
+    await trackSelection({ ...baseJob, recipe: enabledRecipe }, { ...tools, vision: { python: 'python', model: '' } }, runner, new AbortController().signal);
+    expect(sent[0]).not.toHaveProperty('sourceClip');
+
+    // Empty clean clip -> omit sourceClip
+    writeFileSync(cleanPath, '');
+    await trackSelection({ ...baseJob, recipe: enabledRecipe }, { ...tools, vision: { python: 'python', model: '' } }, runner, new AbortController().signal);
+    expect(sent[1]).not.toHaveProperty('sourceClip');
+
+    // Non-empty clean clip + captionErase disabled -> omit sourceClip
+    writeFileSync(cleanPath, 'clean-bytes');
+    await trackSelection({ ...baseJob, recipe: disabledRecipe }, { ...tools, vision: { python: 'python', model: '' } }, runner, new AbortController().signal);
+    expect(sent[2]).not.toHaveProperty('sourceClip');
+
+    // Non-empty clean clip + captionErase enabled -> send allowlisted clean sourceClip
+    await trackSelection({ ...baseJob, recipe: enabledRecipe }, { ...tools, vision: { python: 'python', model: '' } }, runner, new AbortController().signal);
+    expect(sent[3]?.sourceClip).toBe('inputs/ref-clip-clean.mp4');
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });

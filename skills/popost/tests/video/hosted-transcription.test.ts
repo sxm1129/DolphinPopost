@@ -143,6 +143,224 @@ describe('the hosted transcriber', () => {
   it('keeps a confidence the platform gives and leaves out words without a time', () => {
     expect(rawTranscriptOf('en', [{ text: 'sure', start: 0, end: 0.2, confidence: 0.4 }, { text: '!', start: 0.2, end: 0.3 }]).words).toEqual([{ text: ' sure!', start: 0, end: 0.2, confidence: 0.4 }]);
   });
+
+  it('[Batch6d] reserves budget before concurrent submit, releases on explicit non-charge refusal, and holds on ambiguous or post-submit errors', async () => {
+    // 1) Two concurrent calls quoting 2 credits each against a Wallet(2): only one may submit.
+    const platform = fakePlatform();
+    let firstCreateStarted!: () => void;
+    const firstCreateSeen = new Promise<void>((r) => { firstCreateStarted = r; });
+    let releaseFirstCreate!: () => void;
+    const firstCreateGate = new Promise<void>((r) => { releaseFirstCreate = r; });
+    let creates = 0;
+    const rt = createTestRuntime({
+      env: ENV,
+      fetchHandler: async (req) => {
+        const url = new URL(req.url);
+        if (url.pathname.endsWith('/transcriptions') && req.method === 'POST') {
+          creates += 1;
+          if (creates === 1) {
+            firstCreateStarted();
+            await firstCreateGate;
+          }
+        }
+        return platform.handler(req);
+      },
+    });
+    await rt.fs.writeFile('/work/one.wav', wav({ seconds: 12 }));
+    await rt.fs.writeFile('/work/two.wav', wav({ seconds: 15 }));
+    const wallet = new Wallet(2);
+    const transcriber = hostedTranscriber(rt, wallet)!;
+    const outcomesPromise = Promise.allSettled([
+      transcriber.transcribe('/work/one.wav'),
+      transcriber.transcribe('/work/two.wav'),
+    ]);
+    await firstCreateSeen;
+    releaseFirstCreate();
+    const outcomes = await outcomesPromise;
+    expect(outcomes.map((o) => o.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(wallet.spent).toBe(2);
+    expect(platform.jobs.size).toBe(1);
+    expect(platform.sent.filter((s) => s.path.endsWith('/run'))).toHaveLength(1);
+
+    // 2) Explicit PopostApiError refusal on run releases the reservation back to the wallet.
+    const refusePlatform = fakePlatform();
+    const refuseRt = createTestRuntime({
+      env: ENV,
+      fetchHandler: async (req) => {
+        if (new URL(req.url).pathname.endsWith('/run')) {
+          return Response.json(
+            { success: false, data: null, error: { code: 'CREDIT_LIMIT_EXCEEDED', message: 'Not enough credits.' } },
+            { status: 402 },
+          );
+        }
+        return refusePlatform.handler(req);
+      },
+    });
+    await refuseRt.fs.writeFile('/work/refused.wav', wav({ seconds: 12 }));
+    const refuseWallet = new Wallet(2);
+    await expect(hostedTranscriber(refuseRt, refuseWallet)!.transcribe('/work/refused.wav')).rejects.toThrow(/Not enough credits|credit/i);
+    expect(refuseWallet.spent).toBe(0);
+    expect(refuseWallet.left).toBe(2);
+
+    // 3) Ambiguous submit error keeps the reservation held so another sound cannot overspend.
+    const amb = clocked({}, { cutRuns: [1, 2, 3], runningReads: 3 });
+    await amb.rt.fs.writeFile('/work/amb-a.wav', wav({ seconds: 12 }));
+    await amb.rt.fs.writeFile('/work/amb-b.wav', wav({ seconds: 12 }));
+    const ambWallet = new Wallet(2);
+    const ambTranscriber = hostedTranscriber(amb.rt, ambWallet)!;
+    await expect(ambTranscriber.transcribe('/work/amb-a.wav')).rejects.toBeInstanceOf(TranscriptionOutcomeUnknown);
+    expect(ambWallet.spent).toBe(2);
+    expect(ambWallet.left).toBe(0);
+    await expect(ambTranscriber.transcribe('/work/amb-b.wav')).rejects.toThrow('0 of the --max-credits 2 of this command are left');
+
+    // 4) Post-submit read failure keeps the reservation held.
+    let getReads = 0;
+    const pollFailPlatform = fakePlatform({ runningReads: 10 });
+    const pollFailRt = createTestRuntime({
+      env: ENV,
+      now: () => new Date(Date.UTC(2026, 10, 27)),
+      sleep: async () => undefined,
+      fetchHandler: async (req) => {
+        if (req.method === 'GET' && new URL(req.url).pathname.includes('/transcriptions/t-')) {
+          getReads += 1;
+          return Response.json(
+            { success: false, data: null, error: { code: 'UPSTREAM_ERROR', message: 'read failed' } },
+            { status: 502 },
+          );
+        }
+        return pollFailPlatform.handler(req);
+      },
+    });
+    await pollFailRt.fs.writeFile('/work/poll.wav', wav({ seconds: 12 }));
+    const pollWallet = new Wallet(2);
+    await expect(hostedTranscriber(pollFailRt, pollWallet)!.transcribe('/work/poll.wav')).rejects.toThrow();
+    expect(getReads).toBe(1);
+    expect(pollWallet.spent).toBe(2);
+    expect(pollWallet.left).toBe(0);
+
+    // 5) Retrying after a held ambiguous job that ended failed refunds the held reservation.
+    const failedAfterAmb = clocked({}, { cutRuns: [1, 2, 3], failRuns: [1], runningReads: 1 });
+    await failedAfterAmb.rt.fs.writeFile('/work/fail-amb.wav', wav({ seconds: 4 }));
+    const failAmbWallet = new Wallet(2);
+    const failAmbTranscriber = hostedTranscriber(failedAfterAmb.rt, failAmbWallet)!;
+    await expect(failAmbTranscriber.transcribe('/work/fail-amb.wav')).rejects.toBeInstanceOf(TranscriptionOutcomeUnknown);
+    expect(failAmbWallet.spent).toBe(1);
+    await expect(failAmbTranscriber.transcribe('/work/fail-amb.wav')).rejects.toThrow('failed; run the same command again to start a new one');
+    expect(failAmbWallet.spent).toBe(0);
+    expect(failAmbWallet.left).toBe(2);
+
+    // 6) R2: Attempt 1 ambiguous (job stayed 'created') -> Attempt 2 'created' succeeds: reconciles prior hold cleanly.
+    const makeCreatedStaysCreated = (chargeCredits: number, ambRuns: number) => {
+      let runHits = 0;
+      let jobState: 'created' | 'ready' = 'created';
+      const inner = fakePlatform({ price: () => 10 });
+      const rt = createTestRuntime({
+        env: ENV,
+        now: () => new Date(Date.UTC(2026, 10, 27)),
+        sleep: async () => undefined,
+        fetchHandler: async (req) => {
+          const url = new URL(req.url);
+          if (url.pathname.endsWith('/transcriptions') && req.method === 'POST') {
+            return Response.json({
+              success: true,
+              data: { id: 'j1', uploadUrl: jobState === 'created' ? 'https://uploads.example.test/transcriptions/j1' : null, state: jobState },
+              error: null,
+            });
+          }
+          if (url.pathname === '/api/open/v1/transcriptions/j1/run' && req.method === 'POST') {
+            runHits += 1;
+            if (runHits <= ambRuns * 3) return new Response('<html>origin timed out</html>', { status: 524 });
+            jobState = 'ready';
+            return Response.json({
+              success: true,
+              data: {
+                id: 'j1',
+                state: 'ready',
+                language: 'zh',
+                seconds: 4,
+                chargedCredits: chargeCredits,
+                words: [{ text: '你', start: 0.1, end: 0.3 }],
+              },
+              error: null,
+            });
+          }
+          if (url.pathname === '/api/open/v1/transcriptions/j1' && req.method === 'GET') {
+            return Response.json({
+              success: true,
+              data: {
+                id: 'j1',
+                state: jobState,
+                language: 'zh',
+                seconds: 4,
+                chargedCredits: chargeCredits,
+                words: [{ text: '你', start: 0.1, end: 0.3 }],
+              },
+              error: null,
+            });
+          }
+          return inner.handler(req);
+        },
+      });
+      return { rt, markReady: () => { jobState = 'ready'; } };
+    };
+
+    const stay1 = makeCreatedStaysCreated(7, 1);
+    await stay1.rt.fs.writeFile('/work/stay1.wav', wav({ seconds: 4 }));
+    const stay1Wallet = new Wallet(20);
+    const stay1Tx = hostedTranscriber(stay1.rt, stay1Wallet)!;
+    await expect(stay1Tx.transcribe('/work/stay1.wav')).rejects.toBeInstanceOf(TranscriptionOutcomeUnknown);
+    expect(stay1Wallet.spent).toBe(10);
+    await expect(stay1Tx.transcribe('/work/stay1.wav')).resolves.toMatchObject({ words: [{ text: '你' }] });
+    expect(stay1Wallet.spent).toBe(7);
+
+    // 7) R2: Attempt 1 ambiguous -> Attempt 2 'created' ambiguous (accumulates 20) -> Attempt 3 'ready': reconciles both holds to 7.
+    const stay2 = makeCreatedStaysCreated(7, 2);
+    await stay2.rt.fs.writeFile('/work/stay2.wav', wav({ seconds: 4 }));
+    const stay2Wallet = new Wallet(30);
+    const stay2Tx = hostedTranscriber(stay2.rt, stay2Wallet)!;
+    await expect(stay2Tx.transcribe('/work/stay2.wav')).rejects.toBeInstanceOf(TranscriptionOutcomeUnknown);
+    expect(stay2Wallet.spent).toBe(10);
+    await expect(stay2Tx.transcribe('/work/stay2.wav')).rejects.toBeInstanceOf(TranscriptionOutcomeUnknown);
+    expect(stay2Wallet.spent).toBe(20);
+    stay2.markReady();
+    await expect(stay2Tx.transcribe('/work/stay2.wav')).resolves.toMatchObject({ words: [{ text: '你' }] });
+    expect(stay2Wallet.spent).toBe(7);
+
+    // 8) R2: Attempt 1 ambiguous (10 held) -> Attempt 2 'created' explicit PopostApiError keeps 10 held and releases Attempt 2's 10.
+    let expHits = 0;
+    const expInner = fakePlatform({ price: () => 10 });
+    const expRt = createTestRuntime({
+      env: ENV,
+      now: () => new Date(Date.UTC(2026, 10, 27)),
+      sleep: async () => undefined,
+      fetchHandler: async (req) => {
+        const url = new URL(req.url);
+        if (url.pathname.endsWith('/transcriptions') && req.method === 'POST') {
+          return Response.json({
+            success: true,
+            data: { id: 'j1', uploadUrl: 'https://uploads.example.test/transcriptions/j1', state: 'created' },
+            error: null,
+          });
+        }
+        if (url.pathname === '/api/open/v1/transcriptions/j1/run' && req.method === 'POST') {
+          expHits += 1;
+          if (expHits <= 3) return new Response('<html>origin timed out</html>', { status: 524 });
+          return Response.json(
+            { success: false, data: null, error: { code: 'CREDIT_LIMIT_EXCEEDED', message: 'Not enough credits.' } },
+            { status: 402 },
+          );
+        }
+        return expInner.handler(req);
+      },
+    });
+    await expRt.fs.writeFile('/work/stay3.wav', wav({ seconds: 4 }));
+    const expWallet = new Wallet(20);
+    const expTx = hostedTranscriber(expRt, expWallet)!;
+    await expect(expTx.transcribe('/work/stay3.wav')).rejects.toBeInstanceOf(TranscriptionOutcomeUnknown);
+    expect(expWallet.spent).toBe(10);
+    await expect(expTx.transcribe('/work/stay3.wav')).rejects.toThrow(/Not enough credits|credit/i);
+    expect(expWallet.spent).toBe(10);
+  });
 });
 
 /** A runtime whose clock moves only when it sleeps: polls and progress lines are counted, not waited for. */

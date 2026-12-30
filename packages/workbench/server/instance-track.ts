@@ -3,6 +3,7 @@ import { editMarks, MAX_EDIT_MARKS, packMarks, type EditMark, type EditBox, type
 import type { ResolvedToolPaths } from './config.ts';
 import type { ChildRunner } from './pipeline.ts';
 import { hasEditablePixels } from './instance-guard.ts';
+import { effectiveSourceClipRel } from './source-edit.ts';
 import { validPlanes } from '../shared/subject-mask.ts';
 
 import { parseLastJsonObject } from './child-output.ts';
@@ -116,9 +117,10 @@ export async function trackSelection(job: JobRecord, tools: ResolvedToolPaths, r
   const timeout = AbortSignal.timeout(360000);
   let response: Awaited<ReturnType<ChildRunner>>;
   try {
+    const sourceClip = effectiveSourceClipRel(job);
     const allowExtendedTrack = Boolean(job.recipe) && (job.trimEndSec - job.trimStartSec) > 15 + 1e-6;
     response = await runner(tools.vision.python, ['-I', join(tools.repoRoot, 'packages/workbench/tools/track_edit.py'),
-      JSON.stringify({ target: job.editTarget, ...(allowExtendedTrack && { maxDurationSec: 60 }), ...(box
+      JSON.stringify({ target: job.editTarget, ...(sourceClip !== 'inputs/ref-clip.mp4' && { sourceClip }), ...(allowExtendedTrack && { maxDurationSec: 60 }), ...(box
         ? { ...relative(box), ...(portraitEdit && { portraitEdit: true }), ...(box.additional && { additional: box.additional.map(relative) }) }
         : { automatic: true }) })], {
       cwd: job.workDir, env: { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE,

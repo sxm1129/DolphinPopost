@@ -14,6 +14,8 @@ import { buildPage } from '../../src/video/compile/index';
 import { CUE_NAMES } from '../../src/video/page/contract';
 import { readSfxCatalogue, soundById, type SfxSound } from '../../src/video/sfx/catalogue';
 import { effectLevelProblems, type HeardEffect } from '../../src/video/sfx/levels';
+import { EFFECT_RECEIPT } from '../../src/video/music/provenance';
+import { getKept } from '../../src/video/sfx/library';
 import { layEffect, withEffectFiles } from '../../src/video/sfx/project';
 import type { Project } from '../../src/video/types';
 
@@ -302,5 +304,72 @@ describe('effects against the speech (the sound check)', () => {
     expect(effectLevelProblems(row(10), [], 30)).toEqual([]);
     expect(effectLevelProblems(row(11), [], 30).map((p) => [p.level, p.at])).toEqual([['warning', 'tracks']]);
     expect(effectLevelProblems(row(30), [], 30).length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('kept sounds (getKept)', () => {
+  it('[Batch6d] copies valid kept sounds (including ..-prefixed filenames) and rejects invalid names, path/symlink escapes, and sha256 mismatches', async () => {
+    const rt = await createDiskRuntime();
+    try {
+      const lib = path.join(rt.dir, 'lib');
+      const outside = path.join(rt.dir, 'outside');
+      const proj = path.join(rt.dir, 'proj');
+      await mkdir(lib, { recursive: true });
+      await mkdir(outside, { recursive: true });
+      await mkdir(proj, { recursive: true });
+      const diskRt = { ...rt, env: { ...rt.env, POPOST_SFX_LIBRARY: lib } };
+      const exists = async (p: string) => (await diskRt.fs.stat(p)) !== null;
+      const writeEntry = async (entryName: string, receipt: Record<string, unknown>) => {
+        await writeFile(path.join(lib, entryName + '.wav' + EFFECT_RECEIPT), JSON.stringify(receipt));
+      };
+      const baseReceipt = (id: string, name: string, file: string, audioSha256: string) => ({
+        source: 'reference',
+        id,
+        file,
+        start: 0,
+        end: 0.2,
+        audioSha256,
+        kept: { at: '2026-12-30T00:00:00.000Z', name, from: 'ref-1' },
+      });
+
+      // 1) Valid kept sound with ..-prefixed filename inside lib succeeds.
+      await writeFile(path.join(lib, '..boom.wav'), POP);
+      await writeEntry('good', baseReceipt('mine-good', 'good-1', '..boom.wav', sha256(POP)));
+      await writeFile(path.join(proj, 'video.json'), JSON.stringify(project([])));
+      const got = await getKept(diskRt, proj, 'mine-good');
+      expect(got).toEqual({ file: 'assets/sfx/mine/good-1.wav', material: 'sfx-mine-good', added: true });
+      expect(sha256(await diskRt.fs.readFile(path.join(proj, got.file)))).toBe(sha256(POP));
+
+      // 2) Invalid k.kept.name is rejected before writing into a clean project.
+      const cleanProj = path.join(rt.dir, 'clean');
+      await mkdir(cleanProj, { recursive: true });
+      for (const badName of ['../evil', 'Bad_Name', 'a/b', '']) {
+        await writeEntry('bad-name', baseReceipt('mine-bad-name', badName, '..boom.wav', sha256(POP)));
+        await expect(getKept(diskRt, cleanProj, 'mine-bad-name')).rejects.toThrow(/invalid name/);
+      }
+      expect(await exists(path.join(cleanProj, 'assets'))).toBe(false);
+
+      // 3) Relative traversal, absolute path, and symlink escape are rejected before mkdir/write.
+      const secret = path.join(outside, 'secret.wav');
+      await writeFile(secret, POP);
+      await writeEntry('rel-esc', baseReceipt('mine-rel-esc', 'rel-esc', '../outside/secret.wav', sha256(POP)));
+      await expect(getKept(diskRt, cleanProj, 'mine-rel-esc')).rejects.toThrow(/outside the sound library/);
+
+      await writeEntry('abs-esc', baseReceipt('mine-abs-esc', 'abs-esc', secret, sha256(POP)));
+      await expect(getKept(diskRt, cleanProj, 'mine-abs-esc')).rejects.toThrow(/outside the sound library/);
+
+      await symlink(secret, path.join(lib, 'sym-esc.wav'));
+      await writeEntry('sym-esc', baseReceipt('mine-sym-esc', 'sym-esc', 'sym-esc.wav', sha256(POP)));
+      await expect(getKept(diskRt, cleanProj, 'mine-sym-esc')).rejects.toThrow(/outside the sound library/);
+      expect(await exists(path.join(cleanProj, 'assets'))).toBe(false);
+
+      // 4) Tampered bytes failing sha256 check are rejected before mkdir/write.
+      await writeFile(path.join(lib, 'tampered.wav'), new TextEncoder().encode('tampered-bytes'));
+      await writeEntry('tampered', baseReceipt('mine-tampered', 'tampered', 'tampered.wav', sha256(POP)));
+      await expect(getKept(diskRt, cleanProj, 'mine-tampered')).rejects.toThrow(/sha256/);
+      expect(await exists(path.join(cleanProj, 'assets'))).toBe(false);
+    } finally {
+      await rt.cleanup();
+    }
   });
 });

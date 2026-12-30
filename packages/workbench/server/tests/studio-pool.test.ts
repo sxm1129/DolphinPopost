@@ -1,8 +1,9 @@
 import type { ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ORPHAN_TEMP_RE, PAID_ANCHOR_TMP_RE, sweepOrphanTempFiles } from '../index.ts';
 import {
   getInitialTerminatePlan,
   StudioProcessPool,
@@ -318,15 +319,20 @@ describe('StudioProcessPool', () => {
     const timeoutCli = join(dir, 'timeout-studio.mjs');
     writeFileSync(timeoutCli, 'setInterval(() => {}, 1000);\n', 'utf8');
 
-    const pool = new StudioProcessPool(60_000, 250, 2, 0);
+    const pool = new StudioProcessPool(60_000, 5_000, 2, 0);
     pools.push(pool);
+    const timeoutPool = new StudioProcessPool(60_000, 250, 1, 0);
+    pools.push(timeoutPool);
 
-    // Typed HTTP status mapping: early exit -> 502, startup timeout -> 504
+    // Typed HTTP status mapping: early exit -> 502, startup timeout -> 504 (with ms label, never "0s")
     await expect(pool.open({ jobId: 'j-early', cliPath: earlyExitCli, projectDir: dir })).rejects.toMatchObject({
       status: 502,
     });
-    await expect(pool.open({ jobId: 'j-timeout', cliPath: timeoutCli, projectDir: dir })).rejects.toMatchObject({
+    await expect(
+      timeoutPool.open({ jobId: 'j-timeout', cliPath: timeoutCli, projectDir: dir }),
+    ).rejects.toMatchObject({
       status: 504,
+      message: expect.stringMatching(/within 250ms/),
     });
 
     // Case-insensitive secret + POPOST_BASE_URL stripping + isolated POPOST_HOME
@@ -861,8 +867,10 @@ setTimeout(() => {}, 30000);
         return { listeners, signal };
       };
 
-      const pool = new StudioProcessPool(60_000, 250);
+      const pool = new StudioProcessPool(60_000, 5_000);
       pools.push(pool);
+      const timeoutPool = new StudioProcessPool(60_000, 250);
+      pools.push(timeoutPool);
 
       // 1) Reject paths detach listener
       const badTracked = makeTrackedSignal();
@@ -879,7 +887,7 @@ setTimeout(() => {}, 30000);
 
       const timeoutTracked = makeTrackedSignal();
       await expect(
-        pool.open({ jobId: 'timeout', cliPath: timeoutCli, projectDir: dir, signal: timeoutTracked.signal }),
+        timeoutPool.open({ jobId: 'timeout', cliPath: timeoutCli, projectDir: dir, signal: timeoutTracked.signal }),
       ).rejects.toMatchObject({ status: 504 });
       expect(timeoutTracked.listeners.size).toBe(0);
 
@@ -901,6 +909,146 @@ setTimeout(() => {}, 30000);
       await new Promise((r) => setTimeout(r, 120));
       expect(pool.touch('healthy-ac')).toBe(true);
       expect(isPidAlive(pid)).toBe(true);
+    });
+
+    it('[Batch6c] closing a job or pool during LRU eviction never spawns an orphaned Studio process', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'wb-pool-evict-race-'));
+      dirs.push(dir);
+      const victimPidFile = join(dir, 'victim.pid');
+      const orphanMarker = join(dir, 'orphan-spawned.txt');
+      const cliPath = join(dir, 'evict-race.mjs');
+      writeFileSync(
+        cliPath,
+        [
+          "import { writeFileSync } from 'node:fs';",
+          'if (process.env.MARKER_FILE) writeFileSync(process.env.MARKER_FILE, String(process.pid), "utf8");',
+          'if (process.env.SLOW_CLOSE) process.on("SIGTERM", () => setTimeout(() => process.exit(0), 250));',
+          'console.log(JSON.stringify({ ok: true, url: `http://127.0.0.1:${process.env.FAKE_PORT || 45795}` }));',
+          'setInterval(() => {}, 1000);',
+        ].join('\n'),
+        'utf8',
+      );
+
+      // 1) closeJob('j2') while open('j2') is awaiting LRU eviction of j1
+      const pool1 = new StudioProcessPool(60_000, 5_000, 1, 0);
+      pools.push(pool1);
+      await pool1.open({
+        jobId: 'j1',
+        cliPath,
+        projectDir: dir,
+        env: { MARKER_FILE: victimPidFile, SLOW_CLOSE: '1', FAKE_PORT: '45795' },
+      });
+      await waitForFile(victimPidFile);
+
+      const beforeSpawn = vi.fn();
+      const openJ2 = pool1
+        .open({
+          jobId: 'j2',
+          cliPath,
+          projectDir: dir,
+          env: { MARKER_FILE: orphanMarker, FAKE_PORT: '45796' },
+          beforeSpawn,
+        })
+        .catch((err: unknown) => err);
+
+      await new Promise((r) => setTimeout(r, 30));
+      pool1.closeJob('j2');
+
+      const err1 = await openJ2;
+      expect(err1).toMatchObject({ name: 'StudioPoolError', status: 409 });
+      expect(beforeSpawn).not.toHaveBeenCalled();
+      expect(existsSync(orphanMarker)).toBe(false);
+      expect(pool1.touch('j2')).toBe(false);
+
+      // 2) closeAll() while open('j3') is awaiting LRU eviction of j-victim
+      const victimPidFile2 = join(dir, 'victim2.pid');
+      const orphanMarker2 = join(dir, 'orphan-spawned-2.txt');
+      const pool2 = new StudioProcessPool(60_000, 5_000, 1, 0);
+      pools.push(pool2);
+      await pool2.open({
+        jobId: 'j-victim',
+        cliPath,
+        projectDir: dir,
+        env: { MARKER_FILE: victimPidFile2, SLOW_CLOSE: '1', FAKE_PORT: '45797' },
+      });
+      await waitForFile(victimPidFile2);
+
+      const beforeSpawn2 = vi.fn();
+      const openJ3 = pool2
+        .open({
+          jobId: 'j3',
+          cliPath,
+          projectDir: dir,
+          env: { MARKER_FILE: orphanMarker2, FAKE_PORT: '45798' },
+          beforeSpawn: beforeSpawn2,
+        })
+        .catch((err: unknown) => err);
+
+      await new Promise((r) => setTimeout(r, 30));
+      await pool2.closeAllAndWait(2000);
+
+      const err2 = await openJ3;
+      expect(err2).toMatchObject({ name: 'StudioPoolError', status: 503 });
+      expect(beforeSpawn2).not.toHaveBeenCalled();
+      expect(existsSync(orphanMarker2)).toBe(false);
+      expect(pool2.touch('j3')).toBe(false);
+    });
+
+    it('[Batch6c] ORPHAN_TEMP_RE and sweepOrphanTempFiles remove *.tmp.mp4 and *.tmp-<uuid>.* without touching user files', () => {
+      const shouldMatch = [
+        'video.tmp.mp4',
+        'ref-clip-clean.raw-abcd1234.tmp.mp4',
+        'bgm.wav.tmp-deadbeef.wav',
+        'out.mp4.tmp-a1b2c3d4.mp4',
+        'out.mp4.tmp-550e8400-e29b-41d4-a716-446655440000.mp4',
+        'out.tmp-550E8400-E29B-41D4-A716-446655440000.wav',
+        '.upload-abc.tmp',
+        'anchor-req-123.json',
+        'cloned-preview-123.txt',
+        'scratch.tmp',
+      ];
+      for (const name of shouldMatch) {
+        expect(ORPHAN_TEMP_RE.test(name), `expected match: ${name}`).toBe(true);
+      }
+
+      const shouldNotMatch = [
+        'video.mp4',
+        'tmp.mp4',
+        'my-tmp.mp4',
+        'clip.tmp-notes.mp4',
+        'clip.tmp-1234.mp4',
+        'clip.tmp-abcdefg.mp4',
+        'clip.tmp-deadbeef',
+        'clip.tmp-deadbeef.',
+        'clip.tmp-deadbeef.mp4.bak',
+        'report-550e8400-e29b-41d4-a716-446655440000.mp4',
+      ];
+      for (const name of shouldNotMatch) {
+        expect(ORPHAN_TEMP_RE.test(name), `expected no match: ${name}`).toBe(false);
+      }
+
+      const dir = mkdtempSync(join(tmpdir(), 'wb-orphan-sweep-'));
+      dirs.push(dir);
+      const sub = join(dir, 'job-1/inputs');
+      mkdirSync(sub, { recursive: true });
+      const paidAnchor = 'host-anchor.png.gen-0123456789abcdef.tmp';
+      expect(PAID_ANCHOR_TMP_RE.test(paidAnchor)).toBe(true);
+
+      writeFileSync(join(sub, 'ref-clip-clean.raw-abcd1234.tmp.mp4'), 'orphan');
+      writeFileSync(join(sub, 'bgm.wav.tmp-deadbeef.wav'), 'orphan');
+      writeFileSync(join(sub, 'out.tmp-550e8400-e29b-41d4-a716-446655440000.mp4'), 'orphan');
+      writeFileSync(join(sub, paidAnchor), 'keep-paid');
+      writeFileSync(join(sub, 'user-clip.mp4'), 'keep-user');
+      writeFileSync(join(sub, 'clip.tmp-notes.mp4'), 'keep-notes');
+
+      const removed = sweepOrphanTempFiles(dir);
+      expect(removed).toBe(3);
+      expect(existsSync(join(sub, 'ref-clip-clean.raw-abcd1234.tmp.mp4'))).toBe(false);
+      expect(existsSync(join(sub, 'bgm.wav.tmp-deadbeef.wav'))).toBe(false);
+      expect(existsSync(join(sub, 'out.tmp-550e8400-e29b-41d4-a716-446655440000.mp4'))).toBe(false);
+      expect(existsSync(join(sub, paidAnchor))).toBe(true);
+      expect(existsSync(join(sub, 'user-clip.mp4'))).toBe(true);
+      expect(existsSync(join(sub, 'clip.tmp-notes.mp4'))).toBe(true);
     });
   });
 });

@@ -36,12 +36,58 @@ const authorizationHash = (c: ReplicationContract): string => sha256(JSON.string
 const issue = (message: string): Problem => error('replication.audio.provenance', message,
   'Keep the actual source, approval and audio hashes, or regenerate speech through its registered voice. Do not relabel extracted sound as a user upload.');
 const json = async (rt: Runtime, file: string): Promise<unknown> => JSON.parse(await rt.fs.readText(file));
+const isEnoent = (e: unknown): boolean => (e as { code?: unknown })?.code === 'ENOENT';
+
+const isStrictlyInside = (rt: Runtime, root: string, target: string): boolean => {
+  const rel = rt.path.relative(root, target);
+  return rel !== '' && !rt.path.isAbsolute(rel) && !isOutside(rel);
+};
+
+/**
+ * Resolves a path through symlinks, walking up to the deepest existing ancestor when trailing segments do not exist
+ * yet. Returns undefined when an existing directory entry cannot be resolved (dangling symlink, loop, or error).
+ */
+const canonicalPath = async (rt: Runtime, target: string): Promise<string | undefined> => {
+  const realpath = rt.fs.realpath?.bind(rt.fs);
+  if (!realpath) return target;
+  const missing: string[] = [];
+  let cur = target;
+  for (;;) {
+    try {
+      const real = await realpath(cur);
+      return missing.length ? rt.path.join(real, ...missing) : real;
+    } catch (e) {
+      if (!isEnoent(e)) return undefined;
+      const parent = rt.path.dirname(cur);
+      if (parent === cur) return undefined;
+      const name = rt.path.basename(cur);
+      // A dangling symlink fails realpath with ENOENT while still appearing in its parent directory.
+      const entries = await rt.fs.readdir(parent).catch((re: unknown) => (isEnoent(re) ? undefined : null));
+      if (entries === null || (entries !== undefined && entries.includes(name))) return undefined;
+      missing.unshift(name);
+      cur = parent;
+    }
+  }
+};
+
+const safeProjectPath = async (rt: Runtime, dir: string, target: string, label: string): Promise<string> => {
+  const root = rt.path.resolve(rt.cwd, dir);
+  const full = rt.path.resolve(root, target);
+  if (!isStrictlyInside(rt, root, full)) throw new Error(`The ${label} must be inside the project.`);
+  if (rt.fs.realpath) {
+    const realRoot = await canonicalPath(rt, root);
+    if (!realRoot) throw new Error(`The project directory could not be resolved safely for ${label}.`);
+    const realFull = await canonicalPath(rt, full);
+    if (!realFull || !isStrictlyInside(rt, realRoot, realFull))
+      throw new Error(`The ${label} resolves outside the project or through a broken link.`);
+  }
+  return full;
+};
+
 const localFile = async (rt: Runtime, dir: string, relative: string): Promise<string> => {
   if (isOutside(relative)) throw new Error('The sound origin must be inside the project.');
-  const file = rt.path.resolve(dir, relative);
+  const file = await safeProjectPath(rt, dir, relative, 'sound origin');
   if (!(await rt.fs.stat(file))?.isFile) throw new Error('The sound origin file is missing: ' + relative);
-  if (rt.fs.realpath && isOutside(rt.path.relative(await rt.fs.realpath(dir), await rt.fs.realpath(file))))
-    throw new Error('The sound origin resolves outside the project.');
   return file;
 };
 const preservedMusicProblems = (c: ReplicationContract): Problem[] => {
@@ -96,23 +142,25 @@ export const preserveReferenceSound = async (rt: Runtime, o: {
   if (o.stem && !userWords) throw new Error('Provide the actual user authorization for preserving this reference soundtrack.');
   if (problems.some(p => p.level === 'error')) throw new Error(problems.map(p => p.message).join(' '));
   if (!c) throw new Error('A valid strict replication contract is required.');
-  const output = rt.path.resolve(o.dir, o.out), relative = rt.path.relative(rt.path.resolve(o.dir), output);
-  if (!relative || isOutside(relative) || rt.path.extname(output).toLowerCase() !== '.wav') throw new Error('Write a lossless .wav file inside the project.');
-  if (output === rt.path.resolve(o.reference)) throw new Error('Do not overwrite the original reference.');
+  const root = rt.path.resolve(rt.cwd, o.dir);
+  const output = rt.path.resolve(root, o.out), relative = rt.path.relative(root, output);
+  if (!relative || rt.path.isAbsolute(relative) || isOutside(relative) || rt.path.extname(output).toLowerCase() !== '.wav') throw new Error('Write a lossless .wav file inside the project.');
+  if (output === rt.path.resolve(rt.cwd, o.reference)) throw new Error('Do not overwrite the original reference.');
   const sourceHash = await sha256File(rt, o.reference);
   if (sourceHash !== c.source.fingerprint) throw new Error('The actual reference SHA-256 differs from the strict contract.');
   const referenceFile = 'replication-source/' + sourceHash + (rt.path.extname(o.reference).replace(/[^.a-z0-9]/gi, '') || '.bin');
-  const source = rt.path.join(o.dir, referenceFile);
-  await rt.fs.mkdir(rt.path.dirname(source));
-  if (rt.fs.realpath && isOutside(rt.path.relative(await rt.fs.realpath(o.dir), await rt.fs.realpath(rt.path.dirname(source))))) throw new Error('The reference copy resolves outside the project.');
-  if (await rt.fs.stat(source)) await localFile(rt, o.dir, referenceFile);
-  if (rt.path.resolve(o.reference) !== rt.path.resolve(source)) await rt.fs.writeFile(source, await rt.fs.readFile(o.reference));
-  await rt.fs.mkdir(rt.path.dirname(output));
-  // Check existing parents before ffmpeg follows a symlink to an output outside the project.
-  if (rt.fs.realpath && isOutside(rt.path.relative(await rt.fs.realpath(o.dir), await rt.fs.realpath(rt.path.dirname(output))))) throw new Error('The soundtrack output resolves outside the project.');
-  if (await rt.fs.stat(output)) await localFile(rt, o.dir, relative);
+  // Validate all targets (including dangling symlinks and parent dirs) before any mkdir, ffmpeg, or writeFile.
+  const source = await safeProjectPath(rt, o.dir, referenceFile, 'reference copy');
+  await safeProjectPath(rt, o.dir, relative, 'soundtrack output');
+  const receiptFile = await safeProjectPath(rt, o.dir, relative + REFERENCE_SOUND_RECEIPT, 'soundtrack receipt');
+  const contractFile = await safeProjectPath(rt, o.dir, REPLICATION_FILE, 'replication contract');
+  const inventoryFile = await safeProjectPath(rt, o.dir, 'replication.audio.json', 'audio inventory');
   if (rt.path.resolve(source) === output) throw new Error('Do not overwrite the reference.');
-  const inventoryFile = rt.path.join(o.dir, 'replication.audio.json');
+  await rt.fs.mkdir(rt.path.dirname(source));
+  if (await rt.fs.stat(source)) await localFile(rt, o.dir, referenceFile);
+  if (rt.path.resolve(rt.cwd, o.reference) !== rt.path.resolve(source)) await rt.fs.writeFile(source, await rt.fs.readFile(o.reference));
+  await rt.fs.mkdir(rt.path.dirname(output));
+  if (await rt.fs.stat(output)) await localFile(rt, o.dir, relative);
   const prior = await rt.fs.stat(inventoryFile) ? await json(rt, inventoryFile) as { version?: number; items?: unknown[] } : { version: 1, items: [] };
   if (prior.version !== 1 || !Array.isArray(prior.items)) throw new Error('The existing strict audio inventory is invalid.');
   const common = { origin: 'reference' as const, referenceFile, sourceFingerprint: sourceHash, given, authorizationSha256: authorizationHash(c) };
@@ -132,7 +180,7 @@ export const preserveReferenceSound = async (rt: Runtime, o: {
     if (await matchesSourceMix(rt, source, o.stem.file, seconds))
       throw new Error('The stem is an unseparated copy of the reference soundtrack.');
     if (o.stem.preCleanup) await checkStemCleanup(rt, o.stem.file, o.stem.preCleanup, seconds);
-    if (rt.path.resolve(o.stem.file) !== output) await rt.fs.writeFile(output, bytes);
+    if (rt.path.resolve(rt.cwd, o.stem.file) !== output) await rt.fs.writeFile(output, bytes);
     if (await sha256File(rt, output) !== audioSha256) throw new Error('The reviewed stem changed while importing.');
     receipt = { ...common, version: 2, method: 'separated-reference-stem', audioSha256, review,
       ...(o.stem.preCleanup ? { preCleanupSha256: await sha256File(rt, o.stem.preCleanup) } : {}) };
@@ -142,8 +190,8 @@ export const preserveReferenceSound = async (rt: Runtime, o: {
     if (!await comparePcm(rt, source, output, sourceHash, audioSha256, pcmSha256)) throw new Error('The extracted soundtrack differs from the actual reference PCM.');
     receipt = { ...common, version: 1, method: METHOD, audioSha256, pcmSha256 };
   }
-  await rt.fs.writeFile(rt.path.join(o.dir, REPLICATION_FILE), JSON.stringify(c, null, 2) + '\n');
-  await rt.fs.writeFile(output + REFERENCE_SOUND_RECEIPT, JSON.stringify(receipt, null, 2) + '\n');
+  await rt.fs.writeFile(contractFile, JSON.stringify(c, null, 2) + '\n');
+  await rt.fs.writeFile(receiptFile, JSON.stringify(receipt, null, 2) + '\n');
   const item = { file: relative, sha256: receipt.audioSha256, kind: 'sound', role: 'music',
     speech: receipt.version === 2 ? 'absent' : c.audio.sourceSpeech,
     evidence: [{ kind: receipt.version === 2 ? 'observed' : 'measured',
@@ -211,12 +259,16 @@ export const replicationSoundSource = async (rt: Runtime, dir: string, file: str
 
 /** Copy the strict reference receipt and its independent source when a fill copies its audio asset. */
 export const copyReplicationSoundEvidence = async (rt: Runtime, from: string, to: string, file: string): Promise<void> => {
-  const full = await localFile(rt, from, file), receiptFile = full + REFERENCE_SOUND_RECEIPT;
+  const full = await localFile(rt, from, file), receiptRel = file + REFERENCE_SOUND_RECEIPT;
+  const receiptFile = await safeProjectPath(rt, from, receiptRel, 'soundtrack receipt');
   if (!await rt.fs.stat(receiptFile)) return;
   const receipt = receiptSchema.parse(await json(rt, receiptFile));
   const source = await localFile(rt, from, receipt.referenceFile);
   if (await sha256File(rt, source) !== receipt.sourceFingerprint || await sha256File(rt, full) !== receipt.audioSha256) throw new Error('Strict source soundtrack changed during copying.');
-  await rt.fs.mkdir(rt.path.dirname(rt.path.join(to, receipt.referenceFile)));
-  await rt.fs.writeFile(rt.path.join(to, receipt.referenceFile), await rt.fs.readFile(source));
-  await rt.fs.writeFile(rt.path.join(to, file) + REFERENCE_SOUND_RECEIPT, JSON.stringify(receipt, null, 2) + '\n');
+  const destSource = await safeProjectPath(rt, to, receipt.referenceFile, 'reference copy');
+  const destReceipt = await safeProjectPath(rt, to, receiptRel, 'soundtrack receipt');
+  await rt.fs.mkdir(rt.path.dirname(destSource));
+  await rt.fs.writeFile(destSource, await rt.fs.readFile(source));
+  await rt.fs.mkdir(rt.path.dirname(destReceipt));
+  await rt.fs.writeFile(destReceipt, JSON.stringify(receipt, null, 2) + '\n');
 };

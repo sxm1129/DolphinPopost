@@ -537,3 +537,236 @@ with tempfile.TemporaryDirectory() as d:
   expect(validInstance(baseEvidence)).toBe(true);
   expect(validInstance({ ...baseEvidence, total: 494, tracked: 494 })).toBe(false);
 });
+
+it.runIf(tools.vision)('[Batch 6c] validates allowlisted sourceClip and enforces cwd containment in track_edit.py', () => {
+  const out = execFileSync(tools.vision!.python, ['-I', '-c', `
+import os, sys, tempfile
+import cv2 as cv, numpy as np
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import track_edit
+
+assert track_edit.resolve_source_clip({}) == "inputs/ref-clip.mp4"
+assert track_edit.resolve_source_clip({"sourceClip": "inputs/ref-clip.mp4"}) == "inputs/ref-clip.mp4"
+assert track_edit.resolve_source_clip({"sourceClip": "inputs/ref-clip-clean.mp4"}) == "inputs/ref-clip-clean.mp4"
+bad_values = [
+    "../ref-clip.mp4",
+    "/tmp/ref-clip.mp4",
+    "inputs/other.mp4",
+    "inputs\\\\ref-clip-clean.mp4",
+    "inputs/./ref-clip-clean.mp4",
+    "",
+    None,
+    123,
+    True,
+]
+for bad in bad_values:
+    try:
+        track_edit.resolve_source_clip({"sourceClip": bad})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"expected ValueError for {bad!r}")
+
+det = lambda _f: [(0, 0.9, (6, 6, 38, 38))]
+base = {"target": "person", "atSec": 0, "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}
+with tempfile.TemporaryDirectory() as outer, tempfile.TemporaryDirectory() as d:
+    ext_clip = os.path.join(outer, "ext.mp4")
+    w = cv.VideoWriter(ext_clip, cv.VideoWriter_fourcc(*"mp4v"), 8, (64, 64))
+    assert w.isOpened()
+    for _ in range(8):
+        w.write(np.zeros((64, 64, 3), np.uint8))
+    w.release()
+
+    os.chdir(d)
+    os.mkdir("inputs")
+    # Only clean clip exists; omitted sourceClip fails, explicit clean clip succeeds.
+    clean_clip = os.path.join(d, "inputs", "ref-clip-clean.mp4")
+    w = cv.VideoWriter(clean_clip, cv.VideoWriter_fourcc(*"mp4v"), 8, (64, 64))
+    assert w.isOpened()
+    for _ in range(8):
+        w.write(np.zeros((64, 64, 3), np.uint8))
+    w.release()
+    assert track_edit.track(base, det) == {"error": "unavailable"}
+    res_clean = track_edit.track({**base, "sourceClip": "inputs/ref-clip-clean.mp4"}, det)
+    assert "error" not in res_clean and len(res_clean["points"]) == 8, res_clean
+
+    for bad in bad_values:
+        assert track_edit.track({**base, "sourceClip": bad}, det) == {"error": "invalid"}, bad
+
+    # Symlink file escaping cwd must fail closed.
+    os.remove(clean_clip)
+    os.symlink(ext_clip, clean_clip)
+    assert track_edit.track({**base, "sourceClip": "inputs/ref-clip-clean.mp4"}, det) == {"error": "unavailable"}
+    os.remove(clean_clip)
+
+    # Symlink parent directory escaping cwd must fail closed.
+    ext_inputs = os.path.join(outer, "inputs")
+    os.mkdir(ext_inputs)
+    os.symlink(ext_clip, os.path.join(ext_inputs, "ref-clip-clean.mp4"))
+    os.rmdir(os.path.join(d, "inputs"))
+    os.symlink(ext_inputs, os.path.join(d, "inputs"))
+    assert track_edit.track({**base, "sourceClip": "inputs/ref-clip-clean.mp4"}, det) == {"error": "unavailable"}
+print("ok")
+`, join(tools.repoRoot, 'packages/workbench/tools')], { encoding: 'utf8' });
+  expect(out.trim()).toBe('ok');
+});
+
+it.runIf(tools.vision)('[Batch 6c] recovers from a +1 frame-count overestimate while still failing on genuinely short or corrupt clips', () => {
+  const out = execFileSync(tools.vision!.python, ['-I', '-c', `
+import os, sys, tempfile, numpy as np
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import track_edit
+
+class OverCap:
+    def __init__(self, reported, actual, corrupt_idx=None):
+        self.reported = reported
+        self.actual = actual
+        self.corrupt_idx = corrupt_idx
+        self.pos = -1
+    def get(self, p):
+        if p == track_edit.cv.CAP_PROP_FRAME_COUNT: return self.reported
+        if p == track_edit.cv.CAP_PROP_FPS: return 24.0
+        if p in (track_edit.cv.CAP_PROP_FRAME_WIDTH, track_edit.cv.CAP_PROP_FRAME_HEIGHT): return 64
+        return 0
+    def grab(self):
+        self.pos += 1
+        return self.pos < self.actual
+    def retrieve(self):
+        if self.pos == self.corrupt_idx:
+            return False, None
+        return True, np.full((64, 64, 3), self.pos % 255, np.uint8)
+    def release(self):
+        pass
+
+det = lambda _f: [(0, 0.9, (6, 6, 38, 38))]
+base = {"target": "person", "atSec": 0.0, "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}
+with tempfile.TemporaryDirectory() as d:
+    os.mkdir(os.path.join(d, "inputs"))
+    open(os.path.join(d, "inputs", "ref-clip.mp4"), "wb").close()
+    os.chdir(d)
+
+    # Integer +1 overestimate (49 reported, 48 readable) and fractional round-up (48.6 reported, 48 readable).
+    for reported in (49.0, 48.6):
+        track_edit.cv.VideoCapture = lambda *_a, r=reported, **_k: OverCap(r, 48)
+        res = track_edit.track(base, det)
+        assert "error" not in res, (reported, res)
+        assert res["points"][0]["t"] == 0.0
+        assert abs(res["points"][-1]["t"] - 47 / 24.0) < 1e-5, res["points"][-1]
+
+    # Mark mapped to the phantom frame 48 remaps cleanly to actual last frame 47.
+    track_edit.cv.VideoCapture = lambda *_a, **_k: OverCap(49.0, 48)
+    end_mark = track_edit.track({"target": "person", "atSec": 2.0, "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}, det)
+    assert "error" not in end_mark and abs(end_mark["points"][-1]["t"] - 47 / 24.0) < 1e-5, end_mark
+
+    # Marks at both 47/24 and 2.0 collide once phantom frame 48 collapses to 47.
+    track_edit.cv.VideoCapture = lambda *_a, **_k: OverCap(49.0, 48)
+    dup = track_edit.track({
+        "target": "person", "atSec": 47 / 24.0, "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5,
+        "additional": [{"atSec": 2.0, "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}],
+    }, det)
+    assert dup == {"error": "duplicate"}, dup
+
+    # Genuinely short (2 frames missing) and empty clips still fail loudly.
+    for reported, actual in ((49.0, 47), (1.0, 0)):
+        track_edit.cv.VideoCapture = lambda *_a, r=reported, a=actual, **_k: OverCap(r, a)
+        try:
+            track_edit.track(base, det)
+        except ValueError as exc:
+            assert "short clip" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"expected short clip for {(reported, actual)}")
+
+    # Corrupt penultimate frame when phantom last frame fails grab raises bad frame.
+    track_edit.cv.VideoCapture = lambda *_a, **_k: OverCap(49.0, 48, corrupt_idx=47)
+    try:
+        track_edit.track(base, det)
+    except ValueError as exc:
+        assert "bad frame" in str(exc), str(exc)
+    else:
+        raise AssertionError("expected bad frame")
+print("ok")
+`, join(tools.repoRoot, 'packages/workbench/tools')], { encoding: 'utf8' });
+  expect(out.trim()).toBe('ok');
+});
+
+it.runIf(tools.vision)('[Batch 6c] preserves exception type and message in __main__ instead of collapsing runtime/decode errors to unavailable', () => {
+  const out = execFileSync(tools.vision!.python, ['-I', '-c', `
+import contextlib, io, json, os, runpy, sys, tempfile, types
+import cv2 as cv
+script = sys.argv[1]
+base_req = json.dumps({"target": "person", "atSec": 0.0, "x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5})
+
+def run_main(detector_cls, cap_factory):
+    orig_cap = cv.VideoCapture
+    orig_argv = sys.argv[:]
+    stubs = {
+        "edit_regions": types.SimpleNamespace(Detector=detector_cls),
+        "subject_gap": types.SimpleNamespace(confirm=lambda *a, **k: None),
+        "subject_link": types.SimpleNamespace(features=lambda *a, **k: None, reconnect=lambda *a, **k: {}, recover=lambda *a, **k: set()),
+        "subject_masks": types.SimpleNamespace(Segmenter=lambda: None),
+        "subject_time": types.SimpleNamespace(observe=lambda *a, **k: None, refine=lambda *a, **k: None),
+    }
+    saved = {k: sys.modules.get(k) for k in stubs}
+    stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+    try:
+        sys.modules.update(stubs)
+        cv.VideoCapture = cap_factory
+        sys.argv = [script, base_req]
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            runpy.run_path(script, run_name="__main__")
+    finally:
+        cv.VideoCapture = orig_cap
+        sys.argv = orig_argv
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    return json.loads(stdout_buf.getvalue()), stderr_buf.getvalue()
+
+class EmptyCap:
+    def get(self, p):
+        if p == cv.CAP_PROP_FRAME_COUNT: return 10
+        if p == cv.CAP_PROP_FPS: return 8.0
+        if p in (cv.CAP_PROP_FRAME_WIDTH, cv.CAP_PROP_FRAME_HEIGHT): return 64
+        return 0
+    def grab(self): return False
+    def release(self): pass
+
+class BoomDetector:
+    def __init__(self): raise RuntimeError("decoder crashed")
+
+class MissingImportDetector:
+    def __init__(self): raise ImportError("missing foo")
+
+class MissingModelDetector:
+    def __init__(self): raise FileNotFoundError("no yolox")
+
+class OkDetector:
+    def __init__(self): pass
+    def __call__(self, _f): return []
+
+with tempfile.TemporaryDirectory() as d:
+    os.mkdir(os.path.join(d, "inputs"))
+    open(os.path.join(d, "inputs", "ref-clip.mp4"), "wb").close()
+    os.chdir(d)
+
+    rt, rt_err = run_main(BoomDetector, lambda *_a, **_k: EmptyCap())
+    assert rt == {"error": "failed", "detail": "RuntimeError: decoder crashed"}, rt
+    assert "RuntimeError: decoder crashed" in rt_err, rt_err
+
+    short, short_err = run_main(OkDetector, lambda *_a, **_k: EmptyCap())
+    assert short == {"error": "failed", "detail": "ValueError: short clip"}, short
+    assert "ValueError: short clip" in short_err, short_err
+
+    imp, _ = run_main(MissingImportDetector, lambda *_a, **_k: EmptyCap())
+    assert imp == {"error": "unavailable"}, imp
+
+    missing_model, _ = run_main(MissingModelDetector, lambda *_a, **_k: EmptyCap())
+    assert missing_model == {"error": "unavailable"}, missing_model
+print("ok")
+`, script], { encoding: 'utf8' });
+  expect(out.trim()).toBe('ok');
+});

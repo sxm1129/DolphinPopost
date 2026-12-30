@@ -133,6 +133,24 @@ describe('a clip ordered for more than its lines need', () => {
     expect(speechBudgetProblems({ speech: zh(TWELVE, { pace: 2 }), seconds: 8 }, { at: '[0]' })[0]).toMatchObject({ level: 'error', at: '[0].speech.paceAsked' });
     expect(speechBudgetProblems({ speech: zh(TWELVE, { pace: 'slowly' as 'slow', paceAsked: 'x' }), seconds: 8 }, { at: '[0]' })[0]).toMatchObject({ at: '[0].speech.pace' });
   });
+
+  it('rejects non-finite and out-of-bounds numeric pace values while allowing 0.5 to 30 inclusive', () => {
+    for (const pace of [0.5, 30]) {
+      expect(speechRate({ text: TWELVE, language: 'zh-CN', speakers: ['host'], pace })).toEqual({ charactersPerSecond: pace, from: 'asked' });
+      expect(speechBudgetProblems({ speech: zh(TWELVE, { pace, paceAsked: 'explicit pace' }), seconds: 5 }, { at: '[0]' }).filter((p) => p.at === '[0].speech.pace')).toEqual([]);
+    }
+    for (const pace of [0, -1, 0.49, 30.01, 100, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const problems = speechBudgetProblems({ speech: zh(TWELVE, { pace, paceAsked: 'explicit pace' }), seconds: 5 }, { at: '[0]' });
+      expect(problems).toHaveLength(1);
+      expect(problems[0]).toMatchObject({ level: 'error', at: '[0].speech.pace' });
+      expect(problems[0]?.message).toContain(String(pace));
+      // Direct speechRate / speechBudget callers must also ignore unsafe pace values.
+      expect(speechRate({ text: TWELVE, language: 'zh-CN', speakers: ['host'], pace })).toEqual({ charactersPerSecond: 5, from: 'default' });
+      const b = speechBudget(zh(TWELVE, { pace, paceAsked: 'explicit pace' }));
+      expect(b && Number.isFinite(b.needs) && Number.isFinite(b.most)).toBe(true);
+      expect(b).toMatchObject({ needs: 4, most: 5 });
+    }
+  });
 });
 
 describe('in a list of requests', () => {

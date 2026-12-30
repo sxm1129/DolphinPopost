@@ -21,10 +21,34 @@ import os
 import sys
 
 
+def parse_voice_id(raw):
+    value = str(raw or "").strip()
+    if value.isascii() and value.isdigit():
+        return int(value)
+    return None
+
+
+def resolve_voice_id(voice_arg="", env=None):
+    source = os.environ if env is None else env
+    parsed = parse_voice_id(voice_arg)
+    if parsed is not None:
+        return parsed
+    fallback = parse_voice_id(source.get("POPOST_TTS_VOICE", "50"))
+    if fallback is not None:
+        return fallback
+    return 50
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         print("usage: tts.py <text.txt> <out.wav> [voice] [speed]", file=sys.stderr)
         return 2
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    from threads import threads
+
+    n = threads("POPOST_TTS_THREADS")
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(name, str(n))
     import sherpa_onnx
     import soundfile as sf
 
@@ -34,7 +58,7 @@ def main() -> int:
         return 2
     with open(sys.argv[1], encoding="utf-8") as fh:
         text = fh.read().strip()
-    voice = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else os.environ.get("POPOST_TTS_VOICE", "50")
+    sid = resolve_voice_id(sys.argv[3] if len(sys.argv) > 3 else "")
     speed = float(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else 1.0
     lexicons = sorted(glob.glob(os.path.join(root, "lexicon-*.txt")))
     config = sherpa_onnx.OfflineTtsConfig(
@@ -47,7 +71,7 @@ def main() -> int:
                 dict_dir=os.path.join(root, "dict"),
                 lexicon=",".join(lexicons),
             ),
-            num_threads=int(os.environ.get("POPOST_TTS_THREADS", "4")),
+            num_threads=n,
             provider="cpu",
         ),
         max_num_sentences=1,
@@ -56,7 +80,7 @@ def main() -> int:
         print("the model directory is incomplete", file=sys.stderr)
         return 2
     tts = sherpa_onnx.OfflineTts(config)
-    audio = tts.generate(text, sid=int(voice), speed=speed)
+    audio = tts.generate(text, sid=sid, speed=speed)
     if len(audio.samples) == 0:
         print("nothing was generated", file=sys.stderr)
         return 1

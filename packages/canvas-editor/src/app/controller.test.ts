@@ -899,6 +899,118 @@ describe('downloadAll and export', () => {
     expect(store.saves.at(-1)!.rev).toBe('rev-saved');
   });
 
+  it('serializes downloadAll with save in both modes without poisoning the queue', async () => {
+    for (const mode of ['local', 'browser'] as const) {
+      const { c, store } = await setup({ mode });
+      const downloadRevs: string[] = [];
+      let releaseSave!: () => void;
+      store.saveGate = new Promise((r) => (releaseSave = r));
+      store.downloadAll = async (content, ctx) => {
+        downloadRevs.push(ctx.rev);
+        store.downloads.push({ content, rev: ctx.rev });
+        return { rev: '3' };
+      };
+
+      c.apply({ kind: 'setStyle', id: idByAttr(c, 'title'), props: { color: 'blue' } });
+      const saveP = c.save();
+      const downloadP = c.downloadAll();
+      await flush();
+      expect(downloadRevs).toEqual([]);
+      releaseSave();
+      await Promise.all([saveP, downloadP]);
+      expect(downloadRevs).toEqual(['2']);
+
+      // A failing downloadAll must not poison the queue for subsequent saves.
+      store.saveGate = null;
+      store.rev = '3';
+      store.downloadAll = async () => {
+        throw new Error('zip failed');
+      };
+      await c.downloadAll();
+      c.apply({ kind: 'setStyle', id: idByAttr(c, 'title'), props: { color: 'pink' } });
+      await c.save();
+      expect(store.saves.at(-1)!.rev).toBe('3');
+      expect(c.getSnapshot().saveState).toBe('saved');
+    }
+  });
+
+  it('never overwrites rev when downloadAll returns 409 carrying savedRev', async () => {
+    // Local mode: sets conflict, skips downloadFailed notice, preserves pre-conflict rev '1'.
+    const local = await setup({ mode: 'local' });
+    local.store.downloadAll = async () => {
+      throw Object.assign(new Error('stale download'), { status: 409, savedRev: 'bad-conflict-rev' });
+    };
+    await local.c.downloadAll();
+    expect(local.c.getSnapshot()).toMatchObject({ conflict: true, saveState: 'dirty' });
+    expect(local.notices.some((n) => n.key === 'downloadFailed')).toBe(false);
+    local.store.rev = '1';
+    local.c.apply({ kind: 'setStyle', id: idByAttr(local.c, 'title'), props: { color: 'blue' } });
+    await local.c.save({ force: true });
+    expect(local.store.saves.at(-1)).toMatchObject({ rev: '1', force: true });
+
+    // Browser mode: reports downloadFailed without setting conflict or adopting savedRev.
+    const browser = await setup({ mode: 'browser' });
+    browser.store.downloadAll = async () => {
+      throw Object.assign(new ConflictError('browser 409'), { savedRev: 'bad-browser-rev' });
+    };
+    await browser.c.downloadAll();
+    expect(browser.c.getSnapshot().conflict).toBe(false);
+    expect(browser.notices.at(-1)).toEqual({ kind: 'error', key: 'downloadFailed', detail: 'browser 409' });
+    browser.store.rev = '1';
+    browser.c.apply({ kind: 'setStyle', id: idByAttr(browser.c, 'title'), props: { color: 'green' } });
+    await browser.c.save();
+    expect(browser.store.saves.at(-1)!.rev).toBe('1');
+  });
+
+  it('guards downloadAll against dispose while queued or in flight and against loadGen changes', async () => {
+    // Queued behind save when disposed: store.downloadAll must not run.
+    const queued = await setup({ mode: 'local' });
+    let releaseSave!: () => void;
+    queued.store.saveGate = new Promise((r) => (releaseSave = r));
+    const downloadSpy = vi.fn(async () => ({ rev: '77' }));
+    queued.store.downloadAll = downloadSpy;
+    queued.c.apply({ kind: 'setStyle', id: idByAttr(queued.c, 'title'), props: { color: 'blue' } });
+    const saveP = queued.c.save();
+    const downloadP = queued.c.downloadAll();
+    queued.c.dispose();
+    releaseSave();
+    await Promise.all([saveP, downloadP]);
+    expect(downloadSpy).not.toHaveBeenCalled();
+
+    // In-flight rejection after dispose: no conflict state or notice.
+    const disposedEnv = await setup({ mode: 'local' });
+    let releaseDisposed!: () => void;
+    disposedEnv.store.downloadAll = async () => {
+      await new Promise<void>((r) => (releaseDisposed = r));
+      throw new ConflictError('late download 409');
+    };
+    const inFlightDisposed = disposedEnv.c.downloadAll();
+    await flush();
+    disposedEnv.c.dispose();
+    releaseDisposed();
+    await inFlightDisposed;
+    expect(disposedEnv.c.getSnapshot().conflict).toBe(false);
+    expect(disposedEnv.notices).toHaveLength(0);
+
+    // In-flight success after loadGen advances (concurrent start): must not clobber rev or notify.
+    const reloaded = await setup({ mode: 'local' });
+    let releaseDownload!: () => void;
+    reloaded.store.downloadAll = async () => {
+      await new Promise<void>((r) => (releaseDownload = r));
+      return { rev: 'stale-download-rev' };
+    };
+    const inFlightReload = reloaded.c.downloadAll();
+    await flush();
+    reloaded.store.rev = '50';
+    await reloaded.c.start();
+    releaseDownload();
+    await inFlightReload;
+    expect(reloaded.notices).toHaveLength(0);
+    reloaded.c.apply({ kind: 'setStyle', id: idByAttr(reloaded.c, 'title'), props: { color: 'blue' } });
+    await reloaded.c.save();
+    expect(reloaded.store.saves.at(-1)!.rev).toBe('50');
+  });
+
   it('downloads a static copy named after the document', async () => {
     const { c } = await setup();
     const blobs: Blob[] = [];

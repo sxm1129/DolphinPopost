@@ -35,6 +35,10 @@ interface OpeningStudio {
   cancel: (timeoutMs?: number) => Promise<void>;
 }
 
+interface PendingOpen {
+  cancelled: boolean;
+}
+
 function isProcessAlive(proc: ChildProcess): boolean {
   return proc.exitCode === null && proc.signalCode === null;
 }
@@ -365,6 +369,7 @@ export class StudioProcessPool {
   private readonly sessions = new Map<string, ManagedStudio>();
   private readonly opening = new Map<string, Promise<StudioSessionInfo>>();
   private readonly openingProcs = new Map<string, OpeningStudio>();
+  private readonly pendingOpens = new Map<string, Set<PendingOpen>>();
   private readonly closing = new Map<string, Promise<void>>();
   private readonly closingProcs = new Set<ChildProcess>();
   private readonly sweeper: ReturnType<typeof setInterval>;
@@ -491,6 +496,47 @@ export class StudioProcessPool {
     return oldestId;
   }
 
+  private registerPendingOpen(jobId: string): PendingOpen {
+    const token: PendingOpen = { cancelled: false };
+    let bucket = this.pendingOpens.get(jobId);
+    if (!bucket) {
+      bucket = new Set();
+      this.pendingOpens.set(jobId, bucket);
+    }
+    bucket.add(token);
+    return token;
+  }
+
+  private unregisterPendingOpen(jobId: string, token: PendingOpen): void {
+    const bucket = this.pendingOpens.get(jobId);
+    if (!bucket) return;
+    bucket.delete(token);
+    if (bucket.size === 0) {
+      this.pendingOpens.delete(jobId);
+    }
+  }
+
+  private cancelPendingOpens(jobId?: string): void {
+    if (jobId !== undefined) {
+      const bucket = this.pendingOpens.get(jobId);
+      if (!bucket) return;
+      for (const token of bucket) token.cancelled = true;
+      return;
+    }
+    for (const bucket of this.pendingOpens.values()) {
+      for (const token of bucket) token.cancelled = true;
+    }
+  }
+
+  private assertOpenActive(jobId: string, token: PendingOpen, signal?: AbortSignal): void {
+    if (this.closed) {
+      throw new StudioPoolError(503, 'Studio process pool is closed');
+    }
+    if (token.cancelled || signal?.aborted) {
+      throw new StudioPoolError(409, `Studio launch cancelled for job ${jobId}`);
+    }
+  }
+
   async open(options: {
     jobId: string;
     cliPath: string;
@@ -508,88 +554,75 @@ export class StudioProcessPool {
       throw new StudioPoolError(409, `Studio launch cancelled for job ${options.jobId}`);
     }
 
-    while (this.closing.has(options.jobId)) {
-      await this.closing.get(options.jobId);
-      if (this.closed) {
-        throw new StudioPoolError(503, 'Studio process pool is closed');
-      }
-      if (options.signal?.aborted) {
-        throw new StudioPoolError(409, `Studio launch cancelled for job ${options.jobId}`);
-      }
-    }
-
-    const existing = this.sessions.get(options.jobId);
-    if (existing && isProcessAlive(existing.proc) && !existing.proc.killed) {
-      return touchSession(existing);
-    }
-
-    const inFlight = this.opening.get(options.jobId);
-    const inFlightProc = this.openingProcs.get(options.jobId);
-    if (inFlight && (!inFlightProc || !inFlightProc.cancelled)) return inFlight;
-
-    while (this.countActiveSlots(options.jobId) >= this.maxSessions) {
-      const victimId = this.pickLruEvictionCandidate(options.jobId);
-      if (!victimId) {
-        throw new StudioPoolError(
-          429,
-          '所有 Studio 会话均处于活跃或导出状态，请先关闭其中一个再打开新会话',
-        );
-      }
-      await this.closeJobAndWait(victimId, 3500);
-      if (this.closed) {
-        throw new StudioPoolError(503, 'Studio process pool is closed');
-      }
-      if (options.signal?.aborted) {
-        throw new StudioPoolError(409, `Studio launch cancelled for job ${options.jobId}`);
-      }
+    const openToken = this.registerPendingOpen(options.jobId);
+    try {
       while (this.closing.has(options.jobId)) {
         await this.closing.get(options.jobId);
-        if (this.closed) {
-          throw new StudioPoolError(503, 'Studio process pool is closed');
-        }
-        if (options.signal?.aborted) {
-          throw new StudioPoolError(409, `Studio launch cancelled for job ${options.jobId}`);
-        }
+        this.assertOpenActive(options.jobId, openToken, options.signal);
       }
-      const reopened = this.sessions.get(options.jobId);
-      if (reopened && isProcessAlive(reopened.proc) && !reopened.proc.killed) {
-        return touchSession(reopened);
-      }
-      const concurrent = this.opening.get(options.jobId);
-      const concurrentProc = this.openingProcs.get(options.jobId);
-      if (concurrent && (!concurrentProc || !concurrentProc.cancelled)) return concurrent;
-    }
 
-    if (options.signal?.aborted) {
-      throw new StudioPoolError(409, `Studio launch cancelled for job ${options.jobId}`);
-    }
-    options.beforeSpawn?.();
-
-    const promise = this.spawnStudio(options).finally(() => {
-      if (this.opening.get(options.jobId) === promise) {
-        this.opening.delete(options.jobId);
+      const existing = this.sessions.get(options.jobId);
+      if (existing && isProcessAlive(existing.proc) && !existing.proc.killed) {
+        return touchSession(existing);
       }
-    });
-    this.opening.set(options.jobId, promise);
-    return promise;
+
+      const inFlight = this.opening.get(options.jobId);
+      const inFlightProc = this.openingProcs.get(options.jobId);
+      if (inFlight && (!inFlightProc || !inFlightProc.cancelled)) return await inFlight;
+
+      while (this.countActiveSlots(options.jobId) >= this.maxSessions) {
+        const victimId = this.pickLruEvictionCandidate(options.jobId);
+        if (!victimId) {
+          throw new StudioPoolError(
+            429,
+            '所有 Studio 会话均处于活跃或导出状态，请先关闭其中一个再打开新会话',
+          );
+        }
+        await this.closeJobAndWait(victimId, 3500);
+        this.assertOpenActive(options.jobId, openToken, options.signal);
+        while (this.closing.has(options.jobId)) {
+          await this.closing.get(options.jobId);
+          this.assertOpenActive(options.jobId, openToken, options.signal);
+        }
+        const reopened = this.sessions.get(options.jobId);
+        if (reopened && isProcessAlive(reopened.proc) && !reopened.proc.killed) {
+          return touchSession(reopened);
+        }
+        const concurrent = this.opening.get(options.jobId);
+        const concurrentProc = this.openingProcs.get(options.jobId);
+        if (concurrent && (!concurrentProc || !concurrentProc.cancelled)) return await concurrent;
+      }
+
+      this.assertOpenActive(options.jobId, openToken, options.signal);
+      options.beforeSpawn?.();
+      this.assertOpenActive(options.jobId, openToken, options.signal);
+
+      const promise = this.spawnStudio(options, openToken).finally(() => {
+        if (this.opening.get(options.jobId) === promise) {
+          this.opening.delete(options.jobId);
+        }
+      });
+      this.opening.set(options.jobId, promise);
+      return await promise;
+    } finally {
+      this.unregisterPendingOpen(options.jobId, openToken);
+    }
   }
 
-  private async spawnStudio(options: {
-    jobId: string;
-    cliPath: string;
-    projectDir: string;
-    workDir?: string;
-    referencePath?: string;
-    env?: NodeJS.ProcessEnv;
-    signal?: AbortSignal;
-    beforeSpawn?: () => void;
-  }): Promise<StudioSessionInfo> {
-    if (this.closed) {
-      throw new StudioPoolError(503, 'Studio process pool is closed');
-    }
-    if (options.signal?.aborted) {
-      throw new StudioPoolError(409, `Studio launch cancelled for job ${options.jobId}`);
-    }
+  private async spawnStudio(
+    options: {
+      jobId: string;
+      cliPath: string;
+      projectDir: string;
+      workDir?: string;
+      referencePath?: string;
+      env?: NodeJS.ProcessEnv;
+      signal?: AbortSignal;
+      beforeSpawn?: () => void;
+    },
+    openToken: PendingOpen,
+  ): Promise<StudioSessionInfo> {
+    this.assertOpenActive(options.jobId, openToken, options.signal);
     if (!existsSync(options.cliPath)) {
       throw new StudioPoolError(400, `Popost CLI not found at ${options.cliPath}. Run "npm run build:skill" first.`);
     }
@@ -696,10 +729,14 @@ export class StudioProcessPool {
         detachAbort();
         clearOpeningProc();
         void killAndTrack(3500);
+        const waitLabel =
+          this.startupTimeoutMs < 1000
+            ? `${this.startupTimeoutMs}ms`
+            : `${Math.round(this.startupTimeoutMs / 1000)}s`;
         reject(
           new StudioPoolError(
             504,
-            `Studio failed to start within ${Math.round(this.startupTimeoutMs / 1000)}s: ${stderrBuf.slice(-300)}`,
+            `Studio failed to start within ${waitLabel}: ${stderrBuf.slice(-300)}`,
           ),
         );
       }, this.startupTimeoutMs);
@@ -764,7 +801,7 @@ export class StudioProcessPool {
               return;
             }
 
-            if (openingEntry.cancelled || this.closed) {
+            if (openingEntry.cancelled || openToken.cancelled || this.closed) {
               settled = true;
               clearTimeout(timer);
               detachAbort();
@@ -852,6 +889,7 @@ export class StudioProcessPool {
   }
 
   closeJob(jobId: string): void {
+    this.cancelPendingOpens(jobId);
     const openingEntry = this.openingProcs.get(jobId);
     if (openingEntry) {
       this.openingProcs.delete(jobId);
@@ -865,6 +903,7 @@ export class StudioProcessPool {
   }
 
   async closeJobAndWait(jobId: string, timeoutMs = 6000): Promise<void> {
+    this.cancelPendingOpens(jobId);
     const waits: Array<Promise<void>> = [];
 
     const existingClose = this.closing.get(jobId);
@@ -902,6 +941,7 @@ export class StudioProcessPool {
 
   closeAll(): void {
     this.closed = true;
+    this.cancelPendingOpens();
     clearInterval(this.sweeper);
     const ids = new Set<string>([...this.sessions.keys(), ...this.openingProcs.keys()]);
     for (const jobId of ids) {
@@ -911,6 +951,7 @@ export class StudioProcessPool {
 
   closeAllSync(deps?: TerminateChildSyncDeps): void {
     this.closed = true;
+    this.cancelPendingOpens();
     clearInterval(this.sweeper);
     for (const [jobId, openingEntry] of this.openingProcs.entries()) {
       this.openingProcs.delete(jobId);
@@ -930,6 +971,7 @@ export class StudioProcessPool {
 
   async closeAllAndWait(timeoutMs = 6000): Promise<void> {
     this.closed = true;
+    this.cancelPendingOpens();
     clearInterval(this.sweeper);
     const ids = [...new Set<string>([...this.sessions.keys(), ...this.openingProcs.keys(), ...this.closing.keys()])];
     if (ids.length > 0) {

@@ -1,9 +1,14 @@
 """Render a crisp CJK-compatible end-card CTA PNG locally with Pillow (zero network / drawtext dependency)."""
 import json
 import sys
+import warnings
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
+
+
+MAX_CTA_IMAGE_PIXELS = 40_000_000
+Image.MAX_IMAGE_PIXELS = MAX_CTA_IMAGE_PIXELS
 
 
 CJK_FONT_CANDIDATES = (
@@ -94,14 +99,30 @@ def main():
 
     cur_y = int(height * 0.24)
     if img_path and Path(img_path).is_file():
+        Image.MAX_IMAGE_PIXELS = MAX_CTA_IMAGE_PIXELS
         try:
-            thumb = Image.open(img_path).convert("RGBA")
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                with Image.open(img_path) as opened:
+                    if opened.width * opened.height > MAX_CTA_IMAGE_PIXELS:
+                        raise Image.DecompressionBombError(
+                            f"image size {opened.width}x{opened.height} exceeds {MAX_CTA_IMAGE_PIXELS} pixels"
+                        )
+                    thumb = opened.convert("RGBA")
             max_side = int(min(width, height) * 0.34)
             thumb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
             tx = (width - thumb.width) // 2
             ty = int(height * 0.14)
             canvas.paste(thumb, (tx, ty), thumb)
             cur_y = ty + thumb.height + int(height * 0.06)
+        except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+            msg = (
+                f"CTA image exceeds the {MAX_CTA_IMAGE_PIXELS:,}-pixel safety limit "
+                f"({exc}); resize the image and retry."
+            )
+            print(json.dumps({"ok": False, "error": "image_too_large", "message": msg}))
+            print(msg, file=sys.stderr)
+            return 1
         except Exception:
             pass
 

@@ -9,7 +9,8 @@ import {
   type ShotPolicy,
 } from '../../../shared/recipe.ts';
 import type { JobRecord } from '../../../shared/types.ts';
-import { api } from '../api.ts';
+import { api, isAbortError } from '../api.ts';
+import { computeUploadPreflight } from '../hooks/useJobDraft.ts';
 import './ScenarioLauncher.css';
 
 interface Props {
@@ -30,6 +31,16 @@ const SHOT_POLICY_OPTIONS: ReadonlyArray<{ value: ShotPolicy; label: string }> =
 ];
 
 const VIDEO_ACCEPT = '.mp4,.mov,.webm,.mkv,.m4v,video/*';
+
+function validateBrollFile(file: File): { ok: boolean; error?: string } {
+  const preflight = computeUploadPreflight('ref_video', file);
+  if (!preflight.ok) return preflight;
+  const mime = typeof file.type === 'string' ? file.type.trim().toLowerCase() : '';
+  if (mime && !mime.startsWith('video/') && mime !== 'application/octet-stream') {
+    return { ok: false, error: `不支持的视频 MIME 类型「${file.type}」，请选择视频文件。` };
+  }
+  return { ok: true };
+}
 
 function fmtSec(n: number): string {
   return `${n.toFixed(1)}s`;
@@ -52,6 +63,8 @@ export function ShotStrategyMatrix({
   const mountedRef = useRef(true);
   const jobIdRef = useRef(job.id);
   jobIdRef.current = job.id;
+  const sessionRef = useRef(0);
+  const uploadAbortRef = useRef<AbortController | null>(null);
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingRef = useRef(0);
   const reportedBusyRef = useRef(false);
@@ -64,6 +77,9 @@ export function ShotStrategyMatrix({
     setBusyShot(null);
     return () => {
       mountedRef.current = false;
+      sessionRef.current += 1;
+      uploadAbortRef.current?.abort();
+      uploadAbortRef.current = null;
       pendingRef.current = 0;
       if (reportedBusyRef.current) {
         reportedBusyRef.current = false;
@@ -78,10 +94,11 @@ export function ShotStrategyMatrix({
   const assetById = new Map(brollAssets.map((a) => [a.id, a]));
   const groupById = new Map(hybridPlan.windowGroups.map((g) => [g.id, g]));
 
-  const enqueueTask = (fn: (startJobId: string) => Promise<void>) => {
+  const enqueueTask = (fn: (startJobId: string, startSession: number) => Promise<void>) => {
     const startJobId = jobRef.current.id;
+    const startSession = sessionRef.current;
     const run = queueRef.current.then(async () => {
-      if (!mountedRef.current || jobIdRef.current !== startJobId) return;
+      if (!mountedRef.current || jobIdRef.current !== startJobId || sessionRef.current !== startSession) return;
       pendingRef.current += 1;
       setSaving(true);
       if (!reportedBusyRef.current) {
@@ -89,9 +106,9 @@ export function ShotStrategyMatrix({
         onBusyChangeRef.current?.(true);
       }
       try {
-        await fn(startJobId);
+        await fn(startJobId, startSession);
       } finally {
-        if (jobIdRef.current === startJobId) {
+        if (jobIdRef.current === startJobId && sessionRef.current === startSession) {
           pendingRef.current = Math.max(0, pendingRef.current - 1);
           if (mountedRef.current && pendingRef.current === 0) {
             setSaving(false);
@@ -147,19 +164,28 @@ export function ShotStrategyMatrix({
   };
 
   const handleUploadBroll = (shotIndex: number, file: File) => {
-    enqueueTask(async (startJobId) => {
+    if (disabled) return;
+    const preflight = validateBrollFile(file);
+    if (!preflight.ok) {
+      onError(preflight.error ?? '无效的视频文件，请重新选择。');
+      return;
+    }
+    enqueueTask(async (startJobId, startSession) => {
       const startJob = jobRef.current;
       const prevPolicy = startJob.recipe?.shotPolicies?.find((p) => p.shotIndex === shotIndex);
       const prevBrollAssetId = prevPolicy?.brollAssetId;
+      const controller = new AbortController();
+      uploadAbortRef.current = controller;
       setBusyShot(shotIndex);
       onError('');
       let uploadedAssetId: string | null = null;
       try {
         const { asset, job: afterUpload } = await api.uploadAsset(startJobId, 'broll_video', file, {
           revision: startJob.updatedAt,
+          signal: controller.signal,
         });
         uploadedAssetId = asset.id;
-        if (!mountedRef.current || jobIdRef.current !== startJobId) {
+        if (!mountedRef.current || controller.signal.aborted || jobIdRef.current !== startJobId || sessionRef.current !== startSession) {
           void api.deleteAsset(startJobId, asset.id).catch(() => undefined);
           return;
         }
@@ -194,7 +220,7 @@ export function ShotStrategyMatrix({
             // Non-blocking cleanup of superseded B-roll asset
           }
         }
-        if (mountedRef.current && jobIdRef.current === startJobId) {
+        if (mountedRef.current && jobIdRef.current === startJobId && sessionRef.current === startSession) {
           jobRef.current = finalJob;
           onJobUpdated(finalJob);
         }
@@ -202,11 +228,19 @@ export function ShotStrategyMatrix({
         if (uploadedAssetId) {
           void api.deleteAsset(startJobId, uploadedAssetId).catch(() => undefined);
         }
-        if (mountedRef.current && jobIdRef.current === startJobId) {
+        if (isAbortError(err) || controller.signal.aborted) {
+          return;
+        }
+        if (mountedRef.current && jobIdRef.current === startJobId && sessionRef.current === startSession) {
           onError(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        if (mountedRef.current) setBusyShot(null);
+        if (uploadAbortRef.current === controller) {
+          uploadAbortRef.current = null;
+        }
+        if (mountedRef.current && jobIdRef.current === startJobId && sessionRef.current === startSession) {
+          setBusyShot(null);
+        }
       }
     });
   };

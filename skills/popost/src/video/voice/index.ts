@@ -104,14 +104,18 @@ const envVoiceIdentity = async (rt: Runtime): Promise<string> => {
 };
 
 const speakOwn = async (rt: Runtime, command: readonly string[], text: string, out: string, opts: { voice?: string; speed?: number }): Promise<void> => {
-  const voice = 'command:' + sha256(command.join(' ')) + ':' + (opts.voice ?? '') + await envVoiceIdentity(rt);
+  const outExt = rt.path.extname(out).toLowerCase();
+  const extSuffix = outExt === '.wav' ? '' : '\0ext:' + outExt;
+  const voice = 'command:' + sha256(command.join(' ')) + ':' + (opts.voice ?? '') + await envVoiceIdentity(rt) + extSuffix;
   const speed = opts.speed ?? 1;
   const kept = await keptLine(rt, voice, text, speed);
   if (kept) {
     await rt.fs.writeFile(out, kept.audio);
     if (kept.words?.length) await rt.fs.writeFile(out + '.words.json', JSON.stringify({ words: kept.words }) + '\n');
+    else await rt.fs.rm(out + '.words.json');
     return;
   }
+  await rt.fs.rm(out + '.words.json');
   await withTempDir(rt, 'popost-video-tts-', async (dir) => {
     const file = rt.path.join(dir, 'text.txt');
     await rt.fs.writeFile(file, text);

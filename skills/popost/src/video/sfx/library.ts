@@ -8,8 +8,14 @@ import { sha256 } from '../../core/util';
 import { homeDir } from '../../providers/paths';
 import type { Runtime } from '../../runtime';
 import { EFFECT_RECEIPT } from '../music/provenance';
+import { isOutside } from '../project/check';
 import type { Material } from '../types';
 import type { ReferenceSound } from './extract';
+
+const isInside = (rt: Runtime, root: string, target: string): boolean => {
+  const rel = rt.path.relative(root, target);
+  return rel !== '' && !rt.path.isAbsolute(rel) && !isOutside(rel);
+};
 
 export const MINE = 'mine-';
 export const sfxLibraryDir = (rt: Runtime): string => rt.env.POPOST_SFX_LIBRARY || rt.path.join(homeDir(rt), '.local', 'share', 'popost', 'sfx');
@@ -52,7 +58,35 @@ export const keptSounds = async (rt: Runtime): Promise<KeptSound[]> => {
 export const getKept = async (rt: Runtime, dir: string, id: string): Promise<{ file: string; material?: string; added: boolean }> => {
   const k = (await keptSounds(rt)).find((x) => x.id === id);
   if (!k) throw new Error('The library has no sound "' + id + '" (popost video sfx list shows yours under "mine").');
-  const bytes = await rt.fs.readFile(rt.path.join(sfxLibraryDir(rt), k.file));
+  if (typeof k.kept?.name !== 'string' || !/^[a-z0-9-]+$/.test(k.kept.name)) {
+    throw new Error('The library sound "' + id + '" has an invalid name.');
+  }
+  const libRoot = rt.path.resolve(rt.cwd, sfxLibraryDir(rt));
+  if (typeof k.file !== 'string' || !k.file.trim() || k.file.includes('\0') || rt.path.isAbsolute(k.file) || isOutside(k.file)) {
+    throw new Error('The library sound "' + id + '" points outside the sound library.');
+  }
+  const src = rt.path.resolve(libRoot, k.file);
+  if (!isInside(rt, libRoot, src)) {
+    throw new Error('The library sound "' + id + '" points outside the sound library.');
+  }
+  let readSrc = src;
+  if (rt.fs.realpath) {
+    let realLib: string;
+    let realSrc: string;
+    try {
+      [realLib, realSrc] = await Promise.all([rt.fs.realpath(libRoot), rt.fs.realpath(src)]);
+    } catch {
+      throw new Error('The library sound "' + id + '" could not be resolved inside the sound library.');
+    }
+    if (!isInside(rt, realLib, realSrc)) {
+      throw new Error('The library sound "' + id + '" resolves outside the sound library.');
+    }
+    readSrc = realSrc;
+  }
+  const bytes = await rt.fs.readFile(readSrc);
+  if (typeof k.audioSha256 !== 'string' || sha256(bytes) !== k.audioSha256) {
+    throw new Error('The library sound "' + id + '" changed after it was kept (its sha256 does not match its receipt).');
+  }
   const file = 'assets/sfx/mine/' + k.kept.name + '.wav', full = rt.path.join(dir, file);
   await rt.fs.mkdir(rt.path.dirname(full));
   await rt.fs.writeFile(full, bytes);

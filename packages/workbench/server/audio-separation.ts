@@ -86,6 +86,37 @@ export function resolveEffectiveAudioMix(
   };
 }
 
+export const AUDIO_PROBE_TIMEOUT_MS = 30_000;
+export const AUDIO_SEPARATION_TIMEOUT_MS = 300_000;
+export const AUDIO_FFMPEG_TIMEOUT_MS = 120_000;
+
+async function runWithBoundedTimeout(
+  runner: ChildRunner,
+  cmd: string,
+  args: readonly string[],
+  options: ChildRunOptions,
+  timeoutMs: number,
+): Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }> {
+  const callerSignal = options.signal;
+  callerSignal?.throwIfAborted();
+  const timeoutSignal = AbortSignal.timeout(Math.max(1000, timeoutMs));
+  const combinedSignal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
+  try {
+    const result = await runner(cmd, args, { ...options, signal: combinedSignal });
+    callerSignal?.throwIfAborted();
+    return result;
+  } catch (err) {
+    if (callerSignal?.aborted) throw err;
+    const timedOut = timeoutSignal.aborted || (err instanceof Error && err.name === 'TimeoutError');
+    return {
+      code: 1,
+      stdout: '',
+      stderr: timedOut ? `音频处理超时（>${Math.round(timeoutMs / 1000)}s）` : '本地媒体工具启动失败',
+      ...(timedOut ? { timedOut: true } : {}),
+    };
+  }
+}
+
 // Optional local tools can disappear between discovery and spawn.
 export function optionalMediaRunner(run: ChildRunner): ChildRunner {
   return async (cmd, args, options) => {
@@ -119,7 +150,7 @@ export async function probeMediaSummary(
   runner: ChildRunner,
   options: ChildRunOptions,
 ): Promise<{ ok: boolean; hasAudio: boolean; durationSec: number | null; fps: number | null }> {
-  const res = await runner(ffmpegBin, ['-hide_banner', '-i', inputPath], options);
+  const res = await runWithBoundedTimeout(runner, ffmpegBin, ['-hide_banner', '-i', inputPath], options, AUDIO_PROBE_TIMEOUT_MS);
   const info = `${res.stderr}\n${res.stdout}`;
   if (!/Input #0/i.test(info)) {
     return { ok: false, hasAudio: false, durationSec: null, fps: null };
@@ -163,7 +194,8 @@ async function runFfmpegCenterAttenuation(
   try {
     // Stereo mid-cancel softly suppresses centered vocal while preserving stereo music bed.
     // Apply a light lowpass + bed floor gain so mono-like clips never drop to harsh artifacts.
-    const res = await runner(
+    const res = await runWithBoundedTimeout(
+      runner,
       ffmpegBin,
       [
         '-y',
@@ -183,14 +215,19 @@ async function runFfmpegCenterAttenuation(
         tmpOut,
       ],
       options,
+      AUDIO_FFMPEG_TIMEOUT_MS,
     );
     if (res.code === 0 && existsSync(tmpOut) && statSync(tmpOut).size > 44) {
       renameSync(tmpOut, bgmOut);
       return true;
     }
+    if (res.timedOut) {
+      return false;
+    }
     rmSync(tmpOut, { force: true });
     // Fallback for mono inputs where stereotools fails: extract clean attenuated bed.
-    const monoRes = await runner(
+    const monoRes = await runWithBoundedTimeout(
+      runner,
       ffmpegBin,
       [
         '-y',
@@ -210,6 +247,7 @@ async function runFfmpegCenterAttenuation(
         tmpOut,
       ],
       options,
+      AUDIO_FFMPEG_TIMEOUT_MS,
     );
     if (monoRes.code === 0 && existsSync(tmpOut) && statSync(tmpOut).size > 44) {
       renameSync(tmpOut, bgmOut);
@@ -232,8 +270,7 @@ export async function separateSourceAudio(params: {
   runner: ChildRunner;
   options: ChildRunOptions;
 }): Promise<AudioSeparationOutcome> {
-  const { inputClipAbs, workDir, plan, tools, options } = params;
-  const runner = optionalMediaRunner(params.runner);
+  const { inputClipAbs, workDir, plan, tools, runner, options } = params;
   if (!plan.enabled || plan.engine === 'off') {
     return { ok: false, engine: 'off', fallbackReason: plan.fallbackReason };
   }
@@ -258,8 +295,15 @@ export async function separateSourceAudio(params: {
   // Tier 2: user-supplied custom separation command (env already secret-stripped)
   if (plan.engine === 'custom_cmd' && tools.audioSepCmd) {
     const argv = splitCommandString(tools.audioSepCmd);
+    let customTimedOut = false;
     if (argv.length > 0) {
-      const cmdRes = await runner(argv[0]!, [...argv.slice(1), inputClipAbs, vocalsOut, bgmOut], options);
+      const cmdRes = await runWithBoundedTimeout(
+        runner,
+        argv[0]!,
+        [...argv.slice(1), inputClipAbs, vocalsOut, bgmOut],
+        options,
+        AUDIO_SEPARATION_TIMEOUT_MS,
+      );
       if (cmdRes.code === 0 && existsSync(bgmOut) && statSync(bgmOut).size > 44) {
         return {
           ok: true,
@@ -268,21 +312,34 @@ export async function separateSourceAudio(params: {
           ...(existsSync(vocalsOut) ? { vocalsPath: vocalsOut } : {}),
         };
       }
+      customTimedOut = Boolean(cmdRes.timedOut);
+      rmSync(bgmOut, { force: true });
+      rmSync(vocalsOut, { force: true });
     }
     const okFallback = await runFfmpegCenterAttenuation(inputClipAbs, bgmOut, tools.ffmpegBin, runner, options);
     return okFallback
-      ? { ok: true, engine: 'ffmpeg_duck', bgmPath: bgmOut, fallbackReason: '自定义音频分离命令失败，已降级为 FFmpeg 侧链闪避。' }
+      ? {
+          ok: true,
+          engine: 'ffmpeg_duck',
+          bgmPath: bgmOut,
+          fallbackReason: customTimedOut
+            ? '自定义音频分离命令超时，已降级为 FFmpeg 侧链闪避。'
+            : '自定义音频分离命令失败，已降级为 FFmpeg 侧链闪避。',
+        }
       : { ok: false, engine: 'off', fallbackReason: '音频分离与 FFmpeg 降级均失败，已保留纯配音。' };
   }
 
   // Tier 1: offline Demucs venv
   if (plan.engine === 'local_demucs' && tools.audioPython) {
     const scriptPath = join(tools.repoRoot, 'packages/workbench/tools/separate_audio.py');
+    let demucsTimedOut = false;
     if (existsSync(scriptPath)) {
-      const pyRes = await runner(
+      const pyRes = await runWithBoundedTimeout(
+        runner,
         tools.audioPython,
         ['-I', scriptPath, JSON.stringify({ input: inputClipAbs, vocals: vocalsOut, bgm: bgmOut })],
         options,
+        AUDIO_SEPARATION_TIMEOUT_MS,
       );
       const parsed = parseLastJsonObject<{ ok?: boolean; error?: string }>(pyRes.stdout);
       if (pyRes.code === 0 && parsed?.ok && existsSync(bgmOut) && statSync(bgmOut).size > 44) {
@@ -293,6 +350,9 @@ export async function separateSourceAudio(params: {
           ...(existsSync(vocalsOut) ? { vocalsPath: vocalsOut } : {}),
         };
       }
+      demucsTimedOut = Boolean(pyRes.timedOut);
+      rmSync(bgmOut, { force: true });
+      rmSync(vocalsOut, { force: true });
     }
     if (tools.audioSepCmd) {
       return separateSourceAudio({ ...params, plan: { ...plan, engine: 'custom_cmd' } });
@@ -303,7 +363,9 @@ export async function separateSourceAudio(params: {
           ok: true,
           engine: 'ffmpeg_duck',
           bgmPath: bgmOut,
-          fallbackReason: '本地 Demucs 分离不可用或未缓存权重，已平滑降级为 FFmpeg 侧链闪避模式。',
+          fallbackReason: demucsTimedOut
+            ? '本地 Demucs 分离超时，已平滑降级为 FFmpeg 侧链闪避模式。'
+            : '本地 Demucs 分离不可用或未缓存权重，已平滑降级为 FFmpeg 侧链闪避模式。',
         }
       : { ok: false, engine: 'off', fallbackReason: '音频分离与 FFmpeg 降级均失败，已保留纯配音。' };
   }
@@ -346,7 +408,8 @@ export async function mixNarrationWithBgm(params: {
   ].join(';');
 
   try {
-    const res = await runner(
+    const res = await runWithBoundedTimeout(
+      runner,
       ffmpegBin,
       [
         '-y',
@@ -380,6 +443,7 @@ export async function mixNarrationWithBgm(params: {
         tmpOut,
       ],
       options,
+      AUDIO_FFMPEG_TIMEOUT_MS,
     );
     if (res.code === 0 && existsSync(tmpOut) && statSync(tmpOut).size > 0) {
       renameSync(tmpOut, outAbs);

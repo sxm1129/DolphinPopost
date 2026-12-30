@@ -125,6 +125,7 @@ describe('popost feedback: dry run', () => {
     });
     const { data } = await cli(t.rt, 'feedback', '--message', 'x', '--no-transcript');
     expect(data.wouldSend.transcript).toMatchObject({ status: 'skipped' });
+    expect(data.incomplete).toBeUndefined();
     const found = await cli(t.rt, 'feedback', '--message', 'x');
     expect(found.data.wouldSend).toMatchObject({ agent: { id: 'codex', sessionId: THREAD }, transcript: { status: 'found', format: 'codex-jsonl', path: `~/.codex/sessions/2026/12/03/rollout-2026-12-03T10-00-00-${THREAD}.jsonl` } });
     const archived = scene({ env: { CLAUDE_CODE_SESSION_ID: '', CODEX_THREAD_ID: THREAD, CODEX_HOME: '/opt/codex' }, files: { [`/opt/codex/archived_sessions/rollout-2026-10-01T00-00-00-${THREAD}.jsonl`]: '{}' } });
@@ -195,6 +196,7 @@ describe('popost feedback: dry run', () => {
         reason: expect.stringMatching(/skipped without reading/),
       });
       if (badSize > TRANSCRIPT_READ_MAX_BYTES) expect(data.wouldSend.transcript.reason).toContain('256 MB');
+      expect(data.incomplete?.some((item: string) => item.includes('skipped') && item.includes(data.wouldSend.transcript.reason))).toBe(true);
       const written = bundleOf(await t.rt.fs.readFile('/work/big-skip.gz'));
       expect(written.transcript).toMatchObject({ status: 'skipped', format: 'claude-code-jsonl', lines: 0, bytes: 0, truncated: false, source: 'session' });
       expect(written.transcript.text).toBeUndefined();

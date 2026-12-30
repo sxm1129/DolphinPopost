@@ -2,9 +2,11 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createRecipeForPreset } from '../../../shared/recipe.ts';
 import type { GroupedModels, JobRecord, WorkbenchPublicConfig } from '../../../shared/types.ts';
 import { EMPTY_MODELS, FALLBACK_CONFIG } from '../api.ts';
 import { EditPreflightReview, formatQuoteAmount } from '../components/EditPreflightReview.tsx';
+import { SourceEditCostReview } from '../components/ClipReview.tsx';
 import { SidebarJobs } from '../components/SidebarJobs.tsx';
 import { Step2ReviewPlan } from '../components/Step2ReviewPlan.tsx';
 import { Step3Progress } from '../components/Step3Progress.tsx';
@@ -329,5 +331,163 @@ describe('Wave 1 UI/UE/UX regressions', () => {
       startInput.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
     });
     expect(startInput.value).toBe('1.5');
+  });
+
+  it('shows layer_ref_image previews alongside person_image in SourceEditCostReview', () => {
+    const plan = {
+      referenceDurationSec: 8,
+      shotCount: 1,
+      hasSplitScreen: false,
+      anchorPrompt: '',
+      beats: [],
+      layerStrategyResolved: 'layered_mux' as const,
+      layerPrompts: { 'layer-person': '换人', 'layer-product': '换杯' },
+      shots: [{ id: 'source-edit', kind: 'host_talk' as const, seconds: 8, aspect: '9:16' as const, prompt: '换人' }],
+    };
+    const recipe = createRecipeForPreset('portrait_and_product');
+    recipe.multiLayerStrategy = 'layered_mux';
+    recipe.layers = [
+      {
+        id: 'layer-person',
+        kind: 'person_head',
+        label: '主播层',
+        zOrder: 20,
+        refAssetIds: ['p-img'],
+        instruction: '换人',
+      },
+      {
+        id: 'layer-product',
+        kind: 'product_handheld',
+        label: '商品层',
+        zOrder: 30,
+        refAssetIds: ['l-img-1', 'l-img-2'],
+        instruction: '换杯',
+      },
+    ];
+    const multiJob = makeJob({
+      recipe,
+      assets: [
+        { id: 'clip-1', jobId: 'job-w1', role: 'ref_clip', filename: 'trim.mp4', relPath: 'inputs/ref-clip.mp4', mime: 'video/mp4', sizeBytes: 100, url: '/api/jobs/job-w1/clip.mp4', createdAt: 't1' },
+        { id: 'p-img', jobId: 'job-w1', role: 'person_image', filename: 'host.png', relPath: 'inputs/host.png', mime: 'image/png', sizeBytes: 100, url: '/api/jobs/job-w1/host.png', createdAt: 't2' },
+        { id: 'l-img-1', jobId: 'job-w1', role: 'layer_ref_image', filename: 'cup-front.png', relPath: 'inputs/layers/cup-front.png', mime: 'image/png', sizeBytes: 100, url: '/api/jobs/job-w1/cup-front.png', createdAt: 't3' },
+        { id: 'l-img-2', jobId: 'job-w1', role: 'layer_ref_image', filename: 'cup-side.png', relPath: 'inputs/layers/cup-side.png', mime: 'image/png', sizeBytes: 100, url: '', createdAt: 't4' },
+      ],
+    });
+
+    act(() =>
+      root.render(
+        createElement(SourceEditCostReview, {
+          job: multiJob,
+          plan,
+          model: 'provider/vid-1',
+        }),
+      ),
+    );
+
+    const imgs = Array.from(container.querySelectorAll<HTMLImageElement>('img.wb-thumb-preview'));
+    expect(imgs).toHaveLength(2);
+    expect(imgs.map((img) => img.getAttribute('src'))).toEqual([
+      '/api/jobs/job-w1/host.png?v=t2',
+      '/api/jobs/job-w1/cup-front.png?v=t3',
+    ]);
+    expect(container.textContent).toContain('目标参考图（共 3 张）');
+    expect(container.textContent).toContain('目标图（主播层） · host.png');
+    expect(container.textContent).toContain('目标图（商品层） · cup-front.png');
+    expect(container.textContent).toContain('目标图（商品层） · cup-side.png');
+    expect(container.textContent).toContain('暂无预览');
+
+    // Empty target state avoids rendering broken <img>
+    act(() =>
+      root.render(
+        createElement(SourceEditCostReview, {
+          job: makeJob({ assets: [] }),
+          plan: { ...plan, layerStrategyResolved: undefined },
+          model: 'provider/vid-1',
+        }),
+      ),
+    );
+    expect(container.querySelectorAll('img.wb-thumb-preview')).toHaveLength(0);
+    expect(container.textContent).toContain('目标图 · 未上传');
+  });
+
+  it('keeps SidebarJobs create menu open across Safari/Firefox blur(relatedTarget=null) on click while closing on Escape and outside click', () => {
+    const onCreate = vi.fn();
+    const job = makeJob({ id: 'j-menu', title: '菜单测试' });
+    act(() =>
+      root.render(
+        createElement(SidebarJobs, {
+          jobs: [job],
+          activeJobId: 'j-menu',
+          onSelect: vi.fn(),
+          onCreate,
+          onDelete: vi.fn(),
+        }),
+      ),
+    );
+
+    const toggleBtn = container.querySelector<HTMLButtonElement>('.wb-split-toggle')!;
+    act(() => {
+      toggleBtn.click();
+    });
+
+    const menuItem = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+      .find((el) => el.textContent?.includes('一键换品'))!;
+    expect(menuItem).toBeDefined();
+
+    // Simulate macOS Safari/Firefox: mousedown inside menu (preventDefault called), blur with relatedTarget=null, then click
+    const mdEvent = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    act(() => {
+      menuItem.dispatchEvent(mdEvent);
+    });
+    expect(mdEvent.defaultPrevented).toBe(true);
+
+    act(() => {
+      menuItem.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    });
+    // Menu must remain mounted so click fires reliably
+    expect(container.querySelector('[role="menu"]')).not.toBeNull();
+
+    act(() => {
+      menuItem.click();
+    });
+    expect(onCreate).toHaveBeenCalledWith('product_swap');
+    expect(container.querySelector('[role="menu"]')).toBeNull();
+
+    // Escape closes menu cleanly
+    act(() => {
+      toggleBtn.click();
+    });
+    expect(container.querySelector('[role="menu"]')).not.toBeNull();
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(container.querySelector('[role="menu"]')).toBeNull();
+    expect(document.activeElement).toBe(toggleBtn);
+
+    // Outside focusout (no pointer inside) closes menu cleanly
+    const outsideBtn = document.createElement('button');
+    document.body.appendChild(outsideBtn);
+    try {
+      act(() => {
+        toggleBtn.click();
+      });
+      const firstItem = container.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
+      act(() => {
+        firstItem.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: outsideBtn }));
+      });
+      expect(container.querySelector('[role="menu"]')).toBeNull();
+
+      // Outside pointerdown closes menu cleanly
+      act(() => {
+        toggleBtn.click();
+      });
+      expect(container.querySelector('[role="menu"]')).not.toBeNull();
+      act(() => {
+        document.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      });
+      expect(container.querySelector('[role="menu"]')).toBeNull();
+    } finally {
+      outsideBtn.remove();
+    }
   });
 });

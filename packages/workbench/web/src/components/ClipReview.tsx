@@ -1,4 +1,4 @@
-import type { CostEstimate, JobPlan, JobRecord, PlannedShot, QualityReport } from '../../../shared/types.ts';
+import type { CostEstimate, JobAsset, JobPlan, JobRecord, PlannedShot, QualityReport } from '../../../shared/types.ts';
 import { formatEstimatePrice, withCacheBuster } from '../api.ts';
 import { isPersonLayerKind } from '../../../shared/recipe.ts';
 import { EDIT_LABEL, sourceEditLayers, sourceEditPrompt } from '../../../shared/types.ts';
@@ -105,7 +105,13 @@ export function LayerInstructions({ job, plan }: { job: JobRecord; plan: JobPlan
 
 export function SourceEditCostReview({ job, plan, model, resolution }: { job: JobRecord; plan: JobPlan; model: string; resolution?: JobRecord['models']['videoResolution'] }) {
   const source = job.assets?.find(a => a.role === 'ref_clip');
-  const target = job.assets?.find(a => a.role === 'person_image');
+  const targets = (job.assets ?? []).filter(a => a.role === 'person_image' || a.role === 'layer_ref_image');
+  const layers = job.recipe?.layers ?? [];
+  const labelForTarget = (asset: JobAsset) => {
+    const matched = layers.filter(l => l.refAssetIds.includes(asset.id)).map(l => l.label).filter(Boolean);
+    if (matched.length) return `目标图（${matched.join('、')}）`;
+    return asset.role === 'layer_ref_image' ? '图层目标图' : '目标图';
+  };
   const { estimate } = job;
   const layerCount = sourceEditLayers(plan, job.recipe).length;
   const complete = !layerCount && typeof estimate?.totalCny === 'number';
@@ -125,8 +131,30 @@ export function SourceEditCostReview({ job, plan, model, resolution }: { job: Jo
           <span className="wb-muted">{seconds(job.trimStartSec)} – {seconds(job.trimEndSec)}</span>
         </div>
         <div className="wb-field">
-          <span>目标图 · {target?.filename}</span>
-          <img className="wb-thumb-preview" alt="目标图" src={withCacheBuster(target?.url, target?.createdAt)} />
+          {targets.length === 0 ? (
+            <>
+              <span>目标图 · 未上传</span>
+              <span className="wb-muted">暂无目标参考图预览</span>
+            </>
+          ) : (
+            <>
+              {targets.length > 1 && <span>目标参考图（共 {targets.length} 张）</span>}
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                {targets.map((asset) => {
+                  const label = labelForTarget(asset);
+                  const src = withCacheBuster(asset.url, asset.createdAt);
+                  return (
+                    <div key={asset.id} className="wb-field" style={{ flex: '1 1 120px', minWidth: 0 }}>
+                      <span>{label} · {asset.filename}</span>
+                      {src
+                        ? <img className="wb-thumb-preview" alt={`${label} · ${asset.filename}`} src={src} />
+                        : <span className="wb-muted">暂无预览</span>}
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
         </div>
       </div>
       <strong>替换对象 · {EDIT_LABEL[job.editTarget ?? 'auto']}</strong>

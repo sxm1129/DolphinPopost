@@ -32,7 +32,7 @@ import { errorText } from '../core/util';
 import { msg } from '../i18n';
 import type { ProgramResult, Runtime } from '../runtime';
 import { VERSION } from '../version';
-import { httpUrl } from './check';
+import { httpUrl, isInvalidRegistryError } from './check';
 import { PACKAGE_NAME, REFRESH_COMMAND, type InstallKind } from './install-kind';
 import { NPM_INSTALL_TIMEOUT_MS, NPM_QUERY_TIMEOUT_MS, npmCommand } from './npm';
 import { safeDetail, safeText } from './report';
@@ -159,7 +159,13 @@ interface Staged {
  * version that is not newer than the running one is returned without anything downloaded.
  */
 const stage = async (rt: Runtime, plan: UpdatePlan, spec: string, cwd: string, background: boolean): Promise<Staged | { reason: string; deprecated?: boolean }> => {
-  const registry = await npmRegistry(rt, plan.npmBase, cwd);
+  let registry: string;
+  try {
+    registry = await npmRegistry(rt, plan.npmBase, cwd);
+  } catch (error) {
+    if (isInvalidRegistryError(error)) return { reason: errorText(error) };
+    throw error;
+  }
   const safeRegistry = httpUrl(registry);
   if (!safeRegistry) {
     return {

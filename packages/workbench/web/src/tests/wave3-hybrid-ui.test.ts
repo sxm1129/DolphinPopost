@@ -8,6 +8,7 @@ import { api } from '../api.ts';
 import { JobRelayBar } from '../components/JobRelayBar.tsx';
 import { RightPreviewPanel } from '../components/RightPreviewPanel.tsx';
 import { ShotStrategyMatrix } from '../components/ShotStrategyMatrix.tsx';
+import { MAX_UPLOAD_BYTES } from '../hooks/useJobDraft.ts';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -307,5 +308,147 @@ describe('Wave 3 UI: ShotStrategyMatrix & JobRelayBar', () => {
     expect(seenContexts).toHaveLength(2);
     expect(seenContexts[1]).toContain('rev-10');
     expect(seenRecipes[1]).toEqual(['层1新文案', '层2新文案']);
+  });
+
+  it('validates B-roll files client-side before upload (empty, oversize, extension, MIME)', async () => {
+    const job = makeJob();
+    const uploadSpy = vi.spyOn(api, 'uploadAsset');
+    const onError = vi.fn();
+    const busyEvents: boolean[] = [];
+
+    act(() => {
+      root.render(
+        createElement(ShotStrategyMatrix, {
+          job,
+          shots: [{ shotIndex: 1, fromSec: 0, toSec: 5 }],
+          sourceDurationSec: 5,
+          onBusyChange: (b) => busyEvents.push(b),
+          onJobUpdated: vi.fn(),
+          onError,
+        }),
+      );
+    });
+
+    const input = container.querySelector<HTMLInputElement>('input[name="brollVideo-1"]')!;
+    const pickFile = async (file: File) => {
+      Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+      await act(async () => {
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+    };
+
+    // Empty file
+    await pickFile(new File([], 'empty.mp4', { type: 'video/mp4' }));
+    expect(onError).toHaveBeenLastCalledWith(expect.stringContaining('为空'));
+
+    // Bad extension
+    await pickFile(new File(['data'], 'notes.txt', { type: 'text/plain' }));
+    expect(onError).toHaveBeenLastCalledWith(expect.stringContaining('不支持的文件格式'));
+
+    // Spoofed MIME type on allowed extension
+    await pickFile(new File(['data'], 'fake.mp4', { type: 'image/png' }));
+    expect(onError).toHaveBeenLastCalledWith(expect.stringContaining('不支持的视频 MIME 类型'));
+
+    // Oversize file
+    const huge = new File(['x'], 'huge.mp4', { type: 'video/mp4' });
+    Object.defineProperty(huge, 'size', { value: MAX_UPLOAD_BYTES + 1 });
+    await pickFile(huge);
+    expect(onError).toHaveBeenLastCalledWith(expect.stringContaining('文件过大'));
+
+    expect(uploadSpy).not.toHaveBeenCalled();
+    expect(busyEvents).toEqual([]);
+  });
+
+  it('aborts in-flight B-roll upload on unmount/job switch, resets busy state, and ignores AbortError', async () => {
+    const jobA = makeJob();
+    const jobB = { ...makeJob(), id: 'j-hybrid-ui-b', updatedAt: 'rev-b1' };
+    const signals: AbortSignal[] = [];
+    const rejectors: Array<(err: unknown) => void> = [];
+    vi.spyOn(api, 'uploadAsset').mockImplementation((_jobId, _role, _file, opts) => {
+      if (opts?.signal) signals.push(opts.signal);
+      return new Promise((_resolve, reject) => {
+        rejectors.push(reject);
+        opts?.signal?.addEventListener('abort', () => {
+          const err = new Error('上传已取消');
+          err.name = 'AbortError';
+          reject(err);
+        }, { once: true });
+      });
+    });
+
+    const onError = vi.fn();
+    const busyEvents: boolean[] = [];
+    const renderMatrix = (job: JobRecord) => {
+      act(() => {
+        root.render(
+          createElement(ShotStrategyMatrix, {
+            job,
+            shots: [{ shotIndex: 1, fromSec: 0, toSec: 5 }],
+            sourceDurationSec: 5,
+            onBusyChange: (b) => busyEvents.push(b),
+            onJobUpdated: vi.fn(),
+            onError,
+          }),
+        );
+      });
+    };
+
+    const pickValid = async () => {
+      const input = container.querySelector<HTMLInputElement>('input[name="brollVideo-1"]')!;
+      Object.defineProperty(input, 'files', {
+        configurable: true,
+        value: [new File(['video-bytes'], 'clip.mp4', { type: 'video/mp4' })],
+      });
+      await act(async () => {
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+    };
+
+    // 1. Job switch aborts active upload and resets busy state without scary error
+    renderMatrix(jobA);
+    await pickValid();
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(false);
+    expect(busyEvents).toEqual([true]);
+
+    renderMatrix(jobB);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(signals[0]!.aborted).toBe(true);
+    expect(busyEvents).toEqual([true, false]);
+    expect(onError.mock.calls.filter(([msg]) => Boolean(msg))).toEqual([]);
+
+    // 2. Unmount aborts active upload and ignores AbortError cleanly
+    await pickValid();
+    expect(signals).toHaveLength(2);
+    expect(signals[1]!.aborted).toBe(false);
+    expect(busyEvents).toEqual([true, false, true]);
+
+    act(() => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(signals[1]!.aborted).toBe(true);
+    expect(busyEvents).toEqual([true, false, true, false]);
+    expect(onError.mock.calls.filter(([msg]) => Boolean(msg))).toEqual([]);
+
+    // 3. AbortError while still mounted clears busy state and does not show error message
+    renderMatrix(jobB);
+    await pickValid();
+    expect(busyEvents).toEqual([true, false, true, false, true]);
+    await act(async () => {
+      const abortErr = new Error('上传已取消');
+      abortErr.name = 'AbortError';
+      rejectors[2]!(abortErr);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(busyEvents).toEqual([true, false, true, false, true, false]);
+    expect(onError.mock.calls.filter(([msg]) => Boolean(msg))).toEqual([]);
+    expect(container.querySelector<HTMLInputElement>('input[name="brollVideo-1"]')!.disabled).toBe(false);
   });
 });

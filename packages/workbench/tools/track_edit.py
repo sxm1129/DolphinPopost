@@ -15,6 +15,19 @@ except ImportError:
     raise
 
 
+DEFAULT_SOURCE_CLIP = "inputs/ref-clip.mp4"
+ALLOWED_SOURCE_CLIPS = frozenset({DEFAULT_SOURCE_CLIP, "inputs/ref-clip-clean.mp4"})
+
+
+def resolve_source_clip(request):
+    if "sourceClip" not in request:
+        return DEFAULT_SOURCE_CLIP
+    value = request["sourceClip"]
+    if type(value) is not str or value not in ALLOWED_SOURCE_CLIPS:
+        raise ValueError("invalid sourceClip")
+    return value
+
+
 def _clip_load_errors():
     errors = [ImportError, OSError, ValueError, RuntimeError, KeyError, TypeError]
     try:
@@ -153,26 +166,44 @@ def embedded_candidates(rows, target, others):
             and all(d.label != target.label and d.confidence < .6 for d in rows if d.box == box)]
 
 
-def sample(capture, indices, detect):
+def _append_sample(frame, previous, histogram, frames, cuts, detect):
+    small = cv.resize(frame, (128, 88), interpolation=cv.INTER_AREA)
+    colours = cv.calcHist([small], [0, 1, 2], None, [8]*3, [0, 256]*3)
+    if previous is not None:
+        delta = cv.absdiff(small, previous).mean()
+        shift = cv.compareHist(histogram, colours, cv.HISTCMP_BHATTACHARYYA)
+        if (delta > 25 and shift > .35) or delta > 72:
+            cuts.add(len(frames))
+    frames.append([Detection(frame, *row) for row in detect(frame)])
+    return small, colours
+
+
+def sample(capture, indices, detect, _out_info=None):
     frames, cuts = [], set()
     previous = histogram = None
-    for i in range(max(indices)+1):
+    max_index = max(indices)
+    penultimate = None
+    for i in range(max_index + 1):
         if not capture.grab():
+            # OpenCV CAP_PROP_FRAME_COUNT can overestimate by 1 frame on MP4 containers.
+            if i == max_index and max_index >= 1:
+                if (max_index - 1) not in indices:
+                    if penultimate is None:
+                        raise ValueError("bad frame")
+                    previous, histogram = _append_sample(penultimate, previous, histogram, frames, cuts, detect)
+                if _out_info is not None:
+                    _out_info["dropped_last"] = max_index
+                return frames, cuts
             raise ValueError("short clip")
         if i not in indices:
+            if i == max_index - 1 and max_index >= 1:
+                ok, frame = capture.retrieve()
+                penultimate = frame if ok else None
             continue
         ok, frame = capture.retrieve()
         if not ok:
             raise ValueError("bad frame")
-        small = cv.resize(frame, (128, 88), interpolation=cv.INTER_AREA)
-        colours = cv.calcHist([small], [0, 1, 2], None, [8]*3, [0, 256]*3)
-        if previous is not None:
-            delta = cv.absdiff(small, previous).mean()
-            shift = cv.compareHist(histogram, colours, cv.HISTCMP_BHATTACHARYYA)
-            if (delta > 25 and shift > .35) or delta > 72:
-                cuts.add(len(frames))
-        previous, histogram = small, colours
-        frames.append([Detection(frame, *row) for row in detect(frame)])
+        previous, histogram = _append_sample(frame, previous, histogram, frames, cuts, detect)
     return frames, cuts
 
 
@@ -202,9 +233,13 @@ def track(request, detect=None):
                 or min(a, b) < .03 or u+a > 1.000001 or v+b > 1.000001):
             return {"error": "invalid"}
         marks.append(mark)
+    try:
+        source_clip = resolve_source_clip(request)
+    except ValueError:
+        return {"error": "invalid"}
     cwd = Path.cwd().resolve()
-    path = cwd / "inputs/ref-clip.mp4"
-    if path.is_symlink() or path.resolve() != path or not path.is_file():
+    path = cwd / source_clip
+    if path.is_symlink() or not path.resolve().is_relative_to(cwd) or path.resolve() != path or not path.is_file():
         return {"error": "unavailable"}
     local = detect is None
     # -I excludes the script directory. Only import our bundled modules.
@@ -219,7 +254,10 @@ def track(request, detect=None):
         from subject_link import reconnect, recover
         from subject_masks import Segmenter
         from subject_time import observe, refine
-        detect = Detector()
+        try:
+            detect = Detector()
+        except FileNotFoundError:
+            return {"error": "unavailable"}
     capture = cv.VideoCapture(str(path))
     try:
         width, height = capture.get(cv.CAP_PROP_FRAME_WIDTH), capture.get(cv.CAP_PROP_FRAME_HEIGHT)
@@ -249,7 +287,19 @@ def track(request, detect=None):
                     continue
                 indices.update(missing)
                 applied_measured.add(boundary)
-        frames, cuts = sample(capture, indices, detect)
+        sample_info = {}
+        frames, cuts = sample(capture, indices, detect, sample_info)
+        if "dropped_last" in sample_info:
+            dropped = sample_info["dropped_last"]
+            last_valid = dropped - 1
+            indices.discard(dropped)
+            applied_measured.discard(dropped)
+            if dropped in selected:
+                if last_valid in selected:
+                    return {"error": "duplicate"}
+                selected[last_valid] = selected.pop(dropped)
+            indices.add(last_valid)
+            count = dropped
     finally:
         capture.release()
     order = sorted(indices)
@@ -398,6 +448,12 @@ if __name__ == "__main__":
     else:
         try:
             result = track(request)
-        except (*_clip_load_errors(), cv.error):
+        except ImportError:
             result = {"error": "unavailable"}
+        except (*_clip_load_errors(), cv.error) as exc:
+            message = str(exc).strip()
+            detail = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+            detail = detail[:400]
+            print(detail, file=sys.stderr)
+            result = {"error": "failed", "detail": detail}
     print(json.dumps(result, separators=(",", ":"), allow_nan=False))

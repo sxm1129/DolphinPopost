@@ -1,4 +1,5 @@
 /** Strict replication guards run before mocked paid work; all files and generators are in memory. */
+import { stat, symlink } from 'node:fs/promises';
 import { afterAll, describe, expect, it } from 'vitest';
 import { sha256 } from '../../src/core/util';
 import { createDiskRuntime } from '../../src/testing/disk';
@@ -451,5 +452,51 @@ describe.skipIf(!(await hasFfmpeg(disk)))('verified source soundtrack extraction
     const inv = JSON.parse(await disk.fs.readText(dir + '/replication.audio.json')); inv.items[0].sha256 = changed; inv.items[0].evidence[0].sha256 = changed;
     await disk.fs.writeFile(dir + '/replication.audio.json', JSON.stringify(inv));
     expect((await checkReplicationSound(disk, dir, 'assets/source.wav')).source).toBeUndefined();
+  });
+  it('refuses dangling symlinks escaping the project before writing audio or provenance files', async () => {
+    const { dir, file, c } = await make('dangling');
+    const outside = disk.dir + '/outside-target';
+    await disk.fs.mkdir(outside);
+    const outEscape = outside + '/escaped.wav';
+    const receiptEscape = outside + '/escaped-receipt.json';
+    const invEscape = outside + '/escaped-inv.json';
+    await disk.fs.mkdir(dir + '/assets');
+    await symlink(outEscape, dir + '/assets/source.wav');
+    await expect(preserveReferenceSound(disk, { dir, reference: file, out: 'assets/source.wav', given: 'Preserve.' }))
+      .rejects.toThrow(/resolves outside the project or through a broken link/);
+    await expect(stat(outEscape)).rejects.toThrow();
+
+    await disk.fs.rm(dir + '/assets/source.wav');
+    await symlink(receiptEscape, dir + '/assets/source.wav' + REFERENCE_SOUND_RECEIPT);
+    await expect(preserveReferenceSound(disk, { dir, reference: file, out: 'assets/source.wav', given: 'Preserve.' }))
+      .rejects.toThrow(/resolves outside the project or through a broken link/);
+    await expect(stat(receiptEscape)).rejects.toThrow();
+    await expect(stat(dir + '/assets/source.wav')).rejects.toThrow();
+
+    await disk.fs.rm(dir + '/assets/source.wav' + REFERENCE_SOUND_RECEIPT);
+    await symlink(invEscape, dir + '/replication.audio.json');
+    await expect(preserveReferenceSound(disk, { dir, reference: file, out: 'assets/source.wav', given: 'Preserve.' }))
+      .rejects.toThrow(/resolves outside the project or through a broken link/);
+    await expect(stat(invEscape)).rejects.toThrow();
+    await expect(stat(dir + '/assets/source.wav')).rejects.toThrow();
+
+    // Also guard the reference-copy dangling symlink and copyReplicationSoundEvidence destinations.
+    await disk.fs.rm(dir + '/replication.audio.json');
+    const refEscape = outside + '/escaped-ref.mp4';
+    await disk.fs.mkdir(dir + '/replication-source');
+    await symlink(refEscape, dir + '/replication-source/' + c.source.fingerprint + '.mp4');
+    await expect(preserveReferenceSound(disk, { dir, reference: file, out: 'assets/source.wav', given: 'Preserve.' }))
+      .rejects.toThrow(/resolves outside the project or through a broken link/);
+    await expect(stat(refEscape)).rejects.toThrow();
+
+    await disk.fs.rm(dir + '/replication-source/' + c.source.fingerprint + '.mp4');
+    const receipt = await preserveReferenceSound(disk, { dir, reference: file, out: 'assets/source.wav', given: 'Preserve.' });
+    const dest = disk.dir + '/dangling-dest';
+    await disk.fs.mkdir(dest + '/assets');
+    await symlink(receiptEscape, dest + '/assets/source.wav' + REFERENCE_SOUND_RECEIPT);
+    await expect(copyReplicationSoundEvidence(disk, dir, dest, 'assets/source.wav'))
+      .rejects.toThrow(/resolves outside the project or through a broken link/);
+    await expect(stat(receiptEscape)).rejects.toThrow();
+    await expect(stat(dest + '/' + receipt.referenceFile)).rejects.toThrow();
   });
 });

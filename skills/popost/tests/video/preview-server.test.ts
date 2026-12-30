@@ -1,15 +1,17 @@
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
-import { request, type IncomingHttpHeaders } from 'node:http';
+import { createServer, request, type IncomingHttpHeaders } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { serverProcesses } from './make-fixtures';
+import { nodeFileSystem } from '../../src/node-runtime';
 import { createDiskRuntime } from '../../src/testing/disk';
+import { createTestRuntime } from '../../src/testing/memory';
 import type { Project } from '../../src/video/types';
 import { buildPage } from '../../src/video/compile/index';
 import { hasFfmpeg, runFfmpegOk } from '../../src/video/media/ffmpeg';
-import { parseRange } from '../../src/video/preview/files';
+import { parseRange, sendFile } from '../../src/video/preview/files';
 import { startPreview, type PreviewServer } from '../../src/video/preview/index';
 import type { PreviewState } from '../../src/video/preview/protocol';
 import { truthMeasure } from '../../src/video/synth/truth';
@@ -245,9 +247,72 @@ describe('preview server', () => {
     expect(parseRange('bytes=900-', 1000)).toEqual({ start: 900, end: 999 });
     expect(parseRange('bytes=-64', 1000)).toEqual({ start: 936, end: 999 });
     expect(parseRange('bytes=990-2000', 1000)).toEqual({ start: 990, end: 999 });
+    expect(parseRange('bytes=0-0', 1)).toEqual({ start: 0, end: 0 });
     expect(parseRange('bytes=1000-', 1000)).toBe('unsatisfiable');
+    expect(parseRange('bytes=500-100', 1000)).toBe('unsatisfiable');
+    expect(parseRange('bytes=-0', 1000)).toBe('unsatisfiable');
+    expect(parseRange('bytes=0-', 0)).toBe('unsatisfiable');
+    expect(parseRange('bytes=-10', 0)).toBe('unsatisfiable');
+    expect(parseRange('bytes=999999999999999999999999-', 1000)).toBe('unsatisfiable');
+    expect(parseRange('bytes=abc-def', 1000)).toBeUndefined();
     expect(parseRange('bytes=0-1,5-9', 1000)).toBeUndefined();
     expect(parseRange(undefined, 1000)).toBeUndefined();
+  });
+
+  it('streams Range slices on real disk without calling readFile, returns 416 out of bounds, and keeps memory fs compatibility', async () => {
+    const blob = Buffer.alloc(256 * 1024);
+    for (let i = 0; i < blob.length; i++) blob[i] = (i * 31) & 0xff;
+    await writeFile(path.join(dir, 'assets', 'range-blob.bin'), blob);
+    await writeFile(path.join(dir, 'assets', 'empty.bin'), Buffer.alloc(0));
+    const spy = vi.spyOn(nodeFileSystem, 'readFile');
+    try {
+      const part = await get(url(), '/project/assets/range-blob.bin', { range: 'bytes=1024-5119' });
+      expect(part.status).toBe(206);
+      expect(part.headers['content-range']).toBe('bytes 1024-5119/' + blob.length);
+      expect(part.headers['content-length']).toBe('4096');
+      expect(part.body.equals(blob.subarray(1024, 5120))).toBe(true);
+
+      const tail = await get(url(), '/project/assets/range-blob.bin', { range: 'bytes=-128' });
+      expect(tail.status).toBe(206);
+      expect(tail.headers['content-range']).toBe(`bytes ${blob.length - 128}-${blob.length - 1}/${blob.length}`);
+      expect(tail.body.equals(blob.subarray(blob.length - 128))).toBe(true);
+
+      const openEnd = await get(url(), '/project/assets/range-blob.bin', { range: 'bytes=262000-' });
+      expect(openEnd.status).toBe(206);
+      expect(openEnd.body.equals(blob.subarray(262000))).toBe(true);
+
+      for (const bad of ['bytes=' + blob.length + '-', 'bytes=100-50', 'bytes=-0']) {
+        const r = await get(url(), '/project/assets/range-blob.bin', { range: bad });
+        expect(r.status, bad).toBe(416);
+        expect(r.headers['content-range'], bad).toBe('bytes */' + blob.length);
+      }
+
+      const emptyRange = await get(url(), '/project/assets/empty.bin', { range: 'bytes=0-0' });
+      expect([emptyRange.status, emptyRange.headers['content-range']]).toEqual([416, 'bytes */0']);
+      const emptyWhole = await get(url(), '/project/assets/empty.bin');
+      expect([emptyWhole.status, emptyWhole.headers['content-length'], emptyWhole.body.length]).toEqual([200, '0', 0]);
+
+      const head = await get(url(), '/project/assets/range-blob.bin', { range: 'bytes=10-19' }, 'HEAD');
+      expect([head.status, head.headers['content-length'], head.headers['content-range'], head.body.length]).toEqual([206, '10', 'bytes 10-19/' + blob.length, 0]);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+
+    const memRt = createTestRuntime({ files: { '/work/P/sample.bin': new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]) } });
+    const memServer = createServer((req, res) => { void sendFile(memRt, req, res, '/work/P/sample.bin'); });
+    await new Promise<void>((resolve) => memServer.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const addr = memServer.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const r = await get(`http://127.0.0.1:${port}/`, '/sample.bin', { range: 'bytes=2-5' });
+      expect([r.status, r.headers['content-range']]).toEqual([206, 'bytes 2-5/8']);
+      expect([...r.body]).toEqual([2, 3, 4, 5]);
+      const oob = await get(`http://127.0.0.1:${port}/`, '/sample.bin', { range: 'bytes=8-' });
+      expect([oob.status, oob.headers['content-range']]).toEqual([416, 'bytes */8']);
+    } finally {
+      await new Promise<void>((resolve) => { memServer.close(() => resolve()); memServer.closeAllConnections(); });
+    }
   });
 
   it.skipIf(!ffmpeg)('answers a Range request on /reference with 206 and the right bytes', async () => {

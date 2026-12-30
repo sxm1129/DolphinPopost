@@ -61,6 +61,11 @@ const spokenOf = (speech: unknown): Spoken | undefined => {
 
 const r1 = (v: number): number => Math.round(v * 10) / 10;
 
+/** Safe inclusive bounds for a user-requested speaking pace (characters a second). */
+const PACE_BOUNDS = { min: 0.5, max: 30 } as const;
+const isValidPaceNumber = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= PACE_BOUNDS.min && value <= PACE_BOUNDS.max;
+
 /** The rate the lines of a clip are sized by. text: all its lines; speakers: who says them. */
 export const speechRate = (o: { text: string; language?: string; speakers: readonly string[]; pace?: unknown; measured?: readonly MeasuredPace[]; reference?: Pace }): SpeechRate => {
   const wide = wideText(o.text);
@@ -72,7 +77,7 @@ export const speechRate = (o: { text: string; language?: string; speakers: reado
   const reference = o.reference && o.reference.charactersPerSecond > 0 && wideLanguage(o.reference.language) === wide ? o.reference : undefined;
   const base: SpeechRate = slowest ? { charactersPerSecond: slowest.charactersPerSecond, from: 'measured', clips: slowest.clips }
     : reference ? { charactersPerSecond: reference.charactersPerSecond, from: 'reference' } : ordinary;
-  if (typeof o.pace === 'number' && o.pace > 0) return { charactersPerSecond: o.pace, from: 'asked' };
+  if (isValidPaceNumber(o.pace)) return { charactersPerSecond: o.pace, from: 'asked' };
   if (o.pace === 'slow') return { charactersPerSecond: r1(base.charactersPerSecond * SLOW), from: 'asked' };
   return base;
 };
@@ -135,8 +140,10 @@ const SLOW_FIX = ' Only when the user asked for a slow delivery: add "pace": "sl
 /** What is wrong with "pace" and "paceAsked" of a request's speech. */
 const paceProblems = (s: Spoken, at: string): Problem[] => {
   if (s.pace === undefined && s.paceAsked === undefined) return [];
-  if (!(s.pace === 'slow' || (typeof s.pace === 'number' && s.pace > 0)))
-    return [error(at + '.speech.pace', '"pace" is "slow" or the characters a second the user asked for; it is ' + JSON.stringify(s.pace) + '.', 'Write "pace": "slow", or remove "pace" and "paceAsked": the lines are then sized by how fast the speaker speaks.', ['slow', '<characters a second>'])];
+  if (!(s.pace === 'slow' || isValidPaceNumber(s.pace))) {
+    const shown = typeof s.pace === 'number' ? String(s.pace) : JSON.stringify(s.pace);
+    return [error(at + '.speech.pace', '"pace" is "slow" or the characters a second the user asked for (' + PACE_BOUNDS.min + ' to ' + PACE_BOUNDS.max + '); it is ' + shown + '.', 'Write "pace": "slow", or a finite number between ' + PACE_BOUNDS.min + ' and ' + PACE_BOUNDS.max + ', or remove "pace" and "paceAsked": the lines are then sized by how fast the speaker speaks.', ['slow', '<characters a second>'])];
+  }
   if (typeof s.paceAsked !== 'string' || !s.paceAsked.trim())
     return [error(at + '.speech.paceAsked', 'A delivery of the user\'s own choosing is kept with their words; "pace" has none.', 'Write "paceAsked": "<the user\'s words that asked for this delivery>", or remove "pace".')];
   return [];

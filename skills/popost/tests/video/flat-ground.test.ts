@@ -3,7 +3,7 @@
  * a designed shot (--page): made-up clips drawn by ffmpeg, a skin-coloured block on a nearly flat ground. Skipped
  * without ffmpeg.
  */
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { sha256 } from '../../src/core/util';
@@ -67,6 +67,24 @@ describe.skipIf(!ready)('the ground of a clip', () => {
     for (const [x, y] of [[0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95], [0.3, 0.5]] as const) near(await pixel('soft.page.mp4', x, y), [242, 237, 233], 5);
     const hand = await pixel('soft.page.mp4', 0.8, 0.52);
     expect((hand[0] as number) - (hand[2] as number)).toBeGreaterThan(60);
+  });
+
+  it('enforces REACH and gain clamps on soft-shaded clips and cleans up temp gain files on refusal', async () => {
+    await draw('soft-dark.mp4', 'gradients=c0=0xa8a298:c1=0x989288:x0=0:y0=0:x1=319:y1=567:nb_colors=2:seed=1');
+    await draw('soft-hue.mp4', 'gradients=c0=0xd8c898:c1=0xc8b888:x0=0:y0=0:x1=319:y1=567:nb_colors=2:seed=1');
+    await draw('soft-tint.mp4', 'gradients=c0=0x562b2b:c1=0x4a2525:x0=0:y0=0:x1=319:y1=567:nb_colors=2:seed=1', '0x808080');
+    for (const [file, to] of [['soft-dark.mp4', '#f0e8d8'], ['soft-hue.mp4', '#90c0d0']] as const) {
+      const r = await runCli(rt, ['video', 'ground', 'clip', file, '--to', to, '--out', 'no-soft.mp4']);
+      expect(r.code, file + ': ' + r.stdout + r.stderr).toBe(2);
+      expect(r.stdout + r.stderr).toContain('too far');
+      await expect(stat(at('no-soft.mp4'))).rejects.toThrow();
+      expect((await readdir(rt.dir)).filter((n) => n.startsWith('no-soft.mp4.gain-'))).toEqual([]);
+    }
+    // Within REACH (dist=40) with extreme tint ratios [0.4, 1.6, 1.6]: even branch clamps tint to [0.7, 1.35]
+    // on top of the 200/160 = 1.25 brightness levelling (128 * 1.25 * [0.7, 1.35, 1.35] = [112, 216, 216], not [64, 255, 255]).
+    const clamped = await runCli(rt, ['video', 'ground', 'clip', 'soft-tint.mp4', '--to', '#285050', '--out', 'soft-tint.page.mp4']);
+    expect(clamped.code, clamped.stdout + clamped.stderr).toBe(0);
+    near(await pixel('soft-tint.page.mp4', 0.8, 0.52), [112, 216, 216], 10);
   });
 
   it('refuses a studio, a page colour far away, and a subject that would vanish, and writes nothing', async () => {

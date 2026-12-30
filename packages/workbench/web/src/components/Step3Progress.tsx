@@ -58,7 +58,13 @@ export function getStep3ActionConfirmMessage(
     }
     return null;
   }
-  return getReanalyzeWarning(job);
+  const warning = getReanalyzeWarning(job);
+  if (action === 'reanalyze' && job.plan?.director?.mode === 'vision') {
+    const modelLabel = job.plan.director.model?.trim() || '视觉模型';
+    const visionNotice = `注意：当前方案使用了付费视觉分析（${modelLabel}），此处重新拆解不会再次调用付费视觉模型，将切换为仅本地轨迹分析；如需保留或重跑付费视觉分析，请返回步骤 ① 重新勾选确认。`;
+    return warning ? `${warning}\n\n${visionNotice}` : visionNotice;
+  }
+  return warning;
 }
 
 const STAGE_WAIT_HINTS: Partial<Record<JobStage, string>> = {
@@ -120,6 +126,8 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
   }, []);
 
   const sourceEdit = job.anchorStrategy === 'source_edit';
+  const isVisionDirector = job.plan?.director?.mode === 'vision';
+  const visionDirectorModel = isVisionDirector ? job.plan?.director?.model?.trim() || '视觉模型' : '';
   const stages = sourceEdit ? EDIT_STAGES : STAGES;
   const activeIdx = stages.findIndex((s) => s.id === job.stage);
   const isFailed = job.status === 'failed';
@@ -358,15 +366,18 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
     const jobIdAtStart = startJob.id;
     const confirmMsg = getStep3ActionConfirmMessage('reanalyze', startJob);
     const contextAtStart = startJob.plan?.director ? selectionContext(startJob) : undefined;
+    const visionModeAtStart = startJob.plan?.director?.mode ?? null;
+    const visionModelAtStart = startJob.plan?.director?.model ?? null;
+    const isVisionAtStart = visionModeAtStart === 'vision';
     const confirmSeq = ++confirmSeqRef.current;
     if (confirmMsg) {
       confirmingActionRef.current = true;
       let ok = false;
       try {
         ok = await confirmDialog({
-          title: '确认重新拆解？',
+          title: isVisionAtStart ? '确认切换为仅本地重新拆解？' : '确认重新拆解？',
           message: confirmMsg,
-          confirmLabel: '确认重新拆解',
+          confirmLabel: isVisionAtStart ? '仅本地重新拆解' : '确认重新拆解',
           cancelLabel: '取消',
           danger: true,
         });
@@ -392,6 +403,8 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
       if (
         (latestConfirmMsg && latestConfirmMsg !== confirmMsg) ||
         Boolean(latest.plan?.director) !== Boolean(startJob.plan?.director) ||
+        (latest.plan?.director?.mode ?? null) !== visionModeAtStart ||
+        (latest.plan?.director?.model ?? null) !== visionModelAtStart ||
         Boolean(latest.plan?.portraitEdit) !== Boolean(startJob.plan?.portraitEdit) ||
         (latest.plan?.director && contextAtStart !== undefined && selectionContext(latest) !== contextAtStart)
       ) {
@@ -470,10 +483,12 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
                       ? '请先上传参考视频'
                       : missingCloneAudio
                         ? '克隆旁白模式需要先上传参考人声'
-                        : sourceEdit ? '重新分析原视频与目标图' : '重新本地拆解，不调用改写或生图模型'
+                        : isVisionDirector
+                          ? '当前方案使用了付费视觉分析，此处重新拆解将切换为仅本地轨迹分析；如需保留付费视觉分析请返回步骤 ①'
+                          : sourceEdit ? '重新分析原视频与目标图' : '重新本地拆解，不调用改写或生图模型'
                   }
                 >
-                  {reanalyzing ? '重新拆解中...' : '重新拆解规划'}
+                  {reanalyzing ? '重新拆解中...' : isVisionDirector ? '重新拆解规划（仅本地）' : '重新拆解规划'}
                 </button>
               )}
               <button
@@ -537,6 +552,26 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
       {canRetry && missingCloneAudio && (
         <div className="wb-alert-warn" role="status">
           当前任务为「克隆旁白模式」，但未检测到参考人声文件，请返回「① 素材与克隆试听」上传参考干声后再重试或重新拆解。
+        </div>
+      )}
+
+      {canRetry && shouldRetryProduce && isVisionDirector && (
+        <div className="wb-alert-warn" role="status">
+          <div className="wb-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <span>
+              当前方案使用了付费视觉分析（{visionDirectorModel}）。直接点击「重新拆解规划（仅本地）」将切换为仅本地轨迹分析，不会再次调用付费视觉模型；如需保留或重跑付费视觉分析，请返回步骤 ① 重新勾选确认。
+            </span>
+            {onGoStep && (
+              <button
+                type="button"
+                className="wb-btn wb-btn-sm"
+                disabled={actionBusy}
+                onClick={() => onGoStep(1)}
+              >
+                返回步骤 ① 重选视觉分析
+              </button>
+            )}
+          </div>
         </div>
       )}
 

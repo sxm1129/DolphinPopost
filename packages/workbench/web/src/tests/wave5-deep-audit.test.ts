@@ -12,6 +12,7 @@ import { SettingsDrawer } from '../components/SettingsDrawer.tsx';
 import { SidebarJobs } from '../components/SidebarJobs.tsx';
 import { Step1Inputs } from '../components/Step1Inputs.tsx';
 import { Step2ReviewPlan } from '../components/Step2ReviewPlan.tsx';
+import { getStep3ActionConfirmMessage, Step3Progress } from '../components/Step3Progress.tsx';
 import { Step4Deliver } from '../components/Step4Deliver.tsx';
 
 let root: Root;
@@ -683,4 +684,202 @@ it('[P1-28] MultiLayerPlanReview sends selectionContext and aborts when job cont
     await Promise.resolve();
   });
   expect(patches).toHaveLength(1);
+});
+
+it('[Batch 6d] Step3Progress discloses vision-to-local downgrade on re-decompose and guards mid-dialog mode flip', async () => {
+  const { selectionContext } = await import('../../../shared/types.ts');
+  const onGoStep = vi.fn();
+  const onError = vi.fn();
+  const visionJob = makeJob({
+    id: 'job-b6d-vision',
+    status: 'failed',
+    stage: 'video_gen',
+    anchorStrategy: 'source_edit',
+    editTarget: 'person',
+    assets: [
+      { id: 'rv-1', jobId: 'job-b6d-vision', role: 'ref_video', filename: 'clip.mp4', relPath: 'inputs/clip.mp4', url: '/clip.mp4', mime: 'video/mp4', sizeBytes: 100, createdAt: '2026-12-30T00:00:00Z' },
+    ],
+    plan: {
+      shotCount: 1,
+      referenceDurationSec: 8,
+      hasSplitScreen: false,
+      anchorPrompt: '',
+      portraitEdit: true,
+      director: { mode: 'vision', model: 'provider/vlm-1', summary: 'vision plan', scenes: [] },
+      beats: [],
+      shots: [{ id: 'source-edit', kind: 'host_talk', seconds: 8, aspect: '9:16', prompt: '换人' }],
+    },
+  });
+
+  // Helper message explicitly discloses the vision -> local downgrade
+  const msg = getStep3ActionConfirmMessage('reanalyze', visionJob);
+  expect(msg).toContain('provider/vlm-1');
+  expect(msg).toContain('仅本地轨迹分析');
+
+  const analyzeBodies: unknown[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/api/jobs/job-b6d-vision/analyze' && init?.method === 'POST') {
+      analyzeBodies.push(JSON.parse(String(init.body)));
+      return Response.json({ job: { ...visionJob, status: 'analyzing' } });
+    }
+    return Response.json({ job: visionJob });
+  }));
+
+  act(() => root.render(createElement(
+    ConfirmDialogProvider,
+    null,
+    createElement(Step3Progress, { job: visionJob, onJobUpdated: vi.fn(), onError, onGoStep }),
+  )));
+
+  // Visible banner warns about downgrade and offers return to Step 1
+  expect(container.textContent).toContain('provider/vlm-1');
+  expect(container.textContent).toContain('仅本地轨迹分析');
+  const goBackBtn = btn('返回步骤 ① 重选视觉分析');
+  expect(goBackBtn).toBeDefined();
+  act(() => goBackBtn!.click());
+  expect(onGoStep).toHaveBeenCalledWith(1);
+
+  const reanalyzeBtn = btn('重新拆解规划（仅本地）');
+  expect(reanalyzeBtn).toBeDefined();
+  await act(async () => reanalyzeBtn!.click());
+  const dlg = container.querySelector('dialog.wb-confirm-dialog')!;
+  expect(dlg.textContent).toContain('确认切换为仅本地重新拆解？');
+  expect(dlg.textContent).toContain('provider/vlm-1');
+  expect(dlg.textContent).toContain('仅本地轨迹分析');
+  const confirmBtn = Array.from(dlg.querySelectorAll('button')).find((b) => b.textContent?.includes('仅本地重新拆解'))!;
+  await act(async () => {
+    confirmBtn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(analyzeBodies).toEqual([{
+    portraitEdit: true,
+    director: true,
+    directorContext: selectionContext(visionJob),
+  }]);
+
+  // Mid-dialog flip local -> vision aborts without posting analyze
+  const localJob = {
+    ...visionJob,
+    plan: {
+      ...visionJob.plan!,
+      director: { mode: 'local' as const, summary: 'local plan', scenes: [] },
+    },
+  };
+  act(() => root.render(createElement(
+    ConfirmDialogProvider,
+    null,
+    createElement(Step3Progress, { job: localJob, onJobUpdated: vi.fn(), onError, onGoStep }),
+  )));
+  await act(async () => btn('重新拆解规划')!.click());
+  const dlg2 = container.querySelector('dialog.wb-confirm-dialog')!;
+  act(() => root.render(createElement(
+    ConfirmDialogProvider,
+    null,
+    createElement(Step3Progress, { job: visionJob, onJobUpdated: vi.fn(), onError, onGoStep }),
+  )));
+  const confirmBtn2 = Array.from(dlg2.querySelectorAll('button')).find((b) => b.textContent?.includes('确认重新拆解'))!;
+  await act(async () => {
+    confirmBtn2.click();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(analyzeBodies).toHaveLength(1);
+  expect(onError).toHaveBeenCalledWith(expect.stringContaining('任务状态已变更'));
+});
+
+it('[Batch 6d] Step2ReviewPlan disables native_host when narration is required with accessible hint and keeps recovery available', async () => {
+  const { createRecipeForPreset } = await import('../../../shared/recipe.ts');
+  const fetchMock = vi.fn(async () => Response.json({ job: makeJob() }));
+  vi.stubGlobal('fetch', fetchMock);
+
+  const dubRecipe = createRecipeForPreset('overseas_dub');
+  dubRecipe.audioMix.mode = 'replace_voice_keep_bgm';
+  const requiredJob = makeJob({
+    id: 'job-b6d-voice',
+    status: 'awaiting_confirm',
+    stage: 'plan',
+    anchorStrategy: 'source_edit',
+    voiceMode: 'native_host',
+    recipe: dubRecipe,
+    plan: {
+      shotCount: 1,
+      referenceDurationSec: 6,
+      hasSplitScreen: false,
+      anchorPrompt: '',
+      planVersion: 'v1',
+      editInputKey: 'b'.repeat(64),
+      beats: [{ index: 0, startSec: 0, endSec: 6, originalText: 'hi', newText: '你好' }],
+      shots: [{ id: 'source-edit', kind: 'host_talk', seconds: 6, aspect: '9:16', prompt: 'dub' }],
+    },
+    assets: [
+      { id: 'p1', jobId: 'job-b6d-voice', role: 'person_image', filename: 'p.png', relPath: 'inputs/p.png', url: '/p.png', mime: 'image/png', sizeBytes: 1, createdAt: '2026-12-30T00:00:00Z' },
+      { id: 'r1', jobId: 'job-b6d-voice', role: 'ref_clip', filename: 'ref.mp4', relPath: 'inputs/ref.mp4', url: '/ref.mp4', mime: 'video/mp4', sizeBytes: 1, createdAt: '2026-12-30T00:00:00Z' },
+    ],
+  });
+
+  act(() => root.render(createElement(
+    ConfirmDialogProvider,
+    null,
+    createElement(Step2ReviewPlan, {
+      job: requiredJob,
+      config: { ...FALLBACK_CONFIG, baseUrl: 'https://maas.example', hasApiKey: true },
+      models: { ...EMPTY_MODELS, video: ['vid-a'], all: ['vid-a'] },
+      onJobUpdated: vi.fn(),
+      onError: vi.fn(),
+    }),
+  )));
+
+  const nativeRadio = container.querySelector<HTMLInputElement>('#step2-voice-mode-native-job-b6d-voice')!;
+  const cloneRadio = container.querySelector<HTMLInputElement>('#step2-voice-mode-clone-job-b6d-voice')!;
+  expect(nativeRadio.disabled).toBe(true);
+  expect(cloneRadio.disabled).toBe(false);
+  const describedBy = nativeRadio.getAttribute('aria-describedby');
+  expect(describedBy).toBeTruthy();
+  const hintEl = container.querySelector(`#${describedBy}`);
+  expect(hintEl?.textContent).toContain('需要克隆旁白');
+
+  // Even a synthetic change event on native_host must NOT send PATCH
+  await act(async () => {
+    nativeRadio.dispatchEvent(new Event('change', { bubbles: true }));
+    await Promise.resolve();
+  });
+  expect(fetchMock).not.toHaveBeenCalled();
+
+  // When narration is NOT required (faithful_bg + full_narration_replace without custom BGM), native_host stays enabled
+  const optionalRecipe = createRecipeForPreset('viral_remake');
+  const optionalJob = makeJob({
+    id: 'job-b6d-voice-opt',
+    status: 'awaiting_confirm',
+    stage: 'plan',
+    anchorStrategy: 'faithful_bg',
+    voiceMode: 'clone_narration',
+    recipe: optionalRecipe,
+    plan: {
+      shotCount: 1,
+      referenceDurationSec: 5,
+      hasSplitScreen: false,
+      anchorPrompt: 'portrait',
+      beats: [{ index: 0, startSec: 0, endSec: 5, originalText: 'hi', newText: '你好' }],
+      shots: [{ id: 'host', kind: 'host_talk', seconds: 5, aspect: '9:16', prompt: 'host' }],
+    },
+    assets: [
+      { id: 'p1', jobId: 'job-b6d-voice-opt', role: 'person_image', filename: 'p.png', relPath: 'inputs/p.png', url: '/p.png', mime: 'image/png', sizeBytes: 1, createdAt: '2026-12-30T00:00:00Z' },
+      { id: 'r1', jobId: 'job-b6d-voice-opt', role: 'ref_clip', filename: 'ref.mp4', relPath: 'inputs/ref.mp4', url: '/ref.mp4', mime: 'video/mp4', sizeBytes: 1, createdAt: '2026-12-30T00:00:00Z' },
+    ],
+  });
+  act(() => root.render(createElement(
+    ConfirmDialogProvider,
+    null,
+    createElement(Step2ReviewPlan, {
+      job: optionalJob,
+      config: { ...FALLBACK_CONFIG, baseUrl: 'https://maas.example', hasApiKey: true },
+      models: { ...EMPTY_MODELS, video: ['vid-a'], all: ['vid-a'] },
+      onJobUpdated: vi.fn(),
+      onError: vi.fn(),
+    }),
+  )));
+  const optionalNativeRadio = container.querySelector<HTMLInputElement>('#step2-voice-mode-native-job-b6d-voice-opt')!;
+  expect(optionalNativeRadio.disabled).toBe(false);
+  expect(optionalNativeRadio.getAttribute('aria-describedby')).toBeNull();
 });

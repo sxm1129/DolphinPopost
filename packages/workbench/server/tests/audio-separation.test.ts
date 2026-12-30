@@ -1,12 +1,15 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRecipeForPreset } from '../../shared/recipe.ts';
 import type { JobRecord } from '../../shared/types.ts';
 import { detectTools } from '../config.ts';
 import {
+  AUDIO_FFMPEG_TIMEOUT_MS,
+  AUDIO_PROBE_TIMEOUT_MS,
+  AUDIO_SEPARATION_TIMEOUT_MS,
   mixNarrationWithBgm,
   probeMediaSummary,
   resolveEffectiveAudioMix,
@@ -275,5 +278,124 @@ describe('S06/S07 audio separation, lossless dual-track mix & lip-sync routing',
     );
     expect(seenBin).toBe('/opt/bin/ffmpeg-custom-7.1');
     expect(summary).toEqual({ ok: true, hasAudio: true, durationSec: 12.5, fps: 29.97 });
+  });
+
+  it('[Batch6c] bounds audio separation, mux, and probe subprocesses with AbortSignal.timeout + caller signal and cleans up temp files', async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'wb-aud-timeout-'));
+    dirs.push(workDir);
+    mkdirSync(join(workDir, 'inputs'), { recursive: true });
+    const srcMp4 = join(workDir, 'inputs/ref-clip.mp4');
+    const voiceWav = join(workDir, 'inputs/voice.wav');
+    const bgmWav = join(workDir, 'inputs/bgm.wav');
+    const outMp4 = join(workDir, 'out.mp4');
+    writeFileSync(srcMp4, 'video');
+    writeFileSync(voiceWav, 'voice');
+    writeFileSync(bgmWav, 'bgm');
+
+    const origTimeout = AbortSignal.timeout;
+    const timeoutArgs: number[] = [];
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+      timeoutArgs.push(ms);
+      return origTimeout(ms === AUDIO_PROBE_TIMEOUT_MS ? 5000 : 40);
+    });
+
+    try {
+      const callerAc = new AbortController();
+      // 1) custom_cmd hangs -> times out cleanly, removes partial stems, falls back to ffmpeg_duck
+      const seenSignals: Array<AbortSignal | undefined> = [];
+      let callCount = 0;
+      const sepFallback = await separateSourceAudio({
+        inputClipAbs: srcMp4,
+        workDir,
+        plan: { enabled: true, engine: 'custom_cmd', bgmGainDb: -12 },
+        tools: { ...tools, audioSepCmd: 'hung-sep' },
+        options: { cwd: workDir, signal: callerAc.signal },
+        runner: async (cmd, args, opts) => {
+          seenSignals.push(opts?.signal);
+          callCount += 1;
+          // Probe
+          if (args.includes('-hide_banner')) {
+            return {
+              code: 1,
+              stdout: '',
+              stderr: "Input #0, mov, from 'x':\n  Stream #0:0: Audio: aac, 48000 Hz, stereo\n",
+            };
+          }
+          // Tier 2 custom_cmd hangs until bounded timeout aborts it
+          if (cmd === 'hung-sep') {
+            writeFileSync(join(workDir, 'inputs/bgm.wav'), 'partial-stale');
+            writeFileSync(join(workDir, 'inputs/vocals.wav'), 'partial-stale');
+            return await new Promise<never>((_, reject) => {
+              opts?.signal?.addEventListener(
+                'abort',
+                () => reject(Object.assign(new Error('Task cancelled'), { name: 'AbortError' })),
+                { once: true },
+              );
+            });
+          }
+          // FFmpeg fallback succeeds
+          const tmpOut = args[args.length - 1]!;
+          writeFileSync(tmpOut, Buffer.alloc(128, 1));
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      });
+      expect(callCount).toBe(3);
+      expect(timeoutArgs).toEqual([AUDIO_PROBE_TIMEOUT_MS, AUDIO_SEPARATION_TIMEOUT_MS, AUDIO_FFMPEG_TIMEOUT_MS]);
+      expect(seenSignals.every((s) => s instanceof AbortSignal && s !== callerAc.signal)).toBe(true);
+      expect(sepFallback.ok).toBe(true);
+      expect(sepFallback.engine).toBe('ffmpeg_duck');
+      expect(sepFallback.fallbackReason).toContain('超时');
+      expect(existsSync(join(workDir, 'inputs/vocals.wav'))).toBe(false);
+
+      // 2) mixNarrationWithBgm hangs -> bounded timeout fires, cleans up .mix-*.mp4, returns ok:false
+      timeoutArgs.length = 0;
+      const mixed = await mixNarrationWithBgm({
+        videoAbs: srcMp4,
+        voiceAbs: voiceWav,
+        bgmAbs: bgmWav,
+        outAbs: outMp4,
+        bgmGainDb: -10,
+        ffmpegBin: tools.ffmpegBin,
+        options: { cwd: workDir, signal: callerAc.signal },
+        runner: async (_cmd, args, opts) => {
+          const tmpOut = args[args.length - 1]!;
+          writeFileSync(tmpOut, 'partial-mix');
+          return await new Promise<never>((_, reject) => {
+            opts?.signal?.addEventListener(
+              'abort',
+              () => reject(Object.assign(new Error('Task cancelled'), { name: 'AbortError' })),
+              { once: true },
+            );
+          });
+        },
+      });
+      expect(timeoutArgs).toEqual([AUDIO_FFMPEG_TIMEOUT_MS]);
+      expect(mixed).toEqual({ ok: false, duckApplied: false });
+      expect(readdirSync(workDir).filter((n) => n.includes('.mix-'))).toEqual([]);
+
+      // 3) Caller abort propagates cancellation instead of being swallowed as fallback
+      const abortedAc = new AbortController();
+      await expect(
+        mixNarrationWithBgm({
+          videoAbs: srcMp4,
+          voiceAbs: voiceWav,
+          bgmAbs: bgmWav,
+          outAbs: outMp4,
+          bgmGainDb: -10,
+          ffmpegBin: tools.ffmpegBin,
+          options: { cwd: workDir, signal: abortedAc.signal },
+          runner: async (_cmd, args, opts) => {
+            const tmpOut = args[args.length - 1]!;
+            writeFileSync(tmpOut, 'partial-mix');
+            abortedAc.abort(new Error('user-cancelled'));
+            opts?.signal?.throwIfAborted();
+            return { code: 0, stdout: '', stderr: '' };
+          },
+        }),
+      ).rejects.toThrow('user-cancelled');
+      expect(readdirSync(workDir).filter((n) => n.includes('.mix-'))).toEqual([]);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
   });
 });

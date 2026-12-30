@@ -6,6 +6,7 @@
  * whatever it is called and wherever it was copied from.
  *   GET /api/peaks?file=<path in the project>   { peaks: number[] } (none for a file without sound)
  */
+import { createHash } from 'node:crypto';
 import { sha256 } from '../../core/util';
 import type { Runtime } from '../../runtime';
 import { FfmpegError, runFfmpeg } from '../media/ffmpeg';
@@ -69,6 +70,24 @@ export const soundPeaks = async (rt: Runtime, file: string, count = PEAK_COUNT):
 
 interface Saved { version: number; count: number; peaks: number[] }
 
+const hashFile = async (rt: Runtime, file: string): Promise<string> => {
+  const { nodeFileSystem } = await import('../../node-runtime');
+  if (rt.fs !== nodeFileSystem) return sha256(await rt.fs.readFile(file));
+  const fsp = await import('node:fs/promises');
+  const handle = await fsp.open(file, 'r');
+  let stream: ReturnType<typeof handle.createReadStream> | undefined;
+  try {
+    if (!(await handle.stat()).isFile()) throw new Error('Not a regular file: ' + file);
+    stream = handle.createReadStream({ autoClose: true });
+    const hash = createHash('sha256');
+    for await (const chunk of stream) hash.update(chunk as Uint8Array);
+    return hash.digest('hex');
+  } finally {
+    if (stream) stream.destroy();
+    else await handle.close().catch(() => undefined);
+  }
+};
+
 /**
  * The peaks of the project's files, one file at a time (a timeline asks for several at once), each measured once:
  * remembered here by path, size and date for the session, and on disk by content hash for the next one.
@@ -78,7 +97,7 @@ export const createPeaks = (rt: Runtime, projectDir: string) => {
   const known = new Map<string, Promise<number[]>>();
   let queue: Promise<unknown> = Promise.resolve();
   const measure = async (file: string): Promise<number[]> => {
-    const hash = sha256(await rt.fs.readFile(file));
+    const hash = await hashFile(rt, file);
     const dir = rt.path.join(root, PEAKS_DIR), saved = rt.path.join(dir, hash + '.json');
     const kept = await rt.fs.readText(saved).then((t) => JSON.parse(t) as Saved, () => undefined);
     if (kept?.version === PEAKS_VERSION && kept.count === PEAK_COUNT && Array.isArray(kept.peaks)) return kept.peaks;

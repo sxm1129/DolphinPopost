@@ -69,11 +69,16 @@ const fileHash = (rt: Runtime, c: Pick<KeyContext, 'root' | 'hashes'>, rel: stri
   return read;
 };
 
-const filesBelow = async (rt: Runtime, dir: string, rel: string): Promise<string[]> => {
-  const names = await rt.fs.readdir(rt.path.join(dir, rel)).catch(() => [] as string[]);
+const filesBelow = async (rt: Runtime, dir: string, rel: string, ancestors: ReadonlySet<string> = new Set()): Promise<string[]> => {
+  const full = rt.path.join(dir, rel);
+  const real = rt.fs.realpath ? await rt.fs.realpath(full).catch(() => undefined) : full;
+  if (real === undefined || ancestors.has(real)) return [];
+  const next = new Set(ancestors);
+  next.add(real);
+  const names = await rt.fs.readdir(full).catch(() => [] as string[]);
   const nested = await Promise.all(names.filter((n) => !n.startsWith('.')).sort().map(async (n) => {
-    const child = rel + '/' + n, st = await rt.fs.stat(rt.path.join(dir, child));
-    return st?.isDirectory ? filesBelow(rt, dir, child) : st?.isFile ? [child] : [];
+    const child = rel + '/' + n, st = await rt.fs.stat(rt.path.join(dir, child)).catch(() => null);
+    return st?.isDirectory ? filesBelow(rt, dir, child, next) : st?.isFile ? [child] : [];
   }));
   return nested.flat();
 };
@@ -101,10 +106,19 @@ export const keyContext = async (rt: Runtime, root: string, session: Session, o:
   return { ...base, settings, shared: await sharedKey(rt, base, session) };
 };
 
+const safeDecodePath = (raw: string): string => {
+  const path = raw.replace(/^\/+/, '').split(/[?#]/)[0] ?? '';
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
+  }
+};
+
 /** Addresses of the files a markup shows (src="…" and url(…)), as paths in the project. */
 const picturesOf = (markup: string): string[] => {
   const found = [...markup.matchAll(/\bsrc="([^"]*)"/g), ...markup.matchAll(/url\((?:&quot;|["'])?([^)"'&]+)/g)].map((m) => (m[1] ?? '').replace(/&amp;/g, '&'));
-  return [...new Set(found.filter((u) => u && !u.startsWith('#') && !/^(data|blob|about):/.test(u)).map((u) => decodeURIComponent(u.replace(/^\/+/, '').split(/[?#]/)[0] ?? '')))].sort();
+  return [...new Set(found.filter((u) => u && !u.startsWith('#') && !/^(data|blob|about):/.test(u)).map(safeDecodePath))].sort();
 };
 
 /** A frame extracted from a video material (compile/footage.ts), as the page names it: .cache/video/<key>/<frame>.png. */

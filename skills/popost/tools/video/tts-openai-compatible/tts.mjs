@@ -694,8 +694,10 @@ export async function runTts(argv, env = process.env, deps = {}) {
           err && typeof err === 'object' && typeof err.retryable === 'boolean'
             ? err.retryable
             : isTransientNetworkError(err);
+        const isJobNotFoundGrace =
+          Boolean(err && typeof err === 'object' && err.code === 'JOB_NOT_FOUND' && retryable);
         const remaining = deadline - nowImpl();
-        if (!allowOuterOutageRetry || !retryable || remaining <= 0 || outageStreak >= MAX_OUTAGE_ERROR_STREAK) {
+        if ((!allowOuterOutageRetry && !isJobNotFoundGrace) || !retryable || remaining <= 0 || outageStreak >= MAX_OUTAGE_ERROR_STREAK) {
           throw err;
         }
         outageStreak += 1;
@@ -708,6 +710,14 @@ export async function runTts(argv, env = process.env, deps = {}) {
         let delayMs = Math.min(MAX_OUTAGE_DELAY_MS, Math.max(expDelay, retryAfter));
         if (delayMs > 0) {
           delayMs = Math.min(MAX_OUTAGE_DELAY_MS, Math.round(delayMs * (1 + Math.random() * 0.25)));
+        }
+        if (isJobNotFoundGrace && jobState.firstMissAt) {
+          const firstMissAtMs = Date.parse(jobState.firstMissAt);
+          const graceRemaining = Number.isFinite(firstMissAtMs) ? firstMissAtMs + poll404GraceMs - nowImpl() : 0;
+          if (graceRemaining > 0) delayMs = Math.min(delayMs, graceRemaining);
+        }
+        if (isJobNotFoundGrace && delayMs >= remaining) {
+          throw err;
         }
         delayMs = Math.min(delayMs, remaining);
         if (delayMs > 0) {
@@ -726,12 +736,22 @@ export async function runTts(argv, env = process.env, deps = {}) {
       const pollAudioUrl = extractMediaUrl(state, 'audio_url');
       const pollB64 = extractBase64(state);
       if (TERMINAL_SUCCESS_STATES.has(rawStatus) || (rawStatus === '' && (pollAudioUrl || pollB64))) {
-        if (pollAudioUrl) {
-          await downloadAudio(pollAudioUrl, deadline);
-        } else if (pollB64) {
-          writeBase64Audio(pollB64);
-        } else {
-          await downloadAudio(`${baseUrl}/v1/audio/jobs/${encodeURIComponent(jobId)}/result`, deadline);
+        try {
+          if (pollAudioUrl) {
+            await downloadAudio(pollAudioUrl, deadline);
+          } else if (pollB64) {
+            writeBase64Audio(pollB64);
+          } else {
+            await downloadAudio(`${baseUrl}/v1/audio/jobs/${encodeURIComponent(jobId)}/result`, deadline);
+          }
+        } catch (err) {
+          return {
+            exitCode: 1,
+            stderr: redactSecret(
+              `TTS job ${jobId} succeeded but downloading or decoding the result failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; receipt preserved at ${jobFile}): ${formatErrorDetail(err)}`,
+              apiKey,
+            ),
+          };
         }
         removeIfExists(jobFile);
         return { exitCode: 0, stderr: '' };

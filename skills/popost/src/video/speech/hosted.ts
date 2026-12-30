@@ -145,46 +145,102 @@ export const FAILED = 'The popost.ai transcription failed; run the same command 
 
 /**
  * The job of this sound and language that has not failed: the first key's, else the job of the key after each failed
- * one, at most FAILED_LINKS steps along.
+ * one, at most FAILED_LINKS steps along. Any failed job this transcriber previously held a reservation for is refunded.
  */
-const currentJob = async (rt: Runtime, bytes: Uint8Array, language: string | undefined): Promise<TranscriptionJob> => {
+const currentJob = async (rt: Runtime, bytes: Uint8Array, language: string | undefined, wallet: Wallet, ran: Map<string, number>): Promise<TranscriptionJob> => {
   const sound = sha256(bytes), lang = language ?? '';
   const start = (operationKey: string) => startTranscription(rt, { operationKey, sizeBytes: bytes.length, ...(language ? { language } : {}) });
+  const releaseFailed = (id: string): void => {
+    const priorHeld = ran.get(id);
+    if (priorHeld !== undefined) {
+      ran.delete(id);
+      wallet.refund(priorHeld);
+    }
+  };
   let job = await start(operationKeyOf({ transcription: sound, language: lang }));
-  for (let link = 0; job.state === 'failed' && link < FAILED_LINKS; link += 1) job = await start(operationKeyOf({ transcription: sound, language: lang, after: job.id }));
-  if (job.state === 'failed')
+  for (let link = 0; job.state === 'failed' && link < FAILED_LINKS; link += 1) {
+    releaseFailed(job.id);
+    job = await start(operationKeyOf({ transcription: sound, language: lang, after: job.id }));
+  }
+  if (job.state === 'failed') {
+    releaseFailed(job.id);
     throw new ToolError('popost.ai failed to transcribe this sound ' + (FAILED_LINKS + 1) + ' times and does not try it again. Use a transcriber of your own (POPOST_ASR_CMD) for it.');
+  }
   return job;
 };
 
 /**
- * ran: the jobs this transcriber sent a run for whose charge is not counted yet. A job found running or ready that it
- * ran itself (the answer was lost, and the clip is tried again) was charged by this command: its credits count, once;
- * a job a command before ran does not.
+ * ran: the jobs this transcriber sent a run for whose reservation is still held in `wallet` after an ambiguous or
+ * post-submit failure. A job found running or ready that it ran itself reconciles that prior reservation once;
+ * a job a command before ran settles this call's reservation back to 0.
  */
-const sendAndRun = async (rt: Runtime, bytes: Uint8Array, language: string | undefined, remaining: number, seconds: number, ran: Set<string>): Promise<{ result: Transcription; charged: number }> => {
-  const job = await currentJob(rt, bytes, language);
-  const earlier = { id: job.id, state: job.state, language: '', seconds, chargedCredits: 0, words: [] };
-  const ours = (r: Transcription): number => (ran.delete(job.id) ? r.chargedCredits : 0);
-  if (job.state === 'ready') { const result = await readTranscription(rt, job.id); return { result, charged: ours(result) }; }
-  if (job.state === 'running') { const result = await untilDone(rt, earlier, seconds); return { result, charged: ours(result) }; }
-  if (job.uploadUrl) await uploadWav(rt, job.uploadUrl, bytes, 'the sound to transcribe');
-  const hint = 'Run the same command again: the same sound reuses the same transcription job.';
-  ran.add(job.id);
+const sendAndRun = async (
+  rt: Runtime,
+  bytes: Uint8Array,
+  language: string | undefined,
+  maxCredits: number,
+  reserved: number,
+  seconds: number,
+  wallet: Wallet,
+  ran: Map<string, number>,
+): Promise<Transcription> => {
+  let settleFrom = reserved;
+  let settleTo = 0;
   try {
-    const result = await untilDone(rt, await runTranscription(rt, job.id, remaining, hint), seconds);
-    ran.delete(job.id);
-    return { result, charged: result.chargedCredits };
-  } catch (e) {
-    if (e instanceof AmbiguousSubmitError) throw new TranscriptionOutcomeUnknown(e.message);
-    throw e;
+    const job = await currentJob(rt, bytes, language, wallet, ran);
+    const earlier = { id: job.id, state: job.state, language: '', seconds, chargedCredits: 0, words: [] };
+    if (job.state === 'ready' || job.state === 'running') {
+      const result = job.state === 'ready' ? await readTranscription(rt, job.id) : await untilDone(rt, earlier, seconds);
+      const priorHeld = ran.get(job.id);
+      if (priorHeld !== undefined && (result.state === 'ready' || result.state === 'failed')) {
+        ran.delete(job.id);
+        settleFrom = reserved + priorHeld;
+        settleTo = result.state === 'ready' ? result.chargedCredits : 0;
+      }
+      return result;
+    }
+    if (job.uploadUrl) await uploadWav(rt, job.uploadUrl, bytes, 'the sound to transcribe');
+    const hint = 'Run the same command again: the same sound reuses the same transcription job.';
+    let started: Transcription;
+    try {
+      started = await runTranscription(rt, job.id, maxCredits, hint);
+    } catch (e) {
+      // Ambiguous or unexpected failure after submit leaves the charge unknown: accumulate the reservation held.
+      if (!(e instanceof PopostApiError)) {
+        ran.set(job.id, (ran.get(job.id) ?? 0) + reserved);
+        settleTo = reserved;
+      }
+      if (e instanceof AmbiguousSubmitError) throw new TranscriptionOutcomeUnknown(e.message);
+      throw e;
+    }
+    let result: Transcription;
+    try {
+      result = await untilDone(rt, started, seconds);
+    } catch (e) {
+      // The job was submitted and may still finish and charge on the platform: accumulate the reservation held.
+      ran.set(job.id, (ran.get(job.id) ?? 0) + reserved);
+      settleTo = reserved;
+      throw e;
+    }
+    if (result.state === 'ready' || result.state === 'failed') {
+      const priorHeld = ran.get(job.id) ?? 0;
+      ran.delete(job.id);
+      settleFrom = reserved + priorHeld;
+      settleTo = result.state === 'ready' ? result.chargedCredits : 0;
+    } else {
+      ran.set(job.id, (ran.get(job.id) ?? 0) + reserved);
+      settleTo = reserved;
+    }
+    return result;
+  } finally {
+    wallet.settle(settleFrom, settleTo);
   }
 };
 
 /** The popost.ai transcriber of a connected account (undefined without one); it pays within `wallet`. */
 export const hostedTranscriber = (rt: Runtime, wallet: Wallet = NOTHING()): Transcriber | undefined => {
   if (!connected(rt)) return undefined;
-  const ran = new Set<string>();
+  const ran = new Map<string, number>();
   const transcribe = async (file: string, language?: string): Promise<RawTranscript> => {
     const wav = readWav(await rt.fs.readFile(file));
     if (!isMono16(wav) || wav.sampleRate !== 16000) throw new ToolError('popost.ai transcribes 16 kHz, one-channel, 16-bit PCM WAV; ' + file + ' is not one.');
@@ -192,11 +248,12 @@ export const hostedTranscriber = (rt: Runtime, wallet: Wallet = NOTHING()): Tran
     if (wav.seconds > MAX_SECONDS || bytes.length > MAX_BYTES)
       throw new ToolError('popost.ai transcribes at most 30 min of sound; this is ' + (wav.seconds / 60).toFixed(1) + ' min. Use a transcriber of your own (POPOST_ASR_CMD) for it.');
     const seconds = pricedSeconds(wav.seconds);
-    wallet.check(await quoteTranscription(rt, seconds), 'Transcribing ' + seconds.toFixed(1) + ' s of sound with popost.ai');
-    const { result, charged } = await sendAndRun(rt, bytes, language, wallet.left, seconds, ran);
+    const reserved = await quoteTranscription(rt, seconds);
+    const maxCredits = wallet.left;
+    wallet.reserve(reserved, 'Transcribing ' + seconds.toFixed(1) + ' s of sound with popost.ai');
+    const result = await sendAndRun(rt, bytes, language, maxCredits, reserved, seconds, wallet, ran);
     if (result.state === 'failed') throw new ToolError(FAILED);
     if (result.state !== 'ready') throw new ToolError('The popost.ai transcription is ' + (result.state || 'not ready') + '; run the same command again.');
-    wallet.pay(charged);
     return rawTranscriptOf(result.language || language || '', result.words);
   };
   return {

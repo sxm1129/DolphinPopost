@@ -929,3 +929,57 @@ it('[Batch 3 R1] preserves product provenance on aspectDrift > 0.22 when product
   });
   expect(quality.issues.some(i => i.provenance === 'product' && i.reason.includes('商品比例'))).toBe(true);
 });
+
+it('[Batch 6c] uses effectiveSourceClipRel for compare and strict replication check', async () => {
+  const { createRecipeForPreset } = await import('../../shared/recipe.ts');
+  const { job, run, success, calls } = fixture();
+  mkdirSync(join(job.workDir, 'inputs'), { recursive: true });
+  mkdirSync(join(job.workDir, 'ref'), { recursive: true });
+  writeFileSync(join(job.workDir, 'inputs/ref-clip.mp4'), 'orig');
+  writeFileSync(join(job.workDir, 'inputs/ref-clip-clean.mp4'), 'clean');
+  writeFileSync(join(job.workDir, 'project/replication.json'), '{}');
+
+  const cleanRecipe = createRecipeForPreset('portrait_swap');
+  cleanRecipe.captionErase.enabled = true;
+  job.recipe = cleanRecipe;
+
+  await run(success);
+  expect(calls[0]).toEqual(['compare', 'inputs/ref-clip-clean.mp4', output]);
+  expect(calls.find(c => c[0] === 'replication')).toEqual([
+    'replication', 'check', 'project', '--reference', 'inputs/ref-clip-clean.mp4', '--artifact', output,
+  ]);
+
+  calls.length = 0;
+  writeFileSync(join(job.workDir, 'ref/.describe-key'), 'legacy:0:0:none:none');
+  await run(success);
+  expect(calls[0]).toEqual(['compare', 'inputs/ref-clip-clean.mp4', output]);
+
+  // Falls back to original clip when clean clip is empty or missing.
+  calls.length = 0;
+  writeFileSync(join(job.workDir, 'inputs/ref-clip-clean.mp4'), '');
+  await run(success);
+  expect(calls[0]).toEqual(['compare', 'inputs/ref-clip.mp4', output]);
+  expect(calls.find(c => c[0] === 'replication')).toEqual([
+    'replication', 'check', 'project', '--reference', 'inputs/ref-clip.mp4', '--artifact', output,
+  ]);
+
+  calls.length = 0;
+  rmSync(join(job.workDir, 'inputs/ref-clip-clean.mp4'));
+  await run(success);
+  expect(calls[0]).toEqual(['compare', 'inputs/ref-clip.mp4', output]);
+  expect(calls.find(c => c[0] === 'replication')).toEqual([
+    'replication', 'check', 'project', '--reference', 'inputs/ref-clip.mp4', '--artifact', output,
+  ]);
+
+  // Uses original clip when captionErase is disabled even if clean clip exists.
+  calls.length = 0;
+  writeFileSync(join(job.workDir, 'inputs/ref-clip-clean.mp4'), 'clean');
+  const origRecipe = createRecipeForPreset('portrait_swap');
+  origRecipe.captionErase.enabled = false;
+  job.recipe = origRecipe;
+  await run(success);
+  expect(calls[0]).toEqual(['compare', 'inputs/ref-clip.mp4', output]);
+  expect(calls.find(c => c[0] === 'replication')).toEqual([
+    'replication', 'check', 'project', '--reference', 'inputs/ref-clip.mp4', '--artifact', output,
+  ]);
+});

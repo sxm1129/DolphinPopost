@@ -72,6 +72,7 @@ export function SidebarJobs({
   const splitRef = useRef<HTMLDivElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const menuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const pointerInsideSplitRef = useRef(false);
 
   useEffect(() => {
     if (confirmDeleteId && !jobs.some((j) => j.id === confirmDeleteId)) {
@@ -101,8 +102,12 @@ export function SidebarJobs({
     menuItemRefs.current[0]?.focus();
     const onPointerDown = (e: PointerEvent) => {
       if (splitRef.current && !splitRef.current.contains(e.target as Node)) {
+        pointerInsideSplitRef.current = false;
         setCreateMenuOpen(false);
       }
+    };
+    const clearPointerInside = () => {
+      pointerInsideSplitRef.current = false;
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
@@ -113,9 +118,16 @@ export function SidebarJobs({
       }
     };
     document.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointerup', clearPointerInside);
+    window.addEventListener('pointercancel', clearPointerInside);
+    window.addEventListener('mouseup', clearPointerInside);
     window.addEventListener('keydown', onKeyDown);
     return () => {
+      pointerInsideSplitRef.current = false;
       document.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointerup', clearPointerInside);
+      window.removeEventListener('pointercancel', clearPointerInside);
+      window.removeEventListener('mouseup', clearPointerInside);
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [createMenuOpen]);
@@ -147,13 +159,34 @@ export function SidebarJobs({
         <div
           className="wb-split-btn"
           ref={splitRef}
+          onPointerDown={() => {
+            if (createMenuOpen) pointerInsideSplitRef.current = true;
+          }}
+          onMouseDown={() => {
+            if (createMenuOpen) pointerInsideSplitRef.current = true;
+          }}
           onBlur={(e) => {
-            if (!splitRef.current?.contains(e.relatedTarget as Node | null)) {
-              setCreateMenuOpen(false);
+            if (e.relatedTarget instanceof Node && splitRef.current?.contains(e.relatedTarget)) {
+              return;
             }
+            if (pointerInsideSplitRef.current) {
+              return;
+            }
+            setCreateMenuOpen(false);
           }}
         >
-          <button type="button" className="wb-btn wb-btn-primary wb-btn-sm wb-split-main" disabled={creatingJob} onClick={() => onCreate('remake')}>
+          <button
+            type="button"
+            className="wb-btn wb-btn-primary wb-btn-sm wb-split-main"
+            disabled={creatingJob}
+            onMouseDown={(e) => {
+              if (createMenuOpen) e.preventDefault();
+            }}
+            onClick={() => {
+              setCreateMenuOpen(false);
+              onCreate('remake');
+            }}
+          >
             {creatingJob ? '创建中...' : '+ 新建'}
           </button>
           <button
@@ -164,6 +197,9 @@ export function SidebarJobs({
             aria-haspopup="menu"
             aria-expanded={createMenuOpen}
             disabled={creatingJob}
+            onMouseDown={(e) => {
+              if (createMenuOpen) e.preventDefault();
+            }}
             onClick={() => setCreateMenuOpen((prev) => !prev)}
           >
             ▾
@@ -173,6 +209,7 @@ export function SidebarJobs({
               className="wb-split-menu"
               role="menu"
               aria-label="新建任务类型"
+              onMouseDown={(e) => e.preventDefault()}
               onKeyDown={(e) => {
                 const items = menuItemRefs.current.filter((el): el is HTMLButtonElement => Boolean(el));
                 if (items.length === 0) return;

@@ -1056,6 +1056,9 @@ export function Step2ReviewPlan({
 
   const handleVoiceModeChange = async (nextMode: VoiceMode) => {
     if (isLocked || saving || regenLoading || producing || nextMode === voiceMode) return;
+    if (nextMode === 'native_host' && requiresNarration(anchorStrategyRef.current, jobRef.current.recipe)) {
+      return;
+    }
     const prevMode = lastSavedVoiceModeRef.current;
     voiceModeDirtyRef.current = true;
     setVoiceModeDirty(true);
@@ -1208,6 +1211,8 @@ export function Step2ReviewPlan({
       plan.anchorPrompt.trim() !== (serverPlan?.anchorPrompt?.trim() ?? '') ||
       anchorStrategy !== job.anchorStrategy ||
       effectiveImageModel !== savedEffectiveImageModel);
+  const narrationRequired = requiresNarration(anchorStrategy, job.recipe);
+  const nativeHostHintId = `step2-voice-mode-native-hint-${job.id}`;
   const gate = computeConfirmBlockers({
     hasPersonImage: sourceEdit ? hasEditTargetImage : hasPersonImage,
     hasRefClip: Boolean(job.assets?.some((a) => a.role === 'ref_clip')),
@@ -2136,32 +2141,46 @@ export function Step2ReviewPlan({
           </div>
         </div>}
 
-        {(!sourceEdit || Boolean(job.recipe && job.recipe.audioMix.mode !== 'keep_original')) && <div className="wb-radio-group">
-          <label className={`wb-radio-card ${voiceMode === 'native_host' ? 'active' : ''}`}>
-            <input
-              id={`step2-voice-mode-native-${job.id}`}
-              type="radio"
-              name={`voice-mode-${job.id}`}
-              value="native_host"
-              checked={voiceMode === 'native_host'}
-              disabled={isLocked || saving || regenLoading || producing}
-              onChange={() => void handleVoiceModeChange('native_host')}
-            />
-            <span>真人口播模式（视频模型原生音画同步）</span>
-          </label>
-          <label className={`wb-radio-card ${voiceMode === 'clone_narration' ? 'active' : ''}`}>
-            <input
-              id={`step2-voice-mode-clone-${job.id}`}
-              type="radio"
-              name={`voice-mode-${job.id}`}
-              value="clone_narration"
-              checked={voiceMode === 'clone_narration'}
-              disabled={isLocked || saving || regenLoading || producing}
-              onChange={() => void handleVoiceModeChange('clone_narration')}
-            />
-            <span>克隆旁白模式（全程用克隆声音配音）</span>
-          </label>
-        </div>}
+        {(!sourceEdit || Boolean(job.recipe && job.recipe.audioMix.mode !== 'keep_original')) && (
+          <>
+            <div className="wb-radio-group">
+              <label
+                className={`wb-radio-card ${voiceMode === 'native_host' ? 'active' : ''}`}
+                style={narrationRequired ? { opacity: 0.6, cursor: 'not-allowed' } : undefined}
+                title={narrationRequired ? '当前音轨策略需要克隆旁白，已禁用真人口播模式' : undefined}
+              >
+                <input
+                  id={`step2-voice-mode-native-${job.id}`}
+                  type="radio"
+                  name={`voice-mode-${job.id}`}
+                  value="native_host"
+                  checked={voiceMode === 'native_host'}
+                  disabled={isLocked || saving || regenLoading || producing || narrationRequired}
+                  aria-describedby={narrationRequired ? nativeHostHintId : undefined}
+                  onChange={() => void handleVoiceModeChange('native_host')}
+                />
+                <span>真人口播模式（视频模型原生音画同步）</span>
+              </label>
+              <label className={`wb-radio-card ${voiceMode === 'clone_narration' ? 'active' : ''}`}>
+                <input
+                  id={`step2-voice-mode-clone-${job.id}`}
+                  type="radio"
+                  name={`voice-mode-${job.id}`}
+                  value="clone_narration"
+                  checked={voiceMode === 'clone_narration'}
+                  disabled={isLocked || saving || regenLoading || producing}
+                  onChange={() => void handleVoiceModeChange('clone_narration')}
+                />
+                <span>克隆旁白模式（全程用克隆声音配音）</span>
+              </label>
+            </div>
+            {narrationRequired && (
+              <div id={nativeHostHintId} className="wb-muted" role="note" style={{ fontSize: 12 }}>
+                当前音轨策略需要克隆旁白，已禁用「真人口播模式」；如需使用原声口播，请返回步骤 ① 调整音轨策略。
+              </div>
+            )}
+          </>
+        )}
 
         {job.recipe &&
           job.recipe.audioMix.mode !== 'keep_original' &&

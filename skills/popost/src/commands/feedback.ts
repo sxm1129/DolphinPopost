@@ -112,6 +112,9 @@ const incomplete = (built: BuiltFeedback): string[] => [
   ...(built.transcript.status === 'missing'
     ? [msg(`this session's transcript is not in the report, so the team cannot see what was asked and done: ${built.transcript.reason ?? ''}`, `报告里没有当前会话记录，团队看不到用户的需求和处理过程：${built.transcript.reason ?? ''}`)]
     : []),
+  ...(built.transcript.status === 'skipped' && built.transcript.reason
+    ? [msg(`this session's transcript was skipped and is not in the report, so the team cannot see what was asked and done: ${built.transcript.reason}`, `当前会话记录已跳过，不在报告里，团队看不到用户的需求和处理过程：${built.transcript.reason}`)]
+    : []),
   ...(built.projectDir === undefined
     ? [msg('no project is in the report: add --dir with the task\'s folder, if it has one', '报告里没有工程：如果这个任务有工程目录，请加 --dir 指定')]
     : []),

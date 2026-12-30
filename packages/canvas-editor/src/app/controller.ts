@@ -805,55 +805,53 @@ class Controller implements EditorHandle {
   };
 
   downloadAll = async (): Promise<void> => {
-    if (!this.ready || this.downloadingAll) return;
+    if (!this.ready || this.disposed || this.downloadingAll) return;
     this.commitTextEdit();
-    if (this.store.mode === 'local' && this.snap.conflict) {
+    const isLocal = this.store.mode === 'local';
+    if (isLocal && this.snap.conflict) {
       this.set({ saveState: 'dirty', conflict: true });
       return;
     }
     this.downloadingAll = true;
-    const isLocal = this.store.mode === 'local';
-    const run = async (): Promise<void> => {
-      if (isLocal && this.snap.conflict) {
-        this.set({ saveState: 'dirty', conflict: true });
-        return;
-      }
-      const content = this.idx.source;
-      const revBefore = this.rev;
-      try {
-        const result = await this.store.downloadAll(content, { rev: revBefore });
-        if (this.rev === revBefore && !this.snap.conflict) {
-          this.rev = result.rev;
-          if (isLocal) {
-            this.savedSource = content;
-            this.set({ saveState: this.dirtyState(), conflict: false });
-          }
-        }
-        this.notify('info', 'downloadDone');
-      } catch (error) {
-        const conflict = error instanceof ConflictError || (error as { status?: number } | null)?.status === 409;
-        if (conflict && isLocal) {
+    try {
+      await this.runSerialized(async () => {
+        if (this.disposed || !this.ready) return;
+        if (isLocal && this.snap.conflict) {
           this.set({ saveState: 'dirty', conflict: true });
           return;
         }
-        const savedRev = (error as { savedRev?: unknown } | null)?.savedRev;
-        if (isLocal && typeof savedRev === 'string' && savedRev && this.rev === revBefore && !this.snap.conflict) {
-          this.rev = savedRev;
-          this.savedSource = content;
-          this.set({ saveState: this.dirtyState(), conflict: false });
+        this.commitTextEdit();
+        const content = this.idx.source;
+        const revBefore = this.rev;
+        const loadGenBefore = this.loadGen;
+        try {
+          const result = await this.store.downloadAll(content, { rev: revBefore });
+          if (this.disposed || this.loadGen !== loadGenBefore) return;
+          if (this.rev === revBefore && !this.snap.conflict) {
+            this.rev = result.rev;
+            if (isLocal) {
+              this.savedSource = content;
+              this.set({ saveState: this.dirtyState(), conflict: false });
+            }
+          }
+          this.notify('info', 'downloadDone');
+        } catch (error) {
+          if (this.disposed || this.loadGen !== loadGenBefore) return;
+          if (isConflictError(error)) {
+            if (isLocal) {
+              this.set({ saveState: 'dirty', conflict: true });
+              return;
+            }
+            this.notify('error', 'downloadFailed', error instanceof DownloadError ? error.message : messageOf(error));
+            return;
+          }
+          if (isLocal && this.adoptSavedRev(error, revBefore)) {
+            this.savedSource = content;
+            this.set({ saveState: this.dirtyState(), conflict: false });
+          }
+          this.notify('error', 'downloadFailed', error instanceof DownloadError ? error.message : messageOf(error));
         }
-        this.notify('error', 'downloadFailed', error instanceof DownloadError ? error.message : messageOf(error));
-      }
-    };
-    try {
-      while (this.savePromise) await this.savePromise;
-      const p = run();
-      if (isLocal) this.savePromise = p;
-      try {
-        await p;
-      } finally {
-        if (isLocal && this.savePromise === p) this.savePromise = null;
-      }
+      });
     } finally {
       this.downloadingAll = false;
     }

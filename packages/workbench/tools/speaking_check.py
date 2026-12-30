@@ -1,7 +1,9 @@
 """Detect per-shot frontal speaking presence using local YuNet face detector + ref/transcript.json."""
 import json
 import math
+import os
 import sys
+import tempfile
 from pathlib import Path
 from time import monotonic
 
@@ -22,6 +24,40 @@ def _finite_float(value):
         return None
     val = float(value)
     return val if math.isfinite(val) else None
+
+
+def _ascii_temp_parent():
+    for raw in (tempfile.gettempdir(), os.environ.get("PUBLIC"), os.environ.get("ProgramData")):
+        if not raw or not str(raw).isascii():
+            continue
+        p = Path(raw)
+        if p.is_dir():
+            return str(p)
+    return None
+
+
+def _load_face_detector(model_path, input_size, score_threshold=0.72, nms_threshold=0.3, top_k=500):
+    model_str = str(model_path)
+    if model_str.isascii():
+        return cv.FaceDetectorYN.create(model_str, "", input_size, score_threshold, nms_threshold, top_k)
+
+    # OpenCV C++ file loaders fail on non-ASCII Windows paths; load from memory bytes first
+    # (matching portrait_check.py), with an ASCII temp-dir fallback for older OpenCV builds.
+    model_bytes = Path(model_path).read_bytes()
+    if not model_bytes:
+        raise ValueError("empty_model")
+    try:
+        return cv.FaceDetectorYN.create("onnx", model_bytes, b"", input_size, score_threshold, nms_threshold, top_k)
+    except TypeError:
+        if os.name != "nt":
+            return cv.FaceDetectorYN.create(model_str, "", input_size, score_threshold, nms_threshold, top_k)
+        temp_parent = _ascii_temp_parent()
+        if temp_parent is None:
+            raise
+        with tempfile.TemporaryDirectory(prefix="popost-yunet-", dir=temp_parent) as tmp_dir:
+            tmp_model = Path(tmp_dir) / "model.onnx"
+            tmp_model.write_bytes(model_bytes)
+            return cv.FaceDetectorYN.create(str(tmp_model), "", input_size, score_threshold, nms_threshold, top_k)
 
 
 def main():
@@ -70,7 +106,7 @@ def main():
         det_w, det_h = width, height
 
     try:
-        detector = cv.FaceDetectorYN.create(str(YUNET_MODEL), "", (det_w, det_h), 0.72, 0.3, 500)
+        detector = _load_face_detector(YUNET_MODEL, (det_w, det_h), 0.72, 0.3, 500)
     except Exception:
         cap.release()
         _emit({"ok": False, "error": "model_load_failed"})

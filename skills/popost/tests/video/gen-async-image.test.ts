@@ -394,4 +394,59 @@ describe('gen-openai-compatible async image polling', () => {
     expect(loopbackCode).toBe('UNSAFE_MEDIA_URL');
     expect(loopbackErr).not.toContain('fake-ip-filter');
   });
+
+  it('[Batch6b] honors 404 grace polling with MAAS_RETRY_MAX_ATTEMPTS=1 without enabling 503 retries', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'popost-img-b6b-'));
+    dirs.push(dir);
+    const reqPath = join(dir, 'req.json');
+    const outOk = join(dir, 'ok.png');
+    const out503 = join(dir, 'fail503.png');
+    writeFileSync(reqPath, JSON.stringify({ prompt: 'grace image', aspect: '1:1' }));
+
+    let pollCount = 0;
+    const graceFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/v1/images/generations')) {
+        return Response.json({ job_id: 'img-grace-1', status: 'processing' });
+      }
+      if (url.endsWith('/v1/images/jobs/img-grace-1')) {
+        pollCount += 1;
+        if (pollCount === 1) return new Response('not yet visible', { status: 404 });
+        return Response.json({
+          job_id: 'img-grace-1',
+          status: 'succeeded',
+          images: [{ b64_json: PNG_BYTES.toString('base64') }],
+        });
+      }
+      return new Response('unexpected', { status: 404 });
+    };
+
+    const resOk = await runGenerator(
+      ['image', reqPath, outOk],
+      makeEnv({ MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000', MAAS_RETRY_BASE_DELAY_MS: '50' }),
+      makeDeps(graceFetch),
+    );
+    expect(resOk.exitCode).toBe(0);
+    expect(pollCount).toBe(2);
+    expect(readFileSync(outOk).equals(PNG_BYTES)).toBe(true);
+    expect(existsSync(`${outOk}.job.json`)).toBe(false);
+
+    let poll503Count = 0;
+    const fail503Fetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/v1/images/generations')) {
+        return Response.json({ job_id: 'img-503-1', status: 'processing' });
+      }
+      poll503Count += 1;
+      return new Response('overloaded', { status: 503 });
+    };
+    const res503 = await runGenerator(
+      ['image', reqPath, out503],
+      makeEnv({ MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000', MAAS_RETRY_BASE_DELAY_MS: '50' }),
+      makeDeps(fail503Fetch),
+    );
+    expect(res503.exitCode).toBe(1);
+    expect(poll503Count).toBe(1);
+    expect(JSON.parse(res503.stdout)).toMatchObject({ error: { code: 'HTTP_503' } });
+  });
 });

@@ -1,11 +1,12 @@
-import { readdir, readFile, rm, mkdir, utimes, writeFile } from 'node:fs/promises';
+import { readdir, readFile, rm, mkdir, symlink, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDiskRuntime, hasChrome } from '../../src/testing/disk';
 import type { Project, Resolved } from '../../src/video/types';
 import { hasFfmpeg, runFfmpegOk } from '../../src/video/media/ffmpeg';
 import { createTestRuntime } from '../../src/testing/memory';
-import { chunkRanges, CHUNK_DIR, frameKey, type KeyContext } from '../../src/video/render/chunks';
+import { chunkRanges, CHUNK_DIR, frameKey, keyContext, type KeyContext } from '../../src/video/render/chunks';
+import type { Session } from '../../src/video/render/session';
 import { renderVideo, type RenderVideoOptions } from '../../src/video/render/index';
 import { projectDir } from './make-fixtures';
 
@@ -55,6 +56,36 @@ describe('render chunks: a frame of a video material counts by its bytes', () =>
     // Two clips on screen: which picture stands where is part of the key.
     const two = { [A + '/000001.png']: 'clip a', [B + '/000001.png']: 'clip b' };
     expect(await keyOf(two, img(A + '/000001.png') + img(B + '/000001.png'))).not.toBe(await keyOf(two, img(B + '/000001.png') + img(A + '/000001.png')));
+  });
+
+  it('handles literal % characters in filenames without throwing URIError', async () => {
+    const one = await keyOf({ 'assets/100%real.png': 'v1', 'assets/50%_off.png': 'bg1' }, '<img src="assets/100%real.png"><div style="background:url(assets/50%_off.png?x=1)"></div>');
+    const changed = await keyOf({ 'assets/100%real.png': 'v2', 'assets/50%_off.png': 'bg1' }, '<img src="assets/100%real.png"><div style="background:url(assets/50%_off.png?x=1)"></div>');
+    expect(changed).not.toBe(one);
+  });
+
+  it('terminates on symlink cycles in shared asset directories', async () => {
+    const dir = path.join(rt.dir, 'cycle-project');
+    await mkdir(path.join(dir, 'assets', 'd1'), { recursive: true });
+    await mkdir(path.join(dir, 'assets', 'd2'), { recursive: true });
+    await writeFile(path.join(dir, 'assets', 'd1', 'a.txt'), 'alpha');
+    await writeFile(path.join(dir, 'assets', 'd2', 'b.txt'), 'beta');
+    await symlink(path.join(dir, 'assets'), path.join(dir, 'assets', 'self'));
+    await symlink(path.join(dir, 'assets', 'd2'), path.join(dir, 'assets', 'd1', 'to-d2'));
+    await symlink(path.join(dir, 'assets', 'd1'), path.join(dir, 'assets', 'd2', 'to-d1'));
+    await symlink(path.join(dir, 'assets', 'missing'), path.join(dir, 'assets', 'dangling'));
+    const session = {
+      resolved: { canvas: { fps: 30 }, segments: [], fonts: [] },
+      browser: 'test',
+      width: 100,
+      height: 100,
+      served: () => [],
+    } as unknown as Session;
+    const ctx = await keyContext(rt, dir, session, { image: 'png', quality: 92, crf: 18 });
+    expect(ctx.shared).toMatch(/^[a-f0-9]{64}$/);
+    await writeFile(path.join(dir, 'assets', 'd1', 'a.txt'), 'alpha-2');
+    const ctx2 = await keyContext(rt, dir, session, { image: 'png', quality: 92, crf: 18 });
+    expect(ctx2.shared).not.toBe(ctx.shared);
   });
 });
 

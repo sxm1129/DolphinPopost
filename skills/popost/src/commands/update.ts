@@ -10,9 +10,10 @@ import { errorText, fail, printJson } from '../core/util';
 import { msg } from '../i18n';
 import type { CommandMain, Runtime } from '../runtime';
 import { autoBlocker } from '../update/auto';
-import { fetchLatestRelease, fetchPublished, registryUrl, runningPublished } from '../update/check';
+import { fetchLatestRelease, fetchPublished, isInvalidRegistryError, registryUrl, runningPublished } from '../update/check';
 import { REFRESH_COMMAND, installKind, type InstallKind } from '../update/install-kind';
 import { MANUAL_COMMAND, performUpdate, restartHint, skillFailedMessage, updatePlan, type GlobalInstall } from '../update/perform';
+import { safeText } from '../update/report';
 import { offer } from '../update/semver';
 import { lockHolder, othersRunning, ownsLock, readState, releaseLock, takeLock, updatePaths, writeState, type AttemptState, type CheckState, type RunningState, type SettingsState, type UpdatePaths } from '../update/state';
 import { VERSION } from '../version';
@@ -47,12 +48,20 @@ const spec = (): CommandSpec => ({
 });
 
 /** The published version, or the reason it could not be learnt. */
-const latestNow = async (rt: Runtime): Promise<{ latest?: string; deprecated?: boolean; error?: string }> => {
+const latestNow = async (rt: Runtime): Promise<{ latest?: string; deprecated?: boolean; error?: string; invalidRegistry?: boolean }> => {
   try {
     const { version, deprecated } = await fetchLatestRelease(rt);
     return { latest: version, deprecated };
   } catch (error) {
-    return { error: msg(`the npm registry (${await registryUrl(rt)}) could not be asked: ${errorText(error)}`, `无法询问 npm registry（${await registryUrl(rt)}）：${errorText(error)}`) };
+    if (isInvalidRegistryError(error)) return { error: safeText(rt, errorText(error)), invalidRegistry: true };
+    let registry: string;
+    try {
+      registry = await registryUrl(rt);
+    } catch (registryError) {
+      if (isInvalidRegistryError(registryError)) return { error: safeText(rt, errorText(registryError)), invalidRegistry: true };
+      throw registryError;
+    }
+    return { error: msg(`the npm registry (${registry}) could not be asked: ${errorText(error)}`, `无法询问 npm registry（${registry}）：${errorText(error)}`) };
   }
 };
 
@@ -86,8 +95,8 @@ const updatable = async (rt: Runtime, paths: UpdatePaths | undefined): Promise<{
 };
 
 const check = async (rt: Runtime, paths: UpdatePaths | undefined): Promise<number> => {
-  const { latest, deprecated, error } = await latestNow(rt);
-  if (!latest) return fail(rt, error ?? '', 1, { current: VERSION });
+  const { latest, deprecated, error, invalidRegistry } = await latestNow(rt);
+  if (!latest) return fail(rt, error ?? '', 1, { current: VERSION, ...(invalidRegistry ? { manual: MANUAL_COMMAND } : {}) });
   const { kind, reason, target, command } = await updatable(rt, paths);
   const offered = offer(VERSION, latest);
   printJson(rt, {
@@ -199,7 +208,9 @@ const run = async (rt: Runtime, args: ParsedArgs): Promise<number> => {
   if (args.flag('check')) return check(rt, paths);
   const { target, kind, reason } = await updatable(rt, paths);
   if (!target || !paths) return refuse(rt, kind, reason ?? '');
-  const { latest } = await latestNow(rt);
+  const { latest, error, invalidRegistry } = await latestNow(rt);
+  if (invalidRegistry)
+    return fail(rt, msg(`popost was not updated: ${error}`, `popost 没有更新：${error}`), 1, { current: VERSION, manual: MANUAL_COMMAND });
   if (args.flag('dry-run')) {
     const plan = await updatePlan(rt, target, 'latest');
     const shown = latest ?? '<version>';

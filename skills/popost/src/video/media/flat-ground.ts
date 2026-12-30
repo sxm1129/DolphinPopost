@@ -22,6 +22,12 @@ const FLAT = 12;
 const REACH = 48;
 /** What may be left of a soft shading after it is evened out (levels of 255); more is hard light, no shading. */
 const EVENED = 7;
+/** Per-channel gain bounds when shifting a clip's ground toward the page's colour. */
+const GAIN = { min: 0.7, max: 1.35 } as const;
+const clampGain = (v: number): number => Math.min(GAIN.max, Math.max(GAIN.min, v));
+const brightness = (c: Rgb): number => c[0] + c[1] + c[2];
+const matchBrightness = (c: Rgb, to: Rgb): Rgb =>
+  c.map((v) => Math.max(1, (v * brightness(to)) / Math.max(1, brightness(c)))) as unknown as Rgb;
 /** 8-bit gain pictures: this value is a gain of one. */
 const ONE = 128;
 /** colorkey: what is replaced outright, and the soft edge after it (shares of the largest RGB distance). */
@@ -83,7 +89,7 @@ const carryReceipts = async (rt: Runtime, clip: string, out: string): Promise<vo
 const evening = async (rt: Runtime, clip: string, seen: Rgb, to: Rgb, fps: number, tmp: string): Promise<{ inputs: string[]; left: number; subject: number; tint: Rgb } | undefined> => {
   const d = await decodeFrames(rt, clip, { width: LOOK.width, gray: false });
   // The page as it came may be tinted: its own hue at the brightness asked for, and the way from there to the page's colour.
-  const bright = (c: Rgb): number => c[0] + c[1] + c[2], own = seen.map((v) => Math.max(1, (v * bright(to)) / Math.max(1, bright(seen)))) as unknown as Rgb;
+  const own = matchBrightness(seen, to);
   const e = evenGround(d.frames, d.width, d.height, own);
   if (!e || e.left > EVENED) return undefined;
   const gains = new Uint8Array(e.levels.length * d.width * d.height);
@@ -105,8 +111,15 @@ export const flattenGround = async (rt: Runtime, o: { clip: string; out: string;
   const tmp = o.out + '.gain-' + rt.randomUUID();
   const even = await evening(rt, o.clip, color, o.to, p.fps, tmp);
   if (spread > FLAT && !even) throw new RangeError('The ground of this clip is not flat: around its edge it varies by ' + spread + ' levels of 255 (hard light, a horizon or a shadow), so it cannot be set to one colour. Make the clip again from a picture of the empty page: popost video ground picture, named as "firstFrame" in the request.');
-  if (!even && distance(color, o.to) > REACH) throw new RangeError('The ground of this clip is ' + toHex(color) + ', too far from ' + toHex(o.to) + ' to be corrected without changing the colours of what stands on it. Make the clip from a picture of the empty page in that colour (popost video ground picture), or give the page the clip\'s colour.');
-  const gain = even ? even.tint : color.map((v, i) => Math.min(1.35, Math.max(0.7, (o.to[i] as number) / Math.max(1, v)))) as unknown as Rgb;
+  const brightnessRatio = brightness(o.to) / Math.max(1, brightness(color));
+  const own = matchBrightness(color, o.to);
+  const tooFar = distance(color, o.to) > REACH
+    && (!even || brightnessRatio > GAIN.max || brightnessRatio < GAIN.min || distance(own, o.to) > REACH);
+  if (tooFar) {
+    if (even) await rt.fs.rm(tmp);
+    throw new RangeError('The ground of this clip is ' + toHex(color) + ', too far from ' + toHex(o.to) + ' to be corrected without changing the colours of what stands on it. Make the clip from a picture of the empty page in that colour (popost video ground picture), or give the page the clip\'s colour.');
+  }
+  const gain = (even ? even.tint : color.map((v, i) => (o.to[i] as number) / Math.max(1, v))).map(clampGain) as unknown as Rgb;
   const chain = '[0:v]scale=in_color_matrix=' + colour.matrix + ':in_range=' + colour.range + ':flags=accurate_rnd+full_chroma_int,format=gbrp,'
     + (even ? 'null[lit];[2:v]scale=' + p.width + ':' + p.height + ':flags=bicubic,format=gbrp[gain];[lit][gain]blend=shortest=1:all_expr=\'min(255,A*B/' + ONE + ')\',' : '')
     + 'colorchannelmixer=rr=' + gain[0].toFixed(4) + ':gg=' + gain[1].toFixed(4) + ':bb=' + gain[2].toFixed(4) + ',format=rgba,colorkey=' + ff(o.to) + ':' + KEY.similarity + ':' + KEY.blend + '[subject];'

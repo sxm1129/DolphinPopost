@@ -7,7 +7,13 @@ import { runTool } from '../tool';
 import { runFfmpegOk } from '../media/ffmpeg';
 import { hostedSpeech, selectHostedVoice } from './hosted';
 import { NOTHING, type Wallet } from '../wallet';
+import { isOutside } from '../project/check';
 import { speechReplicationProblems } from '../replication/production';
+
+const isInside = (rt: Runtime, root: string, target: string): boolean => {
+  const rel = rt.path.relative(root, target);
+  return rel !== '' && !rt.path.isAbsolute(rel) && !isOutside(rel);
+};
 
 /**
  * A speaker's registered voice. origin: 'user', a recording the user gave (voice add); 'native', the voice a video model
@@ -30,9 +36,27 @@ export const voiceProfile = async (rt: Runtime, dir: string, id: string): Promis
   const voices=await readVoices(rt,dir), profile=voices.speakers.find(v=>v.id===id);
   if (!profile && voices.speakers.length) throw new Error('No shared voice profile for speaker "'+id+'". Register it before generating dialogue.');
   if (profile) {
-    const rel=rt.path.relative(rt.path.resolve(dir),rt.path.resolve(dir,profile.reference));
-    if (!rel || rel.startsWith('..') || rt.path.isAbsolute(profile.reference)) throw new Error('Voice reference must be inside the project.');
-    if (sha256(await rt.fs.readFile(rt.path.resolve(dir,profile.reference)))!==profile.sha256) throw new Error('The voice reference changed. Register the new voice before generating dialogue.');
+    if (typeof profile.reference !== 'string' || !profile.reference.trim() || profile.reference.includes('\0')) {
+      throw new Error('Voice reference must be inside the project.');
+    }
+    const root = rt.path.resolve(rt.cwd, dir);
+    const full = rt.path.resolve(root, profile.reference);
+    if (rt.path.isAbsolute(profile.reference) || isOutside(profile.reference) || !isInside(rt, root, full)) {
+      throw new Error('Voice reference must be inside the project.');
+    }
+    let readTarget = full;
+    if (rt.fs.realpath) {
+      let realRoot: string;
+      let realTarget: string;
+      try {
+        [realRoot, realTarget] = await Promise.all([rt.fs.realpath(root), rt.fs.realpath(full)]);
+      } catch {
+        throw new Error('Voice reference must be inside the project.');
+      }
+      if (!isInside(rt, realRoot, realTarget)) throw new Error('Voice reference must be inside the project.');
+      readTarget = realTarget;
+    }
+    if (sha256(await rt.fs.readFile(readTarget)) !== profile.sha256) throw new Error('The voice reference changed. Register the new voice before generating dialogue.');
   }
   return profile;
 };
@@ -47,7 +71,10 @@ export const registerVoice = async (rt: Runtime, dir: string, id: string, file: 
     await runFfmpegOk(rt,['-y','-loglevel','error','-i',file,'-vn','-ac','1','-ar','48000','-c:a','pcm_s16le',wav]);
     return rt.fs.readFile(wav);
   });
-  const bytes=normalized;await rt.fs.writeFile(rt.path.join(dir,reference),bytes);
+  const bytes=normalized;
+  const dest=rt.path.join(dir,reference);
+  await rt.fs.mkdir(rt.path.dirname(dest));
+  await rt.fs.writeFile(dest,bytes);
   const chosen=origin==='preset'?chosenByUser?.trim():undefined;
   const profile:VoiceProfile={id,reference,sha256:sha256(bytes),mode,origin,...(providerVoice?{providerVoice}:{}),...(chosen?{chosenByUser:chosen}:{})};
   const voices=await readVoices(rt,dir);voices.speakers=[...voices.speakers.filter(v=>v.id!==id),profile];

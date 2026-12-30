@@ -3,12 +3,14 @@
  * the page gets 500 numbers and never the file. They are kept in .cache/peaks/ by the hash of the file's content.
  */
 import { request } from 'node:http';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { serverProcesses } from './make-fixtures';
+import { nodeFileSystem } from '../../src/node-runtime';
 import { createDiskRuntime } from '../../src/testing/disk';
+import { createTestRuntime } from '../../src/testing/memory';
 import { sha256 } from '../../src/core/util';
 import { hasFfmpeg, runFfmpegOk } from '../../src/video/media/ffmpeg';
-import { binPeaks, PEAK_COUNT, PEAKS_DIR, soundPeaks } from '../../src/video/preview/peaks';
+import { binPeaks, createPeaks, PEAK_COUNT, PEAKS_DIR, soundPeaks } from '../../src/video/preview/peaks';
 import { startPreview } from '../../src/video/preview/index';
 import { wavOf } from '../../src/video/sound/pcm';
 
@@ -42,6 +44,36 @@ describe('peaks of a sound', () => {
     expect(peaks.slice(260).every((p) => Math.abs(p - 0.5) < 0.01)).toBe(true);
     await runFfmpegOk(rt, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=10:duration=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', rt.path.join(dir, 'mute.mp4')]);
     expect(await soundPeaks(rt, rt.path.join(dir, 'mute.mp4'))).toEqual([]);
+  });
+
+  it('hashes real disk files via streaming without calling readFile, and preserves memory fs compatibility', async () => {
+    const dir = rt.path.join(rt.cwd, 'peaks-stream-hash');
+    await rt.fs.mkdir(rt.path.join(dir, 'assets'));
+    await rt.fs.mkdir(rt.path.join(dir, PEAKS_DIR));
+    const media = new Uint8Array(128 * 1024);
+    for (let i = 0; i < media.length; i++) media[i] = (i * 17) & 0xff;
+    const expected = Array(PEAK_COUNT).fill(0.42);
+    const mediaPath = rt.path.join(dir, 'assets', 'clip.wav');
+    await rt.fs.writeFile(mediaPath, media);
+    await rt.fs.writeFile(rt.path.join(dir, PEAKS_DIR, sha256(media) + '.json'), JSON.stringify({ version: 1, count: PEAK_COUNT, peaks: expected }));
+
+    const peaks = createPeaks(rt, dir);
+    const spy = vi.spyOn(nodeFileSystem, 'readFile');
+    try {
+      expect(await peaks.get(mediaPath)).toEqual(expected);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+
+    const memBytes = new Uint8Array([1, 2, 3, 4]);
+    const memRt = createTestRuntime({
+      files: {
+        '/work/P/assets/clip.wav': memBytes,
+        [`/work/P/${PEAKS_DIR}/${sha256(memBytes)}.json`]: JSON.stringify({ version: 1, count: PEAK_COUNT, peaks: expected }),
+      },
+    });
+    expect(await createPeaks(memRt, '/work/P').get('/work/P/assets/clip.wav')).toEqual(expected);
   });
 });
 

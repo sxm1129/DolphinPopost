@@ -260,12 +260,59 @@ describe('popost update', () => {
       working(envHttp, NEWER_PATCH);
       envHttp.programs.run = async () => ({ code: 1, stdout: new Uint8Array(), stderr: '' });
       expect((await envHttp.cli('update')).code).toBe(1);
-      expect(envHttp.rt.json()).toMatchObject({ ok: false });
+      expect(envHttp.rt.json()).toMatchObject({ ok: false, current: VERSION, manual: 'npm install -g popost@latest && popost install --existing' });
       expect(envHttp.rt.json().error).toContain('http://mirror.example/npm');
       expect(envHttp.rt.json().error).toContain('must use https');
       expect(envHttp.requests).toEqual([]);
       expect(envHttp.programs.calls).toEqual([]);
       expect(await installed(envHttp)).toEqual({ version: VERSION, cli: 'cli', entries: ['npm', 'popost'] });
+
+      // Invalid explicit registry returns structured current/manual with redacted error across check, dry-run, update, and background.
+      const envCheck = machine({ latest: NEWER_PATCH, env: { npm_config_registry: 'http://user:s3cr3t@mirror.example/npm/' } });
+      for (const args of [['update', '--check'], ['update', '--dry-run'], ['update']] as const) {
+        expect((await envCheck.cli(...args)).code).toBe(1);
+        expect(envCheck.rt.json()).toMatchObject({ ok: false, current: VERSION, manual: 'npm install -g popost@latest && popost install --existing' });
+        expect(envCheck.rt.json().error).toContain('http://mirror.example/npm');
+        expect(envCheck.rt.json().error).toContain('must use https');
+        expect(envCheck.rt.json().error).not.toContain('s3cr3t');
+        expect(envCheck.requests).toEqual([]);
+        expect(envCheck.programs.calls).toEqual([]);
+      }
+
+      const badHome = machine({ latest: NEWER_PATCH });
+      working(badHome, NEWER_PATCH);
+      badHome.registry.url = `file://${HOME}/private-repo`;
+      expect((await badHome.cli('update')).code).toBe(1);
+      expect(badHome.rt.json()).toMatchObject({ ok: false, current: VERSION, manual: 'npm install -g popost@latest && popost install --existing' });
+      expect(badHome.rt.json().error).toContain('~/private-repo');
+      expect(badHome.rt.json().error).not.toContain(HOME);
+      expect(await badHome.state('update.lock')).toBeNull();
+      expect(await installed(badHome)).toEqual({ version: VERSION, cli: 'cli', entries: ['npm', 'popost'] });
+
+      const bgBadNpm = machine({ latest: NEWER_PATCH });
+      working(bgBadNpm, NEWER_PATCH);
+      bgBadNpm.registry.url = 'http://user:s3cr3t@mirror.example/npm/';
+      await bgBadNpm.putState('attempt.json', { version: NEWER_PATCH, from: VERSION, startedAt: new Date(bgBadNpm.clock.now).toISOString(), status: 'started' });
+      expect((await bgBadNpm.cli('update', '--background', '--to', NEWER_PATCH)).code).toBe(1);
+      const attempt = await bgBadNpm.state<{ status: string; finishedAt?: string; reason?: string; reported?: boolean }>('attempt.json');
+      expect(attempt).toMatchObject({ status: 'failed', reported: false });
+      expect(typeof attempt?.finishedAt).toBe('string');
+      expect(attempt?.reason).toContain('http://mirror.example/npm');
+      expect(attempt?.reason).toContain('must use https');
+      expect(attempt?.reason).not.toContain('s3cr3t');
+      expect(await bgBadNpm.state('update.lock')).toBeNull();
+      expect(await installed(bgBadNpm)).toEqual({ version: VERSION, cli: 'cli', entries: ['npm', 'popost'] });
+
+      const bgBadEnv = machine({ latest: NEWER_PATCH, env: { npm_config_registry: 'http://user:s3cr3t@mirror.example/npm/' } });
+      bgBadEnv.programs.run = async () => ({ code: 1, stdout: new Uint8Array(), stderr: '' });
+      await bgBadEnv.putState('attempt.json', { version: NEWER_PATCH, from: VERSION, startedAt: new Date(bgBadEnv.clock.now).toISOString(), status: 'started' });
+      expect((await bgBadEnv.cli('update', '--background', '--to', NEWER_PATCH)).code).toBe(1);
+      const envAttempt = await bgBadEnv.state<{ status: string; finishedAt?: string; reason?: string; reported?: boolean }>('attempt.json');
+      expect(envAttempt).toMatchObject({ status: 'failed', reported: false });
+      expect(typeof envAttempt?.finishedAt).toBe('string');
+      expect(envAttempt?.reason).toContain('http://mirror.example/npm');
+      expect(envAttempt?.reason).not.toContain('s3cr3t');
+      expect(await bgBadEnv.state('update.lock')).toBeNull();
 
       // 501 key-list endpoint yields 'none' (integrity allowed), while malformed 200 JSON ({}) fails closed.
       const r501 = machine({ latest: NEWER_PATCH });

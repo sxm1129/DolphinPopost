@@ -1,7 +1,7 @@
 /**
  * Serving files read-only: the project's pictures under /project/ and the reference video, with HTTP Range support
- * so that a video element can seek. A path that resolves outside its root is refused. Files are read whole from
- * rt.fs and a range is cut out of them: the files a preview serves are pictures and short clips.
+ * so that a video element can seek. A path that resolves outside its root is refused. Real disk runtimes stream
+ * the requested byte range directly from an open file handle; custom/in-memory runtimes fall back to rt.fs.readFile.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Runtime } from '../../runtime';
@@ -67,10 +67,108 @@ export const parseRange = (header: string | undefined, size: number): ByteRange 
   }
   const start = Number(first);
   const end = last === '' ? size - 1 : Math.min(Number(last), size - 1);
+  if (!Number.isSafeInteger(start) || !Number.isFinite(end)) return 'unsatisfiable';
   return start < size && start <= end ? { start, end } : 'unsatisfiable';
 };
 
 const NO_STORE = { 'cache-control': 'no-store' };
+
+const isNodeFs = async (rt: Runtime): Promise<boolean> => {
+  const { nodeFileSystem } = await import('../../node-runtime');
+  return rt.fs === nodeFileSystem;
+};
+
+const fileHeaders = (file: string, sandboxHtml?: boolean): Record<string, string> => {
+  const type = contentType(file);
+  const cspHeaders: Record<string, string> = type.startsWith('text/html')
+    ? { 'content-security-policy': sandboxHtml ? SHELL_HTML_SANDBOX_POLICY : SCENE_POLICY }
+    : type === 'image/svg+xml'
+      ? { 'content-security-policy': SVG_POLICY }
+      : {};
+  return { 'content-type': type, 'accept-ranges': 'bytes', 'x-content-type-options': 'nosniff', ...NO_STORE, ...cspHeaders };
+};
+
+const sendNotFound = (rt: Runtime, res: ServerResponse, file: string): void => {
+  res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...NO_STORE }).end('Not found: ' + rt.path.basename(file));
+};
+
+const writeRangeHeaders = (res: ServerResponse, headers: Record<string, string>, size: number, range: Exclude<ByteRange, 'unsatisfiable'>): { start: number; end: number } => {
+  const { start, end } = range ?? { start: 0, end: size - 1 };
+  const status = range ? 206 : 200;
+  res.writeHead(status, {
+    ...headers,
+    'content-length': String(Math.max(0, end - start + 1)),
+    ...(range ? { 'content-range': 'bytes ' + start + '-' + end + '/' + size } : {}),
+  });
+  return { start, end };
+};
+
+const sendNodeFile = async (
+  rt: Runtime,
+  req: IncomingMessage,
+  res: ServerResponse,
+  file: string,
+  headers: Record<string, string>,
+): Promise<void> => {
+  const fsp = await import('node:fs/promises');
+  let handle: Awaited<ReturnType<typeof fsp.open>>;
+  try {
+    handle = await fsp.open(file, 'r');
+  } catch {
+    sendNotFound(rt, res, file);
+    return;
+  }
+  let handedToStream = false;
+  try {
+    const info = await handle.stat().catch(() => null);
+    if (!info?.isFile()) {
+      sendNotFound(rt, res, file);
+      return;
+    }
+    const size = info.size;
+    const range = parseRange(req.headers.range, size);
+    if (range === 'unsatisfiable') {
+      res.writeHead(416, { ...headers, 'content-range': 'bytes */' + size }).end();
+      return;
+    }
+    if (res.destroyed) return;
+    const { start, end } = writeRangeHeaders(res, headers, size, range);
+    if (req.method === 'HEAD' || size === 0) {
+      res.end();
+      return;
+    }
+    const stream = handle.createReadStream({ start, end, autoClose: true });
+    handedToStream = true;
+    await new Promise<void>((resolve) => {
+      const done = (): void => {
+        res.off('close', onClose);
+        stream.off('error', onError);
+        stream.off('end', done);
+        resolve();
+      };
+      const onClose = (): void => {
+        if (!stream.destroyed) stream.destroy();
+        done();
+      };
+      const onError = (): void => {
+        if (!res.destroyed) res.destroy();
+        done();
+      };
+      res.once('close', onClose);
+      stream.once('error', onError);
+      stream.once('end', done);
+      stream.pipe(res);
+    });
+  } catch {
+    if (res.headersSent) {
+      if (!res.destroyed) res.destroy();
+    } else {
+      sendNotFound(rt, res, file);
+    }
+  } finally {
+    if (!handedToStream) await handle.close().catch(() => undefined);
+  }
+};
 
 /** Sends a file (GET or HEAD), honouring a single byte range. Answers 404 when it is not a readable file. */
 export const sendFile = async (
@@ -80,28 +178,24 @@ export const sendFile = async (
   file: string,
   opts: { sandboxHtml?: boolean } = {},
 ): Promise<void> => {
+  const headers = fileHeaders(file, opts.sandboxHtml);
+  if (await isNodeFs(rt)) {
+    await sendNodeFile(rt, req, res, file, headers);
+    return;
+  }
   const info = await rt.fs.stat(file).catch(() => null);
   if (!info?.isFile) {
-    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...NO_STORE }).end('Not found: ' + rt.path.basename(file));
+    sendNotFound(rt, res, file);
     return;
   }
   const size = info.size;
   const range = parseRange(req.headers.range, size);
-  const type = contentType(file);
-  const cspHeaders = type.startsWith('text/html')
-    ? { 'content-security-policy': opts.sandboxHtml ? SHELL_HTML_SANDBOX_POLICY : SCENE_POLICY }
-    : type === 'image/svg+xml'
-      ? { 'content-security-policy': SVG_POLICY }
-      : {};
-  const headers = { 'content-type': type, 'accept-ranges': 'bytes', 'x-content-type-options': 'nosniff', ...NO_STORE, ...cspHeaders };
   if (range === 'unsatisfiable') {
     res.writeHead(416, { ...headers, 'content-range': 'bytes */' + size }).end();
     return;
   }
-  const { start, end } = range ?? { start: 0, end: size - 1 };
-  const status = range ? 206 : 200;
-  res.writeHead(status, { ...headers, 'content-length': String(Math.max(0, end - start + 1)), ...(range ? { 'content-range': 'bytes ' + start + '-' + end + '/' + size } : {}) });
   if (req.method === 'HEAD' || size === 0) {
+    writeRangeHeaders(res, headers, size, range);
     res.end();
     return;
   }
@@ -109,8 +203,9 @@ export const sendFile = async (
   try {
     data = await rt.fs.readFile(file);
   } catch {
-    res.destroy();
+    sendNotFound(rt, res, file);
     return;
   }
+  const { start, end } = writeRangeHeaders(res, headers, size, range);
   res.end(data.subarray(start, end + 1));
 };

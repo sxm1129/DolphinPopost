@@ -934,9 +934,16 @@ describe('gen-openai-compatible security, retry, content hashing, and media vali
       poll404Calls += 1;
       return new Response('missing job', { status: 404 });
     };
+    const r404Submit = await runGenerator(
+      ['video', reqFile, out404],
+      { ...baseEnv, POPOST_GEN_NO_WAIT: '1', MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
+      { fetchImpl: fetch404, nowImpl: () => now404, sleepImpl: async () => undefined },
+    );
+    expect(r404Submit.exitCode).toBe(4);
+    expect(poll404Calls).toBe(0);
     const r404 = await runGenerator(
       ['video', reqFile, out404],
-      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
+      { ...baseEnv, POPOST_GEN_NO_WAIT: '1', MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
       { fetchImpl: fetch404, nowImpl: () => now404, sleepImpl: async () => undefined },
     );
     expect(r404.exitCode).toBe(1);
@@ -948,7 +955,7 @@ describe('gen-openai-compatible security, retry, content hashing, and media vali
     now404 += 31_000;
     const r404Miss2 = await runGenerator(
       ['video', reqFile, out404],
-      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
+      { ...baseEnv, POPOST_GEN_NO_WAIT: '1', MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
       { fetchImpl: fetch404, nowImpl: () => now404, sleepImpl: async () => undefined },
     );
     expect(r404Miss2.exitCode).toBe(1);
@@ -958,7 +965,7 @@ describe('gen-openai-compatible security, retry, content hashing, and media vali
 
     const r404Expired = await runGenerator(
       ['video', reqFile, out404],
-      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
+      { ...baseEnv, POPOST_GEN_NO_WAIT: '1', MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
       { fetchImpl: fetch404, nowImpl: () => now404, sleepImpl: async () => undefined },
     );
     expect(r404Expired.exitCode).toBe(1);
@@ -2628,8 +2635,14 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
     tNow += 35_000;
     await runTts(
       [ttsTxt, ttsOut],
-      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_POLL_TIMEOUT_MS: '10', MAAS_404_GRACE_MS: '30000' },
-      { fetchImpl: tFetch, nowImpl: () => tNow, sleepImpl: async () => undefined },
+      {
+        ...baseEnv,
+        MAAS_RETRY_MAX_ATTEMPTS: '1',
+        MAAS_RETRY_BASE_DELAY_MS: '100',
+        MAAS_POLL_TIMEOUT_MS: '10',
+        MAAS_404_GRACE_MS: '30000',
+      },
+      { fetchImpl: tFetch, nowImpl: () => tNow, sleepImpl: async (ms) => { tNow += ms; } },
     );
     expect(tPolls).toBe(1);
     expect(existsSync(`${ttsOut}.maas-job.json`)).toBe(true);
@@ -3218,5 +3231,198 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
     expect(rSymTts.exitCode).toBe(1);
     expect(rSymTts.stderr).toContain('OUTCOME_UNKNOWN');
     expect(rSymTts.stderr).toContain('not a regular file');
+  });
+
+  it('[Batch6b] honors 404 grace with MAAS_RETRY_MAX_ATTEMPTS=1 without enabling 503 retries, reports OUTCOME_UNKNOWN on TTS async download errors, and validates tts.py voice/threads handling', async () => {
+    const dir = makeTempDir();
+    const reqFile = join(dir, 'req.json');
+    const txtFile = join(dir, 'line.txt');
+    writeFileSync(reqFile, JSON.stringify({ prompt: 'grace test', seconds: 4 }));
+    writeFileSync(txtFile, 'Grace poll line');
+
+    // 1. Video: MAAS_RETRY_MAX_ATTEMPTS=1 still waits out 404 grace and succeeds on poll #2
+    const vidOkOut = join(dir, 'vid-grace-ok.mp4');
+    let vidNow = 1_000_000;
+    let vidPolls = 0;
+    const vidGraceFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (init?.method === 'POST') return jsonResponse({ job_id: 'vid-grace-1', status: 'processing' }, 201);
+      if (url.endsWith('/v1/videos/generations/vid-grace-1')) {
+        vidPolls += 1;
+        if (vidPolls === 1) return new Response('not yet visible', { status: 404 });
+        return jsonResponse({ job_id: 'vid-grace-1', status: 'succeeded', video_url: 'https://cdn.example/grace.mp4' });
+      }
+      return binaryResponse(VALID_MP4, 'video/mp4');
+    };
+    const rVidOk = await runGenerator(
+      ['video', reqFile, vidOkOut],
+      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000', MAAS_RETRY_BASE_DELAY_MS: '50' },
+      { fetchImpl: vidGraceFetch, nowImpl: () => vidNow, sleepImpl: async (ms) => { vidNow += ms; } },
+    );
+    expect(rVidOk.exitCode).toBe(0);
+    expect(vidPolls).toBe(2);
+    expect(Buffer.from(readFileSync(vidOkOut))).toEqual(VALID_MP4);
+    expect(existsSync(`${vidOkOut}.maas-job.json`)).toBe(false);
+
+    // Video: unrelated 503 outage still exits immediately on poll #1 when MAAS_RETRY_MAX_ATTEMPTS=1
+    const vid503Out = join(dir, 'vid-503.mp4');
+    let vid503Polls = 0;
+    const rVid503 = await runGenerator(
+      ['video', reqFile, vid503Out],
+      { ...baseEnv, MAAS_RETRY_MAX_ATTEMPTS: '1', MAAS_404_GRACE_MS: '30000' },
+      {
+        fetchImpl: async (_input, init) => {
+          if (init?.method === 'POST') return jsonResponse({ job_id: 'vid-503-1', status: 'processing' }, 201);
+          vid503Polls += 1;
+          return new Response('overloaded', { status: 503 });
+        },
+        sleepImpl: async () => undefined,
+      },
+    );
+    expect(rVid503.exitCode).toBe(1);
+    expect(vid503Polls).toBe(1);
+    expect(JSON.parse(rVid503.stdout).error.code).toBe('HTTP_503');
+
+    // 2. TTS: MAAS_RETRY_MAX_ATTEMPTS=1 still waits out 404 grace and succeeds on poll #2
+    const ttsEnv = {
+      ...baseEnv,
+      MAAS_TTS_MODEL: 'tts-grace-model',
+      MAAS_RETRY_MAX_ATTEMPTS: '1',
+      MAAS_404_GRACE_MS: '30000',
+      MAAS_RETRY_BASE_DELAY_MS: '50',
+    };
+    const ttsOkOut = join(dir, 'tts-grace-ok.wav');
+    let ttsNow = 2_000_000;
+    let ttsPolls = 0;
+    const ttsGraceFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (init?.method === 'POST') return jsonResponse({ id: 'tts-grace-1', status: 'processing' });
+      if (url.endsWith('/v1/audio/jobs/tts-grace-1')) {
+        ttsPolls += 1;
+        if (ttsPolls === 1) return new Response('not yet visible', { status: 404 });
+        return jsonResponse({ id: 'tts-grace-1', status: 'succeeded' });
+      }
+      return binaryResponse(VALID_WAV, 'audio/wav');
+    };
+    const rTtsOk = await runTts(
+      [txtFile, ttsOkOut],
+      ttsEnv,
+      { fetchImpl: ttsGraceFetch, nowImpl: () => ttsNow, sleepImpl: async (ms) => { ttsNow += ms; } },
+    );
+    expect(rTtsOk.exitCode).toBe(0);
+    expect(ttsPolls).toBe(2);
+    expect(Buffer.from(readFileSync(ttsOkOut))).toEqual(VALID_WAV);
+    expect(existsSync(`${ttsOkOut}.maas-job.json`)).toBe(false);
+
+    // TTS: unrelated 503 outage still exits immediately on poll #1 when MAAS_RETRY_MAX_ATTEMPTS=1
+    const tts503Out = join(dir, 'tts-503.wav');
+    let tts503Polls = 0;
+    const rTts503 = await runTts(
+      [txtFile, tts503Out],
+      ttsEnv,
+      {
+        fetchImpl: async (_input, init) => {
+          if (init?.method === 'POST') return jsonResponse({ id: 'tts-503-1', status: 'processing' });
+          tts503Polls += 1;
+          return new Response('overloaded', { status: 503 });
+        },
+        sleepImpl: async () => undefined,
+      },
+    );
+    expect(rTts503.exitCode).toBe(1);
+    expect(tts503Polls).toBe(1);
+    expect(rTts503.stderr).toContain('503');
+
+    // 3. TTS async download failure emits OUTCOME_UNKNOWN, redacts secret, and preserves jobFile
+    const ttsDlFailOut = join(dir, 'tts-dl-fail.wav');
+    const rTtsDlFail = await runTts(
+      [txtFile, ttsDlFailOut],
+      ttsEnv,
+      {
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (init?.method === 'POST') return jsonResponse({ id: 'tts-dl-1', status: 'processing' });
+          if (url.endsWith('/v1/audio/jobs/tts-dl-1')) {
+            return jsonResponse({ id: 'tts-dl-1', status: 'succeeded', audio_url: 'https://cdn.example/fail.wav' });
+          }
+          return new Response(`forbidden ${baseEnv.MAAS_API_KEY}`, { status: 403 });
+        },
+        sleepImpl: async () => undefined,
+      },
+    );
+    expect(rTtsDlFail.exitCode).toBe(1);
+    expect(rTtsDlFail.stderr).toContain('OUTCOME_UNKNOWN');
+    expect(rTtsDlFail.stderr).toContain(`receipt preserved at ${ttsDlFailOut}.maas-job.json`);
+    expect(rTtsDlFail.stderr).not.toContain(baseEnv.MAAS_API_KEY);
+    expect(rTtsDlFail.stderr).toContain('[REDACTED]');
+    expect(existsSync(`${ttsDlFailOut}.maas-job.json`)).toBe(true);
+
+    // 4. tts-sherpa-kokoro/tts.py: compiles, falls back gracefully on non-numeric voices, and uses threads("POPOST_TTS_THREADS")
+    const ttsPyPath = resolve(import.meta.dirname, '../../tools/video/tts-sherpa-kokoro/tts.py');
+    const pyCheck = execFileSync(
+      'python3',
+      [
+        '-c',
+        `
+import importlib.util, os, py_compile, sys, tempfile, types
+tts_path = sys.argv[1]
+py_compile.compile(tts_path, doraise=True)
+spec = importlib.util.spec_from_file_location("popost_tts_kokoro", tts_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+assert mod.resolve_voice_id("12", {"POPOST_TTS_VOICE": "42"}) == 12
+assert mod.resolve_voice_id("0", {"POPOST_TTS_VOICE": "42"}) == 0
+assert mod.resolve_voice_id("default", {"POPOST_TTS_VOICE": "42"}) == 42
+assert mod.resolve_voice_id("popost:default-female", {"POPOST_TTS_VOICE": "42"}) == 42
+assert mod.resolve_voice_id("popost:default-female", {}) == 50
+assert mod.resolve_voice_id("default", {"POPOST_TTS_VOICE": "invalid"}) == 50
+assert mod.resolve_voice_id("-1", {"POPOST_TTS_VOICE": "42"}) == 42
+assert mod.resolve_voice_id("\\u00b2", {"POPOST_TTS_VOICE": "42"}) == 42
+recorded = {}
+class DummyConfig:
+    def __init__(self, **kw):
+        self.kw = kw
+        recorded["num_threads"] = kw["model"].num_threads
+    def validate(self): return True
+class DummyModelConfig:
+    def __init__(self, **kw): self.num_threads = kw["num_threads"]
+class DummyKokoro:
+    def __init__(self, **kw): pass
+class DummyAudio:
+    samples = [0.0, 0.1]
+    sample_rate = 24000
+class DummyTts:
+    def __init__(self, cfg): pass
+    def generate(self, text, sid, speed):
+        recorded["sid"] = sid
+        return DummyAudio()
+fake_sherpa = types.SimpleNamespace(
+    OfflineTtsConfig=DummyConfig,
+    OfflineTtsModelConfig=DummyModelConfig,
+    OfflineTtsKokoroModelConfig=DummyKokoro,
+    OfflineTts=DummyTts,
+)
+fake_sf = types.SimpleNamespace(write=lambda *a, **kw: None)
+with tempfile.TemporaryDirectory() as d:
+    open(os.path.join(d, "model.onnx"), "wb").close()
+    txt = os.path.join(d, "in.txt")
+    out = os.path.join(d, "out.wav")
+    open(txt, "w", encoding="utf-8").write("hello")
+    sys.modules["sherpa_onnx"] = fake_sherpa
+    sys.modules["soundfile"] = fake_sf
+    os.environ["POPOST_TTS_MODEL"] = d
+    os.environ["POPOST_TTS_THREADS"] = "1"
+    os.environ["POPOST_TTS_VOICE"] = "33"
+    sys.argv = [tts_path, txt, out, "popost:default-female", "1.0"]
+    assert mod.main() == 0
+    assert recorded["num_threads"] == 1
+    assert recorded["sid"] == 33
+print("ok")
+`,
+        ttsPyPath,
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(pyCheck.trim()).toBe('ok');
   });
 });

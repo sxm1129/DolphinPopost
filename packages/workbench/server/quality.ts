@@ -7,6 +7,7 @@ import type { VisionReader } from './vision.ts';
 import { QUALITY_POLICY_VERSION, type JobRecord, type PortraitRisk, type QualityReport } from '../shared/types.ts';
 import { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
 import type { ChildRunner, ChildRunResult } from './pipeline.ts';
+import { effectiveSourceClipRel } from './source-edit.ts';
 
 const OUTPUT = 'project/out/final.mp4';
 export const CUT_ANALYSIS_PREFIX = 'cuts-v2:';
@@ -143,9 +144,10 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
   const quality: QualityReport = { policyVersion: QUALITY_POLICY_VERSION, status: 'needs_review', checkedAt: new Date().toISOString(), reasons: [], issues: [], basis };
 
   const marker = join(workDir, 'ref/.describe-key');
+  const sourceClipRel = effectiveSourceClipRel(job);
   const remeasure = existsSync(marker) ? !readFileSync(marker, 'utf8').startsWith(CUT_ANALYSIS_PREFIX)
-    : existsSync(join(workDir, 'inputs/ref-clip.mp4'));
-  const comparison = await run<Comparison>('compare', remeasure ? 'inputs/ref-clip.mp4' : 'ref/measure.json', outputRel);
+    : existsSync(join(workDir, sourceClipRel));
+  const comparison = await run<Comparison>('compare', remeasure ? sourceClipRel : 'ref/measure.json', outputRel);
   const compared = comparison.ok && comparison.body && complete(comparison.body, basis.shotCount) ? comparison.body : null;
   if (compared) {
     const visual = await measureVisual(job, compared, input.vision, signal);
@@ -224,7 +226,7 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
 
   if (basis.strict) {
     const strict = await run<{ requirementsMet?: boolean; qualityStatus?: string; artifact?: { fingerprint: string } }>(
-      'replication', 'check', 'project', '--reference', 'inputs/ref-clip.mp4', '--artifact', outputRel);
+      'replication', 'check', 'project', '--reference', sourceClipRel, '--artifact', outputRel);
     const status = strict.body?.qualityStatus;
     if (status === 'needs_iteration' || status === 'failed') failures.push('严格复刻验收未通过，请修复后重新验收。');
     else if (!strict.ok || status !== 'accepted' || strict.body?.requirementsMet !== true || strict.body?.artifact?.fingerprint !== before) {

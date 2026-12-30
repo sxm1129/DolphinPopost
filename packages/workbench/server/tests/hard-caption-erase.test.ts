@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -766,4 +766,116 @@ ec.main()`,
     ).rejects.toThrow('aborted during cta');
     expect(readdirSync(outDir)).toEqual(['main.mp4']);
   });
+
+  it.runIf(Boolean(tools.vision?.python))(
+    '[Batch 6c] rejects decompression-bomb CTA images and avoids raw non-ASCII model paths in speaking_check',
+    () => {
+      const workDir = mkdtempSync(join(tmpdir(), 'wb-b6c-py-'));
+      dirs.push(workDir);
+      const toolsDir = join(tools.repoRoot, 'packages/workbench/tools');
+      const py = tools.vision!.python;
+
+      // 1. render_cta_card.py: cap Image.MAX_IMAGE_PIXELS before Image.open and reject both
+      //    DecompressionBombWarning band (49MP) and DecompressionBombError band (100MP).
+      const hasPil = spawnSync(py, ['-I', '-c', 'from PIL import Image'], { encoding: 'utf8' }).status === 0;
+      if (hasPil) {
+        const warnBomb = join(workDir, 'bomb-warn.ppm');
+        const errBomb = join(workDir, 'bomb-err.ppm');
+        writeFileSync(warnBomb, 'P6\n7000 7000\n255\n');
+        writeFileSync(errBomb, 'P6\n10000 10000\n255\n');
+        for (const bomb of [warnBomb, errBomb]) {
+          const outPng = join(workDir, `${bomb.endsWith('warn.ppm') ? 'warn' : 'err'}.png`);
+          const res = spawnSync(
+            py,
+            [
+              '-I',
+              join(toolsDir, 'render_cta_card.py'),
+              JSON.stringify({ width: 640, height: 360, title: 'CTA', output: outPng, imagePath: bomb }),
+            ],
+            { encoding: 'utf8' },
+          );
+          expect(res.status).toBe(1);
+          const parsed = JSON.parse(res.stdout.trim()) as { ok: boolean; error: string; message?: string };
+          expect(parsed.ok).toBe(false);
+          expect(parsed.error).toBe('image_too_large');
+          expect(parsed.message).toContain('40,000,000');
+          expect(res.stderr).toContain('40,000,000');
+          expect(existsSync(outPng)).toBe(false);
+        }
+      }
+
+      // 2. speaking_check.py: non-ASCII model path uses bytes buffer (no raw non-ASCII path to OpenCV),
+      //    Windows TypeError fallback copies to an ASCII temp file and cleans it up, and ASCII stays direct.
+      const nonAsciiDir = join(workDir, '模型');
+      mkdirSync(nonAsciiDir, { recursive: true });
+      const nonAsciiModel = join(nonAsciiDir, '人像检测.onnx');
+      const emptyNonAsciiModel = join(nonAsciiDir, '空模型.onnx');
+      const asciiModel = join(workDir, 'yunet.onnx');
+      writeFileSync(nonAsciiModel, 'fake-onnx-bytes');
+      writeFileSync(emptyNonAsciiModel, '');
+      writeFileSync(asciiModel, 'ascii-onnx-bytes');
+
+      const helperOut = execFileSync(
+        py,
+        [
+          '-I',
+          '-c',
+          `import json, os, sys, types
+from pathlib import Path
+sys.path.insert(0, ${JSON.stringify(toolsDir)})
+import speaking_check as sc
+
+calls = []
+def buf_create(*args):
+    calls.append((args[0], isinstance(args[1], (bytes, bytearray)), args[1] if isinstance(args[1], bytes) else args[0]))
+    return ('det', args[0])
+sc.cv.FaceDetectorYN.create = buf_create
+det_buf = sc._load_face_detector(${JSON.stringify(nonAsciiModel)}, (320, 240))
+assert det_buf == ('det', 'onnx'), det_buf
+assert calls[-1] == ('onnx', True, b'fake-onnx-bytes'), calls[-1]
+
+seen_tmp = []
+def win_fallback_create(*args):
+    if args[0] == 'onnx':
+        raise TypeError('no buffer overload')
+    p = Path(args[0])
+    assert str(p).isascii(), str(p)
+    assert p.read_bytes() == b'fake-onnx-bytes'
+    seen_tmp.append(str(p))
+    return ('det_tmp', str(p))
+orig_os = sc.os
+sc.os = types.SimpleNamespace(name='nt', environ=os.environ)
+try:
+    sc.cv.FaceDetectorYN.create = win_fallback_create
+    det_tmp = sc._load_face_detector(${JSON.stringify(nonAsciiModel)}, (320, 240))
+    assert det_tmp[0] == 'det_tmp'
+    assert len(seen_tmp) == 1 and not Path(seen_tmp[0]).exists()
+finally:
+    sc.os = orig_os
+
+ascii_calls = []
+sc.cv.FaceDetectorYN.create = lambda *args: (ascii_calls.append(args[0]) or 'det_ascii')
+assert sc._load_face_detector(${JSON.stringify(asciiModel)}, (320, 240)) == 'det_ascii'
+assert ascii_calls == [${JSON.stringify(asciiModel)}]
+
+empty_err = None
+try:
+    sc._load_face_detector(${JSON.stringify(emptyNonAsciiModel)}, (320, 240))
+except ValueError as e:
+    empty_err = str(e)
+assert empty_err == 'empty_model', empty_err
+
+print(json.dumps({'ok': True, 'hasBufferCall': True, 'tmpCleaned': True, 'asciiDirect': True, 'emptyRejected': True}))`,
+        ],
+        { encoding: 'utf8' },
+      ).trim();
+      expect(JSON.parse(helperOut)).toEqual({
+        ok: true,
+        hasBufferCall: true,
+        tmpCleaned: true,
+        asciiDirect: true,
+        emptyRejected: true,
+      });
+    },
+  );
 });
