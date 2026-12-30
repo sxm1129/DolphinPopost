@@ -66,7 +66,9 @@ describe('the hosted sound analysis', () => {
 
   it('records a failed job and a wallet that does not cover the price as a failure, charging nothing', async () => {
     const failing = setup({ soundAnalysis: 'fails' });
-    expect(await runAnalysis(failing.rt, sound(), new Wallet(10))).toMatchObject({ status: 'failed', chargedCredits: 0 });
+    const failingWallet = new Wallet(10);
+    expect(await runAnalysis(failing.rt, sound(), failingWallet)).toMatchObject({ status: 'failed', chargedCredits: 0 });
+    expect(failingWallet.spent).toBe(0);
     expect(failing.platform.account.charged).toBe(0);
     const { rt, platform } = setup({ soundAnalysis: RESULT });
     const short = await runAnalysis(rt, sound(), new Wallet(3));
@@ -74,5 +76,114 @@ describe('the hosted sound analysis', () => {
     expect(short.why).toContain('costs 6 credits');
     expect(platform.puts).toHaveLength(0);
     expect(platform.account.charged).toBe(0);
+  });
+
+  it('holds the wallet reservation on an ambiguous run failure so later calls cannot exceed --max-credits', async () => {
+    let runCalls = 0;
+    const base = fakePlatform({ balance: 100, soundAnalysis: RESULT });
+    const rt = createTestRuntime({
+      env: ENV,
+      sleep: async () => undefined,
+      fetchHandler: async (request) => {
+        if (new URL(request.url).pathname.endsWith('/run')) {
+          runCalls += 1;
+          return new Response('<html>gateway timeout</html>', { status: 504 });
+        }
+        return base.handler(request);
+      },
+    });
+    const wallet = new Wallet(6);
+    const first = await runAnalysis(rt, sound(30), wallet);
+    expect(first.status).toBe('failed');
+    expect(runCalls).toBe(3);
+    expect(wallet.spent).toBe(6);
+    expect(wallet.left).toBe(0);
+    const second = await runAnalysis(rt, sound(12), wallet);
+    expect(second.status).toBe('failed');
+    expect(second.why).toContain('0 of the --max-credits 6 of this command are left');
+    expect(runCalls).toBe(3);
+    expect(base.puts).toHaveLength(1);
+  });
+
+  it('holds the wallet reservation when polling a submitted running job times out', async () => {
+    let clock = 0;
+    let runCalls = 0;
+    const base = fakePlatform({ balance: 100, soundAnalysis: RESULT });
+    const rt = createTestRuntime({
+      env: ENV,
+      now: () => new Date(clock),
+      sleep: async () => { clock += 6 * 60_000; },
+      fetchHandler: async (request) => {
+        const pathname = new URL(request.url).pathname;
+        if (pathname.endsWith('/run')) {
+          runCalls += 1;
+          return Response.json({ success: true, data: { id: 'sa-1', state: 'running', seconds: 30, chargedCredits: 0, failure: null, result: null }, error: null });
+        }
+        if (request.method === 'GET' && pathname.endsWith('/sound-analyses/sa-1')) {
+          return Response.json({ success: true, data: { id: 'sa-1', state: 'running', seconds: 30, chargedCredits: 0, failure: null, result: null }, error: null });
+        }
+        return base.handler(request);
+      },
+    });
+    const wallet = new Wallet(6);
+    const first = await runAnalysis(rt, sound(30), wallet);
+    expect(first.status).toBe('failed');
+    expect(first.why).toContain('still running after 5 min');
+    expect(wallet.spent).toBe(6);
+    expect(wallet.left).toBe(0);
+    const second = await runAnalysis(rt, sound(12), wallet);
+    expect(second.status).toBe('failed');
+    expect(second.why).toContain('0 of the --max-credits 6 of this command are left');
+    expect(runCalls).toBe(1);
+    expect(base.puts).toHaveLength(1);
+  });
+
+  it('releases the wallet reservation on an explicit 4xx run refusal and after a failed upload', async () => {
+    let failFirstRun = true;
+    let failFirstUpload = true;
+    const base = fakePlatform({ balance: 100, soundAnalysis: RESULT });
+    const rt = createTestRuntime({
+      env: ENV,
+      sleep: async () => undefined,
+      fetchHandler: async (request) => {
+        const url = new URL(request.url);
+        if (request.method === 'PUT' && failFirstUpload) {
+          failFirstUpload = false;
+          return new Response('<html>bad request</html>', { status: 400 });
+        }
+        if (url.pathname.endsWith('/run') && failFirstRun) {
+          failFirstRun = false;
+          return Response.json({ success: false, data: null, error: { code: 'INVALID_REQUEST', message: 'bad audio' } }, { status: 400 });
+        }
+        return base.handler(request);
+      },
+    });
+    const wallet = new Wallet(6);
+    expect((await runAnalysis(rt, sound(30), wallet)).status).toBe('failed');
+    expect([wallet.spent, wallet.left]).toEqual([0, 6]);
+    expect((await runAnalysis(rt, sound(30), wallet)).status).toBe('failed');
+    expect([wallet.spent, wallet.left]).toEqual([0, 6]);
+    expect(await runAnalysis(rt, sound(30), wallet)).toMatchObject({ status: 'done', chargedCredits: 6 });
+    expect([wallet.spent, wallet.left]).toEqual([6, 0]);
+    expect(base.sent.find((s) => s.path.endsWith('/run'))?.body).toEqual({ maxCredits: 6 });
+  });
+
+  it('reserves before uploading so concurrent analyses cannot exceed --max-credits', async () => {
+    let runCalls = 0;
+    const base = fakePlatform({ balance: 100, soundAnalysis: RESULT });
+    const rt = createTestRuntime({
+      env: ENV,
+      sleep: async () => undefined,
+      fetchHandler: async (request) => {
+        if (new URL(request.url).pathname.endsWith('/run')) runCalls += 1;
+        return base.handler(request);
+      },
+    });
+    const wallet = new Wallet(10);
+    const results = await Promise.all([runAnalysis(rt, sound(30), wallet), runAnalysis(rt, sound(12), wallet)]);
+    expect(results.filter((r) => r.status === 'done')).toHaveLength(1);
+    const blocked = results.find((r) => r.status === 'failed');
+    expect(blocked?.why).toContain('4 of the --max-credits 10 of this command are left');
+    expect([runCalls, wallet.spent, wallet.left]).toEqual([1, 6, 4]);
   });
 });

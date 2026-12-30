@@ -259,3 +259,118 @@ describe('provider cli generate --no-wait', () => {
     expect(t.stub.calls('POST', '/images/tasks')).toHaveLength(1);
   });
 });
+
+describe('provider cli generate polling failures', () => {
+  const customSetup = async (pollHandler: (call: number) => Response | Promise<Response>, taskId: string, options: { sleepError?: Error } = {}) => {
+    const config = {
+      defaultProvider: 'custom',
+      custom: {
+        mode: 'http',
+        baseUrl: 'https://custom.example.test',
+        model: 'm1',
+        skipModelDiscovery: true,
+        creditsPerRequest: 5,
+        auth: { envVar: 'CUSTOM_KEY' },
+        http: {
+          submit: { method: 'POST', url: '{baseUrl}/submit', body: { prompt: '{prompt}' }, taskIdPath: 'data.task_id' },
+          poll: { method: 'GET', url: '{baseUrl}/poll/{taskId}', statusPath: 'data.status' },
+        },
+      },
+    };
+    let submits = 0;
+    let polls = 0;
+    let nowMs = Date.UTC(2026, 11, 1, 0, 0, 0);
+    const base = await newScene({
+      env: { CUSTOM_KEY: 'byok-test-secret' },
+      files: { '/work/cfg.json': JSON.stringify(config), '/work/prompt.txt': 'a lantern' },
+      fetchHandler: () => async (req) => {
+        const path = new URL(req.url).pathname;
+        if (path === '/submit') {
+          submits += 1;
+          return new Response(JSON.stringify({ data: { task_id: taskId } }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (path === `/poll/${encodeURIComponent(taskId)}`) {
+          polls += 1;
+          return pollHandler(polls);
+        }
+        return new Response('{}', { status: 404 });
+      },
+    });
+    const rt = {
+      ...base.rt,
+      now: () => new Date(nowMs),
+      sleep: async (ms: number) => {
+        if (options.sleepError) throw options.sleepError;
+        nowMs += Math.max(ms, 1000);
+      },
+    };
+    const q = await cli(rt, 'provider', 'cli', '--provider', 'custom', '--config', '/work/cfg.json', 'quote', '--prompt-file', '/work/prompt.txt', '--aspect-ratio', '1:1', '--quote-dir', '/work/quotes', '--ledger', '/work/ledger.jsonl');
+    expect(q.code, JSON.stringify(q.data)).toBe(0);
+    const quoteId = q.data.quote.quoteId as string;
+    const readLedger = async (): Promise<Json[]> => (await rt.fs.readText('/work/ledger.jsonl')).split('\n').filter(Boolean).map((line) => JSON.parse(line) as Json);
+    const run = (...extra: string[]) =>
+      cli(rt, 'provider', 'cli', '--provider', 'custom', '--config', '/work/cfg.json', 'generate', '--quote-id', quoteId, '--confirm', '--out-dir', '/work/out', '--quote-dir', '/work/quotes', '--ledger', '/work/ledger.jsonl', '--poll-interval', '1', '--poll-timeout', '2', ...extra);
+    return { rt, quoteId, run, readLedger, counts: () => ({ submits, polls }) };
+  };
+
+  it('[P1-17] transitions ledger from reserved to ambiguous and preserves taskId on poll timeout', async () => {
+    const t = await customSetup(() => new Response(JSON.stringify({ data: { status: 'running' } }), { status: 200, headers: { 'content-type': 'application/json' } }), 'task-timeout-1');
+    const r = await t.run();
+    expect(r.code).toBe(1);
+    expect(r.data.error).toContain('ambiguous');
+    expect(r.data.error).toContain('task-timeout-1');
+    const rows = await t.readLedger();
+    expect(states(rows)).toEqual(['reserved', 'ambiguous']);
+    expect(rows[1]!.provider).toBe('custom');
+    expect(rows[1]!.meta).toMatchObject({ taskId: 'task-timeout-1', provider: 'custom', error: 'ImageProviderError', reason: expect.stringContaining('polling timed out') });
+    expect(rows[1]!.meta.charged).toBeUndefined();
+    // Subsequent run refuses the ambiguous quote without resubmitting.
+    const retry = await t.run();
+    expect(retry.code).toBe(1);
+    expect(retry.data.error).toContain('ambiguous');
+    expect(t.counts().submits).toBe(1);
+  });
+
+  it('[P1-17] transitions ledger to ambiguous and preserves taskId when poll throws ImageProviderError', async () => {
+    const t = await customSetup(() => new Response('{}', { status: 403 }), 'task-poll-403');
+    const r = await t.run();
+    expect(r.code).toBe(1);
+    expect(r.data.error).toContain('ambiguous');
+    expect(r.data.error).toContain('task-poll-403');
+    const rows = await t.readLedger();
+    expect(states(rows)).toEqual(['reserved', 'ambiguous']);
+    expect(rows[1]!.meta).toMatchObject({ taskId: 'task-poll-403', provider: 'custom', error: 'ImageProviderError', reason: expect.stringContaining('403') });
+    expect(rows[1]!.meta.charged).toBeUndefined();
+  });
+
+  it('[P1-17] transitions ledger to ambiguous and preserves taskId when final status check throws after wait completes', async () => {
+    const t = await customSetup(
+      (call) => (call === 1 ? new Response(JSON.stringify({ data: { status: 'completed' } }), { status: 200, headers: { 'content-type': 'application/json' } }) : new Response('bad', { status: 503 })),
+      'task-final-503',
+    );
+    const r = await t.run();
+    expect(r.code).toBe(1);
+    expect(r.data.error).toContain('ambiguous');
+    expect(r.data.error).toContain('task-final-503');
+    expect(t.counts().polls).toBe(2);
+    const rows = await t.readLedger();
+    expect(states(rows)).toEqual(['reserved', 'ambiguous']);
+    expect(rows[1]!.meta).toMatchObject({ taskId: 'task-final-503', provider: 'custom', error: 'AmbiguousSubmitError', reason: expect.stringContaining('503') });
+    expect(rows[1]!.meta.charged).toBeUndefined();
+  });
+
+  it('[P1-17] transitions ledger to ambiguous and preserves taskId when polling throws an unexpected error', async () => {
+    const t = await customSetup(
+      () => new Response(JSON.stringify({ data: { status: 'running' } }), { status: 200, headers: { 'content-type': 'application/json' } }),
+      'task-unexpected-1',
+      { sleepError: new TypeError('sleep interrupted') },
+    );
+    const r = await t.run();
+    expect(r.code).toBe(1);
+    expect(r.data.error).toContain('sleep interrupted');
+    const rows = await t.readLedger();
+    expect(states(rows)).toEqual(['reserved', 'ambiguous']);
+    expect(rows[1]!.meta).toMatchObject({ taskId: 'task-unexpected-1', provider: 'custom', error: 'TypeError', reason: 'sleep interrupted' });
+    expect(rows[1]!.meta.charged).toBeUndefined();
+  });
+});

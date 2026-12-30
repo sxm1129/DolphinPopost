@@ -78,7 +78,8 @@ export const operationKeyOf = (parts: unknown): string => {
   return [id.slice(0, 8), id.slice(8, 12), id.slice(12, 16), id.slice(16, 20), id.slice(20)].join('-');
 };
 
-const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+export const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+const isOptionalCount = (v: unknown): boolean => v === undefined || v === null || isCount(v);
 const isTime = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
 
 /** A word and its time in seconds; confidence (0..1) only when the platform gives one. */
@@ -127,7 +128,7 @@ export const connected = (rt: Runtime): boolean => {
 export interface SpeechAnswer { audioUrl: string; chargedCredits: number; words: WordTime[]; variant?: string }
 
 export const speechAnswerOf = (data: unknown): SpeechAnswer => {
-  if (!isRecord(data) || typeof data.audioUrl !== 'string' || typeof data.chargedCredits !== 'number') throw new Error('Invalid speech response.');
+  if (!isRecord(data) || typeof data.audioUrl !== 'string' || !isCount(data.chargedCredits)) throw new Error('Invalid speech response.');
   return { audioUrl: data.audioUrl, chargedCredits: data.chargedCredits, words: wordTimesOf(data.words), ...(typeof data.variant === 'string' && data.variant ? { variant: data.variant.slice(0, 8) } : {}) };
 };
 
@@ -175,7 +176,7 @@ export interface Transcription { id: string; state: string; language: string; se
 
 const transcriptionOf = (data: unknown): Transcription => {
   if (!isRecord(data) || typeof data.id !== 'string' || typeof data.state !== 'string') throw new Error('Invalid transcription response.');
-  if (data.state === 'ready' && (!Array.isArray(data.words) || !isCount(data.chargedCredits))) throw new Error('Invalid transcription response.');
+  if (data.state === 'ready' ? (!Array.isArray(data.words) || !isCount(data.chargedCredits)) : !isOptionalCount(data.chargedCredits)) throw new Error('Invalid transcription response.');
   return {
     id: data.id, state: data.state, language: typeof data.language === 'string' ? data.language : '',
     seconds: isTime(data.seconds) ? data.seconds : 0, chargedCredits: isCount(data.chargedCredits) ? data.chargedCredits : 0, words: wordTimesOf(data.words),
@@ -224,7 +225,7 @@ export interface Music {
 
 const musicOf = (data: unknown): Music => {
   if (!isRecord(data) || typeof data.id !== 'string' || !data.id || typeof data.state !== 'string') throw new Error('Invalid music response.');
-  if (data.state === 'ready' && (typeof data.audioUrl !== 'string' || !isCount(data.chargedCredits))) throw new Error('Invalid music response.');
+  if (data.state === 'ready' ? (typeof data.audioUrl !== 'string' || !isCount(data.chargedCredits)) : !isOptionalCount(data.chargedCredits)) throw new Error('Invalid music response.');
   const text = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
   return {
     id: data.id, state: data.state, seconds: isTime(data.seconds) ? data.seconds : 0, chargedCredits: isCount(data.chargedCredits) ? data.chargedCredits : 0,
@@ -284,7 +285,7 @@ export const soundResultOf = (data: unknown): SoundAnalysisResult | null => {
 const soundAnalysisOf = (data: unknown): SoundAnalysis => {
   if (!isRecord(data) || typeof data.id !== 'string' || !data.id || typeof data.state !== 'string') throw new Error('Invalid sound analysis response.');
   const result = soundResultOf(data.result);
-  if (data.state === 'ready' && !result) throw new Error('Invalid sound analysis response.');
+  if (data.state === 'ready' ? (!result || !isCount(data.chargedCredits)) : !isOptionalCount(data.chargedCredits)) throw new Error('Invalid sound analysis response.');
   return { id: data.id, state: data.state, seconds: isTime(data.seconds) ? data.seconds : 0, chargedCredits: isCount(data.chargedCredits) ? data.chargedCredits : 0, failure: typeof data.failure === 'string' && data.failure ? data.failure : null, result };
 };
 
@@ -321,7 +322,7 @@ const separationOf = (data: unknown): SoundSeparation => {
   const given = Array.isArray(data.tracks) ? data.tracks : [];
   const tracks = given.flatMap((t): SeparatedTrack[] => (isRecord(t) && typeof t.kind === 'string' && TRACK_KINDS.includes(t.kind) && typeof t.audioUrl === 'string' && t.audioUrl ? [{ kind: t.kind as SeparatedTrack['kind'], audioUrl: t.audioUrl }] : []));
   // A track this version cannot name may hold a part of the speech: never go on without it.
-  if (data.state === 'ready' && (!tracks.length || tracks.length !== given.length || !isCount(data.chargedCredits))) throw new Error('Invalid sound separation response.');
+  if (data.state === 'ready' ? (!tracks.length || tracks.length !== given.length || !isCount(data.chargedCredits)) : !isOptionalCount(data.chargedCredits)) throw new Error('Invalid sound separation response.');
   return { id: data.id, state: data.state, seconds: isTime(data.seconds) ? data.seconds : 0, chargedCredits: isCount(data.chargedCredits) ? data.chargedCredits : 0, tracks, failure: typeof data.failure === 'string' && data.failure ? data.failure : null };
 };
 
@@ -360,7 +361,7 @@ export interface VideoEnhancement {
 
 const enhancementOf = (data: unknown): VideoEnhancement => {
   if (!isRecord(data) || typeof data.id !== 'string' || !data.id || typeof data.state !== 'string') throw new Error('Invalid super-resolution response.');
-  if (data.state === 'ready' && (typeof data.videoUrl !== 'string' || !isCount(data.chargedCredits))) throw new Error('Invalid super-resolution response.');
+  if (data.state === 'ready' ? (typeof data.videoUrl !== 'string' || !isCount(data.chargedCredits)) : !isOptionalCount(data.chargedCredits)) throw new Error('Invalid super-resolution response.');
   const side = (v: unknown): number | null => (isCount(v) && v > 0 ? v : null);
   return {
     id: data.id, state: data.state, resolution: typeof data.resolution === 'string' ? data.resolution : '', seconds: isTime(data.seconds) ? data.seconds : 0,

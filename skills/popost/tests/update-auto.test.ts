@@ -100,6 +100,15 @@ describe('never starting', () => {
     await held(m);
   });
 
+  it('when an explicit registry configuration is invalid or plaintext remote http, without falling back to npmjs.org', async () => {
+    for (const bad of ['http://mirror.example/npm/', 'file:///etc/passwd', 'not-a-url']) {
+      const m = machine({ latest: NEWER_PATCH, env: { npm_config_registry: bad } });
+      await held(m);
+      expect(m.requests).toEqual([]);
+      expect((await m.state('check.json'))?.latest).toBeUndefined();
+    }
+  });
+
   it.each([`${PREFIX}/lib/node_modules`, ROOT])('when %s is not writable by this user, and the notice stays', async (dir) => {
     const m = machine({ latest: NEWER_PATCH });
     m.readOnly.add(dir);

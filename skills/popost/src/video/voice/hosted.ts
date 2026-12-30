@@ -114,7 +114,14 @@ const speakFresh = async (rt: Runtime, voice: HostedVoice, text: string, out: st
     const operationKey = hostedOperationKey(voice.id, text, speed, operationPath);
     // A voice without a speed setting is spoken at its own speed and brought to the asked one here, its pitch kept.
     const own = voice.speedControl === false && speed !== 1;
-    const result = await speak(rt, { voiceId: voice.id, text, operationKey, maxCredits: credits, speed: own ? 1 : speed });
+    let result: SpeechAnswer;
+    try {
+      result = await speak(rt, { voiceId: voice.id, text, operationKey, maxCredits: credits, speed: own ? 1 : speed });
+    } catch (error) {
+      // Ambiguous or unexpected failure after submit leaves the charge unknown: keep the reservation held.
+      if (!(error instanceof PopostApiError)) charged = credits;
+      throw error;
+    }
     charged = result.chargedCredits;
     await downloadVoiceAudio(rt, result.audioUrl, out, LINE_AGAIN);
     if (own) await atSpeed(rt, out, speed);

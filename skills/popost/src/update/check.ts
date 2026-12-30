@@ -37,17 +37,46 @@ export const httpUrl = (value: string | undefined): string | undefined => {
   }
 };
 
-/** Raw registry configured in env or ~/.npmrc (preserving plaintext remote http:// so updates fail closed). */
-export const rawConfiguredRegistry = async (rt: Runtime): Promise<string | undefined> => {
-  const envRaw = stripQuotes(rt.env.npm_config_registry) || stripQuotes(rt.env.NPM_CONFIG_REGISTRY);
-  if (envRaw) return envRaw;
+const sanitizeRegistryLabel = (raw: string): string => {
+  const text = stripQuotes(raw).trim();
+  try {
+    const parsed = new URL(text);
+    if (parsed.username || parsed.password) {
+      parsed.username = '';
+      parsed.password = '';
+    }
+    return parsed.href.replace(/\/+$/, '');
+  } catch {
+    return text.replace(/\/\/[^/@\s]+@/, '//[REDACTED]@').slice(0, 200);
+  }
+};
+
+export class InvalidRegistryError extends Error {
+  constructor(raw: string, source = 'configured npm registry') {
+    super(
+      `invalid ${source} "${sanitizeRegistryLabel(raw)}": must use https (plain http is allowed only for loopback; private/metadata hosts and variable substitution are refused)`,
+    );
+    this.name = 'InvalidRegistryError';
+  }
+}
+
+export const invalidRegistryError = (raw: string, source = 'configured npm registry'): InvalidRegistryError =>
+  new InvalidRegistryError(raw, source);
+
+export const isInvalidRegistryError = (error: unknown): error is InvalidRegistryError => error instanceof InvalidRegistryError;
+
+const configuredRegistry = async (rt: Runtime): Promise<{ readonly raw: string; readonly source: string } | undefined> => {
+  const lowerEnv = stripQuotes(rt.env.npm_config_registry);
+  if (lowerEnv) return { raw: lowerEnv, source: 'npm_config_registry' };
+  const upperEnv = stripQuotes(rt.env.NPM_CONFIG_REGISTRY);
+  if (upperEnv) return { raw: upperEnv, source: 'NPM_CONFIG_REGISTRY' };
   if (rt.homeDir !== undefined) {
     try {
       const file = rt.path.join(rt.homeDir, '.npmrc');
       if (await rt.fs.stat(file)) {
         const line = /^\s*registry\s*=\s*(.+?)\s*$/m.exec(await rt.fs.readText(file))?.[1];
         const fileRaw = stripQuotes(line);
-        if (fileRaw) return fileRaw;
+        if (fileRaw) return { raw: fileRaw, source: '~/.npmrc registry' };
       }
     } catch {
       // an unreadable .npmrc: fall through
@@ -56,13 +85,20 @@ export const rawConfiguredRegistry = async (rt: Runtime): Promise<string | undef
   return undefined;
 };
 
+/** Raw registry configured in env or ~/.npmrc (preserving invalid values so callers fail closed). */
+export const rawConfiguredRegistry = async (rt: Runtime): Promise<string | undefined> => (await configuredRegistry(rt))?.raw;
+
 /**
- * The registry npm is set to use: `npm_config_registry` in the environment, then the `registry=` line of `~/.npmrc`,
- * then the official one. A mirror people configure for npm so serves the check too, as it will serve the install.
+ * The registry npm is set to use: `npm_config_registry` / `NPM_CONFIG_REGISTRY` in the environment, then the
+ * `registry=` line of `~/.npmrc`, then the official one only when nothing is explicitly configured. An explicit
+ * registry that fails validation throws instead of silently falling back to `registry.npmjs.org`.
  */
 export const registryUrl = async (rt: Runtime): Promise<string> => {
-  const raw = await rawConfiguredRegistry(rt);
-  return httpUrl(raw) ?? DEFAULT_REGISTRY;
+  const configured = await configuredRegistry(rt);
+  if (!configured) return DEFAULT_REGISTRY;
+  const safe = httpUrl(configured.raw);
+  if (!safe) throw invalidRegistryError(configured.raw, configured.source);
+  return safe;
 };
 
 const MAX_REGISTRY_REDIRECTS = 5;

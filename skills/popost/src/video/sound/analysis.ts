@@ -100,13 +100,36 @@ export const runAnalysis = async (rt: Runtime, sound: HeardSound, wallet: Wallet
     if (job.state === 'ready') done = await readSoundAnalysis(rt, job.id);
     else if (job.state === 'running') done = await untilDone(rt, { id: job.id, state: 'running', seconds: sound.seconds, chargedCredits: 0, failure: null, result: null });
     else {
-      wallet.check(await quoteSoundAnalysis(rt, sound.seconds), 'Analysing ' + sound.seconds.toFixed(1) + ' s of sound with popost.ai');
-      if (job.uploadUrl) await uploadWav(rt, job.uploadUrl, sound.bytes, 'the sound to analyse');
-      done = await untilDone(rt, await runSoundAnalysis(rt, job.id, wallet.left, 'Run the same command again: the same sound reuses the same analysis job.'));
-      charged = done.state === 'ready' ? done.chargedCredits : 0;
-      wallet.pay(charged);
+      const reserved = await quoteSoundAnalysis(rt, sound.seconds);
+      const maxCredits = wallet.left;
+      wallet.reserve(reserved, 'Analysing ' + sound.seconds.toFixed(1) + ' s of sound with popost.ai');
+      try {
+        if (job.uploadUrl) await uploadWav(rt, job.uploadUrl, sound.bytes, 'the sound to analyse');
+        let started: SoundAnalysis;
+        try {
+          started = await runSoundAnalysis(rt, job.id, maxCredits, 'Run the same command again: the same sound reuses the same analysis job.');
+        } catch (e) {
+          // Ambiguous or unexpected failure after submit leaves the charge unknown: keep the reservation held.
+          if (!(e instanceof PopostApiError)) charged = reserved;
+          throw e;
+        }
+        if (started.state === 'running' || started.state === 'created') {
+          try {
+            done = await untilDone(rt, started);
+          } catch (e) {
+            // The job was submitted and may still finish and charge on the platform: keep the reservation held.
+            charged = reserved;
+            throw e;
+          }
+        } else {
+          done = started;
+        }
+        charged = done.state === 'ready' ? done.chargedCredits : done.state === 'failed' ? 0 : reserved;
+      } finally {
+        wallet.settle(reserved, charged);
+      }
     }
-    if (done.state !== 'ready' || !done.result) return { status: 'failed', id: done.id, chargedCredits: 0, why: done.failure ?? 'the analysis ended ' + (done.state || 'without a result') };
+    if (done.state !== 'ready' || !done.result) return { status: 'failed', id: done.id, chargedCredits: charged, why: done.failure ?? 'the analysis ended ' + (done.state || 'without a result') };
     return { status: 'done', id: done.id, chargedCredits: charged, result: done.result };
   } catch (e) {
     if (missing(e)) return { status: 'unavailable' };

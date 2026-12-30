@@ -8,7 +8,7 @@ import { sniffImage } from '../../src/core/image';
 import { sha256 } from '../../src/core/util';
 import { PopostClient } from '../../src/providers/api';
 import { defaultTaskDir } from '../../src/providers/paths';
-import { requestKey } from '../../src/video/generate/cloud';
+import { agreeToPrice, GenerateError, makeClip, requestKey, type CloudSettings } from '../../src/video/generate/cloud';
 import { DEFAULT_PICTURE_LIMITS, fitKey, fitPlan } from '../../src/video/generate/picture-fit';
 import type { TestRuntime } from '../../src/testing/memory';
 import { cli, ok, tinyPng, type Json } from '../image-helpers';
@@ -130,5 +130,98 @@ describe('a picture the video model does not take', () => {
     expect(r.code).toBe(2);
     expect(r.stderr).toMatch(/tall\.png is 362x1086 and the video model takes width\/height from 0\.4 to 2\.5 .*padded, never cut.*needs ffmpeg.*Nothing was sent\./);
     expect([stub.calls('POST', '/videos/uploads').length, stub.calls('POST', '/videos/quote').length]).toEqual([0, 0]);
+  });
+});
+
+describe('credit validation on quotes and tasks', () => {
+  const settings: CloudSettings = { maxCredits: 0, waitMinutes: 1, yes: true, gate: { approve: [] } };
+
+  it.each([NaN, -1, 1.5, Infinity])('rejects invalid quote price %s in agreeToPrice even with maxCredits 0 and yes true', (credits) => {
+    expect(() => agreeToPrice(settings, { credits, balance: 500 })).toThrow(GenerateError);
+    expect(() => agreeToPrice(settings, { credits, balance: 500 })).toThrow(/Invalid credit price/);
+  });
+
+  it.each([NaN, Infinity])('rejects non-finite balance %s in agreeToPrice', (balance) => {
+    expect(() => agreeToPrice(settings, { credits: 25, balance })).toThrow(GenerateError);
+    expect(() => agreeToPrice(settings, { credits: 25, balance })).toThrow(/Invalid credit balance/);
+  });
+
+  it.each([-1, 1.5, '25', null])('rejects invalid POST /videos/quote credits (%j) without bypassing agreeToPrice', async (credits) => {
+    const { rt, stub } = await scene({ POPOST_GEN_MAX_CREDITS: '0' });
+    stub.set('POST', '/videos/quote', () => ok({ quoteId: 'vq_bad', credits, balance: 500 }));
+    const req = await request(rt, { prompt: 'bad quote', seconds: 5 });
+    const r = await generate(rt, 'video', req, '/work/out.mp4', '--confirm', '--max-credits', '0');
+    expect(r.code).toBe(1);
+    expect(r.stderr).toMatch(/without a quote id or a valid price; nothing was charged/);
+    expect(stub.calls('POST', '/videos/generations')).toHaveLength(0);
+  });
+
+  it('does not reuse a cached quote on disk whose credits are negative', async () => {
+    const { rt, stub, api } = await scene({ POPOST_GEN_MAX_CREDITS: '0' });
+    const req = await request(rt, { prompt: 'tampered quote', seconds: 5 });
+    expect((await generate(rt, 'video', req, '/work/out.mp4')).code).toBe(3);
+    const dir = rt.path.join(defaultTaskDir(rt), 'videos');
+    const file = rt.path.join(dir, (await rt.fs.readdir(dir))[0]!);
+    const record = JSON.parse(await rt.fs.readText(file)) as Json;
+    record.quote.price.credits = -1;
+    await rt.fs.writeFile(file, JSON.stringify(record));
+    const r = await generate(rt, 'video', req, '/work/out.mp4', '--confirm', '--max-credits', '0');
+    expect(r.code).toBe(3);
+    expect(r.data.confirm).toMatchObject({ credits: 25 });
+    expect([stub.calls('POST', '/videos/generations').length, api.balance]).toEqual([0, 500]);
+  });
+
+  it.each([-1, 1.5, '25'])('rejects invalid POST /videos/generations credits (%j) and saves taskId so retries do not double-submit', async (credits) => {
+    const { rt, stub, api } = await scene({ POPOST_GEN_MAX_CREDITS: '60' });
+    stub.set('POST', '/videos/generations', () => {
+      api.tasks.set('vt_1', { id: 'vt_1', status: 'succeeded', credits: 25 } as never);
+      return ok({ id: 'vt_1', status: 'queued', credits });
+    });
+    const req = await request(rt, { prompt: 'bad charge', seconds: 5 });
+    const first = await generate(rt, 'video', req, '/work/out.mp4', '--no-wait');
+    expect(first.code).toBe(1);
+    expect(first.stderr).toMatch(/invalid credit charge.*without paying twice/);
+    const dir = rt.path.join(defaultTaskDir(rt), 'videos');
+    const file = rt.path.join(dir, (await rt.fs.readdir(dir))[0]!);
+    const saved = JSON.parse(await rt.fs.readText(file)) as Json;
+    expect(saved.taskId).toBe('vt_1');
+    expect(saved.paid).toBeUndefined();
+    stub.set('GET', '/videos/generations', () => ok({ id: 'vt_1', status: 'queued' }));
+    const retry = await generate(rt, 'video', req, '/work/out.mp4', '--no-wait');
+    expect(retry.code).toBe(4);
+    expect(retry.data.pending).toMatchObject({ task: 'vt_1', chargedCredits: 0 });
+    expect(stub.calls('POST', '/videos/generations')).toHaveLength(1);
+  });
+
+  it.each([NaN, Infinity, -1, 1.5])('rejects invalid task.credits and done.credits (%s) on makeClip, while allowing omitted credits', async (badCredits) => {
+    const { rt } = await scene({ POPOST_GEN_MAX_CREDITS: '60' });
+    const baseClient = new PopostClient(rt);
+    let mode: 'bad-create' | 'bad-done' = 'bad-create';
+    const fakeClient = {
+      request: async (method: 'GET' | 'POST', path: string, opts?: unknown) => {
+        if (method === 'POST' && path === '/videos/quote') return { quoteId: 'vq_1', quoteExpiresAt: '2026-12-30T23:59:59Z', credits: 25, balance: 500 };
+        if (method === 'POST' && path === '/videos/generations') {
+          return mode === 'bad-create'
+            ? { id: 'vt_x', status: 'succeeded', credits: badCredits }
+            : { id: 'vt_x', status: 'queued' };
+        }
+        if (method === 'GET' && path === '/videos/generations') return { id: 'vt_x', status: 'succeeded', credits: badCredits };
+        return baseClient.request(method, path, opts as never);
+      },
+    } as unknown as PopostClient;
+    const s: CloudSettings = { maxCredits: 60, waitMinutes: 1, yes: false, gate: { approve: [] } };
+    await expect(makeClip(rt, fakeClient, s, { prompt: 'bad-create-' + String(badCredits), seconds: 5 }, '/work/out.mp4')).rejects.toThrow(/invalid credit charge/);
+    mode = 'bad-done';
+    await expect(makeClip(rt, fakeClient, s, { prompt: 'bad-done-' + String(badCredits), seconds: 5 }, '/work/out.mp4')).rejects.toThrow(/invalid credit cost/);
+    expect(await rt.fs.stat('/work/out.mp4')).toBeNull();
+    const rtOk = await scene({ POPOST_GEN_MAX_CREDITS: '60' });
+    const okClient = {
+      request: async (method: 'GET' | 'POST', path: string, opts?: unknown) => {
+        if (method === 'POST' && path === '/videos/generations') return { id: 'vt_ok', status: 'queued' };
+        return new PopostClient(rtOk.rt).request(method, path, opts as never);
+      },
+    } as unknown as PopostClient;
+    rtOk.stub.set('POST', '/videos/quote', () => ok({ quoteId: 'vq_ok', quoteExpiresAt: '2026-12-30T23:59:59Z', credits: 25, balance: 500 }));
+    await expect(makeClip(rtOk.rt, okClient, { ...s, noWait: true }, { prompt: 'omitted', seconds: 5 }, '/work/out.mp4')).rejects.toMatchObject({ pending: { task: 'vt_ok', chargedCredits: 25 } });
   });
 });

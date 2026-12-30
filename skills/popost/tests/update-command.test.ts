@@ -1,5 +1,8 @@
 /** `popost update`: npm installs the newest package, the NEW package's `popost install` refreshes the Skill copies. */
 import { describe, expect, it } from 'vitest';
+import { DEFAULT_REGISTRY } from '../src/update/check';
+import { STALE_MS, ownsLock, releaseLock, takeLock, updatePaths } from '../src/update/state';
+import { npmRegistry } from '../src/update/verify';
 import { VERSION } from '../src/version';
 import { HOME, NEWER_MAJOR, NEWER_PATCH, NODE, NPM_CLI, OLDER, PREFIX, ROOT, STATE, installed, machine, stagingOf, stepOf, working, workingExcept, type Machine } from './update-helpers';
 
@@ -238,15 +241,31 @@ describe('popost update', () => {
       const plainHttp = machine({ latest: NEWER_PATCH });
       working(plainHttp, NEWER_PATCH);
       Object.assign(plainHttp.registry, { url: 'http://mirror.example/npm/', keys: 'none', signature: 'missing' });
-      await refused(plainHttp, 'must use https', ['registry']);
+      expect((await plainHttp.cli('update')).code).toBe(1);
+      expect(plainHttp.rt.json()).toMatchObject({ ok: false });
+      expect(plainHttp.rt.json().error).toContain('http://mirror.example/npm');
+      expect(plainHttp.rt.json().error).toContain('must use https');
+      expect(plainHttp.programs.calls.map(stepOf)).toEqual(['registry']);
+      expect(await installed(plainHttp)).toEqual({ version: VERSION, cli: 'cli', entries: ['npm', 'popost'] });
       const quotedHttp = machine({ latest: NEWER_PATCH });
       working(quotedHttp, NEWER_PATCH);
       Object.assign(quotedHttp.registry, { url: '"http://mirror.example/npm/"', keys: 'none', signature: 'missing' });
-      await refused(quotedHttp, 'must use https', ['registry']);
+      expect((await quotedHttp.cli('update')).code).toBe(1);
+      expect(quotedHttp.rt.json()).toMatchObject({ ok: false });
+      expect(quotedHttp.rt.json().error).toContain('http://mirror.example/npm');
+      expect(quotedHttp.rt.json().error).toContain('must use https');
+      expect(quotedHttp.programs.calls.map(stepOf)).toEqual(['registry']);
+      expect(await installed(quotedHttp)).toEqual({ version: VERSION, cli: 'cli', entries: ['npm', 'popost'] });
       const envHttp = machine({ latest: NEWER_PATCH, env: { npm_config_registry: 'http://mirror.example/npm/' } });
       working(envHttp, NEWER_PATCH);
       envHttp.programs.run = async () => ({ code: 1, stdout: new Uint8Array(), stderr: '' });
-      await refused(envHttp, 'must use https', ['registry']);
+      expect((await envHttp.cli('update')).code).toBe(1);
+      expect(envHttp.rt.json()).toMatchObject({ ok: false });
+      expect(envHttp.rt.json().error).toContain('http://mirror.example/npm');
+      expect(envHttp.rt.json().error).toContain('must use https');
+      expect(envHttp.requests).toEqual([]);
+      expect(envHttp.programs.calls).toEqual([]);
+      expect(await installed(envHttp)).toEqual({ version: VERSION, cli: 'cli', entries: ['npm', 'popost'] });
 
       // 501 key-list endpoint yields 'none' (integrity allowed), while malformed 200 JSON ({}) fails closed.
       const r501 = machine({ latest: NEWER_PATCH });
@@ -411,6 +430,104 @@ describe('popost update', () => {
     expect(m.rt.json().error).toContain('another popost update took over');
     expect(await installed(m)).toEqual({ version: VERSION, cli: 'cli', entries: ['npm', 'popost'] });
     expect(await m.state('update.lock')).toMatchObject({ pid: 888 }); // not this process's to remove
+  });
+
+  it('allows at most one winner when concurrent updaters reclaim a stale lock, and the loser cannot release it', async () => {
+    for (const scenario of ['dead', 'expired-live'] as const) {
+      const m = machine({ latest: NEWER_PATCH });
+      const paths = updatePaths(m.rt)!;
+      const staleAt = scenario === 'expired-live' ? m.clock.now - STALE_MS - 1_000 : m.clock.now;
+      if (scenario === 'expired-live') m.alive.add(777);
+      await m.putState('update.lock', { pid: 777, at: new Date(staleAt).toISOString() });
+      m.alive.add(101);
+      m.alive.add(102);
+
+      // Pause inside rename once so both contenders overlap right as reclamation starts.
+      const baseRename = m.rt.fs.rename.bind(m.rt.fs);
+      let paused = false;
+      m.rt.fs.rename = async (from, to) => {
+        if (!paused && from === paths.lock) {
+          paused = true;
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+        return baseRename(from, to);
+      };
+
+      const makePeer = (pid: number) => ({ ...m.rt, install: { ...m.rt.install!, pid } });
+      const rtB = makePeer(101);
+      const rtC = makePeer(102);
+      const [gotB, gotC] = await Promise.all([takeLock(rtB, paths), takeLock(rtC, paths)]);
+      expect(Number(gotB) + Number(gotC)).toBe(1);
+
+      const winner = gotB ? rtB : rtC;
+      const loser = gotB ? rtC : rtB;
+      expect(await ownsLock(winner, paths)).toBe(true);
+      expect(await ownsLock(loser, paths)).toBe(false);
+      await releaseLock(loser, paths);
+      expect(await ownsLock(winner, paths)).toBe(true);
+      expect(await m.state('update.lock')).toMatchObject({ pid: winner.install!.pid });
+
+      await releaseLock(winner, paths);
+      expect(await m.state('update.lock')).toBeNull();
+      expect((await m.rt.fs.readdir(STATE)).filter((name) => name.includes('stale') || name.includes('reclaim'))).toEqual([]);
+    }
+  });
+
+  it('ignores release when the lock owner token was replaced, even with the same pid', async () => {
+    const m = machine({ latest: NEWER_PATCH });
+    const paths = updatePaths(m.rt)!;
+    m.alive.add(m.rt.install!.pid);
+    expect(await takeLock(m.rt, paths)).toBe(true);
+    const original = await m.state<{ pid: number; token?: string }>('update.lock');
+    expect(typeof original?.token).toBe('string');
+
+    // Replaced with the same PID and a different token.
+    await m.putState('update.lock', { pid: m.rt.install!.pid, at: new Date(m.clock.now).toISOString(), token: 'other-owner-token' });
+    expect(await ownsLock(m.rt, paths)).toBe(false);
+    await releaseLock(m.rt, paths);
+    expect(await m.state('update.lock')).toMatchObject({ pid: m.rt.install!.pid, token: 'other-owner-token' });
+
+    // Tokenless lock with the same PID is also not owned or removed by this runtime.
+    await m.putState('update.lock', { pid: m.rt.install!.pid, at: new Date(m.clock.now).toISOString() });
+    expect(await ownsLock(m.rt, paths)).toBe(false);
+    await releaseLock(m.rt, paths);
+    expect(await m.state('update.lock')).toMatchObject({ pid: m.rt.install!.pid });
+  });
+
+  it('fails closed in npmRegistry on invalid or plaintext remote registries and defaults only when unset', async () => {
+    const encode = (text: string) => new TextEncoder().encode(text);
+    for (const bad of ['http://mirror.example/npm/', 'file:///etc/passwd', 'ftp://mirror.example/', 'not-a-url', 'https://169.254.169.254/', 'null']) {
+      const m = machine();
+      m.programs.run = async () => ({ code: 0, stdout: encode(`${bad}\n`), stderr: '' });
+      await expect(npmRegistry(m.rt, ['npm'], HOME)).rejects.toThrow(new RegExp(bad.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\/$/, '')));
+      expect(m.requests).toEqual([]);
+    }
+
+    // Fallback path when npm config get registry fails: explicit invalid env or ~/.npmrc still fails closed.
+    const badEnv = machine({ env: { npm_config_registry: 'file:///etc/passwd' } });
+    badEnv.programs.run = async () => ({ code: 1, stdout: new Uint8Array(), stderr: '' });
+    await expect(npmRegistry(badEnv.rt, ['npm'], HOME)).rejects.toThrow(/npm_config_registry.*file:\/\/\/etc\/passwd/);
+    expect(badEnv.requests).toEqual([]);
+
+    const badNpmrc = machine({ files: { [`${HOME}/.npmrc`]: 'registry=http://insecure.example/npm/\n' } });
+    badNpmrc.programs.run = async () => ({ code: 1, stdout: new Uint8Array(), stderr: '' });
+    await expect(npmRegistry(badNpmrc.rt, ['npm'], HOME)).rejects.toThrow(/\.npmrc registry.*http:\/\/insecure\.example\/npm/);
+    expect(badNpmrc.requests).toEqual([]);
+
+    // Loopback http stays allowed.
+    const loopback = machine();
+    loopback.programs.run = async () => ({ code: 0, stdout: encode('http://127.0.0.1:4873/\n'), stderr: '' });
+    expect(await npmRegistry(loopback.rt, ['npm'], HOME)).toBe('http://127.0.0.1:4873');
+
+    // Empty/unset registry defaults to DEFAULT_REGISTRY.
+    for (const stdout of ['', 'undefined\n']) {
+      const unset = machine();
+      unset.programs.run = async () => ({ code: 0, stdout: encode(stdout), stderr: '' });
+      expect(await npmRegistry(unset.rt, ['npm'], HOME)).toBe(DEFAULT_REGISTRY);
+    }
+    const npmFailed = machine();
+    npmFailed.programs.run = async () => ({ code: 1, stdout: new Uint8Array(), stderr: '' });
+    expect(await npmRegistry(npmFailed.rt, ['npm'], HOME)).toBe(DEFAULT_REGISTRY);
   });
 
   it('shows the end of what npm printed: short, without tokens and without the home directory', async () => {

@@ -39,8 +39,8 @@ const fakeProbe = (fs: FileSystem): LocalPrograms => ({
 
 interface Job { id: string; key: string; size: number; to: string; state: 'pending' | 'running' | 'ready' | 'failed'; reads: number; charged: number; uploaded?: Uint8Array }
 
-const setup = async (o: { off?: true; absent?: true; reads?: number; fail?: true; balance?: number } = {}) => {
-  const jobs = new Map<string, Job>();
+const setup = async (o: { off?: true; absent?: true; reads?: number; pendingReads?: number; startState?: 'pending' | 'running'; fail?: true; balance?: number; badRunCredits?: unknown } = {}) => {
+  const jobs = new Map<string, Job & { pendingReads: number }>();
   const sent: { method: string; path: string; body: Record<string, unknown> | null; task: string | null }[] = [];
   const account = { balance: o.balance ?? 500, charged: 0 };
   const ok = (data: unknown) => Response.json({ success: true, data, error: null });
@@ -70,7 +70,7 @@ const setup = async (o: { off?: true; absent?: true; reads?: number; fail?: true
     if (path === '/video-enhancements') {
       const key = String(body?.operationKey);
       const known = [...jobs.values()].find((j) => j.key === key);
-      const job = known ?? { id: 'e-' + (jobs.size + 1), key, size: Number(body?.sizeBytes), to: String(body?.resolution), state: 'pending' as const, reads: o.reads ?? 0, charged: 0 };
+      const job = known ?? { id: 'e-' + (jobs.size + 1), key, size: Number(body?.sizeBytes), to: String(body?.resolution), state: 'pending' as const, reads: o.reads ?? 0, pendingReads: o.pendingReads ?? 0, charged: 0 };
       jobs.set(job.id, job);
       return ok({ id: job.id, uploadUrl: job.state === 'pending' ? UPLOADS + '/' + job.id : null, state: job.state });
     }
@@ -81,13 +81,17 @@ const setup = async (o: { off?: true; absent?: true; reads?: number; fail?: true
       if (job.uploaded?.length !== job.size) return refuse('INVALID_REQUEST', 400, { issues: [{ path: 'video' }] });
       const credits = 2 * (RATES[job.to] ?? 0);
       if (credits > Number(body?.maxCredits)) return refuse('CREDIT_LIMIT_EXCEEDED', 402, { required: credits, maxCredits: body?.maxCredits });
-      job.state = 'running';
+      job.state = o.startState ?? 'running';
       job.charged = credits;
       account.balance -= credits;
       account.charged += credits;
-      return ok(view(job));
+      return ok(o.badRunCredits !== undefined ? { ...view(job), chargedCredits: o.badRunCredits } : view(job));
     }
-    if (read && job.state === 'running') {
+    if (run && o.badRunCredits !== undefined) return ok({ ...view(job), chargedCredits: o.badRunCredits });
+    if (read && job.state === 'pending') {
+      if (job.pendingReads > 0) job.pendingReads -= 1;
+      else job.state = 'running';
+    } else if (read && job.state === 'running') {
       if (job.reads > 0) job.reads -= 1;
       else if (o.fail) void ((job.state = 'failed'), (account.balance += job.charged), (account.charged -= job.charged));
       else job.state = 'ready';
@@ -183,5 +187,43 @@ describe('popost video upscale', () => {
     expect((await runCli(rt, ['video', 'upscale', 'quote', '--video', VIDEO, '--to', '1080p'])).code).toBe(0);
     expect(rt.json()).toMatchObject({ ok: true, available: false });
     expect(account.charged).toBe(0);
+  });
+
+  it('polls a job returned as pending through running to ready without erroring', async () => {
+    const { rt, fs, account, sleeps, make, runs } = await setup({ startState: 'pending', pendingReads: 1, reads: 1 });
+    expect((await make('--confirm', '--max-credits', '60')).code).toBe(0);
+    expect(rt.json()).toMatchObject({ ok: true, from: '720x1280', width: 1080, height: 1920, chargedCredits: 60 });
+    expect(runs()).toHaveLength(1);
+    expect(sleeps.filter((ms) => ms === 15_000)).toHaveLength(4);
+    expect(account.charged).toBe(60);
+    const receipt = JSON.parse(await fs.readText(OUT + '.upscale.json')) as Record<string, unknown>;
+    expect(receipt).toMatchObject({ id: 'e-1', chargedCredits: 60, width: 1080, height: 1920 });
+  });
+
+  it('returns pending with --no-wait when the job is pending and picks it up later without a new charge', async () => {
+    const { rt, account, make, runs } = await setup({ startState: 'pending', pendingReads: 2 });
+    expect((await make('--confirm', '--max-credits', '60', '--no-wait')).code).toBe(0);
+    expect(rt.json()).toMatchObject({ ok: true, pending: { job: 'e-1' }, chargedCredits: 60 });
+    expect((await make('--no-wait')).code).toBe(0);
+    expect(rt.json()).toMatchObject({ ok: true, pending: { job: 'e-1' }, chargedCredits: 0 });
+    expect((await make()).code).toBe(0);
+    expect(rt.json()).toMatchObject({ ok: true, kept: true, chargedCredits: 0, width: 1080, height: 1920 });
+    expect(runs()).toHaveLength(1);
+    expect(account.charged).toBe(60);
+  });
+
+  it('refunds and records a job that goes from pending to failed', async () => {
+    const { rt, account, make, jobs } = await setup({ startState: 'pending', fail: true });
+    expect((await make('--confirm', '--max-credits', '60')).code).not.toBe(0);
+    expect(String(rt.json().error)).toContain('nothing was charged');
+    expect(account.charged).toBe(0);
+    expect((await make('--confirm', '--max-credits', '60')).code).not.toBe(0);
+    expect(jobs.size).toBe(2);
+  });
+
+  it('rejects invalid chargedCredits on a running upscale response instead of coercing to 0', async () => {
+    const { rt, make } = await setup({ badRunCredits: -1 });
+    expect((await make('--confirm', '--max-credits', '60')).code).not.toBe(0);
+    expect(String(rt.json().error)).toMatch(/unknown|Asked 3 times/);
   });
 });

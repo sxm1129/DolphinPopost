@@ -370,16 +370,31 @@ export class PopostClient {
   }
 
   private async putBytes(url: string, method: string, headers: Record<string, string>, raw: Uint8Array, fileName: string, retry = msg('try the import again', '请重试导入')): Promise<void> {
+    const checkedUrl = checkUrl(url, 'uploadUrl');
+    const parsed = new URL(checkedUrl);
+    if (!isLoopbackHost(new URL(this.baseUrl).hostname) && isLoopbackHost(parsed.hostname)) {
+      throw new PopostApiError(msg('uploadUrl points to a disallowed loopback host', 'uploadUrl 指向不允许访问的本机回环地址'), { code: 'BAD_URL' });
+    }
     const signal = timeoutSignal(this.rt, Math.max(this.timeoutSec, 120) * 1000);
     let response: Response;
     try {
       // `raw` is a plain byte array, never a shared buffer, so it is a valid fetch body.
-      response = await this.rt.fetch(url, { method, headers, body: raw as Uint8Array<ArrayBuffer>, signal });
+      response = await this.rt.fetch(checkedUrl, { method, headers, redirect: 'error', body: raw as Uint8Array<ArrayBuffer>, signal });
     } catch (error) {
-      const reason = networkReason(error, url);
+      if (isHostBlocked(error)) {
+        const host = hostOf(checkedUrl);
+        throw new PopostApiError(msg(`Uploading ${fileName} failed (this environment does not allow connections to ${host}); ${retry}`, `上传 ${fileName} 失败（当前运行环境不允许访问 ${host}），${retry}`), { code: 'UPLOAD_FAILED' });
+      }
+      const reason = networkReason(error, checkedUrl);
       throw new PopostApiError(msg(`Uploading ${fileName} failed (${reason}); ${retry}`, `上传 ${fileName} 失败（${reason}），${retry}`), { code: 'UPLOAD_FAILED' });
     }
     await response.body?.cancel().catch(() => undefined);
+    if (response.status >= 300 && response.status < 400) {
+      throw new PopostApiError(
+        msg(`Uploading ${fileName} failed (redirect refused, HTTP ${response.status}); ${retry}`, `上传 ${fileName} 失败（拒绝重定向，HTTP ${response.status}），${retry}`),
+        { code: 'UPLOAD_FAILED', status: response.status },
+      );
+    }
     if (!response.ok)
       throw new PopostApiError(
         msg(`The storage service refused the upload of ${fileName} (HTTP ${response.status}); ${retry}`, `上传 ${fileName} 被存储服务拒绝（HTTP ${response.status}），${retry}`),

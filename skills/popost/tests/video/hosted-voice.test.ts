@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { AmbiguousSubmitError, PopostApiError } from '../../src/providers/errors';
 import { createTestRuntime, runCli } from '../../src/testing/memory';
 import { hostedSpeaker, hostedSpeech, selectHostedVoice, speechPrice } from '../../src/video/voice/hosted';
 import { NOTHING, Wallet } from '../../src/video/wallet';
@@ -124,5 +125,57 @@ describe('a free voice the platform cannot speak alike, or at all', () => {
     const { rt, asked } = platform(() => Response.json({ success: false, data: null, error: { code: 'UPSTREAM_ERROR', message: 'busy', details: { reason: 'free_voice_busy', pricingUrl: 'https://example.test/en/pricing' } } }, { status: 503 }));
     await expect(hostedSpeech(rt, free, 'One', '/work/1.wav', new Wallet(0))).rejects.toThrow(/Every free voice is busy.*they choose.*paid-male.*example\.test\/en\/pricing.*own speech API key.*mimo\.mi\.com.*POPOST_TTS_CMD.*own recording/);
     expect(asked()).toBe(1);
+  });
+});
+
+describe('wallet reservation on ambiguous speech submits and explicit refusals', () => {
+  const speechSetup = (speech: (attempt: number) => Response | Promise<Response>) => {
+    let speechCalls = 0;
+    const rt = createTestRuntime({
+      env: { POPOST_API_KEY: 'test-platform-credential', POPOST_BASE_URL: 'https://platform.example.test/api/open/v1', POPOST_VIDEO_CACHE: 'off' },
+      sleep: async () => undefined,
+      fetchHandler: async (request) => {
+        const url = new URL(request.url);
+        if (url.hostname === 'audio.example.test') return new Response(wav(), { headers: { 'content-type': 'audio/wav' } });
+        if (url.pathname.endsWith('/quote')) return Response.json({ success: true, data: { credits: 1 }, error: null });
+        if (url.pathname.endsWith('/speech')) return speech((speechCalls += 1));
+        throw new Error('Unexpected test request');
+      },
+    });
+    return { rt, speechCalls: () => speechCalls };
+  };
+
+  it('keeps the reservation held after AmbiguousSubmitError so a second line cannot exceed --max-credits', async () => {
+    const { rt, speechCalls } = speechSetup(() => {
+      throw Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }) });
+    });
+    const wallet = new Wallet(1);
+    await expect(hostedSpeech(rt, male, 'First line', '/work/ambig-1.wav', wallet)).rejects.toBeInstanceOf(AmbiguousSubmitError);
+    expect(speechCalls()).toBe(3);
+    expect([wallet.spent, wallet.left]).toEqual([1, 0]);
+    await expect(hostedSpeech(rt, male, 'Second line', '/work/ambig-2.wav', wallet)).rejects.toThrow('0 of the --max-credits 1 of this command are left');
+    expect(speechCalls()).toBe(3);
+  });
+
+  it('releases the reservation on an explicit 4xx rejection so a later line can spend it', async () => {
+    const { rt, speechCalls } = speechSetup((n) =>
+      n === 1
+        ? Response.json({ success: false, data: null, error: { code: 'INVALID_REQUEST', message: 'bad line' } }, { status: 400 })
+        : Response.json({ success: true, data: { audioUrl: 'https://audio.example.test/ok.wav', chargedCredits: 1 }, error: null }),
+    );
+    const wallet = new Wallet(1);
+    await expect(hostedSpeech(rt, male, 'Bad line', '/work/bad.wav', wallet)).rejects.toBeInstanceOf(PopostApiError);
+    expect([wallet.spent, wallet.left]).toEqual([0, 1]);
+    expect(await hostedSpeech(rt, male, 'Good line', '/work/good.wav', wallet)).toBe(1);
+    expect([speechCalls(), wallet.spent, wallet.left]).toEqual([2, 1, 0]);
+  });
+
+  it('keeps the reservation held on a non-envelope 504 timeout answer', async () => {
+    const { rt, speechCalls } = speechSetup(() => new Response('<html>gateway timeout</html>', { status: 504 }));
+    const wallet = new Wallet(1);
+    await expect(hostedSpeech(rt, male, 'Slow line', '/work/slow.wav', wallet)).rejects.toBeInstanceOf(AmbiguousSubmitError);
+    expect([speechCalls(), wallet.spent, wallet.left]).toEqual([3, 1, 0]);
+    await expect(hostedSpeech(rt, male, 'Next line', '/work/next.wav', wallet)).rejects.toThrow('0 of the --max-credits 1 of this command are left');
+    expect(speechCalls()).toBe(3);
   });
 });

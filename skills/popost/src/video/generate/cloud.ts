@@ -35,6 +35,7 @@ import { AmbiguousSubmitError, PopostApiError } from '../../providers/errors';
 import { defaultTaskDir } from '../../providers/paths';
 import { sleep, timeoutSignal } from '../../providers/time';
 import type { Runtime } from '../../runtime';
+import { isCount } from '../hosted-api';
 import { readWav } from '../media/wav';
 import { sendIdempotent } from '../submit-retry';
 import { clipStanding, projectOf, recordClip, shortWhat, unplannedNext, type ClipGate, type UnplannedClip } from './approved';
@@ -135,7 +136,14 @@ export const cloudSettings = (rt: Runtime, flags: CloudFlags): CloudSettings => 
  * POPOST_GEN_MAX_CREDITS; --yes never passes it), else with --yes. A balance that cannot pay is said first: there is
  * nothing to agree to then. An unplanned clip is asked about next, whatever the budget.
  */
+const isOptionalCount = (v: unknown): v is number | undefined | null => v === undefined || v === null || isCount(v);
+const isValidBalance = (v: unknown): boolean => v === undefined || v === null || (typeof v === 'number' && Number.isFinite(v));
+
 export const agreeToPrice = (s: CloudSettings, price: PriceToConfirm, unplanned?: UnplannedClip): void => {
+  if (!isCount(price.credits))
+    throw new GenerateError('Invalid credit price (' + String(price.credits) + '); nothing was charged.');
+  if (typeof price.balance === 'number' && !Number.isFinite(price.balance))
+    throw new GenerateError('Invalid credit balance (' + String(price.balance) + '); nothing was charged.');
   if (typeof price.balance === 'number' && price.balance < price.credits)
     throw new GenerateError('Not enough credits: this needs ' + price.credits + ' credits and the balance is ' + price.balance + '. Nothing was charged; popost account shows the balance. ' + creditsHelpEn() + '. [INSUFFICIENT_CREDITS]');
   if (unplanned) throw new ConfirmNeeded({ ...price, reason: 'unplanned', clip: unplanned }, unplannedNext(unplanned.key));
@@ -296,7 +304,7 @@ const readRecord = async (rt: Runtime, file: string, key: string): Promise<Sent>
   if (text === undefined) return fresh;
   try {
     const data: unknown = JSON.parse(text);
-    return isRecord(data) && data.key === key && typeof data.attempt === 'number' && isRecord(data.uploads) ? (data as unknown as Sent) : fresh;
+    return isRecord(data) && data.key === key && isCount(data.attempt) && data.attempt >= 1 && isRecord(data.uploads) ? (data as unknown as Sent) : fresh;
   } catch {
     return fresh;
   }
@@ -372,7 +380,7 @@ const specOf = (s: CloudSettings, request: GenerateRequest, seconds: number, ref
 /** The price of the body: the recorded quote while it is valid for another minute, else a new one. */
 const ensureQuote = async (rt: Runtime, client: PopostClient, body: JsonRecord, sent: Sent, file: string): Promise<Sent> => {
   const json = JSON.stringify(body);
-  if (sent.quote?.body === json && stillValid(rt, sent.quote.expiresAt, MINUTE_MS)) return sent;
+  if (sent.quote?.body === json && stillValid(rt, sent.quote.expiresAt, MINUTE_MS) && isCount(sent.quote.price.credits) && isValidBalance(sent.quote.price.balance)) return sent;
   const data = await client.request('POST', '/videos/quote', { body }).catch((error: unknown) => {
     if (!(error instanceof PopostApiError) || error.code !== 'VIDEO_OPTION_UNSUPPORTED') throw error;
     // The platform names the field a model does not take: a model without frames is said in so many words.
@@ -380,15 +388,15 @@ const ensureQuote = async (rt: Runtime, client: PopostClient, body: JsonRecord, 
       throw new GenerateError('This video model does not take a first or last frame (popost video generate --models lists "frames" for each model): give the picture as a reference in "images" instead, or ask the user whether to use a model that takes frames (' + ASK_MODEL + '). Nothing was charged.', 1, { code: 'VIDEO_OPTION_UNSUPPORTED', retryable: false, reason: 'frames' });
     throw unsupported(error);
   });
-  if (!isRecord(data) || typeof data.quoteId !== 'string' || typeof data.credits !== 'number')
-    throw new GenerateError('popost.ai answered the quote without a quote id or a price; nothing was charged. Try again later.');
+  if (!isRecord(data) || typeof data.quoteId !== 'string' || !isCount(data.credits))
+    throw new GenerateError('popost.ai answered the quote without a quote id or a valid price; nothing was charged. Try again later.');
   const price: PriceToConfirm = {
     credits: data.credits,
     model: text(data.model),
     resolution: text(data.resolution),
     seconds: typeof data.seconds === 'number' ? data.seconds : undefined,
     aspectRatio: text(data.aspectRatio),
-    balance: typeof data.balance === 'number' ? data.balance : null,
+    balance: typeof data.balance === 'number' && Number.isFinite(data.balance) ? data.balance : null,
   };
   return save(rt, file, { ...sent, quote: { quoteId: data.quoteId, expiresAt: text(data.quoteExpiresAt) ?? null, body: json, price } });
 };
@@ -439,7 +447,11 @@ const submit = async (rt: Runtime, client: PopostClient, s: CloudSettings, job: 
     agreeToPrice(s, quote.price, job.unplanned);
     try {
       const task = await createTask(rt, client, { ...body, prompt: job.request.prompt, quoteId: quote.quoteId, idempotencyKey: keyOf(sent) });
-      const paid = typeof task.credits === 'number' ? task.credits : quote.price.credits;
+      if (!isOptionalCount(task.credits)) {
+        await save(rt, job.file, { ...sent, taskId: task.id });
+        throw new GenerateError('popost.ai answered task ' + task.id + ' with an invalid credit charge (' + String(task.credits) + '). Run the same command again to check task ' + task.id + ' without paying twice.');
+      }
+      const paid = task.credits ?? quote.price.credits;
       await save(rt, job.file, { ...sent, taskId: task.id, paid });
       await job.onPaid(paid);
       return task;
@@ -498,8 +510,9 @@ const ended = (task: Task, sent: Sent, hadSound: boolean): GenerateError => {
   const code = text(task.error?.code) ?? 'GENERATION_FAILED';
   const reason = text(task.error?.reason)?.trim().slice(0, 400);
   const retryable = typeof task.error?.retryable === 'boolean' ? task.error.retryable : undefined;
-  const refunded = sent.taskId === task.id ? (sent.paid ?? sent.quote?.price.credits) : undefined;
-  const failure = withSound({ code, ...(retryable !== undefined ? { retryable } : {}), ...(reason ? { reason } : {}), ...(refunded !== undefined && refunded > 0 ? { refundedCredits: refunded } : {}) }, hadSound);
+  const rawRefunded = sent.taskId === task.id ? (sent.paid ?? sent.quote?.price.credits) : undefined;
+  const refunded = isCount(rawRefunded) && rawRefunded > 0 ? rawRefunded : undefined;
+  const failure = withSound({ code, ...(retryable !== undefined ? { retryable } : {}), ...(reason ? { reason } : {}), ...(refunded !== undefined ? { refundedCredits: refunded } : {}) }, hadSound);
   const message = text(task.error?.message);
   return new GenerateError(failureLine(failure, { other: describeError(code, message), ...(message ? { message } : {}), charged: 'refunded' }), 1, failure);
 };
@@ -694,8 +707,10 @@ export const makeClip = async (rt: Runtime, client: PopostClient, s: CloudSettin
     await save(rt, file, { ...record, told: done.id });
     throw ended(done, record, refs.some((r) => r.kind === 'audio'));
   }
+  if (!isOptionalCount(done.credits))
+    throw new GenerateError('popost.ai answered task ' + done.id + ' with an invalid credit cost (' + String(done.credits) + ').');
   await fetchClip(rt, client, done, out);
-  return { ...(typeof done.credits === 'number' ? { credits: done.credits } : {}), chargedCredits: charged, key, task: done.id, ...told };
+  return { ...(isCount(done.credits) ? { credits: done.credits } : {}), chargedCredits: charged, key, task: done.id, ...told };
 };
 
 /**

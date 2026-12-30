@@ -202,8 +202,10 @@ const submitReserved = async (ctx: Ctx, ledgerPath: string, record: QuoteRecord,
   }
 };
 
-/** Waits for a task that was submitted asynchronously; a timeout leaves the outcome unknown, so it is recorded ambiguous. */
-const waitForTask = async (ctx: Ctx, a: GenerateArgs, ledgerPath: string, record: QuoteRecord, prov: BaseImageProvider, submitted: JsonRecord, taskId: string): Promise<void> => {
+class PollTimeoutError extends Error {}
+
+/** Waits for a task that was submitted asynchronously; a timeout leaves the outcome unknown, so `finish` records it ambiguous. */
+const waitForTask = async (ctx: Ctx, a: GenerateArgs, record: QuoteRecord, prov: BaseImageProvider, submitted: JsonRecord, taskId: string): Promise<void> => {
   const pollCfg = Number(providerConfig(ctx.cfg, record.provider).pollIntervalSec ?? 30);
   const interval = Number(a.pollInterval || pollCfg);
   const timeout = Number(a.pollTimeout || 300);
@@ -218,8 +220,7 @@ const waitForTask = async (ctx: Ctx, a: GenerateArgs, ledgerPath: string, record
     if (st.status === 'completed' || st.status === 'failed') return;
     await sleep(ctx.rt, interval * 1000);
   }
-  await ledger.settle(ctx.rt, ledgerPath, record.quoteId, 'ambiguous', { reason: 'poll timeout', taskId });
-  throw new CliReject(1, msg('polling timed out and was recorded as ambiguous; completion is not confirmed, do not submit again', '轮询超时，记 ambiguous；未确认完成，禁止重试提交'));
+  throw new PollTimeoutError(msg('polling timed out and was recorded as ambiguous; completion is not confirmed, do not submit again', '轮询超时，记 ambiguous；未确认完成，禁止重试提交'));
 };
 
 const markConsumed = (ctx: Ctx, record: QuoteRecord, path: string): Promise<void> => {
@@ -242,8 +243,30 @@ const finish = async (ctx: Ctx, a: GenerateArgs, ledgerPath: string, record: Quo
   }
   if (a.noWait && prov instanceof PopostProvider && submitted.status === 'failed')
     return settleFailure(ctx, ledgerPath, record.quoteId, taskId, { failure: submitted.failure, credits: submitted.costCredits });
-  await waitForTask(ctx, a, ledgerPath, record, prov, submitted, taskId);
-  const final = await prov.status(taskId);
+  let final: JsonRecord;
+  try {
+    await waitForTask(ctx, a, record, prov, submitted, taskId);
+    final = await prov.status(taskId);
+  } catch (error) {
+    if (error instanceof PollTimeoutError) {
+      await ledger.settle(ctx.rt, ledgerPath, record.quoteId, 'ambiguous', { reason: 'poll timeout', taskId, provider: record.provider });
+      throw new CliReject(1, error.message);
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    const meta: JsonRecord = { reason, taskId, provider: record.provider };
+    if (error instanceof Error && error.name) meta.error = error.name;
+    await ledger.settle(ctx.rt, ledgerPath, record.quoteId, 'ambiguous', meta);
+    if (error instanceof ImageProviderError) {
+      throw new CliReject(
+        1,
+        msg(
+          `polling task ${taskId} failed and was recorded as ambiguous: ${reason}; completion is not confirmed, do not submit again`,
+          `轮询任务 ${taskId} 失败，已记 ambiguous：${reason}；未确认完成，禁止重试提交`,
+        ),
+      );
+    }
+    throw error;
+  }
   if (final.status !== 'completed') {
     await ledger.settle(ctx.rt, ledgerPath, record.quoteId, 'ambiguous', { reason: `task ${String(final.status)}`, taskId });
     throw new CliReject(1, msg(`the task ended as ${String(final.status)}, not completed`, `任务终态非 completed：${String(final.status)}`));

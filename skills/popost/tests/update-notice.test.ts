@@ -2,9 +2,10 @@
 import { describe, expect, it } from 'vitest';
 import { printJson } from '../src/core/util';
 import { createTestRuntime } from '../src/testing/memory';
-import { registryUrl } from '../src/update/check';
+import { DEFAULT_REGISTRY, fetchLatestRelease, fetchPublished, refreshCheck, registryUrl } from '../src/update/check';
 import { installKind } from '../src/update/install-kind';
 import { offer } from '../src/update/semver';
+import { updatePaths } from '../src/update/state';
 import { VERSION } from '../src/version';
 import { ANY, DAY, HOME, HOUR, NEWER_MAJOR, NEWER_MINOR, NEWER_PATCH, NODE, NPM_CLI, OLDER, PREFIX, ROOT, machine, type Machine } from './update-helpers';
 
@@ -88,7 +89,26 @@ describe('the check', () => {
     expect(m.requests[0]).toBe('https://mirror.example/npm/popost/latest');
     const fromFile = machine({ files: { [`${HOME}/.npmrc`]: '//registry.npmjs.org/:_authToken=secret\n@corp:registry=https://corp.example/\nregistry = https://npmrc.example\n' } });
     expect(await registryUrl(fromFile.rt)).toBe('https://npmrc.example');
-    expect(await registryUrl(machine({ env: { npm_config_registry: 'file:///etc/passwd' } }).rt)).toBe('https://registry.npmjs.org');
+    await expect(registryUrl(machine({ env: { npm_config_registry: 'file:///etc/passwd' } }).rt)).rejects.toThrow(/npm_config_registry.*file:\/\/\/etc\/passwd/);
+    await expect(registryUrl(machine({ env: { NPM_CONFIG_REGISTRY: 'http://mirror.example/npm/' } }).rt)).rejects.toThrow(/NPM_CONFIG_REGISTRY.*http:\/\/mirror\.example\/npm/);
+    await expect(registryUrl(machine({ env: { npm_config_registry: 'ftp://mirror.example/' } }).rt)).rejects.toThrow(/npm_config_registry.*ftp:\/\/mirror\.example/);
+    await expect(registryUrl(machine({ env: { npm_config_registry: 'not-a-url' } }).rt)).rejects.toThrow(/npm_config_registry.*not-a-url/);
+    await expect(registryUrl(machine({ env: { npm_config_registry: 'https://user:s3cr3t@169.254.169.254/' } }).rt)).rejects.toThrow(/169\.254\.169\.254/);
+    try {
+      await registryUrl(machine({ env: { npm_config_registry: 'https://user:s3cr3t@169.254.169.254/' } }).rt);
+      expect.unreachable('expected invalid registry error');
+    } catch (error) {
+      expect(String(error)).not.toContain('s3cr3t');
+    }
+    const badFile = machine({ files: { [`${HOME}/.npmrc`]: 'registry = http://insecure.example/npm/\n' } });
+    await expect(registryUrl(badFile.rt)).rejects.toThrow(/\.npmrc registry.*http:\/\/insecure\.example\/npm/);
+    await expect(fetchLatestRelease(badFile.rt)).rejects.toThrow(/http:\/\/insecure\.example\/npm/);
+    await expect(fetchPublished(badFile.rt, VERSION)).rejects.toThrow(/http:\/\/insecure\.example\/npm/);
+    expect(await refreshCheck(badFile.rt, updatePaths(badFile.rt)!)).toBeNull();
+    expect(badFile.requests).toEqual([]);
+    // Unset or empty registry still defaults to DEFAULT_REGISTRY.
+    expect(await registryUrl(machine().rt)).toBe(DEFAULT_REGISTRY);
+    expect(await registryUrl(machine({ env: { npm_config_registry: '   ' } }).rt)).toBe(DEFAULT_REGISTRY);
   });
 
   it('reads only the version of the answer: a version that is not plain semver is not stored', async () => {

@@ -18,7 +18,7 @@
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { msg } from '../i18n';
 import type { Runtime } from '../runtime';
-import { DEFAULT_REGISTRY, httpUrl, rawConfiguredRegistry, registryGet, registryUrl, stripQuotes } from './check';
+import { DEFAULT_REGISTRY, httpUrl, invalidRegistryError, isInvalidRegistryError, registryGet, registryUrl, stripQuotes } from './check';
 import { PACKAGE_NAME } from './install-kind';
 import { NPM_QUERY_TIMEOUT_MS } from './npm';
 import { parseVersion } from './semver';
@@ -62,20 +62,20 @@ export const readRelease = (stdout: Uint8Array): Release | null => {
 /** The sha512 integrity of a file, as the registry writes it. */
 export const fileIntegrity = async (rt: Runtime, file: string): Promise<string> => `sha512-${createHash('sha512').update(await rt.fs.readFile(file)).digest('base64')}`;
 
-/** The registry npm uses, from npm itself (`npm config get registry`); what the check works out when npm does not say. */
+/** The registry npm uses, from npm itself (`npm config get registry`), or configured env/~/.npmrc; fails closed on invalid explicit values. */
 export const npmRegistry = async (rt: Runtime, npm: readonly string[], cwd: string): Promise<string> => {
   try {
     const result = await rt.programs!.run([...npm, 'config', 'get', 'registry'], { cwd, timeoutMs: NPM_QUERY_TIMEOUT_MS });
     const raw = stripQuotes(new TextDecoder().decode(result.stdout));
-    const said = httpUrl(raw);
-    if (result.code === 0 && said) return said;
-    // Keep an explicit plaintext remote http:// registry so callers fail closed instead of substituting DEFAULT_REGISTRY.
-    if (result.code === 0 && /^http:\/\//i.test(raw)) return raw;
-  } catch {
-    // npm did not say: check configured env/.npmrc before falling back
+    if (result.code === 0 && raw && raw !== 'undefined') {
+      const said = httpUrl(raw);
+      if (said) return said;
+      throw invalidRegistryError(raw, 'npm config registry');
+    }
+  } catch (error) {
+    if (isInvalidRegistryError(error)) throw error;
+    // npm did not say: check configured env/.npmrc (or default when none is configured)
   }
-  const configured = await rawConfiguredRegistry(rt);
-  if (configured && /^http:\/\//i.test(configured) && !httpUrl(configured)) return configured;
   return registryUrl(rt);
 };
 

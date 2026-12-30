@@ -60,6 +60,7 @@ export interface SettingsState {
 export interface LockState {
   readonly pid: number;
   readonly at: string;
+  readonly token?: string;
 }
 
 export interface UpdatePaths {
@@ -119,55 +120,196 @@ export const since = (rt: Runtime, iso: string | undefined): number => {
 /** An environment switch that is on: set to anything but nothing, `0`, `false`, `no` or `off`. */
 export const switchedOn = (value: string | undefined): boolean => !['', '0', 'false', 'no', 'off'].includes((value ?? '').trim().toLowerCase());
 
+const MAX_LOCK_ATTEMPTS = 8;
+const heldTokens = new WeakMap<object, Map<string, string>>();
+const activeReclaims = new Set<string>();
+
+const getHeldToken = (install: object, lockFile: string): string | undefined => heldTokens.get(install)?.get(lockFile);
+
+const setHeldToken = (install: object, lockFile: string, token: string): void => {
+  let map = heldTokens.get(install);
+  if (!map) {
+    map = new Map<string, string>();
+    heldTokens.set(install, map);
+  }
+  map.set(lockFile, token);
+};
+
+const clearHeldToken = (install: object, lockFile: string, token?: string): void => {
+  const map = heldTokens.get(install);
+  if (!map) return;
+  if (token === undefined || map.get(lockFile) === token) map.delete(lockFile);
+};
+
+const wait = (rt: Runtime, ms: number): Promise<void> =>
+  rt.sleep ? rt.sleep(ms) : new Promise((resolve) => setTimeout(resolve, ms));
+
+const reclaimPathOf = (paths: UpdatePaths): string => `${paths.lock}.reclaim`;
+
+const isLockLive = (rt: Runtime, held: LockState | null): boolean =>
+  held !== null && typeof held.pid === 'number' && rt.install?.isAlive(held.pid) === true && since(rt, held.at) < STALE_MS;
+
+const matchesToken = async (rt: Runtime, file: string, pid: number, token: string): Promise<boolean> => {
+  const held = await readState<LockState>(rt, file);
+  return held !== null && held.pid === pid && held.token === token;
+};
+
+const releaseIfMatches = async (rt: Runtime, file: string, pid: number, token: string): Promise<void> => {
+  if (await matchesToken(rt, file, pid, token)) await removeState(rt, file);
+};
+
+const textOf = async (rt: Runtime, file: string): Promise<string | null> => rt.fs.readText(file).catch(() => null);
+
 /**
- * The update lock: one process updates at a time. Taken by creating the file exclusively. A lock whose process is
- * gone, or that is older than half an hour, is a leftover and is replaced: it is moved away under a name of its own
- * (one process wins the rename), what was moved is compared with what was judged stale (another process may have taken
- * the lock in between: then it is put back), and the new lock is again created exclusively. After any of this the lock
- * must name this process when read back. False when another update holds it.
+ * Moves a stale lock file aside under a unique name, verifies its content still matches what was judged stale,
+ * and restores it if another process replaced it in between. Returns true only when the stale file was removed.
+ */
+const removeIfUnchanged = async (rt: Runtime, file: string, expected: string): Promise<boolean> => {
+  const install = rt.install;
+  if (!install) return false;
+  const moved = `${file}.stale-${rt.randomUUID().slice(0, 8)}`;
+  const renamed = await rt.fs.rename(file, moved).then(() => true, () => false);
+  if (!renamed) return false;
+  try {
+    const taken = await textOf(rt, moved);
+    if (taken === expected) return true;
+    if (taken !== null) {
+      // Another process replaced `file` before rename ran; restore it without overwriting anything newer.
+      let restored = false;
+      for (let retry = 0; retry < 5; retry += 1) {
+        if (await install.createExclusive(file, taken).catch(() => false)) {
+          restored = true;
+          break;
+        }
+        if ((await textOf(rt, file)) === taken) {
+          restored = true;
+          break;
+        }
+        await wait(rt, 5 * (retry + 1));
+      }
+      if (!restored && (await textOf(rt, file)) === null) {
+        await install.createExclusive(file, taken).catch(() => false);
+      }
+    }
+    return false;
+  } finally {
+    await removeState(rt, moved);
+  }
+};
+
+/**
+ * The update lock: one process updates at a time. Taken by creating the file exclusively with a unique owner token.
+ * Reclaiming a leftover lock (dead process or older than half an hour) is serialized through a sibling `.reclaim`
+ * mutex so concurrent contenders cannot race to delete each other's locks or both claim ownership.
  */
 export const takeLock = async (rt: Runtime, paths: UpdatePaths): Promise<boolean> => {
   const install = rt.install;
   if (!install) return false;
-  const mine = JSON.stringify({ pid: install.pid, at: rt.now().toISOString() } satisfies LockState);
-  const text = async (file: string): Promise<string | null> => rt.fs.readText(file).catch(() => null);
+  const token = rt.randomUUID();
+  const mine = JSON.stringify({ pid: install.pid, at: rt.now().toISOString(), token } satisfies LockState);
+  const reclaimPath = reclaimPathOf(paths);
+  const alreadyMine = getHeldToken(install, paths.lock);
+  const isAlreadyMineLive = async (): Promise<boolean> => {
+    if (alreadyMine === undefined) return false;
+    const held = await readState<LockState>(rt, paths.lock);
+    return held !== null && held.pid === install.pid && held.token === alreadyMine && since(rt, held.at) < STALE_MS;
+  };
   try {
-    if (await install.createExclusive(paths.lock, mine)) return await ownsLock(rt, paths);
-    const stale = await text(paths.lock);
-    if (await lockHolder(rt, paths)) return false;
-    const moved = `${paths.lock}.stale-${rt.randomUUID().slice(0, 8)}`;
-    const renamed = await rt.fs.rename(paths.lock, moved).then(() => true, () => false); // false: another process moved it first
-    if (renamed) {
-      const taken = await text(moved);
-      await removeState(rt, moved);
-      if (taken !== stale) {
-        // Not the leftover that was judged: a lock another process took meanwhile. It goes back; this process stands down.
-        if (taken !== null) await install.createExclusive(paths.lock, taken).catch(() => false);
-        return false;
+    for (let attempt = 0; attempt < MAX_LOCK_ATTEMPTS; attempt += 1) {
+      if (await isAlreadyMineLive()) return false;
+      if (!(await rt.fs.stat(reclaimPath))) {
+        if (await install.createExclusive(paths.lock, mine)) {
+          if (!(await rt.fs.stat(reclaimPath)) && (await matchesToken(rt, paths.lock, install.pid, token))) {
+            setHeldToken(install, paths.lock, token);
+            return true;
+          }
+          // A reclaim began concurrently or the lock changed: remove only our own token-matched lock and retry.
+          await releaseIfMatches(rt, paths.lock, install.pid, token);
+          await wait(rt, 10 * (attempt + 1));
+          continue;
+        }
       }
+      if (await lockHolder(rt, paths)) return false;
+
+      const reclaimToken = rt.randomUUID();
+      const reclaimMine = JSON.stringify({ pid: install.pid, at: rt.now().toISOString(), token: reclaimToken } satisfies LockState);
+      activeReclaims.add(reclaimToken);
+      let gotReclaim = false;
+      try {
+        gotReclaim = await install.createExclusive(reclaimPath, reclaimMine);
+        if (!gotReclaim) {
+          activeReclaims.delete(reclaimToken);
+          const reclaimHeld = await readState<LockState>(rt, reclaimPath);
+          if (reclaimHeld === null && (await textOf(rt, reclaimPath)) === null) continue;
+          const reclaimActive =
+            isLockLive(rt, reclaimHeld) ||
+            (reclaimHeld?.token !== undefined && activeReclaims.has(reclaimHeld.token) && since(rt, reclaimHeld.at) < STALE_MS);
+          if (!reclaimActive) {
+            const staleReclaim = await textOf(rt, reclaimPath);
+            if (staleReclaim !== null) await removeIfUnchanged(rt, reclaimPath, staleReclaim);
+            continue;
+          }
+          await wait(rt, 10 * (attempt + 1));
+          continue;
+        }
+        if (!(await matchesToken(rt, reclaimPath, install.pid, reclaimToken))) {
+          await wait(rt, 10 * (attempt + 1));
+          continue;
+        }
+        if (await isAlreadyMineLive()) return false;
+        const stale = await textOf(rt, paths.lock);
+        if (stale !== null) {
+          if (await lockHolder(rt, paths)) return false;
+          if (!(await removeIfUnchanged(rt, paths.lock, stale))) {
+            if (await lockHolder(rt, paths)) return false;
+            continue;
+          }
+        }
+        if (await install.createExclusive(paths.lock, mine)) {
+          if (await matchesToken(rt, paths.lock, install.pid, token)) {
+            setHeldToken(install, paths.lock, token);
+            return true;
+          }
+          return false;
+        }
+        if (await lockHolder(rt, paths)) return false;
+      } finally {
+        if (gotReclaim) await releaseIfMatches(rt, reclaimPath, install.pid, reclaimToken);
+        activeReclaims.delete(reclaimToken);
+      }
+      await wait(rt, 10 * (attempt + 1));
     }
-    return (await install.createExclusive(paths.lock, mine)) && (await ownsLock(rt, paths));
+    return false;
   } catch {
     return false;
   }
 };
 
-/** The lock file names this process: asked again directly before the installation is replaced. */
+/** The lock file names this process and still carries the owner token acquired by this runtime. */
 export const ownsLock = async (rt: Runtime, paths: UpdatePaths): Promise<boolean> => {
-  const held = await readState<LockState>(rt, paths.lock);
-  return held !== null && rt.install !== undefined && held.pid === rt.install.pid;
+  const install = rt.install;
+  if (!install) return false;
+  const token = getHeldToken(install, paths.lock);
+  if (token === undefined) return false;
+  return matchesToken(rt, paths.lock, install.pid, token);
 };
 
 /** The live process that holds the lock, or null (no lock, or a leftover). */
 export const lockHolder = async (rt: Runtime, paths: UpdatePaths): Promise<LockState | null> => {
   const held = await readState<LockState>(rt, paths.lock);
-  if (!held || typeof held.pid !== 'number' || !rt.install?.isAlive(held.pid) || since(rt, held.at) >= STALE_MS) return null;
-  return held;
+  return held && isLockLive(rt, held) ? held : null;
 };
 
 export const releaseLock = async (rt: Runtime, paths: UpdatePaths): Promise<void> => {
-  const held = await readState<LockState>(rt, paths.lock);
-  if (held?.pid === rt.install?.pid) await removeState(rt, paths.lock);
+  const install = rt.install;
+  if (!install) return;
+  const token = getHeldToken(install, paths.lock);
+  if (token === undefined) return;
+  try {
+    await releaseIfMatches(rt, paths.lock, install.pid, token);
+  } finally {
+    clearHeldToken(install, paths.lock, token);
+  }
 };
 
 export interface RunningState {

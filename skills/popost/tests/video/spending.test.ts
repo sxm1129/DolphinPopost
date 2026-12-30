@@ -7,6 +7,8 @@
 import { describe, expect, it } from 'vitest';
 import { sha256 } from '../../src/core/util';
 import { run } from '../../src/main';
+import { readMusic, readSoundAnalysis, readSoundSeparation, readTranscription, readVideoEnhancement, speechAnswerOf } from '../../src/video/hosted-api';
+import { createTestRuntime } from '../../src/testing/memory';
 import type { LocalPrograms, Runtime } from '../../src/runtime';
 import type { TestRuntime } from '../../src/testing/memory';
 import { cli, ok, ORIGIN, type Json } from '../image-helpers';
@@ -320,5 +322,56 @@ describe('popost video materials with a picture in the list', () => {
     expect([stub.calls('POST', '/images/tasks').length, stub.calls('POST', '/images/generations').length, stub.calls('POST', '/videos/generations').length]).toEqual([1, 0, 1]);
     expect([stub.balance, api.balance]).toEqual([500 - 12, 500 - 25]);
     expect(JSON.parse(await rt.fs.readText(PROJECT + '/materials.json'))).toMatchObject({ 'assets/logo.png': 'a red logo on white' });
+  });
+});
+
+describe('invalid credit values from platform responses', () => {
+  it.each([NaN, -1, 1.5, Infinity, '2', null, undefined])('speechAnswerOf rejects invalid chargedCredits (%s)', (chargedCredits) => {
+    expect(() => speechAnswerOf({ audioUrl: ORIGIN + '/files/line.wav', chargedCredits })).toThrow('Invalid speech response.');
+  });
+
+  it('speechAnswerOf accepts 0 and safe non-negative integers', () => {
+    expect(speechAnswerOf({ audioUrl: ORIGIN + '/files/line.wav', chargedCredits: 0 }).chargedCredits).toBe(0);
+    expect(speechAnswerOf({ audioUrl: ORIGIN + '/files/line.wav', chargedCredits: 12 }).chargedCredits).toBe(12);
+  });
+
+  it.each([-1, 1.5, '2'])('voice speak rejects invalid chargedCredits (%j) without writing output', async (chargedCredits) => {
+    const { rt, stub, speak } = await withSpeech();
+    stub.set('POST', '/voices/speech', () => ok({ audioUrl: ORIGIN + '/files/line.wav', chargedCredits, words: null }));
+    const res = await speak('Hello there', '--confirm', '--max-credits', '10');
+    expect(res.code).not.toBe(0);
+    expect(await rt.fs.stat(PROJECT + '/assets/line.wav')).toBeNull();
+  });
+
+  it('materials rejects quote credits: -1 without bypassing agreeToPrice', async () => {
+    const { rt, stub, api } = await setup();
+    await list(rt, TWO);
+    stub.set('POST', '/videos/quote', () => ok({ quoteId: 'vq_neg', credits: -1, balance: 500 }));
+    const res = await materials(rt, '--confirm', '--max-credits', '0');
+    expect(res.code).not.toBe(0);
+    expect([api.balance, stub.calls('POST', '/videos/generations').length]).toEqual([500, 0]);
+  });
+
+  it.each([-1, 1.5, '5'])('job response readers reject invalid chargedCredits (%j) in running and ready states', async (chargedCredits) => {
+    const base = { id: 'job-1', seconds: 5, chargedCredits };
+    const cases: Array<[string, Record<string, unknown>, (rt: Runtime) => Promise<unknown>]> = [
+      ['transcription running', { ...base, state: 'running' }, (r) => readTranscription(r, 'job-1')],
+      ['transcription ready', { ...base, state: 'ready', words: [] }, (r) => readTranscription(r, 'job-1')],
+      ['music running', { ...base, state: 'running' }, (r) => readMusic(r, 'job-1')],
+      ['music ready', { ...base, state: 'ready', audioUrl: ORIGIN + '/a.mp3' }, (r) => readMusic(r, 'job-1')],
+      ['sound analysis running', { ...base, state: 'running' }, (r) => readSoundAnalysis(r, 'job-1')],
+      ['sound analysis ready', { ...base, state: 'ready', result: {} }, (r) => readSoundAnalysis(r, 'job-1')],
+      ['separation running', { ...base, state: 'running' }, (r) => readSoundSeparation(r, 'job-1')],
+      ['separation ready', { ...base, state: 'ready', tracks: [{ kind: 'music', audioUrl: ORIGIN + '/m.wav' }] }, (r) => readSoundSeparation(r, 'job-1')],
+      ['enhancement running', { ...base, state: 'running' }, (r) => readVideoEnhancement(r, 'job-1')],
+      ['enhancement ready', { ...base, state: 'ready', videoUrl: ORIGIN + '/v.mp4' }, (r) => readVideoEnhancement(r, 'job-1')],
+    ];
+    for (const [label, payload, call] of cases) {
+      const rt = createTestRuntime({
+        env: { POPOST_API_KEY: 'test-key', POPOST_BASE_URL: 'https://platform.example.test/api/open/v1' },
+        fetchHandler: async () => Response.json({ success: true, data: payload, error: null }),
+      });
+      await expect(call(rt), label).rejects.toThrow(/Invalid .* response\./);
+    }
   });
 });

@@ -344,4 +344,64 @@ describe('image tasks: a generation sent without waiting', () => {
     const netErr = (await failure(() => new PopostClient(failRt, { baseUrl: BASE_URL }).request('GET', '/models'))) as PopostApiError;
     expect(netErr.message).not.toContain(token);
   });
+
+  it('[P1-13] validates uploadUrl, sends redirect: error, and refuses 3xx redirects on uploadBytes and putSigned', async () => {
+    const seen: Array<{ method: string; url: string; redirect: RequestRedirect | undefined }> = [];
+    const targetRedirects = new Map<string, string>([
+      ['https://storage.example/redir-meta', 'https://169.254.169.254/latest/meta-data/'],
+      ['https://storage.example/redir-http', 'http://storage.example/plain'],
+      ['https://storage.example/redir-private', 'https://10.0.0.5/internal'],
+    ]);
+    const scene = await newScene({
+      fetchHandler: (stub) => async (req) => {
+        seen.push({ method: req.method, url: req.url, redirect: req.redirect });
+        const location = targetRedirects.get(req.url);
+        // Simulate a fetch implementation that ignores redirect: 'error' and hands back the 307 response.
+        if (location) return new Response('', { status: 307, headers: { location } });
+        if (req.url === 'https://storage.example/ok') return new Response('', { status: 200 });
+        return stub.fetch(req);
+      },
+    });
+    const client = new PopostClient(scene.rt, { baseUrl: BASE_URL });
+    const bytes = tinyPng();
+
+    for (const badUrl of [
+      'http://storage.example/plain',
+      'https://169.254.169.254/latest/meta-data/',
+      'https://[::ffff:a9fe:a9fe]/latest/meta-data/',
+      'https://10.0.0.1/internal',
+      'https://127.0.0.1:9000/upload',
+      'http://127.0.0.1:9000/upload',
+    ]) {
+      const error = (await failure(() => client.putSigned(badUrl, bytes, 'image/png', 'a.png', 'retry'))) as PopostApiError;
+      expect(error.code, badUrl).toBe('BAD_URL');
+    }
+    expect(seen).toEqual([]);
+
+    for (const redirUrl of targetRedirects.keys()) {
+      const before = seen.length;
+      const error = (await failure(() => client.putSigned(redirUrl, bytes, 'image/png', 'a.png', 'retry'))) as PopostApiError;
+      expect(error.code, redirUrl).toBe('UPLOAD_FAILED');
+      expect(error.status, redirUrl).toBe(307);
+      expect(error.message, redirUrl).toContain('redirect refused');
+      expect(seen.slice(before)).toEqual([{ method: 'PUT', url: redirUrl, redirect: 'error' }]);
+    }
+
+    await client.putSigned('https://storage.example/ok', bytes, 'image/png', 'a.png', 'retry');
+    expect(seen.at(-1)).toEqual({ method: 'PUT', url: 'https://storage.example/ok', redirect: 'error' });
+
+    const uploaded = await client.uploadBytes(bytes, 'a.png', 'image/png', 'material');
+    expect(uploaded.fileUrl).toBe(`${ORIGIN}/files/${uploaded.uploadId}`);
+    expect(seen.at(-1)).toEqual({ method: 'PUT', url: `${ORIGIN}/storage/${uploaded.uploadId}`, redirect: 'error' });
+
+    // Local loopback baseUrl may still upload to a loopback stub over http.
+    const localScene = await newScene({
+      fetchHandler: () => async (req) => {
+        expect(req.redirect).toBe('error');
+        return new Response('', { status: 200 });
+      },
+    });
+    const localClient = new PopostClient(localScene.rt, { baseUrl: 'http://127.0.0.1:3000/api/open/v1' });
+    await localClient.putSigned('http://127.0.0.1:3000/storage/up_1', bytes, 'image/png', 'a.png', 'retry');
+  });
 });

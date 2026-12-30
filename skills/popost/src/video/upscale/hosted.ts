@@ -15,7 +15,7 @@ import { projectTask } from '../../providers/task';
 import { sleep } from '../../providers/time';
 import type { Runtime } from '../../runtime';
 import {
-  connected, operationKeyOf, quoteVideoEnhancement, readVideoEnhancement, runVideoEnhancement, startVideoEnhancement, uploadMp4,
+  connected, isCount, operationKeyOf, quoteVideoEnhancement, readVideoEnhancement, runVideoEnhancement, startVideoEnhancement, uploadMp4,
   type UpscaleResolution, type VideoEnhancement,
 } from '../hosted-api';
 import { probe } from '../media/ffmpeg';
@@ -114,7 +114,7 @@ const receiptOf = async (rt: Runtime, o: UpscaleOrder, source: Source): Promise<
   try {
     const kept = JSON.parse(await rt.fs.readText(receiptFile(o.out))) as Partial<Receipt> | null;
     if (!kept || kept.operationKey !== operationKey) return fresh;
-    const number = (k: 'chargedCredits' | 'width' | 'height') => (typeof kept[k] === 'number' ? { [k]: kept[k] } : {});
+    const number = (k: 'chargedCredits' | 'width' | 'height') => (isCount(kept[k]) ? { [k]: kept[k] } : {});
     return { ...fresh, ...(typeof kept.id === 'string' ? { id: kept.id } : {}), ...number('chargedCredits'), ...number('width'), ...number('height'), ...(typeof kept.videoSha256 === 'string' ? { videoSha256: kept.videoSha256 } : {}), failed: Array.isArray(kept.failed) ? kept.failed.filter((f): f is string => typeof f === 'string') : [] };
   } catch {
     return fresh;
@@ -156,11 +156,11 @@ const failed = async (rt: Runtime, out: string, r: Receipt, id: string): Promise
   throw new ToolError(UNAVAILABLE);
 };
 
-/** Reads a running job every 15 s until it is ready or failed, for at most an hour; a line on stderr every minute. */
+/** Reads a pending or running job every 15 s until it is ready or failed, for at most an hour; a line on stderr every minute. */
 const untilDone = async (rt: Runtime, job: VideoEnhancement): Promise<VideoEnhancement> => {
   const started = rt.now().getTime();
   let last = job, said = started, failures = 0, pause = POLL_MS;
-  while (last.state === 'running') {
+  while (last.state === 'pending' || last.state === 'running') {
     const now = rt.now().getTime();
     if (now - started >= WAIT_LIMIT_MS) throw new ToolError('popost.ai is still working on the video after 60 min; run the same command again later: it waits for the same job, without a new charge.');
     if (now - said >= PROGRESS_MS) {
@@ -239,7 +239,7 @@ export const upscale = async (rt: Runtime, o: UpscaleOrder, source: Source, wall
     wallet.pay(first.state === 'failed' ? 0 : first.chargedCredits);
   }
   const charged = paidBefore ? 0 : first.chargedCredits;
-  if (o.noWait && first.state === 'running') return { width: null, height: null, chargedCredits: charged, pending: true, job: first.id };
+  if (o.noWait && (first.state === 'pending' || first.state === 'running')) return { width: null, height: null, chargedCredits: charged, pending: true, job: first.id };
   const job = await untilDone(rt, first);
   if (job.state === 'failed') {
     if (!paidBefore) wallet.refund(charged);
