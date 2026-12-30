@@ -68,7 +68,13 @@ export function validTrack(data: unknown, job: JobRecord): data is EditTrack {
     previous = p.t;
   }
   if (points.some((p,i) => p.temporal && (p.cut || points[i+1]?.cut || !points[i-1]?.box || !points[i+1]?.box))) return false;
-  const lastFrame = Math.round(span * fps) - 1;
+  const expectedLastFrame = Math.round(span * fps) - 1;
+  const trackLastFrame = track.fps !== undefined ? Math.round(previous * fps) : expectedLastFrame;
+  const droppedLast = track.fps !== undefined &&
+    expectedLastFrame >= 1 &&
+    trackLastFrame === expectedLastFrame - 1 &&
+    Math.abs(previous - trackLastFrame / fps) <= 1e-6;
+  const lastFrame = droppedLast ? trackLastFrame : expectedLastFrame;
   const marks = editMarks(selection);
   const multi = marks.length > 1;
   if (multi && track.fps === undefined) return false;
@@ -99,8 +105,30 @@ export function validTrack(data: unknown, job: JobRecord): data is EditTrack {
   }
   if (points.some(p => p.manual !== (!automatic && multi && seeds.has(p) ? true : undefined) ||
     p.automatic !== (automatic && seeds.has(p) ? true : undefined))) return false;
-  return span - previous <= Math.max(.26, 1.5 / fps + 1e-6) &&
+  return (droppedLast || span - previous <= Math.max(.26, 1.5 / fps + 1e-6)) &&
     points.filter(p => p.box).length >= 3 && hasEditablePixels(track, fps, lastFrame + 1);
+}
+
+function sanitizeErrorDetail(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const limit = Math.min(raw.length, 4096);
+  let out = '';
+  let pendingSpace = false;
+  for (let i = 0; i < limit && out.length < 240; i++) {
+    const code = raw.charCodeAt(i);
+    const ch = raw[i]!;
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) || /\s/.test(ch)) {
+      pendingSpace = out.length > 0;
+    } else {
+      if (pendingSpace) {
+        if (out.length + 1 >= 240) break;
+        out += ' ';
+        pendingSpace = false;
+      }
+      out += ch;
+    }
+  }
+  return out;
 }
 
 export async function trackSelection(job: JobRecord, tools: ResolvedToolPaths, runner: ChildRunner, signal: AbortSignal,
@@ -136,9 +164,13 @@ export async function trackSelection(job: JobRecord, tools: ResolvedToolPaths, r
   if (response.code !== 0 || timeout.aborted) throw new Error(unavailable);
   const rawResult = parseLastJsonObject(response.stdout);
   if (!rawResult || typeof rawResult !== 'object' || Array.isArray(rawResult)) throw new Error(unavailable);
-  const result = rawResult as EditTrack & { error?: string; atSec?: number };
+  const result = rawResult as EditTrack & { error?: string; detail?: unknown; atSec?: number };
   if (result?.error === 'no_head') throw new Error('无法提取清晰的头部轮廓，请换用能看到头肩的片段或改用普通编辑。');
   if (result?.error === 'unavailable') throw new Error(unavailable);
+  if (result?.error === 'failed') {
+    const detail = sanitizeErrorDetail(result.detail);
+    throw new Error(detail ? `本地目标跟踪失败：${detail}` : '本地目标跟踪失败，请检查原片是否可正常解码及本地视觉环境。');
+  }
   if (result?.error === 'identity_unavailable') throw new Error(automatic
     ? '自动跨镜定位需要本地 CLIP 外观模型，请检查模型缓存后重新分析。'
     : '多次框选需要本地 CLIP 外观模型，请检查模型缓存后重新分析。');

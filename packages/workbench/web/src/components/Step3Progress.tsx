@@ -59,9 +59,10 @@ export function getStep3ActionConfirmMessage(
     return null;
   }
   const warning = getReanalyzeWarning(job);
-  if (action === 'reanalyze' && job.plan?.director?.mode === 'vision') {
+  if ((action === 'reanalyze' || action === 'retry_analyze') && job.plan?.director?.mode === 'vision') {
     const modelLabel = job.plan.director.model?.trim() || '视觉模型';
-    const visionNotice = `注意：当前方案使用了付费视觉分析（${modelLabel}），此处重新拆解不会再次调用付费视觉模型，将切换为仅本地轨迹分析；如需保留或重跑付费视觉分析，请返回步骤 ① 重新勾选确认。`;
+    const actionLabel = action === 'retry_analyze' ? '重试拆解' : '重新拆解';
+    const visionNotice = `注意：当前方案使用了付费视觉分析（${modelLabel}），此处${actionLabel}不会再次调用付费视觉模型，将切换为仅本地轨迹分析；如需保留或重跑付费视觉分析，请返回步骤 ① 重新勾选确认。`;
     return warning ? `${warning}\n\n${visionNotice}` : visionNotice;
   }
   return warning;

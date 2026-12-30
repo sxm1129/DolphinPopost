@@ -70,6 +70,7 @@ import {
 export { normalizeBaseUrl, redactSecret };
 
 const MAX_OUTAGE_ERROR_STREAK = 60;
+const MAX_404_GRACE_STREAK = 60;
 const MAX_OUTAGE_DELAY_MS = 30_000;
 
 const TTS_FORMAT_BY_EXT = Object.freeze({
@@ -684,11 +685,13 @@ export async function runTts(argv, env = process.env, deps = {}) {
 
     const allowOuterOutageRetry = retryMaxAttempts > 1;
     let outageStreak = 0;
+    let notFoundGraceStreak = 0;
     while (nowImpl() <= deadline) {
       let polled;
       try {
         polled = await pollOnce();
         outageStreak = 0;
+        notFoundGraceStreak = 0;
       } catch (err) {
         const retryable =
           err && typeof err === 'object' && typeof err.retryable === 'boolean'
@@ -697,12 +700,25 @@ export async function runTts(argv, env = process.env, deps = {}) {
         const isJobNotFoundGrace =
           Boolean(err && typeof err === 'object' && err.code === 'JOB_NOT_FOUND' && retryable);
         const remaining = deadline - nowImpl();
-        if ((!allowOuterOutageRetry && !isJobNotFoundGrace) || !retryable || remaining <= 0 || outageStreak >= MAX_OUTAGE_ERROR_STREAK) {
+        if ((!allowOuterOutageRetry && !isJobNotFoundGrace) || !retryable || remaining <= 0) {
           throw err;
         }
-        outageStreak += 1;
-        const expDelay =
-          retryBaseDelayMs === 0 ? 0 : Math.min(MAX_OUTAGE_DELAY_MS, retryBaseDelayMs * 2 ** (outageStreak - 1));
+        let streak;
+        if (isJobNotFoundGrace) {
+          if (notFoundGraceStreak >= MAX_404_GRACE_STREAK) throw err;
+          notFoundGraceStreak += 1;
+          streak = notFoundGraceStreak;
+        } else {
+          if (outageStreak >= MAX_OUTAGE_ERROR_STREAK) throw err;
+          outageStreak += 1;
+          streak = outageStreak;
+        }
+        // Never spin at 0ms on the outer poll loop even if MAAS_RETRY_BASE_DELAY_MS=0.
+        const effectiveBaseDelayMs =
+          retryBaseDelayMs > 0
+            ? retryBaseDelayMs
+            : Math.min(MAX_OUTAGE_DELAY_MS, Math.min(500, pollIntervalMs));
+        const expDelay = Math.min(MAX_OUTAGE_DELAY_MS, effectiveBaseDelayMs * 2 ** (streak - 1));
         const retryAfter =
           typeof err?.retryAfterMs === 'number' && Number.isFinite(err.retryAfterMs) && err.retryAfterMs >= 0
             ? Math.floor(err.retryAfterMs)

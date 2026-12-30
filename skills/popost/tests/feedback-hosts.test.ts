@@ -136,8 +136,22 @@ describe('the session that runs the command', () => {
       'bash -lc \'popost feedback --message "export failed"\'',
       'M=\'export failed\'\npopost feedback --message "$M"',
       'npx -y popost feedback --message $\'export\\nfailed\'',
+      'popost --profile work feedback --message "export failed"',
+      'popost --profile=work feedback --message "export failed"',
+      'popost --profile feedback feedback --message "export failed"',
+      'npx -y popost --profile work feedback --message "export failed"',
+      'node C:\\Users\\u\\popost\\dist\\cli.js --profile=work feedback --message "export failed"',
+      'C:\\Users\\u\\AppData\\Roaming\\npm\\popost.cmd feedback --dir C:\\work\\project\\ --message "export failed"',
+      '\\\\server\\share\\popost.cmd feedback --message "export failed"',
     ]) {
       expect(await findHostSession(scene({ [wbPath('mine')]: call(cmd) }), { message: 'export failed', folders: [] })).toMatchObject({ sessionId: 'mine' });
+    }
+    for (const bad of [
+      'popost --profile feedback --message "export failed"',
+      'popost --profile= feedback --message "export failed"',
+      'popost --profile --message "export failed"',
+    ]) {
+      expect(await findHostSession(scene({ [wbPath('other')]: call(bad) }), { message: 'export failed', folders: [] })).toBeUndefined();
     }
   });
 
@@ -213,6 +227,22 @@ describe('the words that started the task', () => {
       wbUser('typed plain'),
     );
     for (const format of ['workbuddy-jsonl', 'jsonl'] as const) expect(extractRequest(text, format)).toBe('new words\n\n---\n\ntyped plain');
+  });
+
+  it('preserves body text between repeatable tags and handles nested or unclosed tags safely', () => {
+    const wb = jsonl(
+      wbUser('<system-reminder>first</system-reminder>keep me<system-reminder>second</system-reminder>'),
+      wbUser('<cb_summary>outer <cb_summary>quoted</cb_summary> tail</cb_summary> <user_query>real ask</user_query>'),
+      wbUser('<system-reminder>unclosed\n<user_query>still kept</user_query>'),
+      wbUser('<cb_summary>truncated summary without close'),
+    );
+    expect(extractRequest(wb, 'workbuddy-jsonl')).toBe('keep me\n\n---\n\nreal ask\n\n---\n\nstill kept');
+    const ag = jsonl({
+      step_index: 0,
+      type: 'USER_INPUT',
+      content: '<ADDITIONAL_METADATA>t1</ADDITIONAL_METADATA>middle request<ADDITIONAL_METADATA>t2</ADDITIONAL_METADATA>',
+    });
+    expect(extractRequest(ag, 'antigravity-jsonl')).toBe('middle request');
   });
 
   it('are read from plain chat messages of a named file', () => {

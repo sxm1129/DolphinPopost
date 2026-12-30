@@ -85,6 +85,46 @@ describe('the size and the ink of a span', () => {
     }
     expect(() => spanFilter([6, 6], 24, [{ box: [0, 0, 1, 1], dark: true }])).toThrow(RangeError);
   });
+
+  it('drops expired, out-of-range and zero-width clamped wipe windows and clamps overlapping ones to [0, duration]', () => {
+    const pass = '[0:v]fps=24,scale=576:1024:flags=lanczos,setsar=1,format=yuv420p[p0];[p0]null[v]';
+    const box: Box = [0.2, 0.2, 0.4, 0.1];
+    // Before from, ending at from, starting at/after span end, rounding to 0.000-0.000, and zero-duration span.
+    for (const [wipes, from, duration] of [
+      [[{ box, from: 0, to: 0.4, dark: true }], 0.5, 2],
+      [[{ box, from: 0, to: 0.5, dark: true }], 0.5, 2],
+      [[{ box, from: 0, to: 0.4, dark: true }], 0.5, undefined],
+      [[{ box, from: 0.4, to: 0.5004, dark: true }], 0.5, 2],
+      [[{ box, from: 2.5, to: 4, dark: true }], 0.5, 2],
+      [[{ box, from: 3, to: 4, dark: true }], 0.5, 2],
+      [[{ box, from: 2.5, dark: true }], 0.5, 2],
+      [[{ box, dark: true }], 0.5, 0],
+    ] as const) {
+      const graph = spanFilter([576, 1024], 24, wipes, from, duration);
+      expect(graph).toBe(pass);
+      expect(graph).not.toContain('between(t,0.000,0.000)');
+      expect(graph).not.toContain('enable=');
+      expect(graph).not.toContain('drawbox');
+    }
+    // Zero-length wipe itself remains invalid.
+    expect(isValidWipe({ box, from: 1, to: 1 })).toBe(false);
+    expect(() => spanFilter([576, 1024], 24, [{ box, from: 1, to: 1, dark: true }], 0.5, 2)).toThrow(RangeError);
+    // Valid overlapping wipes clamp cleanly and compact labels after dropping expired ones.
+    const mixed = spanFilter([576, 1024], 24, [
+      { box, from: 0, to: 0.5, dark: true },
+      { box, from: 0.2, to: 1.2, dark: true },
+      { box, from: 1.5, to: 4, dark: true },
+      { box, from: 0.8, to: 1.3, dark: true },
+      { box, from: 2.5, to: 3, dark: true },
+    ], 0.5, 2);
+    expect(mixed).not.toContain('between(t,0.000,0.000)');
+    expect([...mixed.matchAll(/between\(t,[^)]+\)/g)].map((m) => m[0])).toEqual([
+      'between(t,0.000,0.700)',
+      'between(t,1.000,2.000)',
+      'between(t,0.300,0.800)',
+    ]);
+    expect(mixed).toContain('[p3]null[v]');
+  });
 });
 
 describe.skipIf(!(await hasFfmpeg(rt)))('popost video motion-guide --as-is (ffmpeg)', () => {
@@ -117,6 +157,17 @@ describe.skipIf(!(await hasFfmpeg(rt)))('popost video motion-guide --as-is (ffmp
     // Only while the line is there: the second it is wiped for ends before this frame.
     expect((await runCli(rt, ['video', 'motion-guide', at('ref.mp4'), '--as-is', '--from', '0.5', '--wipe', LINE.join(',') + '@0.5-1', '--out', at('assets/b.span.mp4')])).code).toBe(0);
     expect((await greys(at('assets/b.span.mp4'), LEFT))[0]).toBeLessThan(60);
+    // Expired wipe before from and after to must leave frame 0 untouched (never clamped to between(t,0.000,0.000)).
+    const frame0Least = async (file: string, box: Box): Promise<number> => {
+      const d = await decodeFrames(rt, file, { width: 320, every: 30, gray: true }), f = d.frames[0] as Uint8Array;
+      let least = 255;
+      for (let y = Math.ceil(box[1] * d.height); y < (box[1] + box[3]) * d.height; y++) for (let x = Math.ceil(box[0] * d.width); x < (box[0] + box[2]) * d.width; x++) least = Math.min(least, f[y * d.width + x] as number);
+      return least;
+    };
+    const expired = await runCli(rt, ['video', 'motion-guide', at('ref.mp4'), '--as-is', '--from', '0.5', '--to', '2.5', '--wipe', LINE.join(',') + '@0-0.4', '--wipe', LINE.join(',') + '@2.5-3', '--out', at('assets/expired.span.mp4')]);
+    expect(expired.code, expired.stderr).toBe(0);
+    expect(await frame0Least(at('assets/expired.span.mp4'), LEFT)).toBeLessThan(60);
+    expect((await greys(at('assets/expired.span.mp4'), LEFT))[0]).toBeLessThan(60);
   });
 
   it('wipes light lettering on a dark page too', async () => {

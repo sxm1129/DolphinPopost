@@ -160,9 +160,18 @@ const releaseIfMatches = async (rt: Runtime, file: string, pid: number, token: s
 
 const textOf = async (rt: Runtime, file: string): Promise<string | null> => rt.fs.readText(file).catch(() => null);
 
+const parseLockState = (text: string): LockState | null => {
+  try {
+    const data: unknown = JSON.parse(text);
+    return isObject(data) ? (data as unknown as LockState) : null;
+  } catch {
+    return null;
+  }
+};
+
 /**
  * Moves a stale lock file aside under a unique name, verifies its content still matches what was judged stale,
- * and restores it if another process replaced it in between. Returns true only when the stale file was removed.
+ * and restores it only if another live process replaced it in between. Returns true only when the stale file was removed.
  */
 const removeIfUnchanged = async (rt: Runtime, file: string, expected: string): Promise<boolean> => {
   const install = rt.install;
@@ -173,8 +182,8 @@ const removeIfUnchanged = async (rt: Runtime, file: string, expected: string): P
   try {
     const taken = await textOf(rt, moved);
     if (taken === expected) return true;
-    if (taken !== null) {
-      // Another process replaced `file` before rename ran; restore it without overwriting anything newer.
+    if (taken !== null && isLockLive(rt, parseLockState(taken))) {
+      // Another live process replaced `file` before rename ran; restore it without overwriting anything newer.
       let restored = false;
       for (let retry = 0; retry < 5; retry += 1) {
         if (await install.createExclusive(file, taken).catch(() => false)) {
@@ -198,9 +207,9 @@ const removeIfUnchanged = async (rt: Runtime, file: string, expected: string): P
 };
 
 /**
- * The update lock: one process updates at a time. Taken by creating the file exclusively with a unique owner token.
- * Reclaiming a leftover lock (dead process or older than half an hour) is serialized through a sibling `.reclaim`
- * mutex so concurrent contenders cannot race to delete each other's locks or both claim ownership.
+ * The update lock: one process updates at a time. Taken by creating the file exclusively with a unique owner token,
+ * serialized through the sibling `.reclaim` mutex so contenders cannot race an uncoordinated fast-path lock creation
+ * against stale-lock reclamation (which previously could restore an abandoned token) or both claim ownership.
  */
 export const takeLock = async (rt: Runtime, paths: UpdatePaths): Promise<boolean> => {
   const install = rt.install;
@@ -217,18 +226,6 @@ export const takeLock = async (rt: Runtime, paths: UpdatePaths): Promise<boolean
   try {
     for (let attempt = 0; attempt < MAX_LOCK_ATTEMPTS; attempt += 1) {
       if (await isAlreadyMineLive()) return false;
-      if (!(await rt.fs.stat(reclaimPath))) {
-        if (await install.createExclusive(paths.lock, mine)) {
-          if (!(await rt.fs.stat(reclaimPath)) && (await matchesToken(rt, paths.lock, install.pid, token))) {
-            setHeldToken(install, paths.lock, token);
-            return true;
-          }
-          // A reclaim began concurrently or the lock changed: remove only our own token-matched lock and retry.
-          await releaseIfMatches(rt, paths.lock, install.pid, token);
-          await wait(rt, 10 * (attempt + 1));
-          continue;
-        }
-      }
       if (await lockHolder(rt, paths)) return false;
 
       const reclaimToken = rt.randomUUID();
@@ -270,6 +267,7 @@ export const takeLock = async (rt: Runtime, paths: UpdatePaths): Promise<boolean
             setHeldToken(install, paths.lock, token);
             return true;
           }
+          await releaseIfMatches(rt, paths.lock, install.pid, token);
           return false;
         }
         if (await lockHolder(rt, paths)) return false;

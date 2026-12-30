@@ -6,7 +6,7 @@
 import { Parser } from 'htmlparser2';
 import { msg } from '../i18n';
 
-const BLOCKED = new Set(['script', 'iframe', 'object', 'embed']);
+const BLOCKED = new Set(['script', 'iframe', 'object', 'embed', 'applet', 'form']);
 const VOID = new Set([
   'area',
   'base',
@@ -28,7 +28,8 @@ const SAFE_DATA_IMAGE = /^data:image\/(?:png|jpeg|jpg|gif|webp);/i;
 const SAFE_CSS_DATA_URL =
   /^data:(?:image\/(?:png|jpeg|jpg|gif|webp)|font\/(?:woff2?|ttf|otf|eot)|application\/(?:font-woff2?|x-font-(?:ttf|otf|woff)|vnd\.ms-fontobject));/i;
 const EXTERNAL_URL = /^(https?:)?\/\//i;
-const URL_ATTRS = new Set(['src', 'href', 'xlink:href', 'formaction', 'action', 'poster']);
+const ACTIVE_ATTRS = new Set(['srcdoc', 'formaction', 'action']);
+const URL_ATTRS = new Set(['src', 'href', 'xlink:href', 'poster']);
 
 const normalizeUrl = (raw: string): string => raw.replace(/[\u0000-\u0020\u007f]+/g, '');
 const isUnsafeUrl = (raw: string): boolean => {
@@ -451,7 +452,7 @@ const attributes = (attribs: Record<string, string>): string => {
   let out = '';
   for (const [name, raw] of Object.entries(attribs)) {
     const lower = name.toLowerCase();
-    if (lower.startsWith('on')) continue;
+    if (lower.startsWith('on') || ACTIVE_ATTRS.has(lower)) continue;
     if (lower === 'srcset') {
       const cleaned = cleanSrcset(raw);
       if (cleaned) out += ` ${name}="${escapeAttr(cleaned)}"`;

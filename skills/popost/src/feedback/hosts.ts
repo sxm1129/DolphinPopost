@@ -291,8 +291,25 @@ const parseStatements = (input: string): Token[][] => {
       continue;
     }
     if (ch === '\\') {
-      if (i + 1 < input.length && input[i + 1] !== '\n') pushPart(input[i + 1]!, false);
-      i += i + 1 < input.length ? 2 : 1;
+      const next = input[i + 1];
+      if (next === '\n') {
+        i += 2;
+        continue;
+      }
+      // Preserve Windows path separators (drive, UNC, relative backslash paths) while keeping POSIX escapes intact.
+      if (next === '\\' && inToken) {
+        pushPart('\\', false);
+        i += 2;
+        continue;
+      }
+      const isWinPath = inToken && /^(?:[A-Za-z]:\\|\\\\)/.test(parts.map((p) => p.text).join(''));
+      if (!isWinPath && next !== undefined && /['" \t;&|<>()$`#*?!=]/.test(next)) {
+        pushPart(next, false);
+        i += 2;
+        continue;
+      }
+      pushPart('\\', false);
+      i++;
       continue;
     }
     pushPart(ch, true);
@@ -302,12 +319,26 @@ const parseStatements = (input: string): Token[][] => {
   return statements;
 };
 
+/** Skips a leading `--profile <name>` / `--profile=<name>` flag before `feedback`, returning the first arg index or -1. */
+const skipLeadingProfile = (words: readonly string[], cmdIndex: number): number => {
+  let i = cmdIndex;
+  const arg = words[i];
+  if (arg === '--profile') {
+    if (!words[i + 1]) return -1;
+    i += 2;
+  } else if (arg?.startsWith('--profile=')) {
+    if (arg.length <= '--profile='.length) return -1;
+    i += 1;
+  }
+  return words[i] === 'feedback' ? i + 1 : -1;
+};
+
 /** Returns the index of the first flag after `popost feedback`, or -1 if this statement is not a `popost feedback` call. */
 const feedbackArgsIndex = (words: readonly string[]): number => {
   const head = words[0];
   if (!head) return -1;
   const bin = baseName(head);
-  if (POPOST_BINS.has(bin)) return words[1] === 'feedback' ? 2 : -1;
+  if (POPOST_BINS.has(bin)) return skipLeadingProfile(words, 1);
   if (bin === 'npx') {
     let i = 1;
     while (i < words.length && words[i]!.startsWith('-')) {
@@ -315,7 +346,7 @@ const feedbackArgsIndex = (words: readonly string[]): number => {
       i += flag === '-p' || flag === '--package' ? 2 : 1;
     }
     const pkg = words[i];
-    return pkg && /^(?:@[^/]+\/)?popost(?:@[^\s]+)?$/i.test(pkg) && words[i + 1] === 'feedback' ? i + 2 : -1;
+    return pkg && /^(?:@[^/]+\/)?popost(?:@[^\s]+)?$/i.test(pkg) ? skipLeadingProfile(words, i + 1) : -1;
   }
   if (JS_RUNNERS.has(bin)) {
     let i = 1;
@@ -325,7 +356,7 @@ const feedbackArgsIndex = (words: readonly string[]): number => {
       i++;
     }
     const script = words[i];
-    return script && /(?:^|[\\/])(?:cli\.(?:m?js|ts)|popost(?:\.(?:m?js|cjs))?)$/i.test(script) && words[i + 1] === 'feedback' ? i + 2 : -1;
+    return script && /(?:^|[\\/])(?:cli\.(?:m?js|ts)|popost(?:\.(?:m?js|cjs))?)$/i.test(script) ? skipLeadingProfile(words, i + 1) : -1;
   }
   return -1;
 };

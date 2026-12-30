@@ -95,6 +95,8 @@ describe('the hosted sound analysis', () => {
     const wallet = new Wallet(6);
     const first = await runAnalysis(rt, sound(30), wallet);
     expect(first.status).toBe('failed');
+    expect(first.id).toBe('sa-1');
+    expect(first.chargedCredits).toBeUndefined();
     expect(runCalls).toBe(3);
     expect(wallet.spent).toBe(6);
     expect(wallet.left).toBe(0);
@@ -128,6 +130,8 @@ describe('the hosted sound analysis', () => {
     const wallet = new Wallet(6);
     const first = await runAnalysis(rt, sound(30), wallet);
     expect(first.status).toBe('failed');
+    expect(first.id).toBe('sa-1');
+    expect(first.chargedCredits).toBeUndefined();
     expect(first.why).toContain('still running after 5 min');
     expect(wallet.spent).toBe(6);
     expect(wallet.left).toBe(0);
@@ -136,6 +140,60 @@ describe('the hosted sound analysis', () => {
     expect(second.why).toContain('0 of the --max-credits 6 of this command are left');
     expect(runCalls).toBe(1);
     expect(base.puts).toHaveLength(1);
+  });
+
+  it('preserves job id and server-reported chargedCredits on poll timeout and avoids fabricating credits on non-terminal state', async () => {
+    // Retry after failed job keeps the new job id (sa-2), not the old failed id (sa-old).
+    const retryBase = fakePlatform({ balance: 100, soundAnalysis: RESULT });
+    let startCalls = 0;
+    const retryClock = { t: 0 };
+    const retryRt = createTestRuntime({
+      env: ENV,
+      now: () => new Date(retryClock.t),
+      sleep: async () => { retryClock.t += 6 * 60_000; },
+      fetchHandler: async (request) => {
+        const pathname = new URL(request.url).pathname;
+        if (request.method === 'POST' && pathname.endsWith('/sound-analyses')) {
+          startCalls += 1;
+          return Response.json({
+            success: true,
+            data: startCalls === 1
+              ? { id: 'sa-old', state: 'failed', uploadUrl: null }
+              : { id: 'sa-2', state: 'created', uploadUrl: null },
+            error: null,
+          });
+        }
+        if (pathname.endsWith('/run')) {
+          return Response.json({ success: true, data: { id: 'sa-2', state: 'running', seconds: 30, chargedCredits: 6, failure: null, result: null }, error: null });
+        }
+        if (request.method === 'GET' && pathname.endsWith('/sound-analyses/sa-2')) {
+          return Response.json({ success: true, data: { id: 'sa-2', state: 'running', seconds: 30, chargedCredits: 6, failure: null, result: null }, error: null });
+        }
+        return retryBase.handler(request);
+      },
+    });
+    const retryWallet = new Wallet(6);
+    const timedOut = await runAnalysis(retryRt, sound(30), retryWallet);
+    expect(timedOut).toMatchObject({ status: 'failed', id: 'sa-2', chargedCredits: 6 });
+    expect([retryWallet.spent, retryWallet.left]).toEqual([6, 0]);
+
+    const pendingBase = fakePlatform({ balance: 100, soundAnalysis: RESULT });
+    const pendingRt = createTestRuntime({
+      env: ENV,
+      sleep: async () => undefined,
+      fetchHandler: async (request) => {
+        if (new URL(request.url).pathname.endsWith('/run')) {
+          return Response.json({ success: true, data: { id: 'sa-pending', state: 'pending', seconds: 30, failure: null, result: null }, error: null });
+        }
+        return pendingBase.handler(request);
+      },
+    });
+    const pendingWallet = new Wallet(6);
+    const pending = await runAnalysis(pendingRt, sound(30), pendingWallet);
+    expect(pending.status).toBe('failed');
+    expect(pending.id).toBe('sa-pending');
+    expect(pending.chargedCredits).toBeUndefined();
+    expect([pendingWallet.spent, pendingWallet.left]).toEqual([6, 0]);
   });
 
   it('releases the wallet reservation on an explicit 4xx run refusal and after a failed upload', async () => {

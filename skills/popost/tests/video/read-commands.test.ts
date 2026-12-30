@@ -7,6 +7,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDiskRuntime, type DiskRuntime } from '../../src/testing/disk';
 import { runCli } from '../../src/testing/memory';
+import { removeOldPictures } from '../../src/video/commands/read';
 import { runFfmpegOk } from '../../src/video/media/ffmpeg';
 import { ffmpegReady } from './read-clips';
 
@@ -145,5 +146,28 @@ describe.skipIf(!ok)('popost video: the reading commands', () => {
   it('the command list names the reading commands', async () => {
     const help = await runCli(rt, ['video', '--help']);
     for (const name of ['measure', 'text', 'transcript', 'describe', 'compare', 'draft', 'synth']) expect(help.stdout).toContain(name);
+  });
+});
+
+describe('removeOldPictures', () => {
+  let localRt: DiskRuntime;
+  beforeAll(async () => { localRt = await createDiskRuntime(); });
+  afterAll(() => localRt.cleanup());
+
+  it('removes stale shot frames, part sheets and transitions while keeping unrelated files', async () => {
+    const out = localRt.path.join(localRt.dir, 'desc');
+    const keep = ['shots/01.md', 'shots/notes.jpg', 'shots/01-part-extra.jpg', 'shots/custom-01-part-02.jpg', 'shots/01-part-02.png', 'shots/01-part-02.jpg.bak', 'shots/part-01.jpg'];
+    const stale = ['shots/01-frames.jpg', 'shots/01-part-02.jpg', 'shots/03-part-01.jpg', 'shots/12-part-100.jpg', 'transitions/02.jpg'];
+    for (const rel of [...keep, ...stale]) {
+      const full = localRt.path.join(out, rel);
+      await localRt.fs.mkdir(localRt.path.dirname(full));
+      await localRt.fs.writeFile(full, 'x');
+    }
+
+    await removeOldPictures(localRt, out);
+
+    for (const rel of stale) expect(await localRt.fs.stat(localRt.path.join(out, rel)), rel).toBeNull();
+    expect(await localRt.fs.stat(localRt.path.join(out, 'transitions'))).toBeNull();
+    for (const rel of keep) expect(await localRt.fs.stat(localRt.path.join(out, rel)), rel).not.toBeNull();
   });
 });

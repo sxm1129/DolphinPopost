@@ -102,8 +102,12 @@ describe('locate', () => {
       await fsp.writeFile(nodePath.join(tpl, 'references', 'ok.md'), 'ok');
       const escapeLink = nodePath.join(tpl, 'references', 'escape.md');
       const escapeDir = nodePath.join(tpl, 'references', 'escape-dir');
+      const danglingLink = nodePath.join(tpl, 'references', 'dangling.md');
+      const danglingDir = nodePath.join(tpl, 'references', 'dangling-dir');
       await fsp.symlink(secret, escapeLink);
       await fsp.symlink(outside, escapeDir);
+      await fsp.symlink(nodePath.join(outside, 'missing-target.md'), danglingLink);
+      await fsp.symlink(nodePath.join(outside, 'missing-dir'), danglingDir);
       await fsp.writeFile(
         nodePath.join(tpl, 'TEMPLATE.md'),
         [
@@ -115,6 +119,8 @@ describe('locate', () => {
           '[trav](../outside/credentials.json)',
           '[sym](references/escape.md)',
           '[symdir](references/escape-dir/credentials.json)',
+          '[dangling](references/dangling.md)',
+          '[danglingdir](references/dangling-dir/file.md)',
           '[http](http://example.com/a.md)',
           '[https](https://example.com/b.md)',
           '[data](data:text/plain,hello)',
@@ -145,9 +151,12 @@ describe('locate', () => {
         { path: nodePath.join(tpl, 'references', 'ok.md'), exists: true },
         { path: nodePath.join(tpl, 'references', 'missing.md'), exists: false },
       ]);
+      expect(located.missingRefs).toEqual([nodePath.join(tpl, 'references', 'missing.md')]);
       expect(probed).not.toContain(secret);
       expect(probed).not.toContain(escapeLink);
       expect(probed).not.toContain(nodePath.join(escapeDir, 'credentials.json'));
+      expect(probed).not.toContain(danglingLink);
+      expect(probed).not.toContain(nodePath.join(danglingDir, 'file.md'));
       expect(probed.some((p) => p.includes('outside'))).toBe(false);
     } finally {
       await rt.cleanup();

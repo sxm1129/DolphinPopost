@@ -103,9 +103,32 @@ export function LayerInstructions({ job, plan }: { job: JobRecord; plan: JobPlan
   );
 }
 
+/** Mirrors server resolveEditTargetAssets so the preview shows only assets sent to MaaS. */
+function resolveEditTargetAssets(job: Pick<JobRecord, 'assets' | 'recipe'>): JobAsset[] {
+  const byId = new Map<string, JobAsset>((job.assets ?? []).map((a) => [a.id, a]));
+  const seen = new Set<string>();
+  const out: JobAsset[] = [];
+  if (job.recipe && job.recipe.layers.length > 0) {
+    for (const layer of job.recipe.layers) {
+      for (const id of layer.refAssetIds) {
+        const asset = byId.get(id);
+        if (asset && !seen.has(asset.id)) {
+          seen.add(asset.id);
+          out.push(asset);
+        }
+      }
+    }
+  }
+  if (out.length === 0) {
+    const legacy = job.assets?.find((a) => a.role === 'person_image');
+    if (legacy) out.push(legacy);
+  }
+  return out;
+}
+
 export function SourceEditCostReview({ job, plan, model, resolution }: { job: JobRecord; plan: JobPlan; model: string; resolution?: JobRecord['models']['videoResolution'] }) {
   const source = job.assets?.find(a => a.role === 'ref_clip');
-  const targets = (job.assets ?? []).filter(a => a.role === 'person_image' || a.role === 'layer_ref_image');
+  const targets = resolveEditTargetAssets(job);
   const layers = job.recipe?.layers ?? [];
   const labelForTarget = (asset: JobAsset) => {
     const matched = layers.filter(l => l.refAssetIds.includes(asset.id)).map(l => l.label).filter(Boolean);

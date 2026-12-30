@@ -55,8 +55,8 @@ export const isLongAnimation = (m: Measure, k: number): boolean => {
 };
 
 const isNewPicture = (xs: readonly Sample[], i: number): boolean => {
-  const v = xs[i]?.v ?? 0;
-  return i > 0 && v >= NEW_PICTURE && (xs[i - 1]?.v ?? 0) <= QUIET && v >= STANDS_OUT * (xs[i + 1]?.v ?? 0);
+  const v = xs[i]?.v ?? 0, prev = xs[i - 1], next = xs[i + 1];
+  return i > 0 && prev !== undefined && next !== undefined && v >= NEW_PICTURE && prev.v <= QUIET && v >= STANDS_OUT * next.v;
 };
 
 /** The runs of moving samples; the sample in which a new picture stands at once is no movement and ends the run before it. */

@@ -18,13 +18,34 @@ const inside = (text: string, tag: string): string =>
     .filter(Boolean)
     .join('\n\n');
 
-/** The text without a block the app put in: to its last closing tag, since a summary may quote the tag itself. */
+/** Strips matched `<tag>...</tag>` blocks (supporting nested and repeatable tags) without swallowing text around unclosed tags. */
 const without = (text: string, tag: string): string => {
-  const start = text.search(new RegExp(`<${tag}[\\s>]`));
-  if (start < 0) return text;
-  const close = `</${tag}>`;
-  const end = text.lastIndexOf(close);
-  return end < start ? text.slice(0, start) : text.slice(0, start) + text.slice(end + close.length);
+  const tokenRe = new RegExp(`</${tag}\\s*>|<${tag}(?:\\s[^>]*)?>`, 'g');
+  const openStarts: number[] = [];
+  const ranges: [number, number][] = [];
+  for (const match of text.matchAll(tokenRe)) {
+    const token = match[0];
+    const start = match.index ?? 0;
+    if (token.startsWith('</')) {
+      const openStart = openStarts.pop();
+      if (openStart !== undefined) ranges.push([openStart, start + token.length]);
+    } else {
+      openStarts.push(start);
+    }
+  }
+  if (ranges.length === 0) return text;
+  ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  let out = '';
+  let cursor = 0;
+  for (const [start, end] of ranges) {
+    if (start < cursor) {
+      if (end > cursor) cursor = end;
+      continue;
+    }
+    out += text.slice(cursor, start);
+    cursor = end;
+  }
+  return out + text.slice(cursor);
 };
 
 const textOf = (content: unknown): string => {
@@ -34,6 +55,7 @@ const textOf = (content: unknown): string => {
 };
 
 const SUMMARY_TAGS = ['cb_summary', 'conversation_history_summary'] as const;
+const SUMMARY_OPEN = SUMMARY_TAGS.map((tag) => new RegExp(`<${tag}[\\s>]`));
 const AFTER_SUMMARY = /^Please continue with the conversation based on the summarized context/;
 
 export const workbuddyWords = (line: Line): string | undefined => {
@@ -43,7 +65,7 @@ export const workbuddyWords = (line: Line): string | undefined => {
   const words = inside(own, 'user_query');
   if (words) return words;
   const plain = ['system-reminder', 'image_local_path'].reduce(without, own).trim();
-  return own !== raw || AFTER_SUMMARY.test(plain) ? undefined : plain || undefined;
+  return own !== raw || SUMMARY_OPEN.some((re) => re.test(own)) || AFTER_SUMMARY.test(plain) ? undefined : plain || undefined;
 };
 
 export const antigravityWords = (line: Line): string | undefined => {

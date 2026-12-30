@@ -261,12 +261,14 @@ const transcript = command(
   videoTitle,
 );
 
+const OLD_SHOT_PART = /^\d+-part-\d+\.jpg$/;
+
 /** Pictures an earlier describe wrote into the same directory, which this one's may not replace (a shot or a transition fewer). */
-const removeOldPictures = async (rt: Runtime, dir: string): Promise<void> => {
+export const removeOldPictures = async (rt: Runtime, dir: string): Promise<void> => {
   await rt.fs.rm(rt.path.join(dir, 'transitions'));
   const shots = rt.path.join(dir, 'shots');
   const names = (await rt.fs.stat(shots))?.isDirectory ? await rt.fs.readdir(shots) : [];
-  for (const name of names.filter((n) => n.endsWith('-frames.jpg'))) await rt.fs.rm(rt.path.join(shots, name));
+  for (const name of names.filter((n) => n.endsWith('-frames.jpg') || OLD_SHOT_PART.test(n))) await rt.fs.rm(rt.path.join(shots, name));
 };
 
 /**

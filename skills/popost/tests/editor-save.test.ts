@@ -79,6 +79,31 @@ describe('sanitizeHtml', () => {
   it('escapes text, closes void elements and keeps SVG self-closing tags', () => {
     expect(sanitizeHtml('<p>a &amp; b &lt; c</p><br><svg><path d="M0"/></svg>')).toBe('<p>a &amp; b &lt; c</p><br/><svg><path d="M0"></path></svg>');
   });
+
+  it('[Batch 8a] strips all validateSource-forbidden tags and active attrs (form, applet, base, meta[http-equiv], srcdoc, formaction, action)', () => {
+    const dirty =
+      '<div class="slide">' +
+      '<form action="/submit"><input name="x"><button>go</button></form>' +
+      '<form/><applet code="Evil.class">fallback</applet>' +
+      '<embed src="x.swf"><object data="x.swf">obj</object><iframe src="x.html">fr</iframe><script>1</script>' +
+      '<base href="/"><meta http-equiv="Refresh" content="0"><meta http-equiv="content-security-policy" content="default-src *">' +
+      '<div srcdoc="<script>1</script>" ONCLICK="bad()" action="/local" formaction="/local">kept</div>' +
+      '<p SRCDOC="">empty-attr</p><p srcdoc>bool-attr</p>' +
+      '<a href="javascript:x()" poster="data:text/html,hi">link</a>' +
+      '<svg><a xlink:href="vbscript:x()"><text>ok</text></a></svg>' +
+      '</div>';
+    const clean = sanitizeHtml(dirty);
+    expect(clean).not.toMatch(/<\/?(?:script|iframe|object|embed|applet|base|form)\b|http-equiv|\bsrcdoc\b|\bformaction\b|\baction\b|\bonclick\b|javascript:|vbscript:|data:text\/html/i);
+    expect(clean).toContain('<div>kept</div>');
+    expect(clean).toContain('<p>empty-attr</p>');
+    expect(clean).toContain('<p>bool-attr</p>');
+    expect(clean).toContain('<a>link</a>');
+    expect(clean).toContain('<text>ok</text>');
+
+    // An unclosed <form> closes at its parent container without swallowing following siblings.
+    const unclosed = sanitizeHtml('<div><form><input name="a"><p>inside</p></div><p>after</p>');
+    expect(unclosed).toBe('<div></div><p>after</p>');
+  });
 });
 
 describe('previewHtml', () => {

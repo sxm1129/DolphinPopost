@@ -410,6 +410,98 @@ describe('Wave 1 UI/UE/UX regressions', () => {
     expect(container.textContent).toContain('目标图 · 未上传');
   });
 
+  it('mirrors server resolveEditTargetAssets in SourceEditCostReview for multi-layer, single-layer, missing-ref, and legacy jobs', () => {
+    const basePlan = {
+      referenceDurationSec: 8,
+      shotCount: 1,
+      hasSplitScreen: false,
+      anchorPrompt: '',
+      beats: [],
+      shots: [{ id: 'source-edit', kind: 'host_talk' as const, seconds: 8, aspect: '9:16' as const, prompt: '替换' }],
+    };
+    const assets = [
+      { id: 'clip-1', jobId: 'job-w1', role: 'ref_clip' as const, filename: 'trim.mp4', relPath: 'inputs/ref-clip.mp4', mime: 'video/mp4', sizeBytes: 100, url: '/clip.mp4', createdAt: 't1' },
+      { id: 'orphan-person', jobId: 'job-w1', role: 'person_image' as const, filename: 'old-host.png', relPath: 'inputs/old-host.png', mime: 'image/png', sizeBytes: 100, url: '/old-host.png', createdAt: 't2' },
+      { id: 'orphan-layer', jobId: 'job-w1', role: 'layer_ref_image' as const, filename: 'orphan-cup.png', relPath: 'inputs/layers/orphan.png', mime: 'image/png', sizeBytes: 100, url: '/orphan.png', createdAt: 't3' },
+      { id: 'active-person', jobId: 'job-w1', role: 'person_image' as const, filename: 'active-host.png', relPath: 'inputs/active-host.png', mime: 'image/png', sizeBytes: 100, url: '/active-host.png', createdAt: 't4' },
+      { id: 'active-cup', jobId: 'job-w1', role: 'layer_ref_image' as const, filename: 'active-cup.png', relPath: 'inputs/layers/active-cup.png', mime: 'image/png', sizeBytes: 100, url: '/active-cup.png', createdAt: 't5' },
+    ];
+
+    // 1. Multi-layer recipe: follows layer/refAssetIds order, deduplicates shared IDs, excludes unreferenced assets
+    const multiRecipe = createRecipeForPreset('portrait_and_product');
+    multiRecipe.multiLayerStrategy = 'layered_mux';
+    multiRecipe.layers = [
+      { id: 'layer-product', kind: 'product_handheld', label: '商品层', zOrder: 30, refAssetIds: ['active-cup', 'active-person'], instruction: '换杯' },
+      { id: 'layer-person', kind: 'person_head', label: '主播层', zOrder: 20, refAssetIds: ['active-person'], instruction: '换人' },
+    ];
+    act(() =>
+      root.render(createElement(SourceEditCostReview, {
+        job: makeJob({ recipe: multiRecipe, assets }),
+        plan: { ...basePlan, layerStrategyResolved: 'layered_mux', layerPrompts: { 'layer-product': '换杯', 'layer-person': '换人' } },
+        model: 'provider/vid-1',
+      })),
+    );
+    expect(Array.from(container.querySelectorAll<HTMLImageElement>('img.wb-thumb-preview'), (img) => img.getAttribute('src'))).toEqual([
+      '/active-cup.png?v=t5',
+      '/active-host.png?v=t4',
+    ]);
+    expect(container.textContent).toContain('目标参考图（共 2 张）');
+    expect(container.textContent).not.toContain('old-host.png');
+    expect(container.textContent).not.toContain('orphan-cup.png');
+
+    // 2. Single-layer recipe: includes only referenced asset, ignores unreferenced person_image & layer_ref_image
+    const singleRecipe = createRecipeForPreset('product_swap');
+    singleRecipe.layers = [
+      { id: 'layer-only', kind: 'product_handheld', label: '商品层', zOrder: 30, refAssetIds: ['active-cup'], instruction: '换杯' },
+    ];
+    act(() =>
+      root.render(createElement(SourceEditCostReview, {
+        job: makeJob({ recipe: singleRecipe, assets }),
+        plan: basePlan,
+        model: 'provider/vid-1',
+      })),
+    );
+    expect(Array.from(container.querySelectorAll<HTMLImageElement>('img.wb-thumb-preview'), (img) => img.getAttribute('src'))).toEqual([
+      '/active-cup.png?v=t5',
+    ]);
+    expect(container.textContent).not.toContain('old-host.png');
+    expect(container.textContent).not.toContain('active-host.png');
+    expect(container.textContent).not.toContain('orphan-cup.png');
+
+    // 3. Recipe with dangling refAssetIds falls back to first person_image only
+    const danglingRecipe = createRecipeForPreset('product_swap');
+    danglingRecipe.layers = [
+      { id: 'layer-dangling', kind: 'product_handheld', label: '商品层', zOrder: 30, refAssetIds: ['missing-id'], instruction: '换杯' },
+    ];
+    act(() =>
+      root.render(createElement(SourceEditCostReview, {
+        job: makeJob({ recipe: danglingRecipe, assets }),
+        plan: basePlan,
+        model: 'provider/vid-1',
+      })),
+    );
+    expect(Array.from(container.querySelectorAll<HTMLImageElement>('img.wb-thumb-preview'), (img) => img.getAttribute('src'))).toEqual([
+      '/old-host.png?v=t2',
+    ]);
+    expect(container.textContent).not.toContain('active-host.png');
+    expect(container.textContent).not.toContain('orphan-cup.png');
+
+    // 4. Absent recipe falls back to first person_image only (never extra person_image or layer_ref_image)
+    act(() =>
+      root.render(createElement(SourceEditCostReview, {
+        job: makeJob({ recipe: undefined, assets }),
+        plan: basePlan,
+        model: 'provider/vid-1',
+      })),
+    );
+    expect(Array.from(container.querySelectorAll<HTMLImageElement>('img.wb-thumb-preview'), (img) => img.getAttribute('src'))).toEqual([
+      '/old-host.png?v=t2',
+    ]);
+    expect(container.textContent).not.toContain('active-host.png');
+    expect(container.textContent).not.toContain('active-cup.png');
+    expect(container.textContent).not.toContain('orphan-cup.png');
+  });
+
   it('keeps SidebarJobs create menu open across Safari/Firefox blur(relatedTarget=null) on click while closing on Escape and outside click', () => {
     const onCreate = vi.fn();
     const job = makeJob({ id: 'j-menu', title: '菜单测试' });
@@ -489,5 +581,75 @@ describe('Wave 1 UI/UE/UX regressions', () => {
     } finally {
       outsideBtn.remove();
     }
+  });
+
+  it('does not latch SidebarJobs pointerInsideSplitRef on right-click, Ctrl+click, contextmenu, or window blur', () => {
+    const job = makeJob({ id: 'j-menu-latch', title: '菜单防锁测试' });
+    act(() =>
+      root.render(
+        createElement(SidebarJobs, {
+          jobs: [job],
+          activeJobId: 'j-menu-latch',
+          onSelect: vi.fn(),
+          onCreate: vi.fn(),
+          onDelete: vi.fn(),
+        }),
+      ),
+    );
+    const toggleBtn = container.querySelector<HTMLButtonElement>('.wb-split-toggle')!;
+    const openMenuAndGetItem = () => {
+      act(() => toggleBtn.click());
+      return container.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
+    };
+
+    // 1. Right-click (button: 2) does not latch pointerInsideSplitRef
+    let item = openMenuAndGetItem();
+    act(() => {
+      item.dispatchEvent(new MouseEvent('pointerdown', { button: 2, bubbles: true, cancelable: true }));
+      item.dispatchEvent(new MouseEvent('mousedown', { button: 2, bubbles: true, cancelable: true }));
+      item.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    });
+    expect(container.querySelector('[role="menu"]')).toBeNull();
+
+    // 2. macOS Ctrl+click (button: 0, ctrlKey: true) does not latch pointerInsideSplitRef
+    item = openMenuAndGetItem();
+    act(() => {
+      item.dispatchEvent(new MouseEvent('pointerdown', { button: 0, ctrlKey: true, bubbles: true, cancelable: true }));
+      item.dispatchEvent(new MouseEvent('mousedown', { button: 0, ctrlKey: true, bubbles: true, cancelable: true }));
+      item.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    });
+    expect(container.querySelector('[role="menu"]')).toBeNull();
+
+    // 3. contextmenu clears latched pointerInsideSplitRef even if a child stops bubbling
+    item = openMenuAndGetItem();
+    const stopBubble = (e: Event) => e.stopPropagation();
+    item.addEventListener('contextmenu', stopBubble);
+    try {
+      act(() => {
+        item.dispatchEvent(new MouseEvent('mousedown', { button: 0, bubbles: true, cancelable: true }));
+        item.dispatchEvent(new MouseEvent('contextmenu', { button: 2, bubbles: true, cancelable: true }));
+        item.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+      });
+      expect(container.querySelector('[role="menu"]')).toBeNull();
+    } finally {
+      item.removeEventListener('contextmenu', stopBubble);
+    }
+
+    // 4. window blur clears latched pointerInsideSplitRef
+    item = openMenuAndGetItem();
+    act(() => {
+      item.dispatchEvent(new MouseEvent('mousedown', { button: 0, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new Event('blur'));
+      item.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    });
+    expect(container.querySelector('[role="menu"]')).toBeNull();
+
+    // 5. Primary left-click mousedown still protects against focusout(relatedTarget=null)
+    item = openMenuAndGetItem();
+    act(() => {
+      item.dispatchEvent(new MouseEvent('mousedown', { button: 0, bubbles: true, cancelable: true }));
+      item.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    });
+    expect(container.querySelector('[role="menu"]')).not.toBeNull();
   });
 });

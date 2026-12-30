@@ -100,6 +100,20 @@ describe('the check', () => {
     } catch (error) {
       expect(String(error)).not.toContain('s3cr3t');
     }
+    for (const [raw, kept, secrets] of [
+      ['https://user:p@ss@169.254.169.254/npm?token=qsec#frag', 'https://169.254.169.254/npm', ['user:', 'p@ss', 'ss@', 'qsec', 'token=', 'frag']],
+      ['http://user:p@ss@mirror.example:badport/npm?token=qsec#frag', 'http://[REDACTED]@mirror.example:badport/npm', ['user:', 'p@ss', 'ss@', 'qsec', 'token=', 'frag']],
+      ['not-a-url?token=qsec#frag', 'not-a-url', ['qsec', 'token=', 'frag']],
+    ] as const) {
+      try {
+        await registryUrl(machine({ env: { npm_config_registry: raw } }).rt);
+        expect.unreachable('expected invalid registry error');
+      } catch (error) {
+        const text = String(error);
+        expect(text).toContain(kept);
+        for (const secret of secrets) expect(text).not.toContain(secret);
+      }
+    }
     const badFile = machine({ files: { [`${HOME}/.npmrc`]: 'registry = http://insecure.example/npm/\n' } });
     await expect(registryUrl(badFile.rt)).rejects.toThrow(/\.npmrc registry.*http:\/\/insecure\.example\/npm/);
     await expect(fetchLatestRelease(badFile.rt)).rejects.toThrow(/http:\/\/insecure\.example\/npm/);

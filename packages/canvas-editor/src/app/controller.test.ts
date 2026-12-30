@@ -779,7 +779,7 @@ describe('loadDocument race safety', () => {
     expect(store.saves.at(-1)!.rev).toBe('20');
 
     // Stale rejection after a newer load must not flip docState to error.
-    const r3 = c.reload();
+    const r3 = c.start();
     const r4 = c.reload();
     resolvers[3]!.resolve({ content: DOC.replace('Hello', 'Latest'), rev: '22', name: 'Latest', path: 'p1.html' });
     await r4;
@@ -787,6 +787,117 @@ describe('loadDocument race safety', () => {
     await r3;
     expect(c.getSnapshot()).toMatchObject({ docState: 'ready', name: 'Latest' });
     expect(c.index().source).toContain('Latest');
+  });
+
+  it('serializes reload() and save() so saves are not discarded and stale saves do not overwrite reload', async () => {
+    // 1. reload() called during an in-flight save waits for the save to settle before calling store.load().
+    const { c, store } = await setup({ mode: 'local' });
+    let releaseSave!: () => void;
+    store.saveGate = new Promise((r) => (releaseSave = r));
+    const loadSpy = vi.spyOn(store, 'load');
+    const title = idByAttr(c, 'title');
+    c.apply({ kind: 'setStyle', id: title, props: { color: 'blue' } });
+    const saveP = c.save();
+    const reloadP = c.reload();
+    await flush();
+    expect(loadSpy).not.toHaveBeenCalled();
+    releaseSave();
+    await Promise.all([saveP, reloadP]);
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(store.content).toContain('blue');
+    expect(c.index().source).toContain('blue');
+    expect(c.getSnapshot()).toMatchObject({ saveState: 'saved', conflict: false });
+    // Post-reload save carries rev '2' (the save response was not discarded).
+    store.saveGate = null;
+    c.apply({ kind: 'setStyle', id: idByAttr(c, 'title'), props: { color: 'green' } });
+    await c.save();
+    expect(store.saves.at(-1)!.rev).toBe('2');
+
+    // 2. save() queued while reload() is in flight waits and does not send the stale pre-reload document.
+    const env2 = await setup({ mode: 'local' });
+    let releaseLoad!: () => void;
+    env2.store.content = DOC.replace('Hello', 'Remote');
+    env2.store.rev = '7';
+    env2.store.load = async () => {
+      await new Promise<void>((r) => (releaseLoad = r));
+      return { content: env2.store.content, rev: env2.store.rev, name: env2.store.name, path: env2.store.path };
+    };
+    env2.c.apply({ kind: 'setStyle', id: idByAttr(env2.c, 'title'), props: { color: 'purple' } });
+    const reload2 = env2.c.reload();
+    const save2 = env2.c.save();
+    await flush();
+    expect(env2.store.saves).toHaveLength(0);
+    releaseLoad();
+    await Promise.all([reload2, save2]);
+    expect(env2.store.saves).toHaveLength(0);
+    expect(env2.c.index().source).toContain('Remote');
+    expect(env2.c.getSnapshot()).toMatchObject({ saveState: 'saved', conflict: false });
+    env2.c.apply({ kind: 'setStyle', id: idByAttr(env2.c, 'title'), props: { color: 'orange' } });
+    await env2.c.save();
+    expect(env2.store.saves.at(-1)!.rev).toBe('7');
+
+    // 3. Concurrent reload() calls are serialized through runSerialized.
+    const env3 = await setup({ mode: 'local' });
+    let activeLoads = 0;
+    let maxActiveLoads = 0;
+    let releaseFirst!: () => void;
+    let calls = 0;
+    env3.store.load = async () => {
+      calls++;
+      activeLoads++;
+      maxActiveLoads = Math.max(maxActiveLoads, activeLoads);
+      if (calls === 1) await new Promise<void>((r) => (releaseFirst = r));
+      activeLoads--;
+      return { content: DOC.replace('Hello', `Load${calls}`), rev: String(10 + calls), name: env3.store.name, path: env3.store.path };
+    };
+    const rA = env3.c.reload();
+    const rB = env3.c.reload();
+    await flush();
+    expect(calls).toBe(1);
+    releaseFirst();
+    await Promise.all([rA, rB]);
+    expect(maxActiveLoads).toBe(1);
+    expect(env3.c.index().source).toContain('Load2');
+  });
+
+  it('runs externalChange() under runSerialized without deadlocking and preserves edits made during load', async () => {
+    // 1. Clean externalChange waits for an in-flight save and reloads cleanly without deadlocking.
+    const { c, store } = await setup({ mode: 'local' });
+    let releaseSave!: () => void;
+    store.saveGate = new Promise((r) => (releaseSave = r));
+    const loadSpy = vi.spyOn(store, 'load');
+    c.apply({ kind: 'setStyle', id: idByAttr(c, 'title'), props: { color: 'blue' } });
+    const saveP = c.save();
+    const extP = c.externalChange();
+    await flush();
+    expect(loadSpy).not.toHaveBeenCalled();
+    releaseSave();
+    await Promise.all([saveP, extP]);
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(c.index().source).toContain('blue');
+    expect(c.getSnapshot()).toMatchObject({ conflict: false, saveState: 'saved' });
+
+    // 2. Edit made while externalChange's store.load() is in flight is preserved as a conflict without clobbering rev.
+    const env2 = await setup({ mode: 'local' });
+    let releaseLoad!: () => void;
+    env2.store.load = async () => {
+      await new Promise<void>((r) => (releaseLoad = r));
+      return { content: DOC.replace('Hello', 'External'), rev: '9', name: env2.store.name, path: env2.store.path };
+    };
+    const ext2 = env2.c.externalChange();
+    await flush();
+    env2.c.apply({ kind: 'setStyle', id: idByAttr(env2.c, 'title'), props: { color: 'teal' } });
+    const queuedSave = env2.c.save();
+    releaseLoad();
+    await Promise.all([ext2, queuedSave]);
+    expect(env2.c.getSnapshot()).toMatchObject({ conflict: true, saveState: 'dirty' });
+    expect(env2.c.index().source).toContain('teal');
+    expect(env2.c.index().source).not.toContain('External');
+    // Queued save saw conflict=true and did not overwrite the external document.
+    expect(env2.store.saves).toHaveLength(0);
+    // Force save still sends pre-external rev '1', not '9'.
+    await env2.c.save({ force: true });
+    expect(env2.store.saves.at(-1)).toMatchObject({ rev: '1', force: true });
   });
 });
 

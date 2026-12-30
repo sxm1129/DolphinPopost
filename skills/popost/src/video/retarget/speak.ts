@@ -133,7 +133,7 @@ export const spokenPrice = async (rt: Runtime, plan: RetargetPlan, dialogue: rea
 export const spokenCost = async (rt: Runtime, plan: RetargetPlan, dialogue: readonly number[] = [], o: { noWordTimes?: boolean } = {}): Promise<WordTimesPlan> => {
   const speech = await spokenPrice(rt, plan, dialogue);
   if (!speaksHosted(rt, plan.voice)) return { items: speech, hear: true };
-  const timing = await wordTimesPlan(rt, spokenLinesOf(plan, dialogue), plan.voice, { ...(o.noWordTimes ? { declined: true } : {}) });
+  const timing = await wordTimesPlan(rt, spokenLinesOf(plan, dialogue), plan.voice, { ...(o.noWordTimes ? { declined: true } : {}), ...(plan.speed !== undefined ? { speed: plan.speed } : {}) });
   return { ...timing, items: [...speech, ...timing.items] };
 };
 

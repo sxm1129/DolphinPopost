@@ -218,26 +218,38 @@ class Controller implements EditorHandle {
 
   async reload(): Promise<void> {
     if (this.snap.editingTextId) this.endTextEdit(false);
-    while (this.savePromise) await this.savePromise;
-    if (this.disposed) return;
-    const pos = this.snap.pages.findIndex((p) => p.id === this.snap.currentPageId);
-    await this.loadDocument(pos < 0 ? 0 : pos);
+    await this.runSerialized(async () => {
+      if (this.disposed) return;
+      if (this.snap.editingTextId) this.endTextEdit(false);
+      const pos = this.snap.pages.findIndex((p) => p.id === this.snap.currentPageId);
+      await this.loadDocument(pos < 0 ? 0 : pos);
+    });
   }
 
   externalChange = async (): Promise<void> => {
-    if (!this.ready) return;
-    while (this.savePromise) await this.savePromise;
-    if (this.disposed || !this.ready) return;
-    if (this.snap.editingTextId || this.idx.source !== this.savedSource) this.set({ conflict: true });
-    else await this.reload();
+    if (!this.ready || this.disposed) return;
+    await this.runSerialized(async () => {
+      if (this.disposed || !this.ready) return;
+      if (this.snap.editingTextId || this.idx.source !== this.savedSource) {
+        this.set({ conflict: true });
+        return;
+      }
+      const pos = this.snap.pages.findIndex((p) => p.id === this.snap.currentPageId);
+      await this.loadDocument(pos < 0 ? 0 : pos, { keepIfDirty: true });
+    });
   };
 
-  /** `keepPage`: page position to keep (reload) or null (first load). */
-  private async loadDocument(keepPage: number | null): Promise<void> {
+  /** `keepPage`: page position to keep (reload) or null (first load). Reload callers hold `runSerialized`. */
+  private async loadDocument(keepPage: number | null, opts: { keepIfDirty?: boolean } = {}): Promise<void> {
     const gen = ++this.loadGen;
+    const isStale = (): boolean => this.disposed || gen !== this.loadGen;
     try {
       const doc = await this.store.load();
-      if (this.disposed || gen !== this.loadGen) return;
+      if (isStale()) return;
+      if (opts.keepIfDirty && (this.snap.editingTextId || this.idx.source !== this.savedSource)) {
+        this.set({ conflict: true });
+        return;
+      }
       const index = parseIndex(doc.content, this.ids);
       const pages = detectPages(index, { ratio: this.params.ratio });
       if (pages.length === 0) throw new Error(ERROR_NO_PAGES);
@@ -266,7 +278,11 @@ class Controller implements EditorHandle {
       });
       this.remount();
     } catch (error) {
-      if (this.disposed || gen !== this.loadGen) return;
+      if (isStale()) return;
+      if (opts.keepIfDirty && (this.snap.editingTextId || this.idx.source !== this.savedSource)) {
+        this.set({ conflict: true });
+        return;
+      }
       this.set({ docState: 'error', error: messageOf(error) });
     }
   }

@@ -81,6 +81,17 @@ describe('what describe did not recover', () => {
     expect(unrecoveredFile(d.unrecovered)).toMatchObject({ version: 1, unrecovered: [{ where: { transition: 3 } }, {}, {}, {}] });
     expect(unrecoveredLine(OWN)).toBe('- shot 03: what the small label under the title says. Why: too small to read in the frames. Assumed instead: left out of the re-make.');
   });
+
+  it('reports no-credits as insufficient credits with actionable recovery, not a missing transcriber', () => {
+    const entry = unrecoveredOf(measure(), { speech: { status: 'no-credits', why: 'it needs 5 credits and the balance is 1' } }).find((u) => u.what === 'what is said');
+    expect(entry?.why).toContain('credits');
+    expect(entry?.why).toContain('it needs 5 credits and the balance is 1');
+    expect(entry?.why).not.toContain('no transcriber');
+    expect(entry?.settle).toContain('--confirm --max-credits');
+    const bare = unrecoveredOf(measure(), { speech: { status: 'no-credits' } }).find((u) => u.what === 'what is said');
+    expect(bare?.why).toBe('the popost.ai account did not have enough credits for the transcription');
+    expect(bare?.why).not.toContain('no transcriber');
+  });
 });
 
 describe('what the reader adds in elements.json', () => {

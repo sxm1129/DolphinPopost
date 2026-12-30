@@ -9,7 +9,7 @@ import { execFile } from 'node:child_process';
 import { mkdtemp, readdir, readFile, rm, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { sha256 } from '../../src/core/util';
 import type { LocalPrograms, Runtime, SelfInstall } from '../../src/runtime';
 import { createDiskRuntime, type DiskRuntime } from '../../src/testing/disk';
@@ -87,6 +87,40 @@ describe('which transcriber hears', () => {
     await prepared(rt);
     await rt.fs.writeFile('/work/a.wav', wav());
     await expect((await commandTranscriber(rt))?.transcribe('/work/a.wav')).rejects.toThrow(/The local transcriber stopped \(exit 1\): it broke.*transcriber remove, then popost video transcriber prepare/);
+  });
+
+  it('rejects non-finite, non-numeric, negative, and inverted word timestamps before toFrames', async () => {
+    const badJsonCases = [
+      '{"language":"en","words":[{"text":"hi","start":1e309,"end":1,"confidence":0.9}]}',
+      '{"language":"en","words":[{"text":"hi","start":0,"end":1e309,"confidence":0.9}]}',
+      '{"language":"en","words":[{"text":"hi","start":-1e309,"end":1,"confidence":0.9}]}',
+      '{"language":"en","words":[{"text":"hi","start":0,"end":1,"confidence":1e309}]}',
+      '{"language":"en","words":[{"text":"hi","start":"0.1","end":0.3,"confidence":0.9}]}',
+      '{"language":"en","words":[{"text":"hi","start":-0.1,"end":0.3,"confidence":0.9}]}',
+      '{"language":"en","words":[{"text":"hi","start":0.5,"end":0.2,"confidence":0.9}]}',
+      '{"language":"en","words":[null]}',
+    ];
+    for (const payload of badJsonCases) {
+      const { rt } = machine({}, async (argv, r) => r.fs.writeFile(argv[3] ?? '', payload));
+      await prepared(rt);
+      await rt.fs.writeFile('/work/a.wav', wav());
+      await expect((await commandTranscriber(rt))?.transcribe('/work/a.wav')).rejects.toThrow(/not \{ language, words \}/);
+    }
+
+    const { rt } = machine({}, async (argv, r) => r.fs.writeFile(argv[3] ?? '', '{}'));
+    await prepared(rt);
+    await rt.fs.writeFile('/work/a.wav', wav());
+    const transcriber = await commandTranscriber(rt);
+    expect(transcriber).toBeDefined();
+    const parseSpy = vi.spyOn(JSON, 'parse').mockReturnValueOnce({
+      language: 'en',
+      words: [{ text: 'hi', start: Number.NaN, end: 0.3, confidence: 0.9 }],
+    });
+    try {
+      await expect(transcriber!.transcribe('/work/a.wav')).rejects.toThrow(/not \{ language, words \}/);
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 });
 

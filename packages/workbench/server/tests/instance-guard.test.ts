@@ -311,3 +311,90 @@ it('[Batch 6d] passes clean sourceClip to track_edit.py only when captionErase i
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+it('[Batch 8a] surfaces track_edit error=failed with sanitized detail instead of misreporting occlusion', async () => {
+  const visionTools = { ...tools, vision: { python: 'python', model: '' } };
+  const manualJob = {
+    workDir: '.',
+    trimStartSec: 0,
+    trimEndSec: 3,
+    editTarget: 'person' as const,
+    anchorStrategy: 'source_edit' as const,
+    editBox: { assetId: 'src', atSec: 0.5, x: .14, y: .15, w: .25, h: .72 },
+    assets: [{ id: 'src', role: 'ref_video' as const }],
+  } as JobRecord;
+  const autoJob = { ...manualJob, editBox: undefined };
+  const run = (job: JobRecord, payload: unknown, portraitEdit = false) =>
+    trackSelection(job, visionTools, async () => ({ code: 0, stdout: JSON.stringify(payload), stderr: '' }),
+      new AbortController().signal, portraitEdit);
+
+  await expect(run(manualJob, { error: 'failed', detail: 'cv2 decode error' }))
+    .rejects.toThrow('本地目标跟踪失败：cv2 decode error');
+  await expect(run(manualJob, { error: 'failed', detail: 'cv2 decode error' }))
+    .rejects.not.toThrow(/遮挡|重新框选/);
+  await expect(run(autoJob, { error: 'failed', detail: 'RuntimeError:\n\tdecoder\u0000crashed\u007f' }, true))
+    .rejects.toThrow('本地目标跟踪失败：RuntimeError: decoder crashed');
+
+  const overlong = 'x'.repeat(300);
+  await expect(run(manualJob, { error: 'failed', detail: overlong }))
+    .rejects.toThrow(`本地目标跟踪失败：${'x'.repeat(240)}`);
+  for (const emptyDetail of [undefined, '', '   \n\t\u0000  ', 123]) {
+    await expect(run(manualJob, { error: 'failed', detail: emptyDetail }))
+      .rejects.toThrow('本地目标跟踪失败，请检查原片是否可正常解码及本地视觉环境。');
+  }
+});
+
+it('[Batch 8a] accepts validTrack when track_edit dropped the +1 phantom last frame and rejects corrupt/missing seeds', () => {
+  // 24 fps clip reporting 49 frames (span 49/24) whose actual readable frames are 0..47.
+  const fps24 = 24;
+  const job24 = {
+    trimStartSec: 0,
+    trimEndSec: 49 / fps24,
+    refVideoDurationSec: 49 / fps24,
+    editTarget: 'person' as const,
+    anchorStrategy: 'source_edit' as const,
+    editBox: { assetId: 'src', atSec: 2.0, x: .1, y: .1, w: .2, h: .5 },
+    assets: [{ id: 'src', role: 'ref_video' as const }],
+  } as JobRecord;
+  const frames48 = Array.from({ length: 48 }, (_, i) => ({
+    t: Number((i / fps24).toFixed(6)),
+    box: [.1, .1, .2, .5] as [number, number, number, number],
+    others: [],
+  }));
+  const dropped24: EditTrack = { label: 0, fps: fps24, points: frames48 };
+  expect(validTrack(dropped24, job24)).toBe(true);
+
+  // Duplicate marks at 47/24 and 48/24 collapse onto the remapped last frame and must be rejected.
+  expect(validTrack(
+    { ...dropped24, points: frames48.map((p, i) => i === 47 ? { ...p, manual: true as const } : p) },
+    { ...job24, editBox: { ...job24.editBox!, atSec: 47 / fps24, additional: [{ ...job24.editBox!, atSec: 2.0 }] } },
+  )).toBe(false);
+
+  // Missing seed box at the remapped last frame must still be rejected.
+  expect(validTrack({ ...dropped24, points: frames48.map((p, i) => i === 47 ? { ...p, box: null } : p) }, job24)).toBe(false);
+
+  // Missing 2 trailing frames (ending at frame 46) must NOT be treated as a +1 phantom drop.
+  expect(validTrack({ ...dropped24, points: frames48.slice(0, 47) }, job24)).toBe(false);
+
+  // Low-fps (4 fps) clip reporting 8 frames (span 2.0) with 7 actual frames (0..6): span - previous = 0.5 > max(0.26, 1.5/4).
+  const job4 = {
+    trimStartSec: 0,
+    trimEndSec: 2.0,
+    refVideoDurationSec: 2.0,
+    editTarget: 'person' as const,
+    anchorStrategy: 'source_edit' as const,
+    editBox: { assetId: 'src', atSec: 1.75, x: .1, y: .1, w: .2, h: .5 },
+    assets: [{ id: 'src', role: 'ref_video' as const }],
+  } as JobRecord;
+  const dropped4: EditTrack = {
+    label: 0,
+    fps: 4,
+    points: Array.from({ length: 7 }, (_, i) => ({
+      t: i / 4,
+      box: [.1, .1, .2, .5] as [number, number, number, number],
+      others: [],
+    })),
+  };
+  expect(validTrack(dropped4, job4)).toBe(true);
+  expect(validTrack({ ...dropped4, points: dropped4.points.slice(0, 6) }, job4)).toBe(false);
+});

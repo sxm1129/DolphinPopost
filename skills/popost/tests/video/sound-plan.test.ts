@@ -7,10 +7,10 @@
 import { describe, expect, it } from 'vitest';
 import { createTestRuntime, runCli, type TestRuntime } from '../../src/testing/memory';
 import { makeMaterials, type Generator, type GenerateRequest, type MaterialRequest } from '../../src/video/generate/index';
-import { basisOf, departure, exceptionFor, letterOf, proposal, withException, type Reading } from '../../src/video/music/plan';
+import { basisOf, departure, exceptionFor, keepable, letterOf, measuredOnly, proposal, withException, type Reading } from '../../src/video/music/plan';
 import { readMusicPlan, writeMusicPlan } from '../../src/video/music/provenance';
 import { inferMode, modeContextOf, modeProblems, musicBasisOf, readModeReceipt, soundTail } from '../../src/video/sound/modes';
-import type { SoundFacts } from '../../src/video/sound/reading';
+import { factsUnderSpeech, hasSpokenWords, type SoundFacts } from '../../src/video/sound/reading';
 import { generatedNarrationProblems } from '../../src/video/template/fill';
 import { ENV, fakePlatform, type FakeOptions } from './hosted-fake';
 
@@ -93,8 +93,21 @@ describe('the plan helpers', () => {
     expect(proposal({ reading: reading('likely'), ownFile: false })).toMatchObject({ music: 'ask' });
     // Nobody listened, but a steady pulse was measured and the transcript was heard: no spoken words keeps the soundtrack.
     expect(proposal({ reading: reading('likely', {}, ['fragments']), ownFile: false })).toMatchObject({ music: 'reference', says: expect.stringContaining('Nobody listened') });
+    expect(proposal({ reading: reading('likely', {}, ['sung']), ownFile: false })).toMatchObject({ music: 'reference', says: expect.stringContaining('Nobody listened') });
     expect(proposal({ reading: reading('likely', {}, []), ownFile: false })).toMatchObject({ music: 'reference' });
     expect(proposal({ reading: reading('likely', {}, ['narration']), ownFile: false })).toMatchObject({ music: 'ask' });
+    // reading.ts factsUnderSpeech and music/plan.ts agree on sung/fragments vs narration/on-camera for likely music.
+    for (const kinds of [['sung'], ['fragments'], ['sung', 'fragments'], ['none'], []]) {
+      expect(hasSpokenWords(kinds)).toBe(false);
+      expect(measuredOnly(reading('likely', {}, kinds))).toBe(true);
+      expect(keepable(reading('likely', {}, kinds))).toBe(true);
+      expect(factsUnderSpeech(facts('likely'), kinds).plan.music).toBe('bed');
+    }
+    for (const kinds of [['narration'], ['on-camera'], ['narration', 'sung'], ['unknown']]) {
+      expect(measuredOnly(reading('likely', {}, kinds))).toBe(false);
+      expect(keepable(reading('likely', {}, kinds))).toBe(false);
+      expect(factsUnderSpeech(facts('likely'), kinds).plan.music).toBe('ask');
+    }
     expect(proposal({ ownFile: false })).toMatchObject({ music: 'ask' });
     // Generated music needs the user's words whatever the reference has, and without a reading too.
     for (const r of [reading('yes'), reading('yes', {}, ['narration']), reading('no'), reading('likely'), undefined]) {

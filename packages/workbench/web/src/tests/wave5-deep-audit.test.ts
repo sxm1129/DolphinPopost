@@ -711,11 +711,29 @@ it('[Batch 6d] Step3Progress discloses vision-to-local downgrade on re-decompose
     },
   });
 
-  // Helper message explicitly discloses the vision -> local downgrade
+  // Helper message explicitly discloses the vision -> local downgrade for both reanalyze and retry_analyze
   const msg = getStep3ActionConfirmMessage('reanalyze', visionJob);
   expect(msg).toContain('provider/vlm-1');
   expect(msg).toContain('仅本地轨迹分析');
+  const retryMsg = getStep3ActionConfirmMessage('retry_analyze', visionJob);
+  expect(retryMsg).toContain('provider/vlm-1');
+  expect(retryMsg).toContain('重试拆解');
+  expect(retryMsg).toContain('仅本地轨迹分析');
+  const studioRetryMsg = getStep3ActionConfirmMessage('retry_analyze', {
+    ...visionJob,
+    result: { studioModifiedAt: '2026-12-30T00:05:00Z' },
+  });
+  expect(studioRetryMsg).toContain('Studio');
+  expect(studioRetryMsg).toContain('重试拆解');
+  expect(studioRetryMsg).toContain('provider/vlm-1');
 
+  // Stage 1 non-source_edit retry_analyze with stale Vision plan discloses downgrade in confirm dialog
+  const staleVisionRemake = {
+    ...visionJob,
+    id: 'job-b6d-vision-retry',
+    anchorStrategy: 'faithful_bg' as const,
+    stage: 'plan' as const,
+  };
   const analyzeBodies: unknown[] = [];
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/jobs/job-b6d-vision/analyze' && init?.method === 'POST') {
@@ -724,6 +742,18 @@ it('[Batch 6d] Step3Progress discloses vision-to-local downgrade on re-decompose
     }
     return Response.json({ job: visionJob });
   }));
+
+  act(() => root.render(createElement(
+    ConfirmDialogProvider,
+    null,
+    createElement(Step3Progress, { job: staleVisionRemake, onJobUpdated: vi.fn(), onError, onGoStep }),
+  )));
+  await act(async () => btn('断点续跑 / 重试')!.click());
+  const retryDlg = container.querySelector('dialog.wb-confirm-dialog')!;
+  expect(retryDlg.textContent).toContain('provider/vlm-1');
+  expect(retryDlg.textContent).toContain('重试拆解');
+  expect(retryDlg.textContent).toContain('仅本地轨迹分析');
+  act(() => Array.from(retryDlg.querySelectorAll('button')).find((b) => b.textContent?.includes('取消'))!.click());
 
   act(() => root.render(createElement(
     ConfirmDialogProvider,

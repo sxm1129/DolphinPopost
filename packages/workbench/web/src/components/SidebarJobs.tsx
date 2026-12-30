@@ -121,6 +121,8 @@ export function SidebarJobs({
     window.addEventListener('pointerup', clearPointerInside);
     window.addEventListener('pointercancel', clearPointerInside);
     window.addEventListener('mouseup', clearPointerInside);
+    window.addEventListener('contextmenu', clearPointerInside, true);
+    window.addEventListener('blur', clearPointerInside);
     window.addEventListener('keydown', onKeyDown);
     return () => {
       pointerInsideSplitRef.current = false;
@@ -128,6 +130,8 @@ export function SidebarJobs({
       window.removeEventListener('pointerup', clearPointerInside);
       window.removeEventListener('pointercancel', clearPointerInside);
       window.removeEventListener('mouseup', clearPointerInside);
+      window.removeEventListener('contextmenu', clearPointerInside, true);
+      window.removeEventListener('blur', clearPointerInside);
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [createMenuOpen]);
@@ -159,11 +163,11 @@ export function SidebarJobs({
         <div
           className="wb-split-btn"
           ref={splitRef}
-          onPointerDown={() => {
-            if (createMenuOpen) pointerInsideSplitRef.current = true;
+          onPointerDown={(e) => {
+            if (createMenuOpen && e.button === 0 && !e.ctrlKey) pointerInsideSplitRef.current = true;
           }}
-          onMouseDown={() => {
-            if (createMenuOpen) pointerInsideSplitRef.current = true;
+          onMouseDown={(e) => {
+            if (createMenuOpen && e.button === 0 && !e.ctrlKey) pointerInsideSplitRef.current = true;
           }}
           onBlur={(e) => {
             if (e.relatedTarget instanceof Node && splitRef.current?.contains(e.relatedTarget)) {

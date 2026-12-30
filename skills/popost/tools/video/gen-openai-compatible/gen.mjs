@@ -140,7 +140,55 @@ const SIZE_MAP = {
 };
 
 const MAX_OUTAGE_ERROR_STREAK = 60;
+const MAX_404_GRACE_STREAK = 60;
 const MAX_OUTAGE_DELAY_MS = 30_000;
+
+function computeOuterPollRetryDelay(err, state, counters, opts) {
+  const { allowOutageRetry, deadline, nowImpl, retryBaseDelayMs, pollIntervalMs, poll404GraceMs } = opts;
+  const retryable =
+    err && typeof err === 'object' && typeof err.retryable === 'boolean'
+      ? err.retryable
+      : isTransientNetworkError(err);
+  const isJobNotFoundGrace =
+    Boolean(err && typeof err === 'object' && err.code === 'JOB_NOT_FOUND' && retryable);
+  const remaining = deadline - nowImpl();
+  if ((!allowOutageRetry && !isJobNotFoundGrace) || !retryable || remaining <= 0) {
+    return null;
+  }
+  let streak;
+  if (isJobNotFoundGrace) {
+    if (counters.notFoundGraceStreak >= MAX_404_GRACE_STREAK) return null;
+    counters.notFoundGraceStreak += 1;
+    streak = counters.notFoundGraceStreak;
+  } else {
+    if (counters.outageStreak >= MAX_OUTAGE_ERROR_STREAK) return null;
+    counters.outageStreak += 1;
+    streak = counters.outageStreak;
+  }
+  // Never spin at 0ms on the outer poll loop even if MAAS_RETRY_BASE_DELAY_MS=0.
+  const effectiveBaseDelayMs =
+    retryBaseDelayMs > 0
+      ? retryBaseDelayMs
+      : Math.min(MAX_OUTAGE_DELAY_MS, Math.min(500, pollIntervalMs));
+  const expDelay = Math.min(MAX_OUTAGE_DELAY_MS, effectiveBaseDelayMs * 2 ** (streak - 1));
+  const retryAfter =
+    typeof err?.retryAfterMs === 'number' && Number.isFinite(err.retryAfterMs) && err.retryAfterMs >= 0
+      ? Math.floor(err.retryAfterMs)
+      : 0;
+  let delayMs = Math.min(MAX_OUTAGE_DELAY_MS, Math.max(expDelay, retryAfter));
+  if (delayMs > 0) {
+    delayMs = Math.min(MAX_OUTAGE_DELAY_MS, Math.round(delayMs * (1 + Math.random() * 0.25)));
+  }
+  if (isJobNotFoundGrace && state.firstMissAt) {
+    const firstMissAtMs = Date.parse(state.firstMissAt);
+    const graceRemaining = Number.isFinite(firstMissAtMs) ? firstMissAtMs + poll404GraceMs - nowImpl() : 0;
+    if (graceRemaining > 0) delayMs = Math.min(delayMs, graceRemaining);
+  }
+  if (isJobNotFoundGrace && delayMs >= remaining) {
+    return null;
+  }
+  return Math.min(delayMs, remaining);
+}
 
 function normalizeRefList(list) {
   if (!Array.isArray(list)) return [];
@@ -860,43 +908,25 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         if (initialOutcome.done) return initialOutcome.result;
       }
       const allowImageOutageRetry = retryMaxAttempts > 1;
-      let imageOutageStreak = 0;
+      const imageRetryCounters = { outageStreak: 0, notFoundGraceStreak: 0 };
       while (nowImpl() <= imageDeadline) {
         let polled;
         try {
           polled = await pollImageOnce(imageDeadline);
-          imageOutageStreak = 0;
+          imageRetryCounters.outageStreak = 0;
+          imageRetryCounters.notFoundGraceStreak = 0;
         } catch (err) {
-          const retryable =
-            err && typeof err === 'object' && typeof err.retryable === 'boolean'
-              ? err.retryable
-              : isTransientNetworkError(err);
-          const isJobNotFoundGrace =
-            Boolean(err && typeof err === 'object' && err.code === 'JOB_NOT_FOUND' && retryable);
-          const remaining = imageDeadline - nowImpl();
-          if ((!allowImageOutageRetry && !isJobNotFoundGrace) || !retryable || remaining <= 0 || imageOutageStreak >= MAX_OUTAGE_ERROR_STREAK) {
+          const delayMs = computeOuterPollRetryDelay(err, imageJobState, imageRetryCounters, {
+            allowOutageRetry: allowImageOutageRetry,
+            deadline: imageDeadline,
+            nowImpl,
+            retryBaseDelayMs,
+            pollIntervalMs,
+            poll404GraceMs,
+          });
+          if (delayMs === null) {
             throw err;
           }
-          imageOutageStreak += 1;
-          const expDelay =
-            retryBaseDelayMs === 0 ? 0 : Math.min(MAX_OUTAGE_DELAY_MS, retryBaseDelayMs * 2 ** (imageOutageStreak - 1));
-          const retryAfter =
-            typeof err?.retryAfterMs === 'number' && Number.isFinite(err.retryAfterMs) && err.retryAfterMs >= 0
-              ? Math.floor(err.retryAfterMs)
-              : 0;
-          let delayMs = Math.min(MAX_OUTAGE_DELAY_MS, Math.max(expDelay, retryAfter));
-          if (delayMs > 0) {
-            delayMs = Math.min(MAX_OUTAGE_DELAY_MS, Math.round(delayMs * (1 + Math.random() * 0.25)));
-          }
-          if (isJobNotFoundGrace && imageJobState.firstMissAt) {
-            const firstMissAtMs = Date.parse(imageJobState.firstMissAt);
-            const graceRemaining = Number.isFinite(firstMissAtMs) ? firstMissAtMs + poll404GraceMs - nowImpl() : 0;
-            if (graceRemaining > 0) delayMs = Math.min(delayMs, graceRemaining);
-          }
-          if (isJobNotFoundGrace && delayMs >= remaining) {
-            throw err;
-          }
-          delayMs = Math.min(delayMs, remaining);
           if (delayMs > 0) await sleepImpl(delayMs);
           continue;
         }
@@ -1394,43 +1424,25 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       if (outcome.done) return outcome.result;
     }
     const allowOuterOutageRetry = retryMaxAttempts > 1;
-    let outageStreak = 0;
+    const retryCounters = { outageStreak: 0, notFoundGraceStreak: 0 };
     while (nowImpl() <= deadline) {
       let polled;
       try {
         polled = await pollOnce(deadline);
-        outageStreak = 0;
+        retryCounters.outageStreak = 0;
+        retryCounters.notFoundGraceStreak = 0;
       } catch (err) {
-        const retryable =
-          err && typeof err === 'object' && typeof err.retryable === 'boolean'
-            ? err.retryable
-            : isTransientNetworkError(err);
-        const isJobNotFoundGrace =
-          Boolean(err && typeof err === 'object' && err.code === 'JOB_NOT_FOUND' && retryable);
-        const remaining = deadline - nowImpl();
-        if ((!allowOuterOutageRetry && !isJobNotFoundGrace) || !retryable || remaining <= 0 || outageStreak >= MAX_OUTAGE_ERROR_STREAK) {
+        const delayMs = computeOuterPollRetryDelay(err, jobState, retryCounters, {
+          allowOutageRetry: allowOuterOutageRetry,
+          deadline,
+          nowImpl,
+          retryBaseDelayMs,
+          pollIntervalMs,
+          poll404GraceMs,
+        });
+        if (delayMs === null) {
           throw err;
         }
-        outageStreak += 1;
-        const expDelay =
-          retryBaseDelayMs === 0 ? 0 : Math.min(MAX_OUTAGE_DELAY_MS, retryBaseDelayMs * 2 ** (outageStreak - 1));
-        const retryAfter =
-          typeof err?.retryAfterMs === 'number' && Number.isFinite(err.retryAfterMs) && err.retryAfterMs >= 0
-            ? Math.floor(err.retryAfterMs)
-            : 0;
-        let delayMs = Math.min(MAX_OUTAGE_DELAY_MS, Math.max(expDelay, retryAfter));
-        if (delayMs > 0) {
-          delayMs = Math.min(MAX_OUTAGE_DELAY_MS, Math.round(delayMs * (1 + Math.random() * 0.25)));
-        }
-        if (isJobNotFoundGrace && jobState.firstMissAt) {
-          const firstMissAtMs = Date.parse(jobState.firstMissAt);
-          const graceRemaining = Number.isFinite(firstMissAtMs) ? firstMissAtMs + poll404GraceMs - nowImpl() : 0;
-          if (graceRemaining > 0) delayMs = Math.min(delayMs, graceRemaining);
-        }
-        if (isJobNotFoundGrace && delayMs >= remaining) {
-          throw err;
-        }
-        delayMs = Math.min(delayMs, remaining);
         if (delayMs > 0) {
           await sleepImpl(delayMs);
         }

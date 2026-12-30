@@ -62,14 +62,32 @@ export const isValidWipe = (w: Wipe): boolean => {
   return w.from === undefined || w.to === undefined || w.from < w.to;
 };
 
-/** The filter graph from [0:v] to [v]: the size, then in each box the thin strokes (dark ones closed over, light ones opened). from: the second of the reference the span starts at. */
-export const spanFilter = (size: readonly [number, number], fps: number, wipes: readonly (Wipe & { dark: boolean })[], from = 0): string => {
+/** The ffmpeg enable clause for a wipe clamped to [0, duration] relative to from, or null when empty/out of range. */
+const wipeEnable = (when: Pick<Wipe, 'from' | 'to'>, from: number, duration?: number): string | null => {
+  if (duration !== undefined && (!Number.isFinite(duration) || duration <= 0)) return null;
+  if (when.from === undefined && when.to === undefined) return '';
+  const start = Math.max(0, (when.from ?? 0) - from);
+  const rawEnd = when.to === undefined ? (duration ?? 99) : when.to - from;
+  const end = duration === undefined ? rawEnd : Math.min(duration, rawEnd);
+  const startS = start.toFixed(3), endS = end.toFixed(3);
+  if (end <= start || startS === endS) return null;
+  return ":enable='between(t," + startS + ',' + endS + ")'";
+};
+
+/** The filter graph from [0:v] to [v]: the size, then in each box the thin strokes (dark ones closed over, light ones opened). from: the second of the reference the span starts at; duration: optional span length in seconds. */
+export const spanFilter = (size: readonly [number, number], fps: number, wipes: readonly (Wipe & { dark: boolean })[], from = 0, duration?: number): string => {
   const [w, h] = size, usableW = 2 * Math.floor(w / 2), usableH = 2 * Math.floor(h / 2);
   if (wipes.length && (!Number.isFinite(w) || !Number.isFinite(h) || usableW < WIPE_MIN + WIPE_MARGIN * 2 || usableH < WIPE_MIN + WIPE_MARGIN * 2))
     throw new RangeError('Frame size ' + w + 'x' + h + ' is too small for a wipe box.');
-  const steps = wipes.map(({ box, dark, ...when }, i) => {
+  const active: Array<{ wipe: Wipe & { dark: boolean }; during: string }> = [];
+  for (const wItem of wipes) {
+    const { box, dark: _dark, ...when } = wItem;
     const wipe = { box, ...when };
     if (!isValidWipe(wipe)) throw new RangeError('Invalid wipe box or span: ' + JSON.stringify(wipe) + '.');
+    const during = wipeEnable(when, from, duration);
+    if (during !== null) active.push({ wipe: wItem, during });
+  }
+  const steps = active.map(({ wipe: { box, dark }, during }, i) => {
     // Two pixels of the frame stay around the box: the fill is drawn from there.
     const rawX = Math.max(WIPE_MARGIN, even(box[0] * usableW)), rawY = Math.max(WIPE_MARGIN, even(box[1] * usableH));
     const rawRight = Math.min(usableW - WIPE_MARGIN, even((box[0] + box[2]) * usableW)), rawBottom = Math.min(usableH - WIPE_MARGIN, even((box[1] + box[3]) * usableH));
@@ -78,7 +96,6 @@ export const spanFilter = (size: readonly [number, number], fps: number, wipes: 
     const n = Math.min(REACH.most, Math.max(REACH.least, Math.round(bh * REACH.share)));
     const [first, second] = dark ? ['dilation', 'erosion'] : ['erosion', 'dilation'];
     const times = (name: string, count: number): string => Array.from({ length: count }, () => name).join(',');
-    const during = when.from === undefined && when.to === undefined ? '' : ":enable='between(t," + Math.max(0, (when.from ?? 0) - from).toFixed(3) + ',' + (when.to === undefined ? 99 : Math.max(0, when.to - from)).toFixed(3) + ")'";
     const l = (name: string): string => '[' + name + i + ']', cut = 'crop=' + [bw, bh, x, y].join(':') + ',format=yuv444p';
     return [
       '[p' + i + ']split=3' + l('a') + l('b') + l('e'), l('b') + cut + ',split' + l('o') + l('m'),
@@ -90,7 +107,7 @@ export const spanFilter = (size: readonly [number, number], fps: number, wipes: 
       l('o') + l('s') + l('k') + 'maskedmerge,format=yuv420p' + l('d'), l('a') + l('d') + 'overlay=' + x + ':' + y + during + '[p' + (i + 1) + ']',
     ].join(';');
   });
-  return ['[0:v]fps=' + fps + ',scale=' + w + ':' + h + ':flags=lanczos,setsar=1,format=yuv420p[p0]', ...steps, '[p' + wipes.length + ']null[v]'].join(';');
+  return ['[0:v]fps=' + fps + ',scale=' + w + ':' + h + ':flags=lanczos,setsar=1,format=yuv420p[p0]', ...steps, '[p' + active.length + ']null[v]'].join(';');
 };
 
 /** Writes from .. to (seconds) of a video without its sound, the lettering in each wipe box taken out, and its receipt. */
@@ -102,15 +119,17 @@ export const cutReferenceSpan = async (rt: Runtime, o: { video: string; out: str
   if (!(from >= 0 && seconds >= GUIDE_SECONDS.least - 0.01 && seconds <= GUIDE_SECONDS.most + 0.01))
     throw new RangeError('A span is ' + GUIDE_SECONDS.least + ' to ' + GUIDE_SECONDS.most + ' s of the video (' + p.duration.toFixed(2) + ' s long); ' + from + ' to ' + to.toFixed(2) + ' is ' + seconds.toFixed(2) + ' s. Name the span of one generated clip with --from and --to.');
   const size = spanSize(p.width, p.height), fps = Math.min(FPS.most, Math.max(FPS.least, p.fps));
+  const clipSeconds = Math.min(seconds, GUIDE_SECONDS.most);
   await rt.fs.mkdir(rt.path.dirname(o.out));
   const cut = async (wipes: readonly (Wipe & { dark: boolean })[]): Promise<void> => {
-    await runFfmpegOk(rt, ['-y', '-loglevel', 'error', '-ss', String(from), '-i', o.video, '-t', String(Math.min(seconds, GUIDE_SECONDS.most)), '-filter_complex', spanFilter(size, fps, wipes, from), '-map', '[v]', '-an', '-map_metadata', '-1',
+    await runFfmpegOk(rt, ['-y', '-loglevel', 'error', '-ss', String(from), '-i', o.video, '-t', String(clipSeconds), '-filter_complex', spanFilter(size, fps, wipes, from, clipSeconds), '-map', '[v]', '-an', '-map_metadata', '-1',
       '-c:v', 'libx264', '-crf', '14', '-preset', 'medium', '-movflags', '+faststart', o.out]);
   };
   await cut([]);
-  if (wipe.length) {
+  const active = wipe.filter((w) => wipeEnable(w, from, clipSeconds) !== null);
+  if (active.length) {
     const seen = await decodeFrames(rt, o.out, { width: LOOK.width, every: Math.max(1, Math.floor((seconds * fps) / LOOK.frames)), gray: true });
-    await cut(wipe.map((x) => ({ ...x, dark: darkOnLight(seen.frames, seen.width, seen.height, x.box) })));
+    await cut(active.map((x) => ({ ...x, dark: darkOnLight(seen.frames, seen.width, seen.height, x.box) })));
   }
   const span: ReferenceSpan = { version: 1, kind: 'reference-span', sha256: await sha256File(rt, o.out), source: await sha256File(rt, o.video), from, to, width: size[0], height: size[1], wiped: wipe };
   await rt.fs.writeFile(guideReceipt(o.out), JSON.stringify(span, null, 2));

@@ -520,6 +520,57 @@ describe('popost update', () => {
     }
   });
 
+  it('never leaves an abandoned token when a stale lock disappears mid-reclaim, and does not restore dead replacements', async () => {
+    const m = machine({ latest: NEWER_PATCH });
+    const paths = updatePaths(m.rt)!;
+    await m.putState('update.lock', { pid: 777, at: new Date(m.clock.now).toISOString() }); // dead pid 777
+    m.alive.add(101);
+    m.alive.add(102);
+
+    // Drop the stale lock right before A's rename while B tries to take the lock concurrently.
+    const baseRename = m.rt.fs.rename.bind(m.rt.fs);
+    let dropped = false;
+    let triggerB: (() => void) | undefined;
+    const bStarted = new Promise<void>((resolve) => {
+      triggerB = resolve;
+    });
+    m.rt.fs.rename = async (from, to) => {
+      if (!dropped && from === paths.lock) {
+        dropped = true;
+        await m.rt.fs.rm(paths.lock).catch(() => undefined);
+        triggerB?.();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      return baseRename(from, to);
+    };
+    const makePeer = (pid: number) => ({ ...m.rt, install: { ...m.rt.install!, pid } });
+    const rtA = makePeer(101);
+    const rtB = makePeer(102);
+    const pA = takeLock(rtA, paths);
+    const pB = bStarted.then(() => takeLock(rtB, paths));
+    const [gotA, gotB] = await Promise.all([pA, pB]);
+    expect(Number(gotA) + Number(gotB)).toBe(1);
+    const winner = gotA ? rtA : rtB;
+    expect(await ownsLock(winner, paths)).toBe(true);
+    await releaseLock(winner, paths);
+    expect(await m.state('update.lock')).toBeNull();
+
+    // Dead replacement injected right before rename must not be restored.
+    await m.putState('update.lock', { pid: 777, at: new Date(m.clock.now).toISOString() });
+    let replacedDead = false;
+    m.rt.fs.rename = async (from, to) => {
+      if (!replacedDead && from === paths.lock) {
+        replacedDead = true;
+        await m.putState('update.lock', { pid: 778, at: new Date(m.clock.now).toISOString() }); // dead pid 778
+      }
+      return baseRename(from, to);
+    };
+    expect(await takeLock(rtA, paths)).toBe(true);
+    expect(await ownsLock(rtA, paths)).toBe(true);
+    await releaseLock(rtA, paths);
+    expect(await m.state('update.lock')).toBeNull();
+  });
+
   it('ignores release when the lock owner token was replaced, even with the same pid', async () => {
     const m = machine({ latest: NEWER_PATCH });
     const paths = updatePaths(m.rt)!;

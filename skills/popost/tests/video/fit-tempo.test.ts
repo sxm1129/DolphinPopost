@@ -12,7 +12,8 @@ import { checkFill, fillTemplate, loadTemplate, saveTemplate } from '../../src/v
 import { hasFfmpeg, runFfmpegOk } from '../../src/video/media/ffmpeg';
 import { budgetProblems, paceBudgets } from '../../src/video/plan/ask';
 import { LINE_TAIL, retarget, type RetargetPlan } from '../../src/video/retarget/index';
-import { speakRetarget } from '../../src/video/retarget/speak';
+import { speakRetarget, spokenCost } from '../../src/video/retarget/speak';
+import { estimatedSpeechSeconds, wordTimesPlan } from '../../src/video/voice/word-times';
 import { tempoCapProblem, tempoFor, tempoNotes } from '../../src/video/retarget/tempo';
 import type { TemplatePackage } from '../../src/video/template/types';
 import type { TextTrack } from '../../src/video/text/types';
@@ -93,6 +94,57 @@ describe('the --fit-tempo option', () => {
     const fast = await runCli(mem, ['video', 'retarget', 'ref', '--plan', 'plan.json', '--out', 'out', '--speak', '--fit-tempo', '2']);
     expect(fast.code).toBe(2);
     expect(fast.stdout).toContain('from 1 (never) to 1.5');
+  });
+});
+
+describe('transcription quotes with speaking speed', () => {
+  const freeVoice = {
+    id: '11111111-2222-4333-8444-555555555555', name: 'Free voice', description: '', language: 'zh',
+    official: true, sampleUrl: 'https://audio.example.test/sample.wav', defaultFor: null,
+    freeDefaultFor: 'male' as const, cloneState: 'ready', creditsPer1k: 0, wordTimes: false, speedControl: false,
+  };
+  const setupQuote = () => {
+    const quoted: number[] = [];
+    const mem = createTestRuntime({
+      env: { POPOST_API_KEY: 'test-key', POPOST_BASE_URL: 'https://platform.example.test/api/open/v1' },
+      fetchHandler: async (request) => {
+        const url = new URL(request.url);
+        const ok = (data: unknown) => Response.json({ success: true, data, error: null });
+        if (url.pathname.endsWith('/voices')) return ok({ items: [freeVoice], total: 1 });
+        if (url.pathname.endsWith('/voices/quote')) return ok({ credits: 0 });
+        if (url.pathname.endsWith('/transcriptions/quote')) {
+          const { seconds } = (await request.json()) as { seconds: number };
+          quoted.push(seconds);
+          return ok({ credits: Math.max(1, Math.ceil(seconds * 0.1)) });
+        }
+        if (url.pathname.endsWith('/me')) return ok({ credits: { balance: 100 } });
+        throw new Error('Unexpected test request ' + url.pathname);
+      },
+    });
+    return { mem, quoted };
+  };
+
+  it('stretches quoted duration for speed < 1 and never under-quotes for speed > 1 or invalid speed', async () => {
+    const lines = ['一二三四五六七八'];
+    expect(estimatedSpeechSeconds(lines, 1)).toBe(4);
+    expect(estimatedSpeechSeconds(lines, 0.5)).toBe(8);
+    expect(estimatedSpeechSeconds(lines, 1.5)).toBe(4);
+    for (const bad of [0, -0.5, Number.NaN, Number.POSITIVE_INFINITY]) expect(estimatedSpeechSeconds(lines, bad)).toBe(4);
+
+    const slow = setupQuote();
+    const slowPlan = await spokenCost(slow.mem, { shots: [], captions: lines, voice: 'popost:default-male', speed: 0.5 });
+    expect(slow.quoted).toEqual([8]);
+    expect(slowPlan.items.find((i) => i.kind === 'transcription')).toMatchObject({ seconds: 8, credits: 1 });
+
+    const fast = setupQuote();
+    const fastPlan = await spokenCost(fast.mem, { shots: [], captions: lines, voice: 'popost:default-male', speed: 1.5 });
+    expect(fast.quoted).toEqual([4]);
+    expect(fastPlan.items.find((i) => i.kind === 'transcription')).toMatchObject({ seconds: 4, credits: 1 });
+
+    const direct = setupQuote();
+    const directPlan = await wordTimesPlan(direct.mem, lines, 'default-male', { speed: 0.5 });
+    expect(direct.quoted).toEqual([8]);
+    expect(directPlan.items).toEqual([expect.objectContaining({ kind: 'transcription', seconds: 8 })]);
   });
 });
 

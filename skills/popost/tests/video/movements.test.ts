@@ -94,4 +94,16 @@ describe('the movements of a long animation', () => {
     expect(filmed['shots/01.md']).not.toContain('Movements, part by part');
     expect(filmed['REFERENCE.md']).not.toContain('part-PP');
   });
+
+  it('does not treat a final sample lacking a following sample as a new picture', () => {
+    const trailing = video(curve([6, 0], [4, 3], [1, 0], [1 / 15, 9]));
+    const parts = partsOfShot(trailing, 0, 60);
+    expect(parts.length).toBeGreaterThan(0);
+    expect(parts.some((p) => p.newPicture)).toBe(false);
+    const lastAt = ((trailing.motion?.amount.length ?? 1) - 1) * STEP;
+    expect(parts[parts.length - 1]?.movements.at(-1)).toMatchObject({ start: lastAt, end: lastAt + STEP });
+
+    const followedByQuiet = video(curve([6, 0], [4, 3], [1, 0], [1 / 15, 9], [1, 0]));
+    expect(partsOfShot(followedByQuiet, 0, 60).some((p) => p.newPicture)).toBe(true);
+  });
 });

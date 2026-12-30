@@ -74,13 +74,14 @@ export const planAnalysis = async (rt: Runtime, sound: HeardSound | undefined, o
   }
 };
 
-const untilDone = async (rt: Runtime, job: SoundAnalysis): Promise<SoundAnalysis> => {
+const untilDone = async (rt: Runtime, job: SoundAnalysis, onUpdate?: (job: SoundAnalysis) => void): Promise<SoundAnalysis> => {
   const started = rt.now().getTime();
   let last = job;
   while (last.state === 'running' || last.state === 'created') {
     if (rt.now().getTime() - started >= WAIT_LIMIT_MS) throw new ToolError('The popost.ai sound analysis is still running after 5 min; run the same command again later: it reads the same job, without a new charge.');
     await sleep(rt, POLL_MS);
     last = await readSoundAnalysis(rt, job.id);
+    onUpdate?.(last);
   }
   return last;
 };
@@ -93,12 +94,19 @@ const untilDone = async (rt: Runtime, job: SoundAnalysis): Promise<SoundAnalysis
  */
 export const runAnalysis = async (rt: Runtime, sound: HeardSound, wallet: Wallet, language?: 'en' | 'zh'): Promise<SoundAnalysisRecord> => {
   const start = (operationKey: string) => startSoundAnalysis(rt, { operationKey, sizeBytes: sound.bytes.length, ...(language ? { language } : {}) });
+  let jobId: string | undefined;
+  let reportedCharged: number | undefined;
+  const remember = (j: Pick<SoundAnalysis, 'id' | 'chargedCredits'>): void => {
+    if (j.id) jobId = j.id;
+    if (Number.isSafeInteger(j.chargedCredits) && j.chargedCredits > 0) reportedCharged = j.chargedCredits;
+  };
   try {
     let job = await start(operationKeyOf({ soundAnalysis: sound.sha256, language: language ?? '' }));
     if (job.state === 'failed') job = await start(operationKeyOf({ soundAnalysis: sound.sha256, language: language ?? '', after: job.id }));
-    let done: SoundAnalysis, charged = 0;
+    jobId = job.id;
+    let done: SoundAnalysis, charged = 0, settled = true;
     if (job.state === 'ready') done = await readSoundAnalysis(rt, job.id);
-    else if (job.state === 'running') done = await untilDone(rt, { id: job.id, state: 'running', seconds: sound.seconds, chargedCredits: 0, failure: null, result: null });
+    else if (job.state === 'running') done = await untilDone(rt, { id: job.id, state: 'running', seconds: sound.seconds, chargedCredits: 0, failure: null, result: null }, remember);
     else {
       const reserved = await quoteSoundAnalysis(rt, sound.seconds);
       const maxCredits = wallet.left;
@@ -113,9 +121,10 @@ export const runAnalysis = async (rt: Runtime, sound: HeardSound, wallet: Wallet
           if (!(e instanceof PopostApiError)) charged = reserved;
           throw e;
         }
+        remember(started);
         if (started.state === 'running' || started.state === 'created') {
           try {
-            done = await untilDone(rt, started);
+            done = await untilDone(rt, started, remember);
           } catch (e) {
             // The job was submitted and may still finish and charge on the platform: keep the reservation held.
             charged = reserved;
@@ -124,16 +133,33 @@ export const runAnalysis = async (rt: Runtime, sound: HeardSound, wallet: Wallet
         } else {
           done = started;
         }
+        remember(done);
+        settled = done.state === 'ready' || done.state === 'failed';
         charged = done.state === 'ready' ? done.chargedCredits : done.state === 'failed' ? 0 : reserved;
       } finally {
         wallet.settle(reserved, charged);
       }
     }
-    if (done.state !== 'ready' || !done.result) return { status: 'failed', id: done.id, chargedCredits: charged, why: done.failure ?? 'the analysis ended ' + (done.state || 'without a result') };
+    const recordCharged = settled ? charged : reportedCharged;
+    if (done.state !== 'ready' || !done.result) {
+      return {
+        status: 'failed',
+        id: done.id,
+        ...(recordCharged !== undefined ? { chargedCredits: recordCharged } : {}),
+        why: done.failure ?? 'the analysis ended ' + (done.state || 'without a result'),
+      };
+    }
     return { status: 'done', id: done.id, chargedCredits: charged, result: done.result };
   } catch (e) {
     if (missing(e)) return { status: 'unavailable' };
-    if (e instanceof AmbiguousSubmitError || e instanceof ToolError || e instanceof PopostApiError) return { status: 'failed', why: firstLine(e) };
+    if (e instanceof AmbiguousSubmitError || e instanceof ToolError || e instanceof PopostApiError) {
+      return {
+        status: 'failed',
+        ...(jobId ? { id: jobId } : {}),
+        ...(reportedCharged !== undefined ? { chargedCredits: reportedCharged } : {}),
+        why: firstLine(e),
+      };
+    }
     throw e;
   }
 };

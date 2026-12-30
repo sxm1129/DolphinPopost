@@ -20,13 +20,17 @@ const LINE_PAUSE_SECONDS = 0.5;
 /** Each trimmed line clip is heard on its own (no video silence padding): priced with headroom above the estimate. */
 const MARGIN = 1.25;
 
+/** Speaking speed factor for conservative quote sizing: slow speech stretches (< 1), fast speech never under-quotes (> 1). */
+const quoteSpeed = (speed: number | undefined): number =>
+  speed !== undefined && Number.isFinite(speed) && speed > 0 && speed < 1 ? speed : 1;
+
 /** About how long one spoken line's unpadded clip lasts, in seconds: what its transcription will be priced on. */
-const estimatedLineSeconds = (line: string): number =>
-  Math.max(1, Math.ceil((syllablesOf(line) / SYLLABLES_A_SECOND + LINE_PAUSE_SECONDS) * MARGIN));
+const estimatedLineSeconds = (line: string, speed?: number): number =>
+  Math.max(1, Math.ceil(((syllablesOf(line) / SYLLABLES_A_SECOND + LINE_PAUSE_SECONDS) / quoteSpeed(speed)) * MARGIN));
 
 /** About how long `lines` last when spoken, in seconds: the sum of the unpadded clips sent to transcription. */
-export const estimatedSpeechSeconds = (lines: readonly string[]): number =>
-  lines.map((l) => l.trim()).filter(Boolean).reduce((n, l) => n + estimatedLineSeconds(l), 0);
+export const estimatedSpeechSeconds = (lines: readonly string[], speed?: number): number =>
+  lines.map((l) => l.trim()).filter(Boolean).reduce((n, l) => n + estimatedLineSeconds(l, speed), 0);
 
 export interface WordTimesPlan {
   /** What hearing the voice will cost: empty when a transcriber here hears it, or when nothing will. */
@@ -38,7 +42,7 @@ export interface WordTimesPlan {
 }
 
 /** How the words of `lines` spoken in `voice` get their times. A voice that times its own words needs nothing. */
-export const wordTimesPlan = async (rt: Runtime, lines: readonly string[], voice: string | undefined, o: { declined?: boolean } = {}): Promise<WordTimesPlan> => {
+export const wordTimesPlan = async (rt: Runtime, lines: readonly string[], voice: string | undefined, o: { declined?: boolean; speed?: number } = {}): Promise<WordTimesPlan> => {
   const spoken = lines.map((l) => l.trim()).filter(Boolean);
   if (!hasHostedVoice(rt) || !spoken.length) return { items: [], hear: true };
   const chosen = await selectHostedVoice(rt, voice);
@@ -52,7 +56,7 @@ export const wordTimesPlan = async (rt: Runtime, lines: readonly string[], voice
   let seconds = 0;
   let credits = 0;
   for (const line of spoken) {
-    const lineSeconds = estimatedLineSeconds(line);
+    const lineSeconds = estimatedLineSeconds(line, o.speed);
     seconds += lineSeconds;
     credits += await quoteTranscription(rt, lineSeconds);
   }

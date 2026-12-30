@@ -78,7 +78,9 @@ const isFile = async (rt: Runtime, path: string) => (await rt.fs.stat(path))?.is
 
 const URL_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
-/** True when `target` (or its deepest existing ancestor) stays inside `realRoot` after resolving symlinks. */
+const isEnoent = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
+
+/** True when `target` (and every existing component below `absRoot`) stays inside `realRoot` without dangling symlinks or loops. */
 const isInsideTemplate = async (rt: Runtime, absRoot: string, realRoot: string, target: string): Promise<boolean> => {
   if (!isInside(rt, absRoot, target)) return false;
   if (!rt.fs.realpath) return true;
@@ -88,9 +90,18 @@ const isInsideTemplate = async (rt: Runtime, absRoot: string, realRoot: string, 
       const realProbe = await rt.fs.realpath(probe);
       return isInside(rt, realRoot, realProbe);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') return false;
+      if (!isEnoent(error)) return false;
       const parent = rt.path.dirname(probe);
       if (parent === probe) return false;
+      const name = rt.path.basename(probe);
+      const realParent = await rt.fs.realpath(parent).catch((pe: unknown) => (isEnoent(pe) ? undefined : null));
+      if (realParent === null) return false;
+      if (realParent !== undefined) {
+        if (!isInside(rt, realRoot, realParent)) return false;
+        // A dangling symlink fails realpath with ENOENT while still appearing in its parent directory.
+        const entries = await rt.fs.readdir(realParent).catch(() => null);
+        return entries !== null && !entries.includes(name);
+      }
       probe = parent;
     }
   }

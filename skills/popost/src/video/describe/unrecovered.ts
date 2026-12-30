@@ -21,11 +21,12 @@ const quote = (t: string): string => '"' + t.replace(/"/g, "'") + '"';
 
 export interface ReadWith { text?: TextTrack | undefined; transcript?: Transcript | undefined; beats?: readonly Beat[]; speech?: Pick<SpeechFile, 'status' | 'why'> }
 
-/** Why what is said was not read: skipped, failed or no transcriber, never one for another. */
+/** Why what is said was not read: skipped, failed, not enough credits or no transcriber, never one for another. */
 const notHeard = (speech: ReadWith['speech']): { why: string; settle: string } =>
   speech?.status === 'skipped' ? { why: 'the transcription was skipped (--no-speech)', settle: 'Take the lines from the captions; the kind of the speech stays unknown, so the re-make has no voice-over unless the user asks for one. Or describe again without --no-speech.' }
     : speech?.status === 'failed' ? { why: 'the transcription failed' + (speech.why ? ' (' + speech.why + ')' : ''), settle: 'Run describe again: a failed transcription starts a new one. Until then the kind of the speech is unknown, and the re-make has no voice-over unless the user asks for one.' }
-    : { why: 'no transcriber was available', settle: 'Take the lines from the captions; or set a transcriber up (video-tools.md) and describe again.' };
+      : speech?.status === 'no-credits' ? { why: 'the popost.ai account did not have enough credits for the transcription' + (speech.why ? ' (' + speech.why + ')' : ''), settle: 'Add credits or prepare the local transcriber (popost video transcriber prepare --light, free on this machine), then describe again (with --confirm --max-credits N when paying with popost.ai). Or take the lines from the captions.' }
+        : { why: 'no transcriber was available', settle: 'Take the lines from the captions; or set a transcriber up (video-tools.md) and describe again.' };
 
 const ofTransitions = (m: Measure): Unrecovered[] => {
   const fps = m.source.fps;

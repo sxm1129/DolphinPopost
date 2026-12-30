@@ -115,8 +115,20 @@ export const setOf = (state: LocalState): LocalSet => (state.text ? 'full' : 'li
 /** The script that hears (and the one that downloads), in the package. */
 export const scriptOf = (rt: Runtime, name: 'transcribe' | 'fetch'): string => rt.path.join(rt.skillRoot, 'assets', 'video', 'local-transcriber', name + '.cjs');
 
+const isRawWord = (w: unknown): w is RawTranscript['words'][number] => {
+  if (typeof w !== 'object' || w === null) return false;
+  const word = w as Record<string, unknown>;
+  return typeof word.text === 'string'
+    && typeof word.start === 'number' && Number.isFinite(word.start) && word.start >= 0
+    && typeof word.end === 'number' && Number.isFinite(word.end) && word.end >= word.start
+    && typeof word.confidence === 'number' && Number.isFinite(word.confidence);
+};
+
 const isRaw = (v: unknown): v is RawTranscript =>
-  typeof v === 'object' && v !== null && typeof (v as RawTranscript).language === 'string' && Array.isArray((v as RawTranscript).words);
+  typeof v === 'object' && v !== null
+  && typeof (v as RawTranscript).language === 'string'
+  && Array.isArray((v as RawTranscript).words)
+  && (v as RawTranscript).words.every(isRawWord);
 
 /** The prepared local transcriber, or undefined when prepare has not finished here. */
 export const localTranscriber = async (rt: Runtime): Promise<Transcriber | undefined> => {

@@ -3425,4 +3425,280 @@ print("ok")
     );
     expect(pyCheck.trim()).toBe('ok');
   });
+
+  it('[Batch8b] decouples 404 grace counter from outage streak and prevents 0ms outer poll bursts', async () => {
+    const dir = makeTempDir();
+    const imgReq = join(dir, 'img-req.json');
+    const vidReq = join(dir, 'vid-req.json');
+    const txtFile = join(dir, 'tts.txt');
+    writeFileSync(imgReq, JSON.stringify({ prompt: 'interleaved image', aspect: '1:1' }));
+    writeFileSync(vidReq, JSON.stringify({ prompt: 'interleaved video', seconds: 4 }));
+    writeFileSync(txtFile, 'Interleaved TTS line');
+
+    // Helper: alternate 404/503 outer rounds (each outer round consumes MAAS_RETRY_MAX_ATTEMPTS=2 inner attempts).
+    const makeInterleavedSequence = (pairs: number): number[] => {
+      const seq: number[] = [];
+      for (let i = 0; i < pairs; i += 1) {
+        seq.push(503, 503, 404, 404);
+      }
+      return seq;
+    };
+
+    // 1. Image: 40 x 503 + 40 x 404 (80 outer retries > old shared 60 cap) succeeds on next 200
+    const imgOut = join(dir, 'img-interleaved.png');
+    const imgSeq = makeInterleavedSequence(40);
+    let imgPollIdx = 0;
+    const imgNow = 1_000_000;
+    const rImgInterleaved = await runGenerator(
+      ['image', imgReq, imgOut],
+      {
+        ...baseEnv,
+        MAAS_RETRY_MAX_ATTEMPTS: '2',
+        MAAS_RETRY_BASE_DELAY_MS: '1',
+        MAAS_404_GRACE_MS: '300000',
+        MAAS_POLL_TIMEOUT_MS: '600000',
+      },
+      {
+        nowImpl: () => imgNow,
+        sleepImpl: async () => undefined,
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/v1/images/generations')) {
+            return jsonResponse({ job_id: 'img-il-1', status: 'processing' });
+          }
+          const code = imgSeq[imgPollIdx++];
+          if (code !== undefined) return new Response(`err ${code}`, { status: code });
+          return jsonResponse({
+            job_id: 'img-il-1',
+            status: 'succeeded',
+            images: [{ b64_json: VALID_PNG.toString('base64') }],
+          });
+        },
+      },
+    );
+    expect(rImgInterleaved.exitCode).toBe(0);
+    expect(imgPollIdx).toBe(imgSeq.length + 1);
+    expect(Buffer.from(readFileSync(imgOut))).toEqual(VALID_PNG);
+
+    // 2. Video: interleaved 40 x 503 + 40 x 404 succeeds without cross-exhausting
+    const vidOut = join(dir, 'vid-interleaved.mp4');
+    const vidSeq = makeInterleavedSequence(40);
+    let vidPollIdx = 0;
+    const vidNow = 2_000_000;
+    const rVidInterleaved = await runGenerator(
+      ['video', vidReq, vidOut],
+      {
+        ...baseEnv,
+        MAAS_RETRY_MAX_ATTEMPTS: '2',
+        MAAS_RETRY_BASE_DELAY_MS: '1',
+        MAAS_404_GRACE_MS: '300000',
+        MAAS_POLL_TIMEOUT_MS: '600000',
+      },
+      {
+        nowImpl: () => vidNow,
+        sleepImpl: async () => undefined,
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (init?.method === 'POST') return jsonResponse({ job_id: 'vid-il-1', status: 'processing' }, 201);
+          if (url.endsWith('/v1/videos/generations/vid-il-1')) {
+            const code = vidSeq[vidPollIdx++];
+            if (code !== undefined) return new Response(`err ${code}`, { status: code });
+            return jsonResponse({ job_id: 'vid-il-1', status: 'succeeded', video_url: 'https://cdn.example/il.mp4' });
+          }
+          return binaryResponse(VALID_MP4, 'video/mp4');
+        },
+      },
+    );
+    expect(rVidInterleaved.exitCode).toBe(0);
+    expect(vidPollIdx).toBe(vidSeq.length + 1);
+    expect(Buffer.from(readFileSync(vidOut))).toEqual(VALID_MP4);
+
+    // 3. Video: independent backoff exponents (503 -> 404 -> 503 -> 404 -> 200)
+    const vidBackoffOut = join(dir, 'vid-backoff.mp4');
+    const vidBackoffSeq = [503, 503, 404, 404, 503, 503, 404, 404];
+    let vidBoIdx = 0;
+    const vidBoDelays: number[] = [];
+    const rVidBo = await runGenerator(
+      ['video', vidReq, vidBackoffOut],
+      {
+        ...baseEnv,
+        MAAS_RETRY_MAX_ATTEMPTS: '2',
+        MAAS_RETRY_BASE_DELAY_MS: '100',
+        MAAS_404_GRACE_MS: '300000',
+        MAAS_POLL_TIMEOUT_MS: '600000',
+      },
+      {
+        nowImpl: () => 3_000_000,
+        sleepImpl: async (ms) => {
+          // Outer delays occur between pairs (after 2 inner attempts where inner delay is 100ms).
+          vidBoDelays.push(ms);
+        },
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (init?.method === 'POST') return jsonResponse({ job_id: 'vid-bo-1', status: 'processing' }, 201);
+          if (url.endsWith('/v1/videos/generations/vid-bo-1')) {
+            const code = vidBackoffSeq[vidBoIdx++];
+            if (code !== undefined) return new Response(`err ${code}`, { status: code });
+            return jsonResponse({ job_id: 'vid-bo-1', status: 'succeeded', video_url: 'https://cdn.example/bo.mp4' });
+          }
+          return binaryResponse(VALID_MP4, 'video/mp4');
+        },
+      },
+    );
+    expect(rVidBo.exitCode).toBe(0);
+    // Delays alternate: [inner 100, outer 503#1, inner 100, outer 404#1, inner 100, outer 503#2, inner 100, outer 404#2]
+    expect(vidBoDelays).toHaveLength(8);
+    expect(vidBoDelays[1]).toBeGreaterThanOrEqual(100);
+    expect(vidBoDelays[1]).toBeLessThanOrEqual(125);
+    expect(vidBoDelays[3]).toBeGreaterThanOrEqual(100);
+    expect(vidBoDelays[3]).toBeLessThanOrEqual(125);
+    expect(vidBoDelays[5]).toBeGreaterThanOrEqual(200);
+    expect(vidBoDelays[5]).toBeLessThanOrEqual(250);
+    expect(vidBoDelays[7]).toBeGreaterThanOrEqual(200);
+    expect(vidBoDelays[7]).toBeLessThanOrEqual(250);
+
+    // 4. Video: 404 grace cap is enforced independently at 60 outer retries (61 polls) when clock does not advance
+    const vidCapOut = join(dir, 'vid-404-cap.mp4');
+    let vidCapPolls = 0;
+    const vidCapDelays: number[] = [];
+    const rVidCap = await runGenerator(
+      ['video', vidReq, vidCapOut],
+      {
+        ...baseEnv,
+        MAAS_POLL_INTERVAL_MS: '5000',
+        MAAS_RETRY_MAX_ATTEMPTS: '1',
+        MAAS_RETRY_BASE_DELAY_MS: '0',
+        MAAS_404_GRACE_MS: '30000',
+        MAAS_POLL_TIMEOUT_MS: '600000',
+      },
+      {
+        nowImpl: () => 4_000_000,
+        sleepImpl: async (ms) => {
+          vidCapDelays.push(ms);
+        },
+        fetchImpl: async (_input, init) => {
+          if (init?.method === 'POST') return jsonResponse({ job_id: 'vid-cap-1', status: 'processing' }, 201);
+          vidCapPolls += 1;
+          return new Response('not visible', { status: 404 });
+        },
+      },
+    );
+    expect(rVidCap.exitCode).toBe(1);
+    expect(JSON.parse(rVidCap.stdout).error).toMatchObject({ code: 'JOB_NOT_FOUND', retryable: true });
+    expect(vidCapPolls).toBe(61);
+    expect(vidCapDelays).toHaveLength(60);
+    // MAAS_RETRY_BASE_DELAY_MS=0 must still back off instead of bursting at 0ms
+    expect(vidCapDelays[0]).toBeGreaterThanOrEqual(500);
+    expect(vidCapDelays.every((ms) => ms > 0)).toBe(true);
+    expect(existsSync(`${vidCapOut}.maas-job.json`)).toBe(true);
+
+    // 5. TTS: interleaved 40 x 503 + 40 x 404 succeeds, and independent 404 cap enforces 61 polls with non-zero backoff when base=0
+    const ttsOut = join(dir, 'tts-interleaved.wav');
+    const ttsSeq = makeInterleavedSequence(40);
+    let ttsPollIdx = 0;
+    const rTtsInterleaved = await runTts(
+      [txtFile, ttsOut],
+      {
+        ...baseEnv,
+        MAAS_TTS_MODEL: 'tts-b8b',
+        MAAS_RETRY_MAX_ATTEMPTS: '2',
+        MAAS_RETRY_BASE_DELAY_MS: '1',
+        MAAS_404_GRACE_MS: '300000',
+        MAAS_POLL_TIMEOUT_MS: '600000',
+      },
+      {
+        nowImpl: () => 5_000_000,
+        sleepImpl: async () => undefined,
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/v1/audio/speech')) return jsonResponse({ id: 'tts-il-1', status: 'processing' });
+          if (url.endsWith('/v1/audio/jobs/tts-il-1')) {
+            const code = ttsSeq[ttsPollIdx++];
+            if (code !== undefined) return new Response(`err ${code}`, { status: code });
+            return jsonResponse({ id: 'tts-il-1', status: 'succeeded' });
+          }
+          return binaryResponse(VALID_WAV, 'audio/wav');
+        },
+      },
+    );
+    expect(rTtsInterleaved.exitCode).toBe(0);
+    expect(ttsPollIdx).toBe(ttsSeq.length + 1);
+    expect(Buffer.from(readFileSync(ttsOut))).toEqual(VALID_WAV);
+
+    const ttsBackoffOut = join(dir, 'tts-backoff.wav');
+    const ttsBoSeq = [503, 503, 404, 404, 503, 503, 404, 404];
+    let ttsBoIdx = 0;
+    const ttsBoDelays: number[] = [];
+    const rTtsBo = await runTts(
+      [txtFile, ttsBackoffOut],
+      {
+        ...baseEnv,
+        MAAS_TTS_MODEL: 'tts-b8b',
+        MAAS_RETRY_MAX_ATTEMPTS: '2',
+        MAAS_RETRY_BASE_DELAY_MS: '100',
+        MAAS_404_GRACE_MS: '300000',
+        MAAS_POLL_TIMEOUT_MS: '600000',
+      },
+      {
+        nowImpl: () => 5_500_000,
+        sleepImpl: async (ms) => {
+          ttsBoDelays.push(ms);
+        },
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/v1/audio/speech')) return jsonResponse({ id: 'tts-bo-1', status: 'processing' });
+          if (url.endsWith('/v1/audio/jobs/tts-bo-1')) {
+            const code = ttsBoSeq[ttsBoIdx++];
+            if (code !== undefined) return new Response(`err ${code}`, { status: code });
+            return jsonResponse({ id: 'tts-bo-1', status: 'succeeded' });
+          }
+          return binaryResponse(VALID_WAV, 'audio/wav');
+        },
+      },
+    );
+    expect(rTtsBo.exitCode).toBe(0);
+    expect(ttsBoDelays).toHaveLength(8);
+    expect(ttsBoDelays[1]).toBeGreaterThanOrEqual(100);
+    expect(ttsBoDelays[1]).toBeLessThanOrEqual(125);
+    expect(ttsBoDelays[3]).toBeGreaterThanOrEqual(100);
+    expect(ttsBoDelays[3]).toBeLessThanOrEqual(125);
+    expect(ttsBoDelays[5]).toBeGreaterThanOrEqual(200);
+    expect(ttsBoDelays[5]).toBeLessThanOrEqual(250);
+    expect(ttsBoDelays[7]).toBeGreaterThanOrEqual(200);
+    expect(ttsBoDelays[7]).toBeLessThanOrEqual(250);
+
+    const ttsCapOut = join(dir, 'tts-404-cap.wav');
+    let ttsCapPolls = 0;
+    const ttsCapDelays: number[] = [];
+    const rTtsCap = await runTts(
+      [txtFile, ttsCapOut],
+      {
+        ...baseEnv,
+        MAAS_TTS_MODEL: 'tts-b8b',
+        MAAS_POLL_INTERVAL_MS: '1500',
+        MAAS_RETRY_MAX_ATTEMPTS: '1',
+        MAAS_RETRY_BASE_DELAY_MS: '0',
+        MAAS_404_GRACE_MS: '30000',
+        MAAS_POLL_TIMEOUT_MS: '600000',
+      },
+      {
+        nowImpl: () => 6_000_000,
+        sleepImpl: async (ms) => {
+          ttsCapDelays.push(ms);
+        },
+        fetchImpl: async (_input, init) => {
+          if (init?.method === 'POST') return jsonResponse({ id: 'tts-cap-1', status: 'processing' });
+          ttsCapPolls += 1;
+          return new Response('not visible', { status: 404 });
+        },
+      },
+    );
+    expect(rTtsCap.exitCode).toBe(1);
+    expect(rTtsCap.stderr).toContain('not yet visible');
+    expect(ttsCapPolls).toBe(61);
+    expect(ttsCapDelays).toHaveLength(60);
+    expect(ttsCapDelays[0]).toBeGreaterThanOrEqual(500);
+    expect(ttsCapDelays.every((ms) => ms > 0)).toBe(true);
+    expect(existsSync(`${ttsCapOut}.maas-job.json`)).toBe(true);
+  });
 });

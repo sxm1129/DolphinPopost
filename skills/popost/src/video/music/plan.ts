@@ -18,7 +18,7 @@ import { connected, quoteMusicTrack, type MusicQuote } from '../hosted-api';
 import { BASIS_MEANS, CLIP_MUSIC_BASES, isClipMusicBasis, type ClipMusicBasis } from '../sound/modes';
 import { breaksSaid, speechNote } from '../sound/breaks';
 import { isSpeechFile, SPEECH_FILE } from '../describe/speech-kind';
-import { factsUnderSpeech, factsWithBreaks, isSoundFile, SOUND_FILE, type SoundFacts } from '../sound/reading';
+import { factsUnderSpeech, factsWithBreaks, isSoundFile, SOUND_FILE, SPOKEN_KINDS, type SoundFacts } from '../sound/reading';
 import { FACTS_FILE } from '../template/facts';
 import { loadTemplate } from '../template/save';
 import type { ClipMusicException, MusicPlan } from './provenance';
@@ -80,11 +80,8 @@ export const exceptionLines = (list: readonly ClipMusicException[] | undefined):
  */
 export interface Reading { facts: SoundFacts; from: string; seconds?: number; speech?: readonly string[] }
 
-/** Kinds of speech whose words belong to the reference's subject: kept in its soundtrack, they would come into the new video. */
-const SPOKEN = ['narration', 'on-camera'];
-
 /** The spoken kinds the reference has (narration, on-camera); sung words and fragments are part of the music or noise. */
-export const spokenKinds = (r: Reading | undefined): string[] => (r?.speech ?? []).filter((k) => SPOKEN.includes(k));
+export const spokenKinds = (r: Reading | undefined): string[] => (r?.speech ?? []).filter((k) => (SPOKEN_KINDS as readonly string[]).includes(k));
 
 /**
  * Music nobody listened to but the measurement finds (a steady pulse through the sound), in a reference whose speech

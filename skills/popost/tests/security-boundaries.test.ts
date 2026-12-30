@@ -2,6 +2,7 @@ import { request as httpRequest } from 'node:http';
 import { mkdtemp, mkdir, writeFile, symlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { Project } from '../src/core/project';
 import { createNodeRuntime } from '../src/node-runtime';
@@ -154,27 +155,34 @@ describe('cloud save boundaries', () => {
       await running;
 
       // Video preview sendFile must isolate SVG files with sandbox CSP + nosniff.
+      const svgBody = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>';
       const svgPath = path.join(dir, 'evil.svg');
-      await writeFile(svgPath, '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+      await writeFile(svgPath, svgBody);
       let sentStatus = 0;
       let sentHeaders: Record<string, string> = {};
-      await sendFile(
-        rt,
-        { method: 'GET', headers: {} } as never,
-        {
-          writeHead: (code: number, headers: Record<string, string>) => {
-            sentStatus = code;
-            sentHeaders = headers;
-          },
-          end: () => undefined,
-          destroy: () => undefined,
-        } as never,
-        svgPath,
-      );
+      const chunks: Buffer[] = [];
+      const resStream = Object.assign(new PassThrough(), {
+        headersSent: false,
+        writeHead(this: PassThrough & { headersSent: boolean }, code: number, headers: Record<string, string>) {
+          this.headersSent = true;
+          sentStatus = code;
+          sentHeaders = headers;
+          return this;
+        },
+      });
+      resStream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      const finished = new Promise<void>((resolve, reject) => {
+        resStream.once('end', resolve);
+        resStream.once('close', resolve);
+        resStream.once('error', reject);
+      });
+      await sendFile(rt, { method: 'GET', headers: {} } as never, resStream as never, svgPath);
+      await finished;
       expect(sentStatus).toBe(200);
       expect(sentHeaders['content-type']).toBe('image/svg+xml');
       expect(sentHeaders['content-security-policy']).toContain('sandbox');
       expect(sentHeaders['x-content-type-options']).toBe('nosniff');
+      expect(Buffer.concat(chunks).toString('utf8')).toBe(svgBody);
     } finally {
       ac.abort();
       await rm(dir, { recursive: true, force: true });

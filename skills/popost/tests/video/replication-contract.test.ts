@@ -266,6 +266,30 @@ describe('separate music intent follows the upstream default', () => {
     expect(parseReplicationContract(c).contract).toBeUndefined();
     expect(checkReplicationReadiness(c).some(p => p.at.endsWith('musicEvidence'))).toBe(true);
   });
+  it('rejects unknown or empty musicEvidence when preserving music, while accepting observed, measured and user evidence', () => {
+    const c = contract();
+    for (const musicEvidence of [[], [{ kind: 'unknown' as const, detail: 'Assuming music should stay.' }]]) {
+      c.audio.musicEvidence = musicEvidence;
+      const parsed = parseReplicationContract(c);
+      expect(parsed.contract).toBeUndefined();
+      expect(parsed.problems.some(p => p.at === 'replication.audio.musicEvidence')).toBe(true);
+      expect(checkReplicationReadiness(c).some(p => p.at === 'replication.audio.musicEvidence')).toBe(true);
+    }
+    for (const kind of ['observed', 'measured', 'user'] as const) {
+      c.audio.musicEvidence = [{ kind, detail: 'Reference soundtrack confirmed.' }];
+      expect(parseReplicationContract(c).problems).toEqual([]);
+      expect(checkReplicationReadiness(c)).toEqual([]);
+    }
+    c.audio.music = 'requested';
+    for (const kind of ['unknown', 'observed', 'measured'] as const) {
+      c.audio.musicEvidence = [{ kind, detail: 'Not an explicit user request.' }];
+      expect(parseReplicationContract(c).problems.some(p => p.at === 'replication.audio.musicEvidence')).toBe(true);
+      expect(checkReplicationReadiness(c).some(p => p.at === 'replication.audio.musicEvidence')).toBe(true);
+    }
+    c.audio.musicEvidence = [{ kind: 'user', detail: 'Add a separate soundtrack.' }];
+    expect(parseReplicationContract(c).problems).toEqual([]);
+    expect(checkReplicationReadiness(c)).toEqual([]);
+  });
   it('does not drop source dialogue or effects when music was never requested', () => {
     const c = contract(); c.audio.music = 'none'; c.audio.sourceSpeech = 'present'; c.audio.sourceRoles = ['dialogue', 'music'];
     expect(effectiveTargetSpeech(c)).toBe('present');
