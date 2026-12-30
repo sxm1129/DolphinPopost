@@ -12,7 +12,9 @@ import { readMaterialReceipt } from '../../src/video/generate/provenance';
 import { hasFfmpeg, probe, runFfmpegOk } from '../../src/video/media/ffmpeg';
 import { speechReading } from '../../src/video/media/footage';
 import { generatedClip } from '../../src/video/native-audio';
+import { readSource, separate } from '../../src/video/music/separate';
 import { readModeReceipt, writeModeReceipt } from '../../src/video/sound/modes';
+import { Wallet } from '../../src/video/wallet';
 import { ENV, fakePlatform, type FakeOptions } from './hosted-fake';
 
 const made: DiskRuntime[] = [];
@@ -26,7 +28,34 @@ const CLIP = 'assets/talk.mp4', OUT = 'assets/talk-no-music.mp4';
 const YES = ['--confirm', '--max-credits', '20', '--agreed', 'yes, 5 credits is fine'];
 
 /** A project with one generated speaking clip of 4 s: a 300 Hz "voice" and a 2000 Hz "music" in one sound track. */
-const setup = async (o: FakeOptions & { seconds?: number } = {}) => {
+type SetupOptions = FakeOptions & { seconds?: number; startState?: 'pending' | 'running'; pendingReads?: number; abortFirstRead?: boolean };
+
+const withSeparationState = (handler: (request: Request) => Promise<Response>, o: SetupOptions) => {
+  let pendingLeft = o.pendingReads ?? 0;
+  let abortFirst = o.abortFirstRead ?? false;
+  return async (request: Request): Promise<Response> => {
+    const path = new URL(request.url).pathname;
+    const isRun = request.method === 'POST' && /\/sound-separations\/[^/]+\/run$/.test(path);
+    const isGet = request.method === 'GET' && /\/sound-separations\/[^/]+$/.test(path);
+    if (isGet && abortFirst) {
+      abortFirst = false;
+      return Response.json({ success: false, data: null, error: { code: 'INVALID_REQUEST', message: 'Temporary abort.' } }, { status: 400 });
+    }
+    const res = await handler(request);
+    if (!o.startState && !o.pendingReads) return res;
+    if (!isRun && !isGet) return res;
+    const json = (await res.clone().json().catch(() => null)) as { success?: boolean; data?: { state?: string } } | null;
+    if (!json?.success || json.data?.state !== 'running') return res;
+    if (isRun && o.startState === 'pending') return Response.json({ ...json, data: { ...json.data, state: 'pending' } }, { status: res.status });
+    if (isGet && pendingLeft > 0) {
+      pendingLeft -= 1;
+      return Response.json({ ...json, data: { ...json.data, state: 'pending' } }, { status: res.status });
+    }
+    return res;
+  };
+};
+
+const setup = async (o: SetupOptions = {}) => {
   const tone = async (rt: DiskRuntime, hz: number, seconds: number): Promise<Uint8Array> => {
     const file = rt.path.join(rt.dir, hz + '.wav');
     await runFfmpegOk(rt, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', `sine=frequency=${hz}:duration=${seconds}`, '-af', 'pan=stereo|c0=c0|c1=c0', '-ar', '48000', '-c:a', 'pcm_s16le', file]);
@@ -36,7 +65,7 @@ const setup = async (o: FakeOptions & { seconds?: number } = {}) => {
   const voice = await tone(probeDisk, 300, seconds), music = await tone(probeDisk, 2000, seconds);
   const platform = fakePlatform({ balance: 500, separation: { voice_effects: voice, music }, ...o });
   let t = Date.UTC(2026, 11, 17);
-  const rt = await createDiskRuntime({ env: ENV, fetchHandler: platform.handler, now: () => new Date(t), sleep: async (ms) => void (t += ms) });
+  const rt = await createDiskRuntime({ env: ENV, fetchHandler: withSeparationState(platform.handler, o), now: () => new Date(t), sleep: async (ms) => void (t += ms) });
   made.push(rt);
   const at = (f: string): string => rt.path.join(rt.dir, 'p', f), clip = at(CLIP);
   await rt.fs.mkdir(at('assets'));
@@ -168,5 +197,45 @@ describe.skipIf(!ffmpeg)('popost video music separate', () => {
     expect((await short.run()).code).toBe(2);
     expect(said(short.rt)).toContain('2 to 360 s');
     expect(short.paths()).toEqual([]);
+  }, 60_000);
+
+  it('polls pending -> running -> ready cleanly with one submit and exact credit charge', async () => {
+    const { rt, platform, run, paths, at } = await setup({ startState: 'pending', pendingReads: 1, separationReads: 3 });
+    expect((await run(...YES)).code).toBe(0);
+    expect(rt.json()).toMatchObject({ ok: true, file: OUT, from: CLIP, chargedCredits: 5, musicFound: true });
+    expect(paths().filter((p) => p.endsWith('/run'))).toHaveLength(1);
+    expect(paths().filter((p) => p === 'GET /sound-separations/ss-1')).toHaveLength(3);
+    expect(platform.account.charged).toBe(5);
+    expect(await rt.fs.stat(at(OUT))).toBeTruthy();
+    expect(await readJson(rt, at(OUT) + '.separation.json')).toMatchObject({ id: 'ss-1', chargedCredits: 5, failed: [] });
+  }, 60_000);
+
+  it('resumes a persisted pending separation job for 0 extra credits', async () => {
+    const { rt, platform, run, paths, at } = await setup({ startState: 'pending', pendingReads: 1, separationReads: 3, abortFirstRead: true });
+    expect((await run(...YES)).code).not.toBe(0);
+    expect(platform.account.charged).toBe(5);
+    expect(await readJson(rt, at(OUT) + '.separation.json')).toMatchObject({ id: 'ss-1' });
+    expect((await run()).code).toBe(0);
+    expect(rt.json()).toMatchObject({ ok: true, file: OUT, chargedCredits: 0, kept: true, musicFound: true });
+    expect(paths().filter((p) => p.endsWith('/run'))).toHaveLength(1);
+    expect(platform.account.charged).toBe(5);
+  }, 60_000);
+
+  it('refunds platform credits and wallet when a pending separation fails, and retries with a new job', async () => {
+    const { rt, platform, run, at } = await setup({ separation: 'fails', startState: 'pending', pendingReads: 1, separationReads: 3 });
+    const order = { dir: at(''), clip: CLIP, out: OUT, asked: ASKED, agreed: 'yes, 5 credits is fine' };
+    const source = await readSource(rt, order);
+    const wallet = new Wallet(20);
+    await expect(separate(rt, order, source, wallet)).rejects.toThrow(/nothing was charged/);
+    expect(wallet.spent).toBe(0);
+    expect(platform.account.charged).toBe(0);
+    expect(await rt.fs.stat(at(OUT))).toBeFalsy();
+    const receipt = (await readJson<Record<string, unknown>>(rt, at(OUT) + '.separation.json')) ?? {};
+    expect(receipt.id).toBeUndefined();
+    expect(receipt.failed).toEqual(['ss-1']);
+    expect((await run()).code).toBe(3);
+    expect((await run(...YES)).code).toBe(2);
+    expect(platform.separations.size).toBe(2);
+    expect(platform.account.charged).toBe(0);
   }, 60_000);
 });

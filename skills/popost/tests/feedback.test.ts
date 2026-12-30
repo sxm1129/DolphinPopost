@@ -6,6 +6,8 @@
 import { randomBytes } from 'node:crypto';
 import { gunzipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
+import { createCleaner } from '../src/feedback/clean';
+import { detectAgent, readTranscript, TRANSCRIPT_READ_MAX_BYTES } from '../src/feedback/transcript';
 import { createTestRuntime, type TestRuntime } from '../src/testing/memory';
 import type { Runtime } from '../src/runtime';
 import { BASE_URL, cli, err, KEY, ok, ORIGIN, PopostStub } from './image-helpers';
@@ -158,6 +160,111 @@ describe('popost feedback: dry run', () => {
     const none = scene({ env: { CLAUDE_CODE_SESSION_ID: '' }, runtime: { homeDir: undefined } });
     const sandbox = await cli(none.rt, 'feedback', '--message', 'x');
     expect(sandbox.data.wouldSend).toMatchObject({ agent: { id: 'unknown' }, transcript: { status: 'missing' } });
+  });
+
+  it('skips transcripts above TRANSCRIPT_READ_MAX_BYTES or with invalid size before calling readFile', async () => {
+    const path = `${HOME}/.claude/projects/-work-proj/${SID}.jsonl`;
+    for (const badSize of [TRANSCRIPT_READ_MAX_BYTES + 1, -1, Number.NaN]) {
+      const t = scene();
+      const reads: string[] = [];
+      const guarded: TestRuntime = {
+        ...t.rt,
+        fs: {
+          ...t.rt.fs,
+          stat: async (p) => {
+            const found = await t.rt.fs.stat(p);
+            return found && p === path ? { ...found, size: badSize } : found;
+          },
+          readFile: async (p) => {
+            reads.push(p);
+            return t.rt.fs.readFile(p);
+          },
+        },
+      };
+      const { code, data } = await cli(guarded, 'feedback', '--message', 'too big', '--out', '/work/big-skip.gz');
+      expect(code, JSON.stringify(data)).toBe(0);
+      expect(reads).not.toContain(path);
+      expect(data.wouldSend.transcript).toMatchObject({
+        status: 'skipped',
+        path: `~/.claude/projects/-work-proj/${SID}.jsonl`,
+        format: 'claude-code-jsonl',
+        lines: 0,
+        bytes: 0,
+        truncated: false,
+        source: 'session',
+        reason: expect.stringMatching(/skipped without reading/),
+      });
+      if (badSize > TRANSCRIPT_READ_MAX_BYTES) expect(data.wouldSend.transcript.reason).toContain('256 MB');
+      const written = bundleOf(await t.rt.fs.readFile('/work/big-skip.gz'));
+      expect(written.transcript).toMatchObject({ status: 'skipped', format: 'claude-code-jsonl', lines: 0, bytes: 0, truncated: false, source: 'session' });
+      expect(written.transcript.text).toBeUndefined();
+    }
+  });
+
+  it('refuses a transcript that grows past TRANSCRIPT_READ_MAX_BYTES after stat', async () => {
+    const path = `${HOME}/.claude/projects/-work-proj/${SID}.jsonl`;
+    const t = scene();
+    const oversized = new TextEncoder().encode(`Bearer abcdefghijklmnop\n`);
+    Object.defineProperty(oversized, 'length', { value: TRANSCRIPT_READ_MAX_BYTES + 1 });
+    let reads = 0;
+    const guarded: TestRuntime = {
+      ...t.rt,
+      fs: {
+        ...t.rt.fs,
+        stat: async (p) => {
+          const found = await t.rt.fs.stat(p);
+          return found && p === path ? { ...found, size: 128 } : found;
+        },
+        readFile: async (p) => {
+          if (p === path) {
+            reads++;
+            return oversized;
+          }
+          return t.rt.fs.readFile(p);
+        },
+      },
+    };
+    const cleaner = createCleaner({ homeDir: HOME });
+    const agent = await detectAgent(guarded, { message: 'grew' });
+    const part = await readTranscript(guarded, agent, cleaner, {});
+    expect(reads).toBe(1);
+    expect(part).toMatchObject({
+      status: 'skipped',
+      path,
+      format: 'claude-code-jsonl',
+      lines: 0,
+      bytes: 0,
+      truncated: false,
+      source: 'session',
+      reason: expect.stringMatching(/grew to .*256 MB/),
+    });
+    expect(part.text).toBeUndefined();
+    expect(part.request).toBeUndefined();
+    expect(cleaner.stats).toEqual({ redactions: 0, omittedImages: 0 });
+  });
+
+  it('keeps reading and cleaning normal transcripts within TRANSCRIPT_READ_MAX_BYTES', async () => {
+    const path = `${HOME}/.claude/projects/-work-proj/${SID}.jsonl`;
+    const t = scene();
+    let reads = 0;
+    const guarded: TestRuntime = {
+      ...t.rt,
+      fs: {
+        ...t.rt.fs,
+        readFile: async (p) => {
+          if (p === path) reads++;
+          return t.rt.fs.readFile(p);
+        },
+      },
+    };
+    const cleaner = createCleaner({ homeDir: HOME });
+    const agent = await detectAgent(guarded, { message: 'normal' });
+    const part = await readTranscript(guarded, agent, cleaner, {});
+    expect(reads).toBe(1);
+    expect(part).toMatchObject({ status: 'found', path, format: 'claude-code-jsonl', lines: 4, truncated: false, source: 'session' });
+    expect(part.text).toContain('~/.zshrc');
+    expect(part.text).not.toContain(KEY_BODY);
+    expect(part.bytes).toBe(new TextEncoder().encode(part.text ?? '').length);
   });
 
   it('refuses an empty message, a bad session id, both transcript switches, and a report that is too large', async () => {

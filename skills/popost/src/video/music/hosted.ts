@@ -237,11 +237,11 @@ const download = async (rt: Runtime, url: string, out: string): Promise<string> 
   return sha256(bytes);
 };
 
-/** Reads a running job every 3 s until it is ready or failed, for at most 15 min; a line on stderr every 30 s. */
+/** Reads a pending or running job every 3 s until it is ready or failed, for at most 15 min; a line on stderr every 30 s. */
 const untilDone = async (rt: Runtime, job: Music): Promise<Music> => {
   const started = rt.now().getTime();
   let last = job, said = started, failures = 0, pause = POLL_MS;
-  while (last.state === 'running') {
+  while (last.state === 'pending' || last.state === 'running') {
     const now = rt.now().getTime();
     if (now - started >= WAIT_LIMIT_MS) throw new ToolError('popost.ai is still making the music after 15 min; run the same command again later: it waits for the same job, without a new charge.');
     if (now - said >= PROGRESS_MS) {
@@ -358,7 +358,7 @@ export const makeMusic = async (rt: Runtime, o: MusicOrder, wallet: Wallet): Pro
   if (paidBefore && (await inPlace(rt, o.out, kept))) return { ...(await lengthOf(rt, o, kept.fileSeconds)), chargedCredits: 0, kept: true };
   const sent = kept.id !== undefined ? { job: await readMusic(rt, kept.id), receipt: kept } : await ordered(rt, o, kept, wallet);
   const { receipt } = sent;
-  if (o.noWait && sent.job.state === 'running') {
+  if (o.noWait && (sent.job.state === 'pending' || sent.job.state === 'running')) {
     if (paidBefore) return { seconds: null, chargedCredits: 0, pending: true, job: sent.job.id };
     wallet.pay(sent.job.chargedCredits);
     return { seconds: null, chargedCredits: sent.job.chargedCredits, pending: true, job: sent.job.id };

@@ -108,22 +108,156 @@ export const chromiumArgs = (profile: BrowserProfile, o: { rasterThreads?: numbe
   ...(profile === 'frames' && o.rasterThreads !== undefined ? ['--num-raster-threads=' + Math.max(1, Math.min(MAX_RASTER_THREADS, Math.floor(o.rasterThreads)))] : []),
 ];
 
-/** Video jobs own an ephemeral browser process; a stalled graceful shutdown must not leave it behind. */
-export const closeOwnedBrowser = async (server: Pick<BrowserServer, 'close' | 'kill'>, graceMs = 1_000): Promise<void> => {
+const DEFAULT_LAUNCH_TIMEOUT_MS = 30_000;
+const DEFAULT_CLOSE_GRACE_MS = 1_000;
+
+export interface LaunchChromiumOptions {
+  rasterThreads?: number;
+  /** Maximum time (ms) to launch and connect to each browser candidate. Defaults to 30 s. */
+  launchTimeoutMs?: number;
+  /** Grace period (ms) before escalating a stalled browser close to SIGTERM / SIGKILL. Defaults to 1 s. */
+  closeGraceMs?: number;
+}
+
+interface OwnedBrowserProcess {
+  readonly pid?: number;
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
+  kill: (signal?: NodeJS.Signals | number) => boolean;
+  once?: (event: 'exit' | 'close', listener: () => void) => unknown;
+  removeListener?: (event: 'exit' | 'close', listener: () => void) => unknown;
+}
+
+export type OwnedBrowserServer = Pick<BrowserServer, 'close' | 'kill'> & {
+  process?: () => OwnedBrowserProcess | null | undefined;
+};
+
+const safeCall = (fn: () => Promise<void>): Promise<boolean> => {
+  try {
+    return Promise.resolve(fn()).then(() => true, () => false);
+  } catch {
+    return Promise.resolve(false);
+  }
+};
+
+const waitWithTimeout = async <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const closed = await Promise.race([
-      server.close().then(() => true, () => false),
-      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), graceMs); }),
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => { timer = setTimeout(() => resolve(fallback), ms); }),
     ]);
-    if (!closed) await server.kill();
-  } finally { clearTimeout(timer); }
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const withDeadline = async <T>(promise: Promise<T>, ms: number, message: string, onTimeout?: () => void): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          onTimeout?.();
+          reject(new Error(message));
+        }, ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const killOwnedServer = async (server: Pick<BrowserServer, 'kill'>, timeoutMs: number): Promise<void> => {
+  await waitWithTimeout(safeCall(() => server.kill()), timeoutMs, false);
+};
+
+const sendSigterm = (proc: OwnedBrowserProcess): void => {
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  if (process.platform !== 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
+    try {
+      process.kill(-proc.pid, 'SIGTERM');
+      return;
+    } catch {
+      // Fall back to ChildProcess.kill if the handle is not a process group leader or already exited.
+    }
+  }
+  try {
+    proc.kill('SIGTERM');
+  } catch {
+    // Already exited.
+  }
+};
+
+const waitForCloseOrExit = (
+  closeAttempt: Promise<boolean>,
+  proc: OwnedBrowserProcess,
+  ms: number,
+  alreadyRejected: boolean,
+): Promise<boolean> => {
+  if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    let finished = false;
+    let exited = false;
+    let rejected = alreadyRejected;
+    const finish = (closedCleanly: boolean): void => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      proc.removeListener?.('exit', onExit);
+      proc.removeListener?.('close', onExit);
+      resolve(closedCleanly);
+    };
+    const onExit = (): void => {
+      exited = true;
+      if (rejected) finish(false);
+    };
+    const timer = setTimeout(() => finish(false), ms);
+    if (typeof proc.once === 'function') {
+      proc.once('exit', onExit);
+      proc.once('close', onExit);
+    }
+    if (!alreadyRejected) {
+      void closeAttempt.then((ok) => {
+        if (ok) finish(true);
+        else {
+          rejected = true;
+          if (exited) finish(false);
+        }
+      });
+    }
+  });
+};
+
+/**
+ * Owned browsers must not outlive their command: give graceful CDP close a grace period, escalate to SIGTERM on a live
+ * process handle, and finally invoke `server.kill()` (bounded) so Playwright reaps the process tree and temp profile.
+ */
+export const closeOwnedBrowser = async (
+  server: OwnedBrowserServer,
+  graceMs = DEFAULT_CLOSE_GRACE_MS,
+  killTimeoutMs = graceMs,
+): Promise<void> => {
+  let closeRejected = false;
+  const closeAttempt = safeCall(() => server.close()).then((ok) => {
+    if (!ok) closeRejected = true;
+    return ok;
+  });
+  if (await waitWithTimeout(closeAttempt, graceMs, false)) return;
+  const proc = server.process?.() ?? null;
+  if (proc && proc.exitCode === null && proc.signalCode === null) {
+    sendSigterm(proc);
+    const sigtermGraceMs = Math.min(graceMs, 500);
+    if (await waitForCloseOrExit(closeAttempt, proc, sigtermGraceMs, closeRejected)) return;
+  }
+  await killOwnedServer(server, killTimeoutMs);
 };
 
 export const launchChromium = async (
   env: Readonly<Record<string, string | undefined>>,
   profile: BrowserProfile = 'pages',
-  o: { rasterThreads?: number } = {},
+  o: LaunchChromiumOptions = {},
 ): Promise<Browser> => {
   const candidates = chromiumCandidates(env);
   if (!candidates.length)
@@ -133,22 +267,52 @@ export const launchChromium = async (
         '没有找到 Chrome、Edge 或 Chromium。请安装 Google Chrome，或把 POPOST_CHROME 设为某个 Chromium 可执行文件。',
       ),
     );
+  const launchTimeoutMs = o.launchTimeoutMs ?? DEFAULT_LAUNCH_TIMEOUT_MS;
+  const closeGraceMs = o.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS;
   const failures: string[] = [];
   for (const executablePath of candidates) {
+    let server: BrowserServer | undefined;
     try {
       const options = { executablePath, headless: true, args: chromiumArgs(profile, o) };
-      if (profile !== 'frames') return await chromium.launch(options);
-      const server = await chromium.launchServer({ ...options, host: '127.0.0.1' });
-      try {
-        const browser = await chromium.connect(server.wsEndpoint(), { timeout: 30_000 });
-        let closing: Promise<void> | undefined;
-        browser.close = () => closing ??= closeOwnedBrowser(server);
-        return browser;
-      } catch (e) {
-        await server.kill().catch(() => undefined);
-        throw e;
-      }
+      const deadline = Date.now() + launchTimeoutMs;
+      let launchTimedOut = false;
+      const launchPromise = chromium.launchServer({ ...options, host: '127.0.0.1', timeout: launchTimeoutMs });
+      // Kill a server that finishes launching after the deadline already rejected so it cannot orphan Chromium.
+      launchPromise.then(
+        (late) => {
+          if (launchTimedOut) void killOwnedServer(late, closeGraceMs);
+        },
+        () => undefined,
+      );
+      server = await withDeadline(
+        launchPromise,
+        launchTimeoutMs,
+        `Browser launch timed out after ${launchTimeoutMs}ms`,
+        () => { launchTimedOut = true; },
+      );
+
+      const remainingMs = Math.max(1, deadline - Date.now());
+      let connectTimedOut = false;
+      const connectPromise = chromium.connect(server.wsEndpoint(), { timeout: remainingMs });
+      connectPromise.then(
+        (lateBrowser) => {
+          if (connectTimedOut) void safeCall(() => lateBrowser.close());
+        },
+        () => undefined,
+      );
+      const browser = await withDeadline(
+        connectPromise,
+        remainingMs,
+        `Browser connect timed out after ${launchTimeoutMs}ms`,
+        () => { connectTimedOut = true; },
+      );
+
+      const ownedServer = server;
+      let closing: Promise<void> | undefined;
+      browser.close = () => (closing ??= closeOwnedBrowser(ownedServer, closeGraceMs));
+      return browser;
     } catch (e) {
+      if (server) await killOwnedServer(server, closeGraceMs);
       failures.push(executablePath + ': ' + (e instanceof Error ? e.message : String(e)).slice(0, 1500));
     }
   }

@@ -32,27 +32,65 @@ export interface InstallResult {
 
 const DOWNLOADS_AT_ONCE = 6;
 
-/** Copy one role's files into the project; throws when the files do not add up to what the palette promises. */
+/** Stage and verify one role's files before swapping them into place, keeping existing files intact on any failure. */
 const installFiles = async (rt: Runtime, lib: FontLibrary, role: FontRole, project: string): Promise<void> => {
   const names = Object.keys(role.assetSha256);
-  const target = rt.path.join(project, 'fonts', role.id);
-  await rt.fs.rm(target);
-  await rt.fs.mkdir(target);
-  const sizes = await mapLimit(names, DOWNLOADS_AT_ONCE, async (name) => {
-    const data = await readFontAsset(rt, lib, `${role.id}/${name}`, role.assetSha256[name]);
-    await rt.fs.writeFile(rt.path.join(target, name), data);
-    return data.byteLength;
-  });
-  const total = sizes.reduce((sum, size) => sum + size, 0);
-  if (names.length !== role.fileCount || total !== role.totalBytes)
-    throw new FontError(msg(`font role ${role.id} is incomplete: ${names.length} files, ${total} bytes`, `字体角色 ${role.id} 不完整：${names.length} 个文件，${total} 字节`));
-  const license = await readFontAsset(rt, lib, `${role.id}/LICENSE`, role.license.sha256);
-  await rt.fs.writeFile(rt.path.join(target, 'LICENSE'), license);
-  const css = new TextDecoder().decode(await readFontAsset(rt, lib, role.cssPath));
-  await rt.fs.writeFile(
-    rt.path.join(project, 'css', `${role.id}.css`),
-    css.replaceAll(`../${role.id}/`, `../fonts/${role.id}/`),
-  );
+  const fontsDir = rt.path.join(project, 'fonts');
+  const cssDir = rt.path.join(project, 'css');
+  const target = rt.path.join(fontsDir, role.id);
+  const cssTarget = rt.path.join(cssDir, `${role.id}.css`);
+  const token = rt.randomUUID();
+  const stage = rt.path.join(fontsDir, `.${role.id}.staging-${token}`);
+  const backup = rt.path.join(fontsDir, `.${role.id}.backup-${token}`);
+  const cssStage = rt.path.join(cssDir, `.${role.id}.css.staging-${token}`);
+  const cssHash = typeof role.cssSha256 === 'string' && role.cssSha256.trim() ? role.cssSha256.trim() : undefined;
+  let movedOld = false;
+  let movedNew = false;
+  try {
+    await rt.fs.mkdir(stage);
+    let hasError = false;
+    let firstError: unknown;
+    const sizes = await mapLimit(names, DOWNLOADS_AT_ONCE, async (name) => {
+      if (hasError) return 0;
+      try {
+        const data = await readFontAsset(rt, lib, `${role.id}/${name}`, role.assetSha256[name]);
+        if (hasError) return 0;
+        await rt.fs.writeFile(rt.path.join(stage, name), data);
+        return data.byteLength;
+      } catch (error) {
+        if (!hasError) {
+          hasError = true;
+          firstError = error;
+        }
+        return 0;
+      }
+    });
+    if (hasError) throw firstError;
+    const total = sizes.reduce((sum, size) => sum + size, 0);
+    if (names.length !== role.fileCount || total !== role.totalBytes)
+      throw new FontError(msg(`font role ${role.id} is incomplete: ${names.length} files, ${total} bytes`, `字体角色 ${role.id} 不完整：${names.length} 个文件，${total} 字节`));
+    const license = await readFontAsset(rt, lib, `${role.id}/LICENSE`, role.license.sha256);
+    await rt.fs.writeFile(rt.path.join(stage, 'LICENSE'), license);
+    const css = new TextDecoder().decode(await readFontAsset(rt, lib, role.cssPath, cssHash));
+    await rt.fs.writeFile(cssStage, css.replaceAll(`../${role.id}/`, `../fonts/${role.id}/`));
+
+    const hadTarget = (await rt.fs.stat(target)) !== null;
+    if (hadTarget) {
+      await rt.fs.rename(target, backup);
+      movedOld = true;
+    }
+    await rt.fs.rename(stage, target);
+    movedNew = true;
+    await rt.fs.rename(cssStage, cssTarget);
+  } catch (error) {
+    if (movedNew) await rt.fs.rm(target).catch(() => undefined);
+    if (movedOld) await rt.fs.rename(backup, target).catch(() => undefined);
+    throw error;
+  } finally {
+    await rt.fs.rm(stage).catch(() => undefined);
+    await rt.fs.rm(cssStage).catch(() => undefined);
+    if (movedNew || !movedOld) await rt.fs.rm(backup).catch(() => undefined);
+  }
 };
 
 const entryOf = (role: FontRole): InstalledRole => ({

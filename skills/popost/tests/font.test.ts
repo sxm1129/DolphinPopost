@@ -1,7 +1,10 @@
 /** `font list` / `font install`: the library, the local and downloaded sources, and what a project records. */
 import { describe, expect, it } from 'vitest';
 import { Project } from '../src/core/project';
-import { createTestRuntime, mountPackageFiles, runCli, type FetchHandler } from '../src/testing/memory';
+import { sha256 } from '../src/core/util';
+import { loadLibrary } from '../src/fonts/palette';
+import { MAX_FONT_ASSET_BYTES, readFontAsset } from '../src/fonts/source';
+import { createTestRuntime, mountPackageFiles, runCli, SKILL_ROOT, type FetchHandler } from '../src/testing/memory';
 import { demoRole, mountLibrary, type DemoRole } from './font-helpers';
 import { newProject, newRuntime } from './workflow-helpers';
 
@@ -208,5 +211,300 @@ describe('font install from the public font bucket', () => {
     await runCli(rt, ['font', 'install', '--dir', 'Q', '--roles', 'serif-a']);
     expect(urls.length).toBe(first);
     expect(await rt.fs.readFile('/work/Q/fonts/serif-a/serif-a-1.woff2')).toEqual(role.files['serif-a-1.woff2']);
+  });
+
+  it('rejects plain non-loopback http, private/metadata hosts, non-http schemes, and unsafe query/fragment bases', async () => {
+    const role = demoRole('serif-a', 1);
+    let fetches = 0;
+    const fetchHandler: FetchHandler = () => {
+      fetches += 1;
+      return new Response('unexpected', { status: 500 });
+    };
+    const cases: [string, RegExp][] = [
+      ['http://fonts.example.test/base', /must use https/],
+      ['https://169.254.169.254/latest/meta-data', /private or metadata/],
+      ['https://10.0.0.5/fonts', /private or metadata/],
+      ['https://192.168.1.10/fonts', /private or metadata/],
+      ['https://metadata.google.internal/fonts', /private or metadata/],
+      ['https://[::ffff:169.254.169.254]/fonts', /private or metadata/],
+      ['file:///etc/passwd', /unsupported font URL scheme/],
+      ['https://fonts.example.test/base?token=1', /query or fragment/],
+    ];
+    for (const [base, pattern] of cases) {
+      const { rt } = await runtimeWith([role], { withFiles: false, env: { POPOST_FONT_BASE_URL: base }, fetchHandler });
+      await newProject(rt, 'P');
+      expect((await runCli(rt, ['font', 'install', '--dir', 'P', '--roles', 'serif-a'])).code, base).toBe(1);
+      expect(String(rt.json().error), base).toMatch(pattern);
+    }
+    expect(fetches).toBe(0);
+  });
+
+  it('allows explicit loopback http base URL without permitting redirect to metadata hosts', async () => {
+    const role = demoRole('serif-a', 1);
+    const urls: string[] = [];
+    const { rt, digest } = await runtimeWith([role], {
+      withFiles: false,
+      env: { POPOST_FONT_BASE_URL: 'http://127.0.0.1:8787/fonts' },
+      fetchHandler: serve([role], urls),
+    });
+    await newProject(rt, 'P');
+    expect((await runCli(rt, ['font', 'install', '--dir', 'P', '--roles', 'serif-a'])).code).toBe(0);
+    expect(urls).toEqual([`http://127.0.0.1:8787/fonts/@${digest}/serif-a/serif-a-0.woff2`]);
+
+    const redirected: string[] = [];
+    const bad = await runtimeWith([role], {
+      withFiles: false,
+      env: { POPOST_FONT_BASE_URL: 'http://127.0.0.1:8787/fonts' },
+      fetchHandler: (req) => {
+        redirected.push(req.url);
+        return new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/latest/meta-data' } });
+      },
+    });
+    await newProject(bad.rt, 'P');
+    expect((await runCli(bad.rt, ['font', 'install', '--dir', 'P', '--roles', 'serif-a'])).code).toBe(1);
+    expect(String(bad.rt.json().error)).toMatch(/private or metadata/);
+    expect(redirected).toHaveLength(1);
+  });
+
+  it('uses manual redirects and refuses https downgrades, metadata/loopback redirects, and >5 hops', async () => {
+    const role = demoRole('serif-a', 1);
+    const cases: { name: string; handler: FetchHandler; error: RegExp; maxCalls: number }[] = [
+      {
+        name: 'https-to-http downgrade',
+        handler: (req) => {
+          expect(req.redirect).toBe('manual');
+          return new Response(null, { status: 302, headers: { location: 'http://cdn.example.test/font.woff2' } });
+        },
+        error: /must use https|https to http/,
+        maxCalls: 1,
+      },
+      {
+        name: 'redirect to metadata',
+        handler: () => new Response(null, { status: 302, headers: { location: 'https://169.254.169.254/secret' } }),
+        error: /private or metadata/,
+        maxCalls: 1,
+      },
+      {
+        name: 'redirect to loopback from non-loopback',
+        handler: () => new Response(null, { status: 302, headers: { location: 'https://127.0.0.1/secret' } }),
+        error: /loopback/,
+        maxCalls: 1,
+      },
+      {
+        name: 'too many redirects',
+        handler: (req) => {
+          const hop = Number(new URL(req.url).searchParams.get('hop') ?? '0');
+          return new Response(null, { status: 302, headers: { location: `https://cdn.example.test/font.woff2?hop=${hop + 1}` } });
+        },
+        error: /too many or invalid redirects/,
+        maxCalls: 6,
+      },
+    ];
+    for (const testCase of cases) {
+      let calls = 0;
+      const { rt } = await runtimeWith([role], {
+        withFiles: false,
+        fetchHandler: (req) => {
+          calls += 1;
+          return testCase.handler(req);
+        },
+      });
+      await newProject(rt, 'P');
+      expect((await runCli(rt, ['font', 'install', '--dir', 'P', '--roles', 'serif-a'])).code, testCase.name).toBe(1);
+      expect(String(rt.json().error), testCase.name).toMatch(testCase.error);
+      expect(calls, testCase.name).toBeLessThanOrEqual(testCase.maxCalls);
+    }
+
+    // A valid https redirect resolves cleanly.
+    const seen: string[] = [];
+    const ok = await runtimeWith([role], {
+      withFiles: false,
+      fetchHandler: (req) => {
+        seen.push(req.url);
+        if (seen.length === 1) {
+          expect(req.redirect).toBe('manual');
+          return new Response(null, { status: 302, headers: { location: 'https://cdn.example.test/serif-a-0.woff2' } });
+        }
+        return new Response(role.files['serif-a-0.woff2']!.slice());
+      },
+    });
+    await newProject(ok.rt, 'P');
+    expect((await runCli(ok.rt, ['font', 'install', '--dir', 'P', '--roles', 'serif-a'])).code).toBe(0);
+    expect(seen).toHaveLength(2);
+  });
+
+  it('aborts hung downloads on timeout and cancels oversized streaming responses', async () => {
+    const role = demoRole('serif-a', 1);
+    let aborted = false;
+    const hung = await runtimeWith([role], {
+      withFiles: false,
+      fetchHandler: (req) =>
+        new Promise<Response>((_resolve, reject) => {
+          req.signal.addEventListener('abort', () => {
+            aborted = true;
+            reject(req.signal.reason ?? new Error('aborted'));
+          });
+        }),
+    });
+    const lib = await loadLibrary(hung.rt);
+    await expect(
+      readFontAsset(hung.rt, lib, 'serif-a/serif-a-0.woff2', undefined, { timeoutMs: 25 }),
+    ).rejects.toThrow(/cannot download font file/);
+    expect(aborted).toBe(true);
+
+    // Oversized declared Content-Length cancels body immediately.
+    let declaredCancelled = false;
+    const oversizedDeclared = await runtimeWith([role], {
+      withFiles: false,
+      fetchHandler: () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array([1, 2, 3]));
+            },
+            cancel() {
+              declaredCancelled = true;
+            },
+          }),
+          { headers: { 'content-length': String(MAX_FONT_ASSET_BYTES + 1) } },
+        ),
+    });
+    await newProject(oversizedDeclared.rt, 'P');
+    expect((await runCli(oversizedDeclared.rt, ['font', 'install', '--dir', 'P', '--roles', 'serif-a'])).code).toBe(1);
+    expect(String(oversizedDeclared.rt.json().error)).toContain(`exceeds ${MAX_FONT_ASSET_BYTES} byte limit`);
+    expect(declaredCancelled).toBe(true);
+
+    // Oversized chunked stream (no Content-Length) cancels reader on overflow.
+    let streamCancelled = false;
+    const chunk = new Uint8Array(1024 * 1024);
+    let sent = 0;
+    const oversizedStream = await runtimeWith([role], {
+      withFiles: false,
+      fetchHandler: () =>
+        new Response(
+          new ReadableStream({
+            pull(controller) {
+              if (sent > 40) {
+                controller.close();
+                return;
+              }
+              sent += 1;
+              controller.enqueue(chunk);
+            },
+            cancel() {
+              streamCancelled = true;
+            },
+          }),
+        ),
+    });
+    await newProject(oversizedStream.rt, 'P');
+    expect((await runCli(oversizedStream.rt, ['font', 'install', '--dir', 'P', '--roles', 'serif-a'])).code).toBe(1);
+    expect(String(oversizedStream.rt.json().error)).toContain(`exceeds ${MAX_FONT_ASSET_BYTES} byte limit`);
+    expect(streamCancelled).toBe(true);
+  });
+
+  it('isolates cached CSS by POPOST_FONT_BASE_URL origin and verifies cssSha256 when provided', async () => {
+    const role = demoRole('serif-a', 1);
+    const cssA = `@font-face { font-family: 'Family serif-a'; src: url('../serif-a/serif-a-0.woff2') format('woff2'); } /* origin-a */`;
+    const cssB = `@font-face { font-family: 'Family serif-a'; src: url('../serif-a/serif-a-0.woff2') format('woff2'); } /* origin-b */`;
+    const cssDefault = `@font-face { font-family: 'Family serif-a'; src: url('../serif-a/serif-a-0.woff2') format('woff2'); } /* default */`;
+    const base = await newRuntime();
+    const hits: string[] = [];
+    const makeRt = (env: Record<string, string>) =>
+      createTestRuntime({
+        fs: base.fs,
+        env: { POPOST_CACHE_DIR: '/cache', ...env },
+        fetchHandler: (req) => {
+          hits.push(req.url);
+          if (req.url.includes('/css/serif-a.css')) {
+            if (req.url.startsWith('https://origin-a.example.test/')) return new Response(cssA);
+            if (req.url.startsWith('https://origin-b.example.test/')) return new Response(cssB);
+            return new Response(cssDefault);
+          }
+          const match = /\/(?:@)?[0-9a-f]{12}\/([^/]+)\/(.+)$/.exec(req.url);
+          const data = match && match[1] === 'serif-a' ? role.files[match[2]!] : undefined;
+          return data ? new Response(data.slice()) : new Response('missing', { status: 404 });
+        },
+      });
+    const rtA = makeRt({ POPOST_FONT_BASE_URL: 'https://origin-a.example.test/fonts' });
+    await mountLibrary(rtA, [role], false);
+    // Remove local CSS so it is fetched and cached from each source base.
+    await rtA.fs.rm(`${SKILL_ROOT}/assets/fonts/css/serif-a.css`);
+    await newProject(rtA, 'PA');
+    expect((await runCli(rtA, ['font', 'install', '--dir', 'PA', '--roles', 'serif-a'])).code).toBe(0);
+    expect(await rtA.fs.readText('/work/PA/css/serif-a.css')).toContain('/* origin-a */');
+
+    const rtB = makeRt({ POPOST_FONT_BASE_URL: 'https://origin-b.example.test/fonts' });
+    await newProject(rtB, 'PB');
+    expect((await runCli(rtB, ['font', 'install', '--dir', 'PB', '--roles', 'serif-a'])).code).toBe(0);
+    expect(await rtB.fs.readText('/work/PB/css/serif-a.css')).toContain('/* origin-b */');
+
+    const rtDef = makeRt({});
+    await newProject(rtDef, 'PD');
+    expect((await runCli(rtDef, ['font', 'install', '--dir', 'PD', '--roles', 'serif-a'])).code).toBe(0);
+    expect(await rtDef.fs.readText('/work/PD/css/serif-a.css')).toContain('/* default */');
+
+    expect(hits.filter((u) => u.includes('/css/serif-a.css'))).toHaveLength(3);
+
+    // Reinstalling from origin-a hits its own isolated cache rather than origin-b or default.
+    const cssHitsBefore = hits.filter((u) => u.includes('/css/serif-a.css')).length;
+    await newProject(rtA, 'PA2');
+    expect((await runCli(rtA, ['font', 'install', '--dir', 'PA2', '--roles', 'serif-a'])).code).toBe(0);
+    expect(await rtA.fs.readText('/work/PA2/css/serif-a.css')).toContain('/* origin-a */');
+    expect(hits.filter((u) => u.includes('/css/serif-a.css'))).toHaveLength(cssHitsBefore);
+
+    // cssSha256 mismatch is rejected when declared in palette metadata.
+    const palettePath = `${SKILL_ROOT}/assets/fonts/palette.json`;
+    const palette = JSON.parse(await rtA.fs.readText(palettePath)) as { roles: Record<string, unknown>[] };
+    palette.roles[0]!.cssSha256 = sha256(cssDefault);
+    await rtA.fs.writeFile(palettePath, JSON.stringify(palette));
+    await newProject(rtA, 'PBAD');
+    expect((await runCli(rtA, ['font', 'install', '--dir', 'PBAD', '--roles', 'serif-a'])).code).toBe(1);
+    expect(String(rtA.json().error)).toContain('does not match the library hash');
+  });
+
+  it('preserves existing installed fonts and leaves no staging junk when reinstall fails', async () => {
+    const role = demoRole('serif-a');
+    let offline = false;
+    let failSecond = false;
+    const { rt } = await runtimeWith([role], {
+      withFiles: false,
+      fetchHandler: (req) => {
+        if (offline) return Promise.reject(new TypeError('fetch failed'));
+        if (failSecond && req.url.endsWith('serif-a-1.woff2')) return new Response('boom', { status: 503 });
+        const match = /\/(?:@)?[0-9a-f]{12}\/([^/]+)\/(.+)$/.exec(req.url);
+        const data = match && match[1] === 'serif-a' ? role.files[match[2]!] : undefined;
+        return data ? new Response(data.slice()) : new Response('missing', { status: 404 });
+      },
+    });
+    await newProject(rt, 'P');
+    expect((await runCli(rt, ['font', 'install', '--dir', 'P', '--roles', 'serif-a'])).code).toBe(0);
+    const originalCss = await rt.fs.readText('/work/P/css/serif-a.css');
+    const originalChosen = await rt.fs.readText('/work/P/css/chosen.css');
+    const originalManifest = await rt.fs.readText('/work/P/fonts-manifest.json');
+
+    // Offline reinstall keeps existing files intact and creates no staging/backup entries.
+    offline = true;
+    expect((await runCli(rt, ['font', 'install', '--dir', 'P', '--roles', 'serif-a'])).code).toBe(1);
+    for (const [name, data] of Object.entries(role.files)) {
+      expect(await rt.fs.readFile(`/work/P/fonts/serif-a/${name}`)).toEqual(data);
+    }
+    expect(await rt.fs.readText('/work/P/fonts/serif-a/LICENSE')).toBe(role.license);
+    expect(await rt.fs.readText('/work/P/css/serif-a.css')).toBe(originalCss);
+    expect(await rt.fs.readText('/work/P/css/chosen.css')).toBe(originalChosen);
+    expect(await rt.fs.readText('/work/P/fonts-manifest.json')).toBe(originalManifest);
+    expect(await rt.fs.readdir('/work/P/fonts')).toEqual(['serif-a']);
+    expect(await rt.fs.readdir('/work/P/css')).toEqual(['chosen.css', 'serif-a.css']);
+
+    // Partial failure (second concurrent file 503) also preserves existing files and leaves no staging junk.
+    offline = false;
+    failSecond = true;
+    expect((await runCli(rt, ['font', 'install', '--dir', 'P', '--roles', 'serif-a'])).code).toBe(1);
+    for (const [name, data] of Object.entries(role.files)) {
+      expect(await rt.fs.readFile(`/work/P/fonts/serif-a/${name}`)).toEqual(data);
+    }
+    expect(await rt.fs.readText('/work/P/css/serif-a.css')).toBe(originalCss);
+    expect(await rt.fs.readdir('/work/P/fonts')).toEqual(['serif-a']);
+    expect(await rt.fs.readdir('/work/P/css')).toEqual(['chosen.css', 'serif-a.css']);
   });
 });

@@ -12,6 +12,8 @@
  *   transcript; `--transcript FILE` names one.
  *
  * Only the end of a long transcript goes: the last 40 MB after cleaning, cut at a line (`truncated`).
+ * Because `Runtime.fs` has no range-read method, files larger than `TRANSCRIPT_READ_MAX_BYTES` (256 MB) are skipped
+ * before reading instead of being loaded whole into memory.
  */
 import { AGENTS, agentLabel } from '../install/agents';
 import { msg } from '../i18n';
@@ -21,8 +23,12 @@ import { findHostSession, formatOfPath, hostLabel, hostOfPath, transcriptsFolder
 import { extractRequest } from './request';
 
 export const TRANSCRIPT_MAX_BYTES = 40 * 1024 * 1024;
-/** More than this is not read at all: only its end, so a huge file cannot exhaust memory. */
+/**
+ * Upper bound for `rt.fs.readFile`: `Runtime.fs` currently has no bounded tail/range-read method, so files larger than
+ * this (or with an invalid size) are skipped before reading rather than loaded whole into memory.
+ */
 export const TRANSCRIPT_READ_MAX_BYTES = 256 * 1024 * 1024;
+const TRANSCRIPT_READ_MAX_MB = TRANSCRIPT_READ_MAX_BYTES / (1024 * 1024);
 const SESSION_ID = /^[A-Za-z0-9_-]{1,200}$/;
 /** How many day folders of Codex sessions are looked through, newest first. */
 const CODEX_DAYS_SEARCHED = 400;
@@ -202,10 +208,22 @@ const tail = (data: Uint8Array, max: number): { data: Uint8Array; cut: boolean }
 };
 
 const missing = (reason: string): TranscriptPart => ({ status: 'missing', reason, lines: 0, bytes: 0, truncated: false });
+const skipped = (path: string, format: TranscriptFormat, source: TranscriptPart['source'], reason: string): TranscriptPart => ({
+  status: 'skipped',
+  path,
+  format,
+  lines: 0,
+  bytes: 0,
+  truncated: false,
+  reason,
+  source,
+});
+const formatMb = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(1);
 
 /**
  * The cleaned transcript. `file`: --transcript (resolved from the working folder); `skip`: --no-transcript. A named file
- * that cannot be read is an error; an agent's transcript that is not found is `missing` with the reason.
+ * that cannot be read is an error; an agent's transcript that is not found is `missing` with the reason; a transcript
+ * whose size is invalid or exceeds `TRANSCRIPT_READ_MAX_BYTES` is `skipped` without loading it into memory.
  */
 export const readTranscript = async (rt: Runtime, agent: AgentInfo, cleaner: Cleaner, options: { file?: string; skip?: boolean; other?: boolean }): Promise<TranscriptPart> => {
   if (options.skip) return { status: 'skipped', lines: 0, bytes: 0, truncated: false };
@@ -218,16 +236,49 @@ export const readTranscript = async (rt: Runtime, agent: AgentInfo, cleaner: Cle
     found = { path, format: path.endsWith('.jsonl') ? (formatOfPath(path) ?? 'jsonl') : 'text' };
   } else found = await locate(rt, agent);
   if (!found.path) return missing(found.reason ?? '');
-  const raw = tail(await rt.fs.readFile(found.path), TRANSCRIPT_READ_MAX_BYTES);
-  const decoded = new TextDecoder('utf-8', { fatal: false }).decode(raw.data);
-  const cleaned = found.format === 'text' ? { text: cleaner.text(decoded), lines: decoded.split('\n').length } : cleanJsonl(cleaner, decoded);
+  const format = found.format ?? 'jsonl';
+  const stat = await rt.fs.stat(found.path);
+  if (!stat?.isFile) {
+    if (options.file !== undefined)
+      throw new FeedbackError('TRANSCRIPT_NOT_FOUND', msg(`--transcript: ${options.file} is not a file`, `--transcript：${options.file} 不是文件`));
+    return missing(msg('the session transcript is no longer available; pass --transcript FILE', '当前会话记录已不可用；请传 --transcript FILE'));
+  }
+  if (!Number.isFinite(stat.size) || stat.size < 0)
+    return skipped(
+      found.path,
+      format,
+      source,
+      msg('transcript size could not be verified safely, so it was skipped without reading', '无法安全确认会话记录大小，已跳过未读取'),
+    );
+  if (stat.size > TRANSCRIPT_READ_MAX_BYTES)
+    return skipped(
+      found.path,
+      format,
+      source,
+      msg(
+        `transcript is ${formatMb(stat.size)} MB (${stat.size} bytes), larger than the ${TRANSCRIPT_READ_MAX_MB} MB read limit, and was skipped without reading because only whole-file reads are available`,
+        `会话记录为 ${formatMb(stat.size)} MB（${stat.size} 字节），超过 ${TRANSCRIPT_READ_MAX_MB} MB 读取上限，由于当前仅支持整文件读取，已跳过未读取`,
+      ),
+    );
+  const content = await rt.fs.readFile(found.path);
+  if (content.length > TRANSCRIPT_READ_MAX_BYTES)
+    return skipped(
+      found.path,
+      format,
+      source,
+      msg(
+        `transcript grew to ${formatMb(content.length)} MB (${content.length} bytes) while reading, past the ${TRANSCRIPT_READ_MAX_MB} MB read limit, and was skipped`,
+        `会话记录在读取期间增长至 ${formatMb(content.length)} MB（${content.length} 字节），超过 ${TRANSCRIPT_READ_MAX_MB} MB 读取上限，已跳过未发送`,
+      ),
+    );
+  const decoded = new TextDecoder('utf-8', { fatal: false }).decode(content);
+  const cleaned = format === 'text' ? { text: cleaner.text(decoded), lines: decoded.split('\n').length } : cleanJsonl(cleaner, decoded);
   const bytes = new TextEncoder().encode(cleaned.text);
   const kept = tail(bytes, TRANSCRIPT_MAX_BYTES);
   const text = kept.cut ? new TextDecoder().decode(kept.data) : cleaned.text;
   const lines = kept.cut ? text.split('\n').filter((line) => line.trim() !== '').length : cleaned.lines;
-  const format = found.format ?? 'jsonl';
   const request = extractRequest(cleaned.text, format);
-  return { status: 'found', path: found.path, format, text, lines, bytes: kept.data.length, truncated: raw.cut || kept.cut, ...(request ? { request } : {}), source };
+  return { status: 'found', path: found.path, format, text, lines, bytes: kept.data.length, truncated: kept.cut, ...(request ? { request } : {}), source };
 };
 
 /**

@@ -1,9 +1,10 @@
 /** `render` / `export`: argument handling, the receipt cache, ZIP export and error output (no browser needed). */
 import { unzipSync } from 'fflate';
 import type { Browser } from 'playwright-core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { pageFingerprint, RENDER_SIGNATURE } from '../src/core/fingerprint';
 import { sha256 } from '../src/core/util';
+import { withBrowser } from '../src/render/offline';
 import { selectPages } from '../src/render/page-select';
 import { cachedPng, receiptPath } from '../src/render/png';
 import { createTestRuntime, runCli, type TestRuntime } from '../src/testing/memory';
@@ -299,6 +300,56 @@ describe('render: the host aborts the command', () => {
     const aborted = createTestRuntime({ fs: rt.fs, signal: AbortSignal.abort(), launchBrowser: rt.launchBrowser });
     expect((await runCli(aborted, ['render', '--dir', 'P', '--page', 'p1'])).code).toBe(2);
     expect(launches.count).toBe(0);
+  });
+
+  it('withBrowser times out a hung launch and closes the browser if it resolves late', async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveLate!: (b: Browser) => void;
+      const lateBrowser = { close: vi.fn(async () => undefined) } as unknown as Browser;
+      const rt = createTestRuntime({
+        launchBrowser: () => new Promise<Browser>((resolve) => { resolveLate = resolve; }),
+      });
+      const running = withBrowser(rt, async () => 'never', { launchTimeoutMs: 50, closeTimeoutMs: 20 });
+      const assertion = expect(running).rejects.toThrow('Browser launch timed out after 50ms');
+      await vi.advanceTimersByTimeAsync(50);
+      await assertion;
+      resolveLate(lateBrowser);
+      await vi.waitFor(() => expect(lateBrowser.close).toHaveBeenCalledTimes(1));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('withBrowser aborts a pending launch and closes the late browser without running fn', async () => {
+    const controller = new AbortController();
+    let resolveLate!: (b: Browser) => void;
+    const lateBrowser = { close: vi.fn(async () => undefined) } as unknown as Browser;
+    const fn = vi.fn(async () => 'never');
+    const rt = createTestRuntime({
+      signal: controller.signal,
+      launchBrowser: () => new Promise<Browser>((resolve) => { resolveLate = resolve; }),
+    });
+    const running = withBrowser(rt, fn, { launchTimeoutMs: 5_000, closeTimeoutMs: 20 });
+    controller.abort(new Error('cancelled during launch'));
+    await expect(running).rejects.toThrow('cancelled during launch');
+    expect(fn).not.toHaveBeenCalled();
+    resolveLate(lateBrowser);
+    await vi.waitFor(() => expect(lateBrowser.close).toHaveBeenCalledTimes(1));
+  });
+
+  it('withBrowser bounds a hung browser.close so callers still finish', async () => {
+    vi.useFakeTimers();
+    try {
+      const browser = { close: vi.fn(() => new Promise<void>(() => undefined)) } as unknown as Browser;
+      const rt = createTestRuntime({ launchBrowser: async () => browser });
+      const running = withBrowser(rt, async () => 'ok', { closeTimeoutMs: 25 });
+      await vi.advanceTimersByTimeAsync(25);
+      expect(await running).toBe('ok');
+      expect(browser.close).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

@@ -17,13 +17,35 @@ const OUT = '/work/p/assets/music.mp3';
 const PROMPT = 'warm lo-fi hip hop, relaxed, 80 bpm, soft piano and vinyl crackle';
 
 /** The generator delivers the length it was asked for unless musicFile says otherwise; noFfmpeg: no program can run. */
-const setup = (o: FakeOptions & { noFfmpeg?: true } = {}) => {
+type SetupOptions = FakeOptions & { noFfmpeg?: true; startState?: 'pending' | 'running'; pendingReads?: number };
+
+const withMusicState = (handler: (request: Request) => Promise<Response>, o: SetupOptions) => {
+  let pendingLeft = o.pendingReads ?? 0;
+  return async (request: Request): Promise<Response> => {
+    const res = await handler(request);
+    if (!o.startState && !o.pendingReads) return res;
+    const path = new URL(request.url).pathname;
+    const isPost = request.method === 'POST' && path.endsWith('/music');
+    const isGet = request.method === 'GET' && /\/music\/[^/]+$/.test(path);
+    if (!isPost && !isGet) return res;
+    const json = (await res.clone().json().catch(() => null)) as { success?: boolean; data?: { state?: string } } | null;
+    if (!json?.success || json.data?.state !== 'running') return res;
+    if (isPost && o.startState === 'pending') return Response.json({ ...json, data: { ...json.data, state: 'pending' } }, { status: res.status });
+    if (isGet && pendingLeft > 0) {
+      pendingLeft -= 1;
+      return Response.json({ ...json, data: { ...json.data, state: 'pending' } }, { status: res.status });
+    }
+    return res;
+  };
+};
+
+const setup = (o: SetupOptions = {}) => {
   const platform = fakePlatform({ balance: 500, musicFile: (s) => timedMp3(s), ...o });
   const sleeps: number[] = [];
   let t = Date.UTC(2026, 10, 27);
   const { fs } = createMemoryFileSystem();
   const ffmpeg = fakeAudioPrograms(fs);
-  const rt = createTestRuntime({ fs, ...(o.noFfmpeg ? {} : { programs: ffmpeg.programs }), env: ENV, fetchHandler: platform.handler, now: () => new Date(t), sleep: async (ms) => { sleeps.push(ms); t += ms; } });
+  const rt = createTestRuntime({ fs, ...(o.noFfmpeg ? {} : { programs: ffmpeg.programs }), env: ENV, fetchHandler: withMusicState(platform.handler, o), now: () => new Date(t), sleep: async (ms) => { sleeps.push(ms); t += ms; } });
   const makeFor = (seconds: string, ...more: string[]) => runCli(rt, ['video', 'music', 'make', '--project', '/work/p', '--prompt', PROMPT, '--seconds', seconds, '--out', OUT, '--asked', 'make me some music', ...more]);
   const make = (...more: string[]) => makeFor('30', ...more);
   const posts = () => platform.sent.filter((s) => s.method === 'POST' && s.path === '/music');
@@ -377,5 +399,54 @@ describe('the length of the music', () => {
     expect((await make('--confirm', '--max-credits', '60', '--agreed', 'yes, go ahead')).code).toBe(0);
     expect(rt.json()).toMatchObject({ ok: true, seconds: null, chargedCredits: 54 });
     expect(rt.err.join('')).toContain('could not be read here (ffmpeg)');
+  });
+});
+
+describe('pending music jobs', () => {
+  it('polls pending -> running -> ready cleanly with one submit and exact credit charge', async () => {
+    const { rt, platform, sleeps, make, posts } = setup({ startState: 'pending', pendingReads: 1, musicReads: 3 });
+    expect((await make('--confirm', '--max-credits', '60', '--agreed', 'yes, go ahead')).code).toBe(0);
+    expect(rt.json()).toMatchObject({ ok: true, file: OUT, seconds: 30, chargedCredits: 54, instrumental: true });
+    expect(posts()).toHaveLength(1);
+    expect(platform.paths().filter((p) => p === 'GET /music/m-1')).toHaveLength(3);
+    expect(sleeps).toEqual([3000, 3000, 3000]);
+    expect(await rt.fs.readFile(OUT)).toEqual(timedMp3(30));
+    expect(JSON.parse(await rt.fs.readText(OUT + '.music.json'))).toMatchObject({ id: 'm-1', chargedCredits: 54, failed: [], fileSeconds: 30 });
+    expect(platform.account.charged).toBe(54);
+  });
+
+  it('with --no-wait returns pending cleanly (initial and retry) and finishes later for 0 extra credits', async () => {
+    const { rt, platform, sleeps, make, posts } = setup({ startState: 'pending', pendingReads: 1, musicReads: 3 });
+    expect((await make('--confirm', '--max-credits', '60', '--agreed', 'yes, go ahead', '--no-wait')).code).toBe(0);
+    expect(rt.json()).toMatchObject({ ok: true, file: OUT, pending: { job: 'm-1' }, chargedCredits: 54 });
+    expect(sleeps).toEqual([]);
+    expect(await rt.fs.stat(OUT)).toBeNull();
+    // Retry while still pending: returns pending without a new submit or charge.
+    expect((await make('--no-wait')).code).toBe(0);
+    expect(rt.json()).toMatchObject({ ok: true, pending: { job: 'm-1' }, chargedCredits: 0 });
+    expect(sleeps).toEqual([]);
+    // Later run without --no-wait waits for running -> ready and writes the track for 0 extra credits.
+    expect((await make()).code).toBe(0);
+    expect(rt.json()).toMatchObject({ ok: true, seconds: 30, chargedCredits: 0, kept: true });
+    expect(sleeps).toEqual([3000]);
+    expect(await rt.fs.readFile(OUT)).toEqual(timedMp3(30));
+    expect(posts()).toHaveLength(1);
+    expect(platform.account.charged).toBe(54);
+  });
+
+  it('handles pending -> running -> failed cleanly with refund and new key on retry', async () => {
+    const { rt, platform, sleeps, make, posts } = setup({ startState: 'pending', pendingReads: 1, musicReads: 3, musicFailures: ['unavailable'] });
+    expect((await make('--confirm', '--max-credits', '60', '--agreed', 'yes, go ahead')).code).toBe(2);
+    expect(String(rt.json().error)).toContain('could not make the music');
+    expect(sleeps).toEqual([3000, 3000, 3000]);
+    expect(platform.account.charged).toBe(0);
+    expect(await rt.fs.stat(OUT)).toBeNull();
+    const receipt = JSON.parse(await rt.fs.readText(OUT + '.music.json')) as Record<string, unknown>;
+    expect(receipt.id).toBeUndefined();
+    expect(receipt.failed).toEqual(['m-1']);
+    expect((await make('--confirm', '--max-credits', '60', '--agreed', 'yes, go ahead')).code).toBe(0);
+    expect(rt.json()).toMatchObject({ ok: true, chargedCredits: 54 });
+    expect(new Set(posts().map((p) => p.body?.operationKey)).size).toBe(2);
+    expect(platform.account.charged).toBe(54);
   });
 });

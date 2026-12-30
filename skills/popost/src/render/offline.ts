@@ -99,20 +99,91 @@ export const openOfflineContext = async (
   return { context, blocked };
 };
 
-/**
- * A browser for `fn`, closed afterwards, and at once when the host aborts the command (`rt.signal`): a render that is
- * stuck must not keep a Chrome alive after its turn has ended.
- */
-export const withBrowser = async <T>(rt: Runtime, fn: (browser: Browser) => Promise<T>): Promise<T> => {
+const DEFAULT_LAUNCH_TIMEOUT_MS = 60_000;
+const DEFAULT_CLOSE_TIMEOUT_MS = 3_500;
+
+export interface WithBrowserOptions {
+  readonly launchTimeoutMs?: number;
+  readonly closeTimeoutMs?: number;
+}
+
+const closeBrowserBounded = async (browser: Pick<Browser, 'close'>, timeoutMs: number): Promise<void> => {
+  let closePromise: Promise<void>;
+  try {
+    closePromise = Promise.resolve(browser.close());
+  } catch {
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      closePromise.catch(() => undefined),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const launchBrowserBounded = async (rt: Runtime, launchTimeoutMs: number, closeTimeoutMs: number): Promise<Browser> => {
   rt.signal?.throwIfAborted();
-  const browser = await rt.launchBrowser();
-  const abort = () => void browser.close().catch(() => undefined);
+  let abandoned = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const launchPromise = Promise.resolve(rt.launchBrowser());
+  launchPromise.then(
+    (late) => {
+      if (abandoned) void closeBrowserBounded(late, closeTimeoutMs);
+    },
+    () => undefined,
+  );
+  try {
+    const browser = await new Promise<Browser>((resolve, reject) => {
+      timer = setTimeout(() => {
+        abandoned = true;
+        reject(new Error(`Browser launch timed out after ${launchTimeoutMs}ms`));
+      }, launchTimeoutMs);
+      if (rt.signal) {
+        onAbort = () => {
+          abandoned = true;
+          reject(rt.signal?.reason);
+        };
+        rt.signal.addEventListener('abort', onAbort, { once: true });
+      }
+      launchPromise.then(resolve, reject);
+    });
+    if (rt.signal?.aborted) {
+      await closeBrowserBounded(browser, closeTimeoutMs);
+      rt.signal.throwIfAborted();
+    }
+    return browser;
+  } finally {
+    clearTimeout(timer);
+    if (onAbort) rt.signal?.removeEventListener('abort', onAbort);
+  }
+};
+
+/**
+ * A browser for `fn`, closed afterwards with a bounded timeout, and at once when the host aborts the command (`rt.signal`):
+ * a launch or render that is stuck must not hang the CLI or keep a Chrome alive after its turn has ended.
+ */
+export const withBrowser = async <T>(
+  rt: Runtime,
+  fn: (browser: Browser) => Promise<T>,
+  options: WithBrowserOptions = {},
+): Promise<T> => {
+  const launchTimeoutMs = options.launchTimeoutMs ?? DEFAULT_LAUNCH_TIMEOUT_MS;
+  const closeTimeoutMs = options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS;
+  const browser = await launchBrowserBounded(rt, launchTimeoutMs, closeTimeoutMs);
+  let closing: Promise<void> | undefined;
+  const closeOnce = (): Promise<void> => (closing ??= closeBrowserBounded(browser, closeTimeoutMs));
+  const abort = () => void closeOnce();
   rt.signal?.addEventListener('abort', abort, { once: true });
   try {
     return await fn(browser);
   } finally {
     rt.signal?.removeEventListener('abort', abort);
-    await browser.close().catch(() => undefined);
+    await closeOnce();
   }
 };
 

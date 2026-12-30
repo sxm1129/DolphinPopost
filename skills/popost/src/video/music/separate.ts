@@ -184,10 +184,11 @@ const ordered = async (rt: Runtime, o: SeparateOrder, source: Source, receipt: R
   }
 };
 
+/** Reads a pending or running job every 3 s until it is ready or failed, for at most 20 min; a line on stderr every 30 s. */
 const untilDone = async (rt: Runtime, job: SoundSeparation): Promise<SoundSeparation> => {
   const started = rt.now().getTime();
   let last = job, said = started, failures = 0, pause = POLL_MS;
-  while (last.state === 'running') {
+  while (last.state === 'pending' || last.state === 'running') {
     const now = rt.now().getTime();
     if (now - started >= WAIT_LIMIT_MS) throw new ToolError('popost.ai is still separating the sound after 20 min; run the same command again later: it waits for the same job, without a new charge.');
     if (now - said >= PROGRESS_MS) {
