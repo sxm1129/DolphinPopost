@@ -1,7 +1,12 @@
 /** Cloud sync in the local editor service: routes, the account connection, status phases and the background pushes. */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CloudService } from '../src/cloud/service';
+import { readCloudRecord } from '../src/cloud/state';
+import { Project } from '../src/core/project';
+import { sha256 } from '../src/core/util';
 import { login, parseDeviceGrant } from '../src/device-login';
-import { cloudEditor, DEVICE_CODE, DEVICE_TOKEN, deviceEditor, settled, USER_CODE, type CloudEditor, type DeviceEditor } from './cloud-helpers';
+import { PopostClient } from '../src/providers/api';
+import { cloudEditor, cloudScene, DEVICE_CODE, DEVICE_TOKEN, deviceEditor, settled, USER_CODE, type CloudEditor, type DeviceEditor } from './cloud-helpers';
 import { bodyJson, bodyText, get, post } from './editor-helpers';
 import { err, KEY, type Json } from './image-helpers';
 
@@ -435,5 +440,87 @@ describe('the account switch', () => {
     await post(e.rt, e.state, '/api/cloud/push', {});
     expect(syncCalls(e)).toHaveLength(1);
     expect(await status(e)).not.toHaveProperty('error');
+  });
+});
+
+describe('account scoping and project switch races', () => {
+  it('scopes cloud records to the authenticated account and hides/re-uploads when switching accounts', async () => {
+    const keyA = 'pat_account_a_' + '1'.repeat(32);
+    const keyB = 'pat_account_b_' + '2'.repeat(32);
+    const keyC = 'pat_account_c_' + '3'.repeat(32);
+    let active = { key: keyA, scope: 'cred-a' };
+    const scene = await cloudScene({ env: { POPOST_API_KEY: keyA } });
+    scene.stub.me = { user: { id: 'user-a' }, cloudSync: { enabled: true } };
+    const rt = {
+      ...scene.rt,
+      refreshAccount: () => ({ env: { ...scene.rt.env, POPOST_API_KEY: active.key }, credentialScope: active.scope }),
+    };
+    const service = new CloudService(rt, () => scene.project.root, { session: scene.session });
+
+    const pushedA = await service.push({});
+    expect(pushedA).toMatchObject({ ok: true, mode: 'keyed', state: 'saved', dirty: false, deckId: 'deck-1' });
+    const expectedScopeA = sha256(JSON.stringify([new PopostClient(rt).baseUrl, 'user-a']));
+    expect((await readCloudRecord(await Project.load(rt, scene.project.root)))?.accountScope).toBe(expectedScopeA);
+    expect(scene.stub.calls('POST', '/uploads')).toHaveLength(2);
+
+    // Switch to account B with a distinct userId: A's link must not be shown, and B must re-upload assets fresh.
+    active = { key: keyB, scope: 'cred-b' };
+    scene.stub.me = { user: { id: 'user-b' }, cloudSync: { enabled: true } };
+    const statusB = await service.status();
+    expect(statusB).toMatchObject({ ok: true, mode: 'keyed', state: 'idle', dirty: true });
+    expect(statusB).not.toHaveProperty('deckId');
+    expect(statusB).not.toHaveProperty('webUrl');
+    expect(statusB).not.toHaveProperty('syncedAt');
+    await service.push({});
+    expect(scene.stub.calls('POST', '/uploads')).toHaveLength(4);
+
+    // Switch to account C whose /me omits a usable user.id: must still stay isolated from B's link and upload cache.
+    active = { key: keyC, scope: 'cred-c' };
+    scene.stub.me = { user: { id: '' }, cloudSync: { enabled: true } };
+    const statusC = await service.status();
+    expect(statusC).toMatchObject({ ok: true, mode: 'keyed', state: 'idle', dirty: true });
+    expect(statusC).not.toHaveProperty('deckId');
+    await service.push({});
+    expect(scene.stub.calls('POST', '/uploads')).toHaveLength(6);
+    service.dispose();
+  });
+
+  it('guards in-flight push mutations with project root and epoch across project switches (including A -> B -> A)', async () => {
+    let releaseSync!: () => void;
+    let syncStarted!: () => void;
+    const syncInFlight = new Promise<void>((resolve) => (syncStarted = resolve));
+    const syncGate = new Promise<void>((resolve) => (releaseSync = resolve));
+    const scene = await cloudScene({
+      fetchHandler: (stub) => async (request) => {
+        if (!new URL(request.url).pathname.endsWith('/projects/sync')) return stub.fetch(request);
+        syncStarted();
+        await syncGate;
+        return Response.json(
+          { success: false, error: { code: 'DECK_CONFLICT', message: 'stale conflict from project A', details: { currentVersion: 9 } } },
+          { status: 409 },
+        );
+      },
+    });
+    const projectB = await Project.create(scene.rt, 'Q', 'Project B brief', 'original', 300, 400);
+    let currentRoot = scene.project.root;
+    const service = new CloudService(scene.rt, () => currentRoot, { session: scene.session });
+
+    // Start push for project A and pause mid-flight.
+    const pushPromise = service.push({});
+    await syncInFlight;
+
+    // Switch to project B mid-push.
+    currentRoot = projectB.root;
+    expect(await service.status()).toMatchObject({ ok: true, mode: 'keyed', state: 'idle', dirty: true });
+
+    // Even if switched back to A (A -> B -> A), the earlier push belongs to an older epoch.
+    currentRoot = scene.project.root;
+    expect(await service.status()).toMatchObject({ ok: true, mode: 'keyed', state: 'idle', dirty: true });
+
+    releaseSync();
+    const afterStale = await pushPromise;
+    expect(afterStale).toMatchObject({ ok: true, mode: 'keyed', state: 'idle', dirty: true });
+    expect(afterStale).not.toHaveProperty('error');
+    service.dispose();
   });
 });

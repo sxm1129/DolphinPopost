@@ -152,6 +152,90 @@ describe('Deep audit Batch 2 P1 regressions', () => {
     db.close();
   });
 
+  it('generateAnchorImage preserves paid image at deterministic recovery path when ffmpeg transcode fails or times out', async () => {
+    const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00]);
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+    const fakeWebp = Buffer.from('RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00', 'binary');
+
+    for (const mode of ['nonzero', 'timeout', 'late_abort_nonzero'] as const) {
+      const home = tempDir(`wb-anchor-keep-${mode}-`);
+      const configStore = new ConfigStore({ workbenchHome: home });
+      configStore.update({
+        baseUrl: 'https://maas.example',
+        apiKey: 'sk-test-key',
+        defaults: { image: 'img-model-1' },
+      });
+      const db = new WorkbenchDb(configStore.dbPath);
+      const hub = new JobEventHub();
+      const jobId = `job-keep-${mode}`;
+      const workDir = join(configStore.jobsDir, jobId);
+      mkdirSync(join(workDir, 'inputs'), { recursive: true });
+      const personAbs = join(workDir, 'inputs/person_image.png');
+      writeFileSync(personAbs, validPng);
+      db.createJob({
+        id: jobId,
+        title: `keep-${mode}`,
+        topic: '',
+        voiceMode: 'native_host',
+        autoRun: false,
+        trimStartSec: 0,
+        trimEndSec: 10,
+        refAudioText: '',
+        workDir,
+        anchorStrategy: 'faithful_bg',
+        models: { llm: '', image: 'img-model-1', video: '', videoResolution: '720P', tts: '' },
+      });
+      db.upsertAsset({
+        id: `p-${mode}`,
+        jobId,
+        role: 'person_image',
+        filename: 'person.png',
+        relPath: 'inputs/person_image.png',
+        mime: 'image/png',
+        sizeBytes: validPng.length,
+      });
+
+      const ac = new AbortController();
+      const paidBytes = mode === 'timeout' ? fakeWebp : fakeJpeg;
+      const expectedExt = mode === 'timeout' ? 'webp' : 'jpg';
+      let tmpAnchorPath = '';
+      const runner = async (_cmd: string, args: readonly string[]): Promise<ChildRunResult> => {
+        if (args[1] === 'image') {
+          tmpAnchorPath = args[3]!;
+          writeFileSync(tmpAnchorPath, paidBytes);
+          if (mode === 'late_abort_nonzero') ac.abort();
+          return { code: 0, stdout: 'ok', stderr: '' };
+        }
+        if (mode === 'timeout') {
+          const err = new Error('ffmpeg timed out after 30000ms');
+          err.name = 'TimeoutError';
+          throw err;
+        }
+        return { code: 1, stdout: '', stderr: 'encoder crashed' };
+      };
+
+      const pipe = new ReplicationPipeline({ db, configStore, hub, runner });
+      let caught: Error | null = null;
+      try {
+        await pipe.generateAnchorImage(jobId, {
+          prompt: 'studio portrait',
+          ...(mode === 'late_abort_nonzero' ? { signal: ac.signal } : {}),
+        });
+      } catch (err) {
+        caught = err as Error;
+      }
+      expect(caught).not.toBeNull();
+      const expectedRecovered = `${join(workDir, 'project/assets/host-anchor.png')}.gen-${tmpAnchorPath.match(/\.gen-([0-9a-f]{16})\.tmp$/)![1]}.paid.${expectedExt}`;
+      expect(caught!.message).toContain(expectedRecovered);
+      expect(caught!.message).toMatch(/已保留至/);
+      expect(existsSync(tmpAnchorPath)).toBe(false);
+      expect(existsSync(expectedRecovered)).toBe(true);
+      expect(readFileSync(expectedRecovered).equals(paidBytes)).toBe(true);
+      hub.close();
+      db.close();
+    }
+  });
+
   it('generateAnchorImage transcodes JPEG person_image in raw_original mode into real PNG bytes', async () => {
     const home = tempDir('wb-anchor-mime-');
     const configStore = new ConfigStore({ workbenchHome: home });

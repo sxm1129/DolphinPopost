@@ -8,7 +8,7 @@
  */
 import { msg } from '../i18n';
 import type { Runtime } from '../runtime';
-import { sha256 } from '../core/util';
+import { isInside, sha256 } from '../core/util';
 import { compareCodePoints } from '../core/pyjson';
 import { fromCwd } from './io';
 
@@ -76,23 +76,56 @@ const readSkillText = async (rt: Runtime, path: string): Promise<string | null> 
 
 const isFile = async (rt: Runtime, path: string) => (await rt.fs.stat(path))?.isFile ?? false;
 
+const URL_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+/** True when `target` (or its deepest existing ancestor) stays inside `realRoot` after resolving symlinks. */
+const isInsideTemplate = async (rt: Runtime, absRoot: string, realRoot: string, target: string): Promise<boolean> => {
+  if (!isInside(rt, absRoot, target)) return false;
+  if (!rt.fs.realpath) return true;
+  let probe = target;
+  for (;;) {
+    try {
+      const realProbe = await rt.fs.realpath(probe);
+      return isInside(rt, realRoot, realProbe);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') return false;
+      const parent = rt.path.dirname(probe);
+      if (parent === probe) return false;
+      probe = parent;
+    }
+  }
+};
+
 const listReferences = async (rt: Runtime, path: string, text: string): Promise<SkillReference[]> => {
   const references: SkillReference[] = [];
-  const dir = rt.path.join(path, 'references');
-  if ((await rt.fs.stat(dir))?.isDirectory) {
+  const absRoot = rt.path.resolve(path);
+  let realRoot = absRoot;
+  if (rt.fs.realpath) {
+    try {
+      realRoot = await rt.fs.realpath(absRoot);
+    } catch {
+      return references;
+    }
+  }
+  const dir = rt.path.join(absRoot, 'references');
+  if ((await isInsideTemplate(rt, absRoot, realRoot, dir)) && (await rt.fs.stat(dir))?.isDirectory) {
     const names = (await rt.fs.readdir(dir)).sort(compareCodePoints);
     for (const name of names.filter((n) => n.endsWith('.md') || n.endsWith('.json'))) {
       const full = rt.path.join(dir, name);
+      if (!(await isInsideTemplate(rt, absRoot, realRoot, full))) continue;
       references.push({ path: full, exists: await isFile(rt, full) });
     }
   }
   // Follow the links in the text too: listing a directory cannot find a missing target.
   const known = new Set(references.map((r) => r.path));
   for (const [, link] of text.matchAll(/\]\(([^)]+)\)/g)) {
-    const rel = link!.split('#', 1)[0]!.replace(/^[<>]+|[<>]+$/g, '');
-    if (!rel || rel.includes('://') || rel.startsWith('#')) continue;
-    const full = rt.path.resolve(path, rel);
-    if (known.has(full)) continue;
+    const raw = link!.trim();
+    if (!raw || raw.startsWith('#')) continue;
+    const rel = raw.split('#', 1)[0]!.trim().replace(/^[<>]+|[<>]+$/g, '').trim();
+    if (!rel || rel.includes('\0') || rel.startsWith('#') || rel.startsWith('//') || rel.includes('://') || URL_SCHEME.test(rel)) continue;
+    if (rt.path.isAbsolute(rel)) continue;
+    const full = rt.path.resolve(absRoot, rel);
+    if (known.has(full) || !(await isInsideTemplate(rt, absRoot, realRoot, full))) continue;
     references.push({ path: full, exists: await isFile(rt, full) });
     known.add(full);
   }

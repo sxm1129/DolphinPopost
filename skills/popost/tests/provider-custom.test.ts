@@ -265,3 +265,134 @@ describe('credentials', () => {
     expect(polls).toBe(0);
   });
 });
+
+describe('outbound URL, redirect, and response body bounds', () => {
+  it('still allows an explicitly configured loopback http baseUrl', async () => {
+    const loopCfg = { ...openai, baseUrl: 'http://127.0.0.1:8765' };
+    const t = await setup(loopCfg);
+    const rows = await new CustomHttpProvider(t.rt, { config: loopCfg }).models();
+    expect(rows.map((r) => r.value)).toEqual(['img-1', 'img-2']);
+  });
+
+  it('rejects metadata hosts and plain non-loopback http URLs before calling fetch', async () => {
+    for (const badBase of ['http://169.254.169.254', 'https://169.254.169.254', 'http://custom.example.test']) {
+      let called = false;
+      const cfg = { ...openai, baseUrl: badBase };
+      const t = await setup(cfg, { handler: () => async () => { called = true; return new Response('{}'); } });
+      const provider = new CustomHttpProvider(t.rt, { config: cfg });
+      await expect(provider.models()).rejects.toBeInstanceOf(ImageProviderError);
+      await expect(provider.submit('a cat', { model: 'img-1' })).rejects.toBeInstanceOf(ImageProviderError);
+      expect(called).toBe(false);
+    }
+  });
+
+  it('blocks 302/307 redirects to metadata, https-to-http downgrades, and loopback targets', async () => {
+    const targets = [
+      'http://169.254.169.254/latest/meta-data/',
+      'https://169.254.169.254/latest/meta-data/',
+      'http://custom.example.test/downgrade',
+      'https://127.0.0.1/admin',
+    ];
+    for (const status of [302, 307]) {
+      for (const location of targets) {
+        const visited: string[] = [];
+        const t = await setup(openai, {
+          handler: () => async (request) => {
+            visited.push(request.url);
+            return new Response('', { status, headers: { location } });
+          },
+        });
+        const provider = new CustomHttpProvider(t.rt, { config: openai });
+        await expect(provider.models()).rejects.toBeInstanceOf(ImageProviderError);
+        await expect(provider.submit('a cat', { model: 'img-1' })).rejects.toBeInstanceOf(ImageProviderError);
+        expect(visited).toEqual([`${HOST}/v1/models`, `${HOST}/v1/images/generations`]);
+      }
+    }
+  });
+
+  it('strips Authorization and $env headers on cross-origin redirects', async () => {
+    const seenHeaders: Array<{ url: string; headers: Record<string, string> }> = [];
+    const cfg = {
+      mode: 'http',
+      baseUrl: HOST,
+      model: 'tpl',
+      creditsPerRequest: 1,
+      auth: { envVar: 'MY_KEY' },
+      http: {
+        submit: { method: 'POST', url: '{baseUrl}/api/tasks', body: {}, headers: { 'X-Custom-Auth': '$env:MY_KEY', 'X-Public': 'ok' }, taskIdPath: 'data.task_id' },
+        poll: { method: 'GET', url: '{baseUrl}/api/tasks/{taskId}', statusPath: 'data.status', doneValues: ['done'] },
+      },
+    };
+    const t = await setup(cfg, {
+      handler: () => async (request) => {
+        seenHeaders.push({ url: request.url, headers: headersOf(request.headers) });
+        if (request.url === `${HOST}/v1/models` || request.url === `${HOST}/api/tasks`) {
+          return new Response('', { status: 302, headers: { location: 'https://cdn.example.test/target' } });
+        }
+        return new Response(JSON.stringify({ data: { task_id: 'ok-1' } }), { headers: { 'content-type': 'application/json' } });
+      },
+    });
+    const provider = new CustomHttpProvider(t.rt, { config: cfg });
+    const submitted = await provider.submit('test', { model: 'tpl' });
+    expect(submitted.taskId).toBe('ok-1');
+    expect(seenHeaders).toHaveLength(2);
+    expect(seenHeaders[0]!.headers.authorization).toBe(`Bearer ${SECRET}`);
+    expect(seenHeaders[0]!.headers['x-custom-auth']).toBe(SECRET);
+    expect(seenHeaders[1]!.headers.authorization).toBeUndefined();
+    expect(seenHeaders[1]!.headers['x-custom-auth']).toBeUndefined();
+    expect(seenHeaders[1]!.headers['x-public']).toBe('ok');
+  });
+
+  it('caps oversized responses and cancels streams on overflow or abort', async () => {
+    let modelsCancelled = false;
+    const tModels = await setup(openai, {
+      handler: () => async () => {
+        const chunk = new Uint8Array(1024 * 1024);
+        let sent = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            sent += 1;
+            if (sent <= 10) controller.enqueue(chunk);
+            else controller.close();
+          },
+          cancel() {
+            modelsCancelled = true;
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+    });
+    await expect(new CustomHttpProvider(tModels.rt, { config: openai }).models()).rejects.toThrow(/exceeded/);
+    expect(modelsCancelled).toBe(true);
+
+    let callCancelled = false;
+    const tCall = await setup(openai, {
+      handler: () => async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          pull() { /* never resolves unless cancelled */ },
+          cancel() { callCancelled = true; },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'application/json', 'content-length': String(65 * 1024 * 1024) } });
+      },
+    });
+    await expect(new CustomHttpProvider(tCall.rt, { config: openai }).submit('a cat', { model: 'img-1' })).rejects.toThrow(/exceeded/);
+    expect(callCancelled).toBe(true);
+
+    let hangCancelled = false;
+    const tAbort = await setup(openai, {
+      handler: () => async (_request) => {
+        const stream = new ReadableStream<Uint8Array>({
+          pull() { return new Promise(() => undefined); },
+          cancel() { hangCancelled = true; },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+    });
+    const controller = new AbortController();
+    const rtWithAbort = { ...tAbort.rt, signal: controller.signal };
+    const pending = new CustomHttpProvider(rtWithAbort, { config: openai }).models();
+    setTimeout(() => controller.abort(new Error('timeout')), 10);
+    await expect(pending).rejects.toThrow(/GET \/v1\/models failed/);
+    expect(hangCancelled).toBe(true);
+  });
+});

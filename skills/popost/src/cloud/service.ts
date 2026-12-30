@@ -15,7 +15,7 @@
  * Nothing here ever fails or delays a local save. Neither the grant nor a token is ever returned, printed or logged.
  */
 import { Project } from '../core/project';
-import { errorText } from '../core/util';
+import { errorText, sha256 } from '../core/util';
 import type { DeckSession } from '../deck/types';
 import { canvasRevision } from '../editor/canvas-state';
 import { PopostClient } from '../providers/api';
@@ -134,6 +134,7 @@ const failureOf = (error: unknown): { code: string; message: string } => {
 export class CloudService {
   /** The project last served; read lazily, the state that owns `rootOf` is still being built when this is constructed. */
   private known: string | undefined;
+  private epoch = 0;
   private phase: CloudPhase = 'idle';
   private error: { code: string; message: string } | undefined;
   private connecting: Connecting | undefined;
@@ -150,6 +151,7 @@ export class CloudService {
   private switchOn = true;
   private switchAt: number | undefined;
   private switchScope: string | undefined;
+  private accountUserId: string | undefined;
   private switchRead: Promise<void> | undefined;
 
   constructor(
@@ -178,6 +180,44 @@ export class CloudService {
     return { code: CLOUD_SYNC_OFF, message: `${cloudSyncOffText(manageUrlOf(new PopostClient(this.runtime)))} [${CLOUD_SYNC_OFF}]` };
   }
 
+  private credentialScopeOf(runtime: Runtime): string {
+    return runtime.credentialScope ?? runtime.env.POPOST_API_KEY ?? '';
+  }
+
+  private switchScopeOf(runtime: Runtime, client: PopostClient): string {
+    return `${client.baseUrl}|${this.credentialScopeOf(runtime)}`;
+  }
+
+  private syncCredential(runtime: Runtime, client: PopostClient): string {
+    const scope = this.switchScopeOf(runtime, client);
+    if (scope !== this.switchScope) {
+      const switched = this.switchScope !== undefined;
+      this.switchScope = scope;
+      this.switchOn = true;
+      this.switchAt = undefined;
+      this.accountUserId = undefined;
+      this.switchRead = undefined;
+      if (switched && this.phase !== 'waiting' && this.phase !== 'uploading') {
+        this.phase = 'idle';
+        this.error = undefined;
+      }
+    }
+    return scope;
+  }
+
+  private accountScopeFor(runtime: Runtime): string | undefined {
+    const client = this.clientFor('keyed', runtime);
+    if (!client) return undefined;
+    try {
+      this.syncCredential(runtime, client);
+      if (this.accountUserId) return sha256(JSON.stringify([client.baseUrl, this.accountUserId]));
+      const cred = this.credentialScopeOf(runtime);
+      return cred ? sha256(JSON.stringify([client.baseUrl, 'credential', cred])) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * Read the account's switch when the last answer is older than 30 s or belongs to another credential. A failure keeps
    * the last known value (on, when there is none) and is not asked again before the 30 s are over.
@@ -185,18 +225,15 @@ export class CloudService {
   private refreshSwitch(): Promise<void> {
     if (this.credentialMode() !== 'keyed') return Promise.resolve();
     const runtime = this.runtime;
-    const scope = runtime.credentialScope ?? runtime.env.POPOST_API_KEY ?? '';
-    if (scope !== this.switchScope) {
-      this.switchScope = scope;
-      this.switchOn = true;
-      this.switchAt = undefined;
-      this.switchRead = undefined;
-    }
+    const client = new PopostClient(runtime);
+    const scope = this.syncCredential(runtime, client);
     if (this.switchRead) return this.switchRead;
     if (this.switchAt !== undefined && this.now() - this.switchAt < SWITCH_TTL_MS) return Promise.resolve();
-    const read = readAccount(new PopostClient(runtime))
+    const read = readAccount(client)
       .then((account) => {
-        if (this.switchScope === scope) this.switchOn = account.cloudSync;
+        if (this.switchScope !== scope) return;
+        this.switchOn = account.cloudSync;
+        this.accountUserId = account.userId;
       })
       .catch(() => undefined)
       .finally(() => {
@@ -222,7 +259,8 @@ export class CloudService {
   }
 
   /** The platform refused a sync because the switch is off: the cache learns it without another request. */
-  private switchRefused(): void {
+  private switchRefused(scope: string): void {
+    if (this.switchScope !== scope) return;
     this.switchOn = false;
     this.switchAt = this.now();
   }
@@ -233,6 +271,7 @@ export class CloudService {
     const before = this.known;
     this.known = root;
     if (before === undefined || root === before) return;
+    this.epoch += 1;
     // The account connection belongs to the user, not to a project: a wait for its approval goes on.
     this.phase = this.connecting ? 'waiting' : 'idle';
     this.error = undefined;
@@ -244,8 +283,13 @@ export class CloudService {
   // ---------- status ----------
   async status(): Promise<CloudStatus> {
     this.sync();
+    const epoch = this.epoch;
+    const root = this.root;
     await this.switchSoon();
+    this.sync();
+    const sameProject = this.epoch === epoch && this.root === root;
     const mode = this.mode();
+    const runtime = mode === 'off' ? this.rt : this.runtime;
     const connected = this.lastMode === 'anonymous' && mode === 'keyed';
     const resumed = this.lastMode === 'paused' && mode === 'keyed';
     this.lastMode = mode;
@@ -260,11 +304,19 @@ export class CloudService {
     if (connected || resumed) queueMicrotask(() => this.autoStart());
     const linked = mode === 'keyed' || mode === 'paused';
     if (this.phase === 'waiting' && !this.connecting) this.phase = 'idle';
-    const project = this.options.project ? undefined : await Project.load(this.rt, this.root);
+    const activeRoot = this.root;
+    const activeEpoch = this.epoch;
+    const project = this.options.project ? undefined : await Project.load(this.rt, activeRoot);
     const record = this.options.project ? await this.options.project.record() : await readCloudRecord(project!);
-    const synced = mode !== 'off' && isSynced(record) && (linked || !record.accountScope);
+    const accountScope = linked ? this.accountScopeFor(runtime) : undefined;
+    const recordMatches = this.options.project
+      ? record?.accountScope ? linked && Boolean(accountScope && record.accountScope === accountScope) : true
+      : linked
+        ? Boolean(accountScope && record?.accountScope === accountScope)
+        : !record?.accountScope;
+    const synced = mode !== 'off' && isSynced(record) && recordMatches;
     const dirty = !synced || !record.fingerprint || record.fingerprint !== (this.options.project ? await this.options.project.revision() : await canvasRevision(project!));
-    let state = this.phase;
+    let state = sameProject && this.epoch === activeEpoch && this.rootOf() === activeRoot ? this.phase : 'idle';
     if (state === 'idle' || state === 'saved') state = synced && !dirty ? 'saved' : 'idle';
     // Paused: nothing is in progress and nothing is promised; an upload still running when the switch went off shows itself.
     if (mode === 'paused' && state !== 'uploading') state = 'idle';
@@ -274,7 +326,7 @@ export class CloudService {
       state,
       dirty,
       ...(synced ? { deckId: record.deckId, webUrl: record.webUrl, ...(record.syncedAt ? { syncedAt: record.syncedAt } : {}) } : {}),
-      ...(linked ? { manageUrl: manageUrlOf(new PopostClient(this.runtime)) } : {}),
+      ...(linked ? { manageUrl: manageUrlOf(new PopostClient(runtime)) } : {}),
       ...(this.rt.openExternal ? { canOpenExternal: true } : {}),
       ...(state === 'waiting' && this.connecting ? { connect: this.connectOf(this.connecting) } : {}),
       ...(state === 'failed' || state === 'conflict' ? { error: this.error } : {}),
@@ -389,38 +441,64 @@ export class CloudService {
     return result;
   }
 
-  private clientFor(mode: CloudMode): PopostClient | null {
-    return mode === 'keyed' ? new PopostClient(this.runtime) : null;
+  private clientFor(mode: CloudMode, runtime = this.runtime): PopostClient | null {
+    return mode === 'keyed' ? new PopostClient(runtime) : null;
   }
 
-  private async runPush(force: boolean): Promise<void> {
+  private async runPush(force: boolean, expected?: { readonly epoch: number; readonly root: string }): Promise<void> {
+    this.sync();
+    const runEpoch = this.epoch;
+    const runRoot = this.root;
+    const isCurrentProject = (): boolean => this.epoch === runEpoch && this.rootOf() === runRoot;
+    if (expected && (runEpoch !== expected.epoch || runRoot !== expected.root)) return;
+    if (this.credentialMode() === 'keyed') {
+      const checkRt = this.runtime;
+      const checkClient = this.clientFor('keyed', checkRt);
+      if (checkClient && (this.switchScopeOf(checkRt, checkClient) !== this.switchScope || this.switchAt === undefined)) {
+        await this.refreshSwitch();
+        if (!isCurrentProject()) return;
+      }
+    }
     const mode = this.mode();
+    const runtime = mode === 'off' ? this.rt : this.runtime;
     if (mode === 'paused') {
-      this.phase = 'idle';
-      this.error = undefined;
+      if (isCurrentProject()) {
+        this.phase = 'idle';
+        this.error = undefined;
+      }
       return;
     }
-    const client = this.clientFor(mode);
+    const client = this.clientFor(mode, runtime);
     if (!client) {
-      this.phase = 'failed';
-      this.error = loginRequired();
+      if (isCurrentProject()) {
+        this.phase = 'failed';
+        this.error = loginRequired();
+      }
       return;
     }
+    const activeScope = this.syncCredential(runtime, client);
+    const accountScope = this.accountScopeFor(runtime);
+    const isCurrent = (): boolean => isCurrentProject() && this.switchScope === activeScope;
+    if (!isCurrent()) return;
     this.phase = 'uploading';
     this.error = undefined;
     try {
       if (this.options.project) await this.options.project.push(client, force, this.lang);
-      else await pushProject(this.runtime, { dir: this.root, client, force, locale: this.lang, session: this.options.session });
+      else await pushProject(runtime, { dir: runRoot, client, force, accountScope, preserveConflict: true, locale: this.lang, session: this.options.session });
+      if (!isCurrent()) return;
       this.phase = 'saved';
     } catch (error) {
       const failure = failureOf(error);
       if (failure.code === CLOUD_SYNC_OFF && mode === 'keyed') {
         // The user turned the switch off on popost.ai since it was last read: this is the paused mode, not a failure.
-        this.switchRefused();
-        this.phase = 'idle';
-        this.error = undefined;
+        this.switchRefused(activeScope);
+        if (isCurrent()) {
+          this.phase = 'idle';
+          this.error = undefined;
+        }
         return;
       }
+      if (!isCurrent()) return;
       this.phase = failure.code === 'DECK_CONFLICT' ? 'conflict' : 'failed';
       this.error = failure;
     }
@@ -442,13 +520,16 @@ export class CloudService {
       };
     }
     this.sync();
+    const pushEpoch = this.epoch;
+    const pushRoot = this.root;
     if (options.lang) this.lang = options.lang;
     await this.refreshSwitch();
+    if (this.epoch !== pushEpoch || this.rootOf() !== pushRoot) return this.status();
     if (this.mode() === 'paused') return { ...(await this.status()), ok: false, error: this.pausedError() };
     if (this.mode() === 'anonymous') return { ...(await this.status()), ok: false, error: loginRequired() };
     clearTimeout(this.timer);
     this.phase = 'uploading';
-    await this.enqueue(() => this.runPush(options.force === true));
+    await this.enqueue(() => this.runPush(options.force === true, { epoch: pushEpoch, root: pushRoot }));
     const status = await this.status();
     return status.mode === 'paused' ? { ...status, ok: false, error: this.pausedError() } : status;
   }
@@ -484,13 +565,19 @@ export class CloudService {
   }
 
   private async autoPush(): Promise<void> {
+    this.sync();
+    const runEpoch = this.epoch;
+    const runRoot = this.root;
     try {
       await this.refreshSwitch();
+      if (this.epoch !== runEpoch || this.rootOf() !== runRoot) return;
       if (this.mode() !== 'keyed' || this.phase === 'conflict') return;
       const status = await this.status();
+      if (this.epoch !== runEpoch || this.rootOf() !== runRoot) return;
       if (!status.dirty) return;
-      await this.runPush(false);
+      await this.runPush(false, { epoch: runEpoch, root: runRoot });
     } catch (error) {
+      if (this.epoch !== runEpoch || this.rootOf() !== runRoot) return;
       this.phase = 'failed';
       this.error = failureOf(error);
     }
@@ -498,6 +585,7 @@ export class CloudService {
 
   /** Stops the pending debounce and the wait for an approval (the service is closing); the request stays resumable. */
   dispose(): void {
+    this.epoch += 1;
     clearTimeout(this.timer);
     this.connecting = undefined;
   }

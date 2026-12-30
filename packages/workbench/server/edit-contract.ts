@@ -6,6 +6,7 @@ import { isPersonLayerKind } from '../shared/recipe.ts';
 import type { EditPreflight, EditPreflightLayerItem, JobRecord, JobPlan } from '../shared/types.ts';
 import { assessDirectEdit } from '../shared/portrait-model.ts';
 import type { ResolvedWorkbenchConfig as Config } from './config.ts';
+import { stripApiSecrets } from './child-output.ts';
 import {
   buildHybridExecutionPlan,
   buildHybridUnitPreviewShape,
@@ -392,7 +393,7 @@ export class EditTickets {
         redoUnitIds: redoLayers,
         ffmpegBin: config.tools.ffmpegBin,
         runner,
-        options: { cwd: job.workDir, env: process.env, signal, redact: config.apiKey },
+        options: { cwd: job.workDir, env: stripApiSecrets(process.env, { includePopostHome: true }), signal, redact: config.apiKey },
       });
 
       const needsLocalEditGen = execPlan.units.some((u) => u.kind === 'local_edit_window' && u.cacheState === 'generate');
@@ -516,7 +517,7 @@ export class EditTickets {
         maxGatewayImages,
         ffmpeg: config.tools.ffmpegBin,
         runner,
-        options: { cwd: job.workDir, env: process.env, signal, redact: config.apiKey },
+        options: { cwd: job.workDir, env: stripApiSecrets(process.env, { includePopostHome: true }), signal, redact: config.apiKey },
       });
 
       const needsGeneration = specs.some((s) => s.cacheState === 'generate');
@@ -651,7 +652,7 @@ export class EditTickets {
             workDir: job.workDir,
             ffmpeg: config.tools.ffmpegBin,
             runner,
-            options: { cwd: job.workDir, env: process.env, signal, redact: config.apiKey },
+            options: { cwd: job.workDir, env: stripApiSecrets(process.env, { includePopostHome: true }), signal, redact: config.apiKey },
           })
         : { images: editInputRaw.images, stitched: false };
     const editInput: Edit = { ...editInputRaw, images: preparedRefs.images };

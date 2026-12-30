@@ -1,9 +1,13 @@
 /** `package` and `unpack`: the portable editable project ZIP (ports of the bundle cases of test_popost_workflow.py). */
+import * as fsp from 'node:fs/promises';
+import nodePath from 'node:path';
 import { unzipSync, zipSync, type Zippable } from 'fflate';
 import { describe, expect, it } from 'vitest';
 import { Project } from '../src/core/project';
 import { sha256 } from '../src/core/util';
 import { exportProject, importProject } from '../src/workflow/project-bundle';
+import { symlinkNames } from '../src/workflow/zip-inspect';
+import { createDiskRuntime } from '../src/testing/disk';
 import { runCli, type TestRuntime } from '../src/testing/memory';
 import { newProject, newRuntime, pageHtml, PNG_1X1 } from './workflow-helpers';
 
@@ -221,5 +225,159 @@ describe('unpack', () => {
     await rt.fs.writeFile('/work/text.zip', 'hello');
     expect((await runCli(rt, ['unpack', '--file', 'text.zip', '--dir', 'new'])).code).toBe(1);
     expect(await rt.fs.stat('/work/new')).toBeNull();
+  });
+
+  const findEocd = (zip: Uint8Array): number => {
+    const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+    for (let o = zip.length - 22; o >= 0; o--) {
+      if (view.getUint32(o, true) === 0x06054b50) return o;
+    }
+    throw new Error('EOCD not found');
+  };
+
+  /** Attach a forged ZIP64 EOCD + locator right before EOCD so fflate reads the hidden symlink CD while EOCD looks benign. */
+  const withZip64SymlinkCd = (base: Uint8Array, linkName: string): Uint8Array => {
+    const eocd = findEocd(base);
+    const view = new DataView(base.buffer, base.byteOffset, base.byteLength);
+    const cdOffset = view.getUint32(eocd + 16, true);
+    const cdSize = view.getUint32(eocd + 12, true);
+    const baseCd = asSymlink(base, linkName).subarray(cdOffset, cdOffset + cdSize);
+    const baseEntries = view.getUint16(eocd + 10, true);
+    const zip64EocdOffset = eocd;
+    const zip64Eocd = new Uint8Array(56);
+    const ze = new DataView(zip64Eocd.buffer);
+    ze.setUint32(0, 0x06064b50, true);
+    ze.setBigUint64(4, 44n, true);
+    ze.setBigUint64(24, BigInt(baseEntries), true);
+    ze.setBigUint64(32, BigInt(baseEntries), true);
+    ze.setBigUint64(40, BigInt(baseCd.length), true);
+    ze.setBigUint64(48, BigInt(cdOffset), true);
+    const locator = new Uint8Array(20);
+    const loc = new DataView(locator.buffer);
+    loc.setUint32(0, 0x07064b50, true);
+    loc.setBigUint64(8, BigInt(zip64EocdOffset), true);
+    loc.setUint32(16, 1, true);
+    const fakeEocd = base.slice(eocd);
+    const fe = new DataView(fakeEocd.buffer);
+    fe.setUint16(8, 1, true);
+    fe.setUint16(10, 1, true);
+    const out = new Uint8Array(base.length + zip64Eocd.length + locator.length);
+    out.set(base.subarray(0, cdOffset), 0);
+    out.set(baseCd, cdOffset);
+    out.set(zip64Eocd, zip64EocdOffset);
+    out.set(locator, zip64EocdOffset + zip64Eocd.length);
+    out.set(fakeEocd, zip64EocdOffset + zip64Eocd.length + locator.length);
+    return out;
+  };
+
+  it('rejects ZIP64, multi-disk, entry-count mismatch and malformed central directories', async () => {
+    const base = zipSync({ 'social-studio-project.json': encode('{}'), link: encode('target') });
+    const eocd = findEocd(base);
+
+    // Forged ZIP64 EOCD + locator hiding a symlink entry (fflate parses ZIP64; zip-inspect must refuse)
+    await refuses(withZip64SymlinkCd(base, 'link'), 'unsupported ZIP64 project archive');
+
+    // ZIP64 sentinels in EOCD
+    for (const [offset, size, value] of [
+      [8, 2, 0xffff],
+      [10, 2, 0xffff],
+      [12, 4, 0xffffffff],
+      [16, 4, 0xffffffff],
+    ] as const) {
+      const forged = base.slice();
+      const v = new DataView(forged.buffer);
+      if (size === 2) v.setUint16(eocd + offset, value, true);
+      else v.setUint32(eocd + offset, value, true);
+      expect(() => symlinkNames(forged)).toThrow('unsupported ZIP64 project archive');
+    }
+
+    // Multi-disk EOCD flags and per-entry disk start
+    for (const offset of [4, 6]) {
+      const multi = base.slice();
+      new DataView(multi.buffer).setUint16(eocd + offset, 1, true);
+      await refuses(multi, 'multi-disk project archive is not supported');
+    }
+    const cdStart = new DataView(base.buffer, base.byteOffset, base.byteLength).getUint32(eocd + 16, true);
+    const entryMulti = base.slice();
+    new DataView(entryMulti.buffer).setUint16(cdStart + 34, 1, true);
+    await refuses(entryMulti, 'multi-disk project archive is not supported');
+
+    // eocd+8 (disk entries) !== eocd+10 (total entries) while hiding a symlink entry
+    const mismatch = asSymlink(base, 'link');
+    new DataView(mismatch.buffer).setUint16(eocd + 10, 1, true);
+    await refuses(mismatch, 'invalid project archive');
+
+    // fflate-benign manifest-only count vs inflated total entries
+    const mismatchHigh = base.slice();
+    new DataView(mismatchHigh.buffer).setUint16(eocd + 8, 1, true);
+    await refuses(mismatchHigh, 'invalid project archive');
+
+    // Trailing garbage, bad cdSize, and corrupted central-directory signature
+    const trailing = new Uint8Array(base.length + 1);
+    trailing.set(base, 0);
+    expect(() => symlinkNames(trailing)).toThrow('invalid project archive');
+    const badSize = base.slice();
+    new DataView(badSize.buffer).setUint32(eocd + 12, 1, true);
+    expect(() => symlinkNames(badSize)).toThrow('invalid project archive');
+    const badSig = base.slice();
+    new DataView(badSig.buffer).setUint32(cdStart, 0, true);
+    expect(() => symlinkNames(badSig)).toThrow('invalid project archive');
+  });
+});
+
+describe('package symlink containment (real disk)', () => {
+  it('refuses symlinked files, directories, licenses, pages and default export dir escaping project root', async () => {
+    const rt = await createDiskRuntime();
+    try {
+      const outside = nodePath.join(rt.dir, 'outside');
+      const secret = nodePath.join(outside, 'credentials.json');
+      await fsp.mkdir(outside, { recursive: true });
+      await fsp.writeFile(secret, '{"secret":"top-secret"}');
+
+      const project = await newProject(rt);
+      await fsp.mkdir(nodePath.join(project.root, 'assets'), { recursive: true });
+      await fsp.mkdir(nodePath.join(project.root, 'reference'), { recursive: true });
+      await fsp.writeFile(nodePath.join(project.root, 'reference', 'ref.png'), PNG_1X1);
+
+      // 1. Symlinked asset file pointing outside project
+      await fsp.symlink(secret, nodePath.join(project.root, 'assets', 'leak.png'));
+      await project.writePageHtml('p1', '<img src="../assets/leak.png">');
+      await expect(exportProject(project)).rejects.toThrow('missing or external local dependency: ../assets/leak.png');
+
+      // 2. Symlinked directory inside assets pointing outside project
+      await fsp.symlink(outside, nodePath.join(project.root, 'assets', 'linked'));
+      await project.writePageHtml('p1', '<img src="../assets/linked/credentials.json">');
+      await expect(exportProject(project)).rejects.toThrow('missing or external local dependency: ../assets/linked/credentials.json');
+
+      // 3. Symlinked asset pointing to internal working dir reference/
+      await fsp.symlink(nodePath.join(project.root, 'reference', 'ref.png'), nodePath.join(project.root, 'assets', 'sneaky.png'));
+      await project.writePageHtml('p1', '<img src="../assets/sneaky.png">');
+      await expect(exportProject(project)).rejects.toThrow('reference/');
+
+      // 4. Symlinked font LICENSE file pointing outside project
+      await fsp.mkdir(nodePath.join(project.root, 'fonts', 'x'), { recursive: true });
+      await fsp.writeFile(nodePath.join(project.root, 'fonts', 'x', 'x.woff2'), 'wOF2');
+      await fsp.writeFile(nodePath.join(project.root, 'fonts', 'x', 'f.css'), '@font-face{src:url("./x.woff2")}');
+      await fsp.symlink(secret, nodePath.join(project.root, 'fonts', 'x', 'LICENSE.txt'));
+      await project.writePageHtml('p1', '<link rel="stylesheet" href="../fonts/x/f.css">');
+      await expect(exportProject(project)).rejects.toThrow('missing or external local dependency: fonts/x/LICENSE.txt');
+
+      // 5. Symlinked page HTML pointing outside project
+      await project.writePageHtml('p1', '<div class="post"></div>');
+      const p1Path = project.pageHtmlPath('p1');
+      await fsp.rm(p1Path);
+      await fsp.symlink(secret, p1Path);
+      await expect(exportProject(project)).rejects.toThrow('page outside project');
+
+      // 6. Symlinked default exports/ directory pointing outside project
+      await fsp.rm(p1Path);
+      await fsp.writeFile(p1Path, pageHtml('ok', false));
+      await fsp.rm(project.exportsDir, { recursive: true, force: true });
+      await fsp.symlink(outside, project.exportsDir);
+      await expect(exportProject(project)).rejects.toThrow('export path outside project');
+      await expect(fsp.stat(nodePath.join(outside, 'project.popost.zip'))).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await rt.cleanup();
+    }
   });
 });

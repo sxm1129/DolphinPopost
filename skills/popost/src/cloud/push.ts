@@ -55,6 +55,8 @@ export interface PushOptions {
   readonly force?: boolean;
   /** When presenting, scope the saved link to the authenticated account so unchanged local content can reopen it. */
   readonly accountScope?: string;
+  /** When true, always surface `DECK_CONFLICT` even if exported content matches the last synced hash (editor sync). */
+  readonly preserveConflict?: boolean;
   readonly locale?: 'en' | 'zh';
   /** Replaces the Chromium-backed converter (tests). */
   readonly session?: DeckSession;
@@ -222,9 +224,9 @@ export const pushProject = async (rt: Runtime, options: PushOptions): Promise<Pu
       ),
     );
   const cached = await readCloudRecord(project);
-  const previous = cached?.accountScope === options.accountScope ? cached : null;
-  const reusableAssets = cached?.accountScope ? previous?.assets : cached?.assets;
-  const cache: Record<string, string> = { ...reusableAssets };
+  const sameScope = Boolean(options.accountScope && cached?.accountScope === options.accountScope);
+  const previous = sameScope ? cached : null;
+  const cache: Record<string, string> = sameScope ? { ...previous?.assets } : {};
   const fingerprint = await canvasRevision(project);
   const exported = await exportDeck(rt, options.dir, { session: options.session });
   if (exported.html.length > MAX_HTML_CHARS)
@@ -258,7 +260,7 @@ export const pushProject = async (rt: Runtime, options: PushOptions): Promise<Pu
       }
       // A conflict from this authenticated account confirms the project still exists. Keep edits saved in the browser.
       if (
-        options.accountScope && error instanceof PopostApiError && error.code === 'DECK_CONFLICT' &&
+        !options.preserveConflict && options.accountScope && error instanceof PopostApiError && error.code === 'DECK_CONFLICT' &&
         isSynced(previous) && previous.contentHash === contentHash && isWorkbenchUrl(previous.webUrl, client.baseUrl)
       ) {
         return {

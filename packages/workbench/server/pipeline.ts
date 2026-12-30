@@ -1677,6 +1677,40 @@ export class ReplicationPipeline {
     // `${tmpAnchor}.job.json` across timeout/cancel/restart retries without duplicate billing.
     const tmpAnchor = `${anchorAbs}.gen-${anchorKey.slice(0, 16)}.tmp`;
     const tmpAnchorPng = `${tmpAnchor}.${token}.png`;
+    let genSucceeded = false;
+    let committed = false;
+    let keepTmpAnchor = false;
+    let preservedPaidPath: string | null = null;
+    const preservePaidAnchor = (): string | null => {
+      if (!genSucceeded || committed) return preservedPaidPath;
+      if (preservedPaidPath) return preservedPaidPath;
+      if (!existsSync(tmpAnchor)) return null;
+      let size = 0;
+      try {
+        size = statSync(tmpAnchor).size;
+      } catch {
+        return null;
+      }
+      if (size <= 0) return null;
+      const fmt = detectImageFormat(tmpAnchor);
+      const ext = fmt === 'jpeg' ? 'jpg' : fmt === 'webp' ? 'webp' : fmt === 'png' ? 'png' : 'bin';
+      const recoveredAbs = `${anchorAbs}.gen-${anchorKey.slice(0, 16)}.paid.${ext}`;
+      keepTmpAnchor = true;
+      try {
+        renameSync(tmpAnchor, recoveredAbs);
+        preservedPaidPath = recoveredAbs;
+      } catch {
+        // Keep tmpAnchor in place rather than deleting a paid image.
+        preservedPaidPath = tmpAnchor;
+      }
+      this.log(
+        jobId,
+        'warn',
+        'anchor',
+        `定妆照后续处理失败，已付费生成的原始文件已保留至 ${preservedPaidPath}，请勿重复付费生成。`,
+      );
+      return preservedPaidPath;
+    };
 
     try {
       if (strategy === 'raw_original') {
@@ -1708,6 +1742,7 @@ export class ReplicationPipeline {
           assertNotAborted(opts.signal);
           throw new Error(`定妆照生成失败: ${res.stderr.trim() || res.stdout.trim()}`);
         }
+        genSucceeded = true;
       }
 
       const detectedFmt = detectImageFormat(tmpAnchor);
@@ -1747,6 +1782,7 @@ export class ReplicationPipeline {
       }
       const anchorPromptFile = join(job.workDir, 'inputs/host-anchor-prompt.txt');
       renameSync(tmpAnchor, anchorAbs);
+      committed = true;
       rmSync(`${tmpAnchor}.job.json`, { force: true });
       if (strategy === 'raw_original') {
         rmSync(anchorPromptFile, { force: true });
@@ -1794,9 +1830,23 @@ export class ReplicationPipeline {
       assertNotAborted(opts.signal);
       this.log(jobId, 'info', 'anchor', '人物定妆照已更新。');
       return { anchorUrl, prompt: effectivePrompt };
+    } catch (err) {
+      const preserved = preservePaidAnchor();
+      if (preserved) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (!message.includes(preserved)) {
+          throw new Error(
+            `${message}。已付费生成的原始定妆照已保留至 ${preserved}，请勿重复付费生成，可本地转换或排查 ffmpeg 后恢复使用。`,
+            { cause: err },
+          );
+        }
+      }
+      throw err;
     } finally {
       rmSync(reqPath, { force: true });
-      rmSync(tmpAnchor, { force: true });
+      if (!keepTmpAnchor) {
+        rmSync(tmpAnchor, { force: true });
+      }
       rmSync(tmpAnchorPng, { force: true });
     }
   }

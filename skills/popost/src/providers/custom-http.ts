@@ -13,13 +13,85 @@ import { createHash } from 'node:crypto';
 import { networkReason } from '../core/error-text';
 import { sha256File } from '../core/util';
 import { msg } from '../i18n';
-import { BaseImageProvider, downloadUrl, isRecord, type CheckResult, type JsonRecord, type ModelRow, type SubmitRequest } from './base';
+import { BaseImageProvider, downloadUrl, isLoopbackHost, isPrivateOrMetadataHost, isRecord, type CheckResult, type JsonRecord, type ModelRow, type SubmitRequest } from './base';
 import { AmbiguousSubmitError, ImageProviderError } from './errors';
-import { isHostBlocked } from './api';
+import { isHostBlocked, MAX_DOWNLOAD_BYTES } from './api';
 import { sleep, timeoutSignal } from './time';
 import { customMockModels, fillTemplate, getPath, imageMimeByName, type TemplateValues } from './custom-http-util';
 
 export const PROVIDER_NAME = 'custom';
+const MAX_MODELS_BYTES = 4 * 1024 * 1024;
+const MAX_CALL_RESPONSE_BYTES = MAX_DOWNLOAD_BYTES;
+const MAX_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const SENSITIVE_HEADER_NAMES = new Set(['authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'cookie']);
+
+class ResponseTooLargeError extends Error {
+  constructor(readonly limit: number) {
+    super(`response exceeds ${limit} byte limit`);
+  }
+}
+
+const abortErrorOf = (signal: AbortSignal): Error => {
+  if (signal.reason instanceof Error) return signal.reason;
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+};
+
+const readCappedWithSignal = async (response: Response, limit: number, signal: AbortSignal): Promise<Uint8Array> => {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > limit) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new ResponseTooLargeError(limit);
+  }
+  if (signal.aborted) {
+    await response.body?.cancel().catch(() => undefined);
+    throw abortErrorOf(signal);
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const buf = await new Promise<ArrayBuffer>((resolve, reject) => {
+      const onAbort = () => reject(abortErrorOf(signal));
+      signal.addEventListener('abort', onAbort, { once: true });
+      response.arrayBuffer().then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+    });
+    if (buf.byteLength > limit) throw new ResponseTooLargeError(limit);
+    return new Uint8Array(buf);
+  }
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => {
+      void reader.cancel().catch(() => undefined);
+      reject(abortErrorOf(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  aborted.catch(() => undefined);
+  try {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await Promise.race([reader.read(), aborted]);
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        await reader.cancel().catch(() => undefined);
+        throw new ResponseTooLargeError(limit);
+      }
+      chunks.push(value);
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+};
 
 const hostOf = (url: string): string => {
   try {
@@ -103,16 +175,100 @@ export class CustomHttpProvider extends BaseImageProvider {
     return [{ value: model, label: model, credits: credits ?? null, known: credits !== undefined && credits !== null }];
   }
 
+  private sensitiveHeaderNames(extra?: Record<string, unknown>): Set<string> {
+    const names = new Set(SENSITIVE_HEADER_NAMES);
+    const auth = this.section('auth');
+    if (auth.envVar) names.add(String(auth.header ?? 'Authorization').toLowerCase());
+    for (const [name, value] of Object.entries(extra ?? {})) {
+      if (typeof value === 'string' && value.startsWith('$env:')) names.add(name.toLowerCase());
+    }
+    return names;
+  }
+
+  private validateUrl(rawUrl: string, allowLoopbackHttp: boolean): URL {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new ImageProviderError(msg(`invalid request URL (a local config error; nothing was sent): ${rawUrl}`, `请求 URL 非法（本地配置错误，未发请求）: ${rawUrl}`));
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new ImageProviderError(msg(`unsupported request URL scheme ${parsed.protocol} (only http/https allowed)`, `不支持的请求 URL 协议 ${parsed.protocol}（仅允许 http/https）`));
+    }
+    const loopback = isLoopbackHost(parsed.hostname);
+    if (!loopback && isPrivateOrMetadataHost(parsed.hostname)) {
+      throw new ImageProviderError(
+        msg(`request URL host ${parsed.hostname} is not allowed (private or metadata host)`, `不允许请求私网或元数据地址: ${parsed.hostname}`),
+      );
+    }
+    if (parsed.protocol === 'http:' && (!loopback || !allowLoopbackHttp)) {
+      throw new ImageProviderError(
+        msg(`request URL must use https (http is allowed only for loopback): ${rawUrl}`, `请求地址必须使用 https（http 仅允许本机回环地址）: ${rawUrl}`),
+      );
+    }
+    return parsed;
+  }
+
+  private async fetchSafe(method: string, url: string, body: unknown, extraHeaders: Record<string, unknown> | undefined, signal: AbortSignal): Promise<Response> {
+    let current = this.validateUrl(url, true);
+    const initialLoopback = isLoopbackHost(current.hostname);
+    let currentMethod = method.toUpperCase();
+    let currentHeaders = this.authHeaders(extraHeaders);
+    const sensitive = this.sensitiveHeaderNames(extraHeaders);
+    let currentBody = body === undefined ? undefined : JSON.stringify(body);
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      const response = await this.rt.fetch(current.href, {
+        method: currentMethod,
+        headers: currentHeaders,
+        body: currentBody,
+        redirect: 'manual',
+        signal,
+      });
+      if (!REDIRECT_STATUSES.has(response.status)) return response;
+      await response.body?.cancel().catch(() => undefined);
+      const location = response.headers.get('location');
+      if (!location || hop === MAX_REDIRECTS) {
+        throw new ImageProviderError(msg(`request failed: too many or invalid redirects from ${hostOf(current.href)}`, `请求失败：${hostOf(current.href)} 重定向过多或无效`));
+      }
+      const next = this.validateUrl(new URL(location, current.href).href, initialLoopback);
+      if (current.protocol === 'https:' && next.protocol === 'http:') {
+        throw new ImageProviderError(msg('redirect from https to http is refused', '拒绝从 https 重定向到 http'));
+      }
+      if (!initialLoopback && isLoopbackHost(next.hostname)) {
+        throw new ImageProviderError(msg('redirect to loopback host is refused', '拒绝重定向到本机回环地址'));
+      }
+      if (next.origin !== current.origin) {
+        currentHeaders = Object.fromEntries(Object.entries(currentHeaders).filter(([name]) => !sensitive.has(name.toLowerCase())));
+      }
+      if (response.status === 303 || ((response.status === 301 || response.status === 302) && currentMethod === 'POST')) {
+        currentMethod = 'GET';
+        currentBody = undefined;
+        currentHeaders = Object.fromEntries(Object.entries(currentHeaders).filter(([name]) => name.toLowerCase() !== 'content-type'));
+      }
+      current = next;
+    }
+    throw new ImageProviderError(msg('request failed: too many redirects', '请求失败：重定向过多'));
+  }
+
   private async discoverModels(): Promise<ModelRow[]> {
     let data: unknown;
     const url = `${this.baseUrl}/v1/models`;
+    const signal = timeoutSignal(this.rt, 30_000);
     try {
-      const response = await this.rt.fetch(url, { method: 'GET', headers: this.authHeaders(), signal: timeoutSignal(this.rt, 30_000) });
-      if (!response.ok)
+      const response = await this.fetchSafe('GET', url, undefined, undefined, signal);
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
         throw new ImageProviderError(msg(`GET /v1/models was refused (HTTP ${response.status}); nothing was charged`, `GET /v1/models 被拒绝(${response.status})，未产生费用`));
-      data = await response.json();
+      }
+      const raw = await readCappedWithSignal(response, MAX_MODELS_BYTES, signal);
+      data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
     } catch (error) {
       if (error instanceof ImageProviderError) throw error;
+      if (error instanceof ResponseTooLargeError) {
+        throw new ImageProviderError(
+          msg(`GET /v1/models exceeded the ${MAX_MODELS_BYTES / 1048576} MiB limit; nothing was charged`, `GET /v1/models 响应超过 ${MAX_MODELS_BYTES / 1048576} MiB 上限，未产生费用`),
+        );
+      }
       const reason = error instanceof SyntaxError ? msg('the answer is not JSON', '响应不是 JSON') : this.redact(networkReason(error, url));
       throw new ImageProviderError(msg(`GET /v1/models failed: ${reason}`, `GET /v1/models 不可达: ${reason}`));
     }
@@ -147,19 +303,13 @@ export class CustomHttpProvider extends BaseImageProvider {
   // ---------- HTTP ----------
   /** A 4xx is a refusal (no order made); a 5xx, a network error or a timeout leaves the order's state unknown. */
   private async call(method: string, url: string, body?: unknown, headers?: Record<string, unknown>, timeoutSec = 120): Promise<JsonRecord> {
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(url);
-    } catch {
-      throw new ImageProviderError(msg(`invalid request URL (a local config error; nothing was sent): ${url}`, `请求 URL 非法（本地配置错误，未发请求）: ${url}`));
-    }
-    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-      throw new ImageProviderError(msg(`unsupported request URL scheme ${parsedUrl.protocol} (only http/https allowed)`, `不支持的请求 URL 协议 ${parsedUrl.protocol}（仅允许 http/https）`));
-    }
+    this.validateUrl(url, true);
+    const signal = timeoutSignal(this.rt, timeoutSec * 1000);
     let response: Response;
     try {
-      response = await this.rt.fetch(url, { method, headers: this.authHeaders(headers), body: body === undefined ? undefined : JSON.stringify(body), signal: timeoutSignal(this.rt, timeoutSec * 1000) });
+      response = await this.fetchSafe(method, url, body, headers, signal);
     } catch (error) {
+      if (error instanceof ImageProviderError) throw error;
       // A host that refuses the URL never sent anything: a plain refusal, not an unknown outcome.
       if (isHostBlocked(error))
         throw new ImageProviderError(msg(`this environment does not allow connections to ${hostOf(url)}; nothing was sent`, `当前运行环境不允许访问该地址，未发请求（${hostOf(url)}）`));
@@ -179,8 +329,28 @@ export class CustomHttpProvider extends BaseImageProvider {
         msg(`HTTP ${response.status}: whether the order was accepted is unknown; do not retry automatically`, `HTTP ${response.status}，受理状态不确定，禁止自动重试`),
       );
     }
-    const text = await response.text();
+    let raw: Uint8Array;
     try {
+      raw = await readCappedWithSignal(response, MAX_CALL_RESPONSE_BYTES, signal);
+    } catch (error) {
+      if (error instanceof ResponseTooLargeError) {
+        throw new AmbiguousSubmitError(
+          msg(
+            `response exceeded the ${MAX_CALL_RESPONSE_BYTES / 1048576} MiB limit: whether the order was accepted is unknown; do not retry automatically`,
+            `响应超过 ${MAX_CALL_RESPONSE_BYTES / 1048576} MiB 上限，受理状态不确定，禁止自动重试`,
+          ),
+        );
+      }
+      const reason = this.redact(networkReason(error, url));
+      throw new AmbiguousSubmitError(
+        msg(
+          `network error or timeout (${reason}): whether the order was accepted is unknown; do not retry automatically`,
+          `网络错误/超时(${reason})，受理状态不确定，禁止自动重试`,
+        ),
+      );
+    }
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
       return text.trim() ? (JSON.parse(text) as JsonRecord) : {};
     } catch {
       throw new AmbiguousSubmitError(

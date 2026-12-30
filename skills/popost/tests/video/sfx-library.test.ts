@@ -4,18 +4,22 @@
  * by id gets it at render (the build step fetches it), and the sound check holds effects to the speech. The catalogue
  * of the list tests is the package's own; the others use a small catalogue of made-up bytes, and the network is a fake.
  */
+import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { sha256 } from '../../src/core/util';
+import { createDiskRuntime } from '../../src/testing/disk';
 import { createTestRuntime, mountPackageFiles, runCli, type TestRuntime } from '../../src/testing/memory';
 import { buildPage } from '../../src/video/compile/index';
 import { CUE_NAMES } from '../../src/video/page/contract';
+import { readSfxCatalogue, soundById, type SfxSound } from '../../src/video/sfx/catalogue';
 import { effectLevelProblems, type HeardEffect } from '../../src/video/sfx/levels';
-import { withEffectFiles } from '../../src/video/sfx/project';
+import { layEffect, withEffectFiles } from '../../src/video/sfx/project';
 import type { Project } from '../../src/video/types';
 
 const POP = new TextEncoder().encode('RIFF-pop-made-up-bytes');
 const RISER = new TextEncoder().encode('ftyp-riser-made-up-bytes-longer');
-const sound = (id: string, cue: string, bytes: Uint8Array, ext: string) => ({
+const sound = (id: string, cue: string, bytes: Uint8Array, ext: string): SfxSound => ({
   id, cues: [cue], category: cue, name: id, description: 'A made-up ' + cue + '.', url: 'https://static.popost.ai/sfx/v1/' + id + '-' + sha256(bytes).slice(0, 12) + ext,
   sha256: sha256(bytes), bytes: bytes.length, seconds: 0.2, channels: 2, sync: 0.05, meets: 'hit', peak: 0.05,
   loudness: { lufs: -22, truePeakDb: -6, tier: 'medium' }, underVoiceDb: -2, fitsSeconds: [0.1, 0.4], licence: 'CC0-1.0',
@@ -152,6 +156,123 @@ describe('effects named by id in a project', () => {
     const { rt } = setup({ '/work/p/video.json': JSON.stringify(hand), '/work/p/reference.facts.json': '{}', '/work/p/assets/sfx/own.wav': 'cut from somewhere' });
     const built = await buildPage(rt, 'p', { fetchEffects: true });
     expect(built.problems.filter((p) => p.level === 'error').map((p) => [p.at, p.fix])).toEqual([['tracks.sfx-2', expect.stringContaining('popost video sfx get')]]);
+  });
+
+  it('refuses path traversal, absolute paths, and symlink escapes before creating dirs or writing files, while allowing valid ..-prefixed filenames', async () => {
+    const sent: string[] = [];
+    const rt = await createDiskRuntime({
+      fetchHandler: (req) => { sent.push(req.url); return new Response(POP); },
+    });
+    try {
+      const catDir = path.join(rt.dir, 'skill', 'assets', 'video', 'sfx');
+      await mkdir(catDir, { recursive: true });
+      await writeFile(path.join(catDir, 'catalogue.json'), JSON.stringify(CATALOGUE));
+      const diskRt = { ...rt, skillRoot: path.join(rt.dir, 'skill'), env: { ...rt.env, HOME: path.join(rt.dir, 'home') } };
+      const outside = path.join(rt.dir, 'outside');
+      await mkdir(outside, { recursive: true });
+      const proj = path.join(rt.dir, 'work', 'nested', 'p');
+      await mkdir(proj, { recursive: true });
+      const exists = async (p: string) => (await diskRt.fs.stat(p)) !== null;
+
+      // 1) Relative .. escape (missing parent dir must not be created).
+      const relOut = path.join(rt.dir, 'work', 'outside-dir', 'outside.wav');
+      await writeFile(path.join(proj, 'video.json'), JSON.stringify(project([{ id: 'hit', kind: 'audio', effect: 'pop-test', file: '../../outside-dir/outside.wav' }])));
+      const relBuilt = await buildPage(diskRt, proj, { fetchEffects: true });
+      expect(relBuilt.html).toBeUndefined();
+      expect(relBuilt.problems).toMatchObject([{ level: 'error', at: 'materials[0].file' }]);
+      expect(await exists(path.dirname(relOut))).toBe(false);
+      expect(await exists(relOut)).toBe(false);
+      expect(await exists(relOut + '.sfx.json')).toBe(false);
+      expect(sent).toEqual([]);
+
+      // 2) Absolute path escape (existing sentinel file must not be overwritten or get a receipt).
+      const absOut = path.join(outside, 'abs.wav');
+      await writeFile(absOut, 'keep-abs');
+      await writeFile(path.join(proj, 'video.json'), JSON.stringify(project([{ id: 'hit', kind: 'audio', effect: 'pop-test', file: absOut }])));
+      const absBuilt = await buildPage(diskRt, proj, { fetchEffects: true });
+      expect(absBuilt.html).toBeUndefined();
+      expect(absBuilt.problems).toMatchObject([{ level: 'error', at: 'materials[0].file' }]);
+      expect(await readFile(absOut, 'utf8')).toBe('keep-abs');
+      expect(await exists(absOut + '.sfx.json')).toBe(false);
+      expect(sent).toEqual([]);
+
+      // 3) Symlinked subdirectory escaping project root (missing target and pre-existing matching file).
+      const symTarget = path.join(outside, 'sym-sfx');
+      await mkdir(symTarget, { recursive: true });
+      await writeFile(path.join(symTarget, 'match.wav'), POP);
+      await mkdir(path.join(proj, 'assets'), { recursive: true });
+      await symlink(symTarget, path.join(proj, 'assets', 'sfx'));
+      await writeFile(path.join(proj, 'video.json'), JSON.stringify(project([
+        { id: 'hit', kind: 'audio', effect: 'pop-test', file: 'assets/sfx/new.wav' },
+        { id: 'match', kind: 'audio', effect: 'pop-test', file: 'assets/sfx/match.wav' },
+      ])));
+      const symBuilt = await buildPage(diskRt, proj, { fetchEffects: true });
+      expect(symBuilt.html).toBeUndefined();
+      expect(symBuilt.problems.map((p) => [p.level, p.at])).toEqual([['error', 'materials[0].file'], ['error', 'materials[1].file']]);
+      expect(await exists(path.join(symTarget, 'new.wav'))).toBe(false);
+      expect(await exists(path.join(symTarget, 'new.wav.sfx.json'))).toBe(false);
+      expect(await exists(path.join(symTarget, 'match.wav.sfx.json'))).toBe(false);
+      expect(sent).toEqual([]);
+
+      // 4) Dangling file symlink, dangling dir symlink, and existing receipt symlink escaping project root.
+      const safeDir = path.join(proj, 'safe');
+      await mkdir(safeDir, { recursive: true });
+      const danglingOut = path.join(outside, 'dangling.wav');
+      await symlink(danglingOut, path.join(safeDir, 'dangling.wav'));
+      await writeFile(path.join(proj, 'video.json'), JSON.stringify(project([{ id: 'hit', kind: 'audio', effect: 'pop-test', file: 'safe/dangling.wav' }])));
+      const danglingBuilt = await buildPage(diskRt, proj, { fetchEffects: true });
+      expect(danglingBuilt.html).toBeUndefined();
+      expect(danglingBuilt.problems).toMatchObject([{ level: 'error', at: 'materials[0].file' }]);
+      expect(await exists(danglingOut)).toBe(false);
+
+      const danglingDirTarget = path.join(outside, 'missing-dir');
+      await symlink(danglingDirTarget, path.join(safeDir, 'dangling-dir'));
+      await writeFile(path.join(proj, 'video.json'), JSON.stringify(project([{ id: 'hit', kind: 'audio', effect: 'pop-test', file: 'safe/dangling-dir/x.wav' }])));
+      const danglingDirBuilt = await buildPage(diskRt, proj, { fetchEffects: true });
+      expect(danglingDirBuilt.html).toBeUndefined();
+      expect(danglingDirBuilt.problems).toMatchObject([{ level: 'error', at: 'materials[0].file' }]);
+      expect(await exists(danglingDirTarget)).toBe(false);
+
+      const receiptOut = path.join(outside, 'receipt.json');
+      await writeFile(receiptOut, 'keep-receipt');
+      await symlink(receiptOut, path.join(safeDir, 'ok.wav.sfx.json'));
+      await writeFile(path.join(proj, 'video.json'), JSON.stringify(project([{ id: 'hit', kind: 'audio', effect: 'pop-test', file: 'safe/ok.wav' }])));
+      const receiptBuilt = await buildPage(diskRt, proj, { fetchEffects: true });
+      expect(receiptBuilt.html).toBeUndefined();
+      expect(receiptBuilt.problems).toMatchObject([{ level: 'error', at: 'materials[0].file' }]);
+      expect(await exists(path.join(safeDir, 'ok.wav'))).toBe(false);
+      expect(await readFile(receiptOut, 'utf8')).toBe('keep-receipt');
+
+      // 5) One valid effect alongside one escaping effect fails closed without downloading either.
+      await writeFile(path.join(proj, 'video.json'), JSON.stringify(project([
+        { id: 'ok', kind: 'audio', effect: 'pop-test', file: 'safe/good.wav' },
+        { id: 'bad', kind: 'audio', effect: 'pop-test', file: '../../outside-dir/bad.wav' },
+      ])));
+      const mixedBuilt = await buildPage(diskRt, proj, { fetchEffects: true });
+      expect(mixedBuilt.html).toBeUndefined();
+      expect(mixedBuilt.problems).toMatchObject([{ level: 'error', at: 'materials[1].file' }]);
+      expect(await exists(path.join(safeDir, 'good.wav'))).toBe(false);
+      expect(sent).toEqual([]);
+
+      // 6) Direct layEffect rejects unsafe paths before download/mkdir/write.
+      const s = soundById(await readSfxCatalogue(diskRt), 'pop-test')!;
+      await expect(layEffect(diskRt, proj, s, '../../outside-dir/direct.wav')).rejects.toThrow(/outside the project directory/);
+      await expect(layEffect(diskRt, proj, s, absOut)).rejects.toThrow(/outside the project directory/);
+      await expect(layEffect(diskRt, proj, s, '   ')).rejects.toThrow(/empty/);
+      await expect(layEffect(diskRt, proj, s, 'assets/sfx/direct.wav')).rejects.toThrow(/outside the project directory/);
+      expect(await exists(path.join(symTarget, 'direct.wav'))).toBe(false);
+      expect(sent).toEqual([]);
+
+      // 7) Valid relative filenames starting with ".." remain allowed.
+      await writeFile(path.join(proj, 'video.json'), JSON.stringify(project([{ id: 'dots', kind: 'audio', effect: 'pop-test', file: 'assets/..boom.wav' }])));
+      const validBuilt = await buildPage(diskRt, proj, { fetchEffects: true });
+      expect(validBuilt.problems).toEqual([]);
+      expect(sha256(await diskRt.fs.readFile(path.join(proj, 'assets', '..boom.wav')))).toBe(sha256(POP));
+      expect(await exists(path.join(proj, 'assets', '..boom.wav.sfx.json'))).toBe(true);
+      expect(sent).toHaveLength(1);
+    } finally {
+      await rt.cleanup();
+    }
   });
 });
 

@@ -20,7 +20,7 @@ const failure = async (promise: Promise<unknown>): Promise<Error> => {
   throw new Error('expected the promise to be rejected');
 };
 
-const push = (scene: Awaited<ReturnType<typeof cloudScene>>, extra: { force?: boolean; locale?: 'en' | 'zh' } = {}, rt = scene.rt) =>
+const push = (scene: Awaited<ReturnType<typeof cloudScene>>, extra: { force?: boolean; locale?: 'en' | 'zh'; accountScope?: string } = {}, rt = scene.rt) =>
   pushProject(rt, { dir: 'P', client: new PopostClient(rt), session: scene.session, ...extra });
 
 describe('asset URLs', () => {
@@ -60,12 +60,41 @@ describe('pushProject', () => {
 
   it('a second push reuses the cache: nothing is uploaded and the platform reports no change', async () => {
     const scene = await cloudScene();
-    await push(scene);
-    const again = await push(scene, { locale: 'zh' });
+    await push(scene, { accountScope: 'scope-a' });
+    const again = await push(scene, { accountScope: 'scope-a', locale: 'zh' });
     expect(again).toMatchObject({ changed: false, created: false, version: 1, assets: { uploaded: 0, reused: 2 } });
     expect(again.webUrl).toContain('/zh/workspace/');
     expect(scene.stub.calls('POST', '/uploads')).toHaveLength(2);
     expect(scene.stub.calls('POST', '/projects/sync')[1]!.json!.locale).toBe('zh');
+  });
+
+  it('never reuses cached assets or previous deck when accountScope is missing or mismatched', async () => {
+    // undefined === undefined must not share cache or overwrite an existing record on failure.
+    const unscoped = await cloudScene();
+    await push(unscoped);
+    const unscopedAgain = await push(unscoped);
+    expect(unscopedAgain.assets).toEqual({ uploaded: 2, reused: 0 });
+    expect(unscoped.stub.calls('POST', '/uploads')).toHaveLength(4);
+
+    // unscoped -> scoped must not reuse unscoped assets or return the unscoped link on conflict.
+    const migrated = await cloudScene();
+    await push(migrated);
+    const scoped = await push(migrated, { accountScope: 'scope-a' });
+    expect(scoped.assets).toEqual({ uploaded: 2, reused: 0 });
+    expect(migrated.stub.calls('POST', '/uploads')).toHaveLength(4);
+
+    // scoped A -> scoped B must not reuse A's assets or clobber A's saved record when B fails.
+    migrated.stub.set('POST', '/projects/sync', err(500, 'INTERNAL_ERROR', 'boom'));
+    await expect(push(migrated, { accountScope: 'scope-b' })).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(migrated.stub.calls('POST', '/uploads')).toHaveLength(6);
+    const afterB = await readCloudRecord(await Project.load(migrated.rt, 'P'));
+    expect(afterB).toMatchObject({ accountScope: 'scope-a', deckId: 'deck-1' });
+
+    // scoped A -> unscoped must also not reuse A's assets or clobber A's saved record when failing.
+    await expect(push(migrated)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(migrated.stub.calls('POST', '/uploads')).toHaveLength(8);
+    const afterUnscoped = await readCloudRecord(await Project.load(migrated.rt, 'P'));
+    expect(afterUnscoped).toMatchObject({ accountScope: 'scope-a', deckId: 'deck-1' });
   });
 
   it('keeps the state in .popost-editor/cloud.json, without any credential', async () => {
@@ -82,10 +111,10 @@ describe('pushProject', () => {
 
   it('re-uploads only the pictures the platform says it lost, and retries once', async () => {
     const scene = await cloudScene();
-    await push(scene);
+    await push(scene, { accountScope: 'scope-a' });
     scene.stub.forgetUploads();
     scene.document = deckDocument(['a.png', 'c.png'], '<p>edited</p>');
-    const again = await push(scene);
+    const again = await push(scene, { accountScope: 'scope-a' });
     expect(again).toMatchObject({ changed: true, assets: { uploaded: 2, reused: 0 } });
     expect(scene.stub.calls('POST', '/projects/sync')).toHaveLength(3);
     expect(scene.stub.calls('POST', '/uploads')).toHaveLength(4);

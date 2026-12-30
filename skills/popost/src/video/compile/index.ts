@@ -87,6 +87,7 @@ export const buildPage = async (rt: Runtime, projectDir: string, opts: BuildOpti
   // Effects named by their id in the catalogue: their files filled in, and fetched where the build is for playing.
   const named = await withEffectFiles(rt, parsed.project);
   const fetched = opts.fetchEffects && !named.problems.length ? await fetchEffects(rt, dir, named.project) : { problems: [] };
+  if (fetched.problems.some((p) => p.level === 'error')) return { problems: [...parsed.problems, ...named.problems, ...fetched.problems], project: named.project };
   const [probed, words, files] = await Promise.all([probeFootage(rt, named.project, projectDir), loadWords(rt, named.project, projectDir), readProjectFiles(rt, named.project, projectDir)]);
   // Lengths that follow speech and footage that plays on, as plain numbers: everything after this sees those.
   const settled = await settleOnDisk(rt, named.project, projectDir, probed.info);

@@ -1,8 +1,11 @@
 /** `template locate|candidates|conflict` and `attach-template` (ports of test_template_plugins.py and the template cases). */
+import * as fsp from 'node:fs/promises';
+import nodePath from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Project } from '../src/core/project';
 import { buildProject } from '../src/workflow/build';
 import * as plugins from '../src/workflow/template-plugins';
+import { createDiskRuntime } from '../src/testing/disk';
 import { runCli, type TestRuntime } from '../src/testing/memory';
 import { FIXTURES, newProject, newRuntime } from './workflow-helpers';
 
@@ -85,6 +88,70 @@ describe('locate', () => {
   it('reads quoted front-matter values and leaves a missing version null', () => {
     expect(plugins.parseFrontmatter('---\nname: "A b"\nversion: \'3\'\ndescription: d\n---\nx')).toEqual({ name: 'A b', version: '3', description: 'd' });
     expect(plugins.parseFrontmatter('no front matter')).toEqual({});
+  });
+
+  it('skips absolute paths, traversals, escaping symlinks and URL schemes without probing host files (real disk)', async () => {
+    const rt = await createDiskRuntime();
+    try {
+      const outside = nodePath.join(rt.dir, 'outside');
+      const secret = nodePath.join(outside, 'credentials.json');
+      const tpl = nodePath.join(rt.dir, 'tpl');
+      await fsp.mkdir(outside, { recursive: true });
+      await fsp.writeFile(secret, '{"secret":"no-probe"}');
+      await fsp.mkdir(nodePath.join(tpl, 'references'), { recursive: true });
+      await fsp.writeFile(nodePath.join(tpl, 'references', 'ok.md'), 'ok');
+      const escapeLink = nodePath.join(tpl, 'references', 'escape.md');
+      const escapeDir = nodePath.join(tpl, 'references', 'escape-dir');
+      await fsp.symlink(secret, escapeLink);
+      await fsp.symlink(outside, escapeDir);
+      await fsp.writeFile(
+        nodePath.join(tpl, 'TEMPLATE.md'),
+        [
+          '---',
+          'name: tpl',
+          'version: 1',
+          '---',
+          `[abs](${secret})`,
+          '[trav](../outside/credentials.json)',
+          '[sym](references/escape.md)',
+          '[symdir](references/escape-dir/credentials.json)',
+          '[http](http://example.com/a.md)',
+          '[https](https://example.com/b.md)',
+          '[data](data:text/plain,hello)',
+          '[mail](mailto:user@example.com)',
+          `[file](file://${secret})`,
+          '[proto](//cdn.example.com/c.md)',
+          '[hash](#top)',
+          '[ok](references/ok.md)',
+          '[miss](references/missing.md)',
+        ].join('\n'),
+      );
+
+      const probed: string[] = [];
+      const wrapped = {
+        ...rt,
+        fs: {
+          ...rt.fs,
+          stat: (p: string) => {
+            probed.push(p);
+            return rt.fs.stat(p);
+          },
+        },
+      };
+
+      const located = await plugins.locateSkill(wrapped, tpl);
+      if (!located.ok) throw new Error('unreachable');
+      expect(located.references).toEqual([
+        { path: nodePath.join(tpl, 'references', 'ok.md'), exists: true },
+        { path: nodePath.join(tpl, 'references', 'missing.md'), exists: false },
+      ]);
+      expect(probed).not.toContain(secret);
+      expect(probed).not.toContain(escapeLink);
+      expect(probed).not.toContain(nodePath.join(escapeDir, 'credentials.json'));
+      expect(probed.some((p) => p.includes('outside'))).toBe(false);
+    } finally {
+      await rt.cleanup();
+    }
   });
 });
 
