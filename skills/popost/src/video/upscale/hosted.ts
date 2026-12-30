@@ -183,13 +183,14 @@ const untilDone = async (rt: Runtime, job: VideoEnhancement): Promise<VideoEnhan
 };
 
 /** A new order: quoted and held against what is left, the source uploaded, the job run (charged once). */
-const ordered = async (rt: Runtime, o: UpscaleOrder, source: Source, receipt: Receipt, wallet: Wallet): Promise<VideoEnhancement> => {
-  wallet.check(await quoted(rt, source, o.to), 'Raising ' + rt.path.basename(o.file) + ' to ' + o.to + ' with popost.ai');
+const ordered = async (rt: Runtime, o: UpscaleOrder, source: Source, receipt: Receipt, wallet: Wallet): Promise<{ job: VideoEnhancement; quoted: number }> => {
+  const quote = await quoted(rt, source, o.to);
+  wallet.check(quote, 'Raising ' + rt.path.basename(o.file) + ' to ' + o.to + ' with popost.ai');
   const operationKey = nextKey(receipt);
   const job = await startVideoEnhancement(rt, { operationKey, sizeBytes: source.bytes.length, resolution: o.to });
   if (job.uploadUrl) await uploadMp4(rt, job.uploadUrl, source.bytes, rt.path.basename(o.file));
   try {
-    return await runVideoEnhancement(rt, job.id, wallet.left, HINT);
+    return { job: await runVideoEnhancement(rt, job.id, wallet.left, HINT), quoted: quote };
   } catch (e) {
     if (e instanceof AmbiguousSubmitError) throw new ToolError(e.message);
     if (e instanceof PopostApiError && e.code === 'UPSTREAM_ERROR' && e.status !== 503) return failed(rt, o.out, receipt, job.id);
@@ -232,18 +233,26 @@ export const upscale = async (rt: Runtime, o: UpscaleOrder, source: Source, wall
   const kept = await receiptOf(rt, o, source);
   const paidBefore = kept.id !== undefined;
   if (paidBefore && (await inPlace(rt, o.out, kept))) return { width: kept.width ?? null, height: kept.height ?? null, chargedCredits: 0, kept: true };
-  const first = kept.id !== undefined ? await readVideoEnhancement(rt, kept.id) : await ordered(rt, o, source, kept, wallet);
-  const receipt: Receipt = { ...kept, id: first.id };
-  if (!paidBefore) {
-    if (first.state !== 'failed') await keep(rt, o.out, receipt);
-    wallet.pay(first.state === 'failed' ? 0 : first.chargedCredits);
+  const sent = kept.id !== undefined ? { job: await readVideoEnhancement(rt, kept.id), quoted: 0 } : await ordered(rt, o, source, kept, wallet);
+  const first = sent.job;
+  const receipt: Receipt = { ...kept, id: first.id, ...(first.chargedCredits > 0 ? { chargedCredits: first.chargedCredits } : {}) };
+  let held = 0;
+  if (!paidBefore && first.state !== 'failed') {
+    // Deferred-billing jobs may omit chargedCredits while pending/running; hold the quote in the wallet so sibling
+    // calls cannot overspend --max-credits, without recording a fabricated charge in the receipt or output.
+    held = first.chargedCredits > 0 ? first.chargedCredits : (first.state === 'pending' || first.state === 'running' ? sent.quoted : first.chargedCredits);
+    wallet.pay(held);
+    await keep(rt, o.out, receipt);
   }
-  const charged = paidBefore ? 0 : first.chargedCredits;
-  if (o.noWait && (first.state === 'pending' || first.state === 'running')) return { width: null, height: null, chargedCredits: charged, pending: true, job: first.id };
+  if (o.noWait && (first.state === 'pending' || first.state === 'running')) return { width: null, height: null, chargedCredits: paidBefore ? 0 : first.chargedCredits, pending: true, job: first.id };
   const job = await untilDone(rt, first);
   if (job.state === 'failed') {
-    if (!paidBefore) wallet.refund(charged);
+    if (!paidBefore) wallet.refund(held);
     return failed(rt, o.out, kept, job.id);
   }
-  return { ...(await written(rt, o, receipt, job)), chargedCredits: charged, ...(paidBefore ? { kept: true as const } : {}) };
+  if (job.state === 'ready' && !paidBefore) {
+    wallet.settle(held, job.chargedCredits);
+    held = job.chargedCredits;
+  }
+  return { ...(await written(rt, o, receipt, job)), chargedCredits: paidBefore ? 0 : held, ...(paidBefore ? { kept: true as const } : {}) };
 };

@@ -9,6 +9,8 @@
 import { describe, expect, it } from 'vitest';
 import type { FileSystem, LocalPrograms } from '../../src/runtime';
 import { createMemoryFileSystem, createTestRuntime, runCli } from '../../src/testing/memory';
+import { readSource, upscale } from '../../src/video/upscale/hosted';
+import { Wallet } from '../../src/video/wallet';
 
 const BASE = 'https://platform.example.test/api/open/v1';
 const UPLOADS = 'https://uploads.example.test';
@@ -39,14 +41,15 @@ const fakeProbe = (fs: FileSystem): LocalPrograms => ({
 
 interface Job { id: string; key: string; size: number; to: string; state: 'pending' | 'running' | 'ready' | 'failed'; reads: number; charged: number; uploaded?: Uint8Array }
 
-const setup = async (o: { off?: true; absent?: true; reads?: number; pendingReads?: number; startState?: 'pending' | 'running'; fail?: true; balance?: number; badRunCredits?: unknown } = {}) => {
+const setup = async (o: { off?: true; absent?: true; reads?: number; pendingReads?: number; startState?: 'pending' | 'running'; fail?: true; balance?: number; badRunCredits?: unknown; omitPendingCredits?: true } = {}) => {
   const jobs = new Map<string, Job & { pendingReads: number }>();
   const sent: { method: string; path: string; body: Record<string, unknown> | null; task: string | null }[] = [];
   const account = { balance: o.balance ?? 500, charged: 0 };
   const ok = (data: unknown) => Response.json({ success: true, data, error: null });
   const refuse = (code: string, status: number, details: Record<string, unknown> = {}) => Response.json({ success: false, data: null, error: { code, message: code, details } }, { status });
   const view = (j: Job) => ({
-    id: j.id, state: j.state, resolution: j.to, seconds: j.state === 'pending' ? null : 12.4, chargedCredits: j.state === 'failed' ? 0 : j.charged,
+    id: j.id, state: j.state, resolution: j.to, seconds: j.state === 'pending' ? null : 12.4,
+    ...(o.omitPendingCredits && (j.state === 'pending' || j.state === 'running') ? {} : { chargedCredits: j.state === 'failed' ? 0 : j.charged }),
     videoUrl: j.state === 'ready' ? FILES + '/' + j.id + '.mp4' : null, width: j.state === 'ready' ? 1080 : null, height: j.state === 'ready' ? 1920 : null, failure: j.state === 'failed' ? 'unavailable' : null,
   });
   const handler = async (request: Request): Promise<Response> => {
@@ -225,5 +228,41 @@ describe('popost video upscale', () => {
     const { rt, make } = await setup({ badRunCredits: -1 });
     expect((await make('--confirm', '--max-credits', '60')).code).not.toBe(0);
     expect(String(rt.json().error)).toMatch(/unknown|Asked 3 times/);
+  });
+
+  it('settles wallet and returns chargedCredits when a deferred-billing pending job finishes ready', async () => {
+    const { rt, fs, account } = await setup({ startState: 'pending', pendingReads: 1, reads: 1, omitPendingCredits: true });
+    const order = { file: VIDEO, to: '1080p' as const, out: OUT };
+    const source = await readSource(rt, order);
+    const wallet = new Wallet(100);
+    const res = await upscale(rt, order, source, wallet);
+    expect(res).toMatchObject({ width: 1080, height: 1920, chargedCredits: 60 });
+    expect(wallet.spent).toBe(60);
+    expect(account.charged).toBe(60);
+    const receipt = JSON.parse(await fs.readText(OUT + '.upscale.json')) as Record<string, unknown>;
+    expect(receipt).toMatchObject({ id: 'e-1', chargedCredits: 60, width: 1080, height: 1920 });
+  });
+
+  it('holds quoted credits in wallet while reporting honest 0 on --no-wait when chargedCredits is omitted', async () => {
+    const { rt, fs } = await setup({ startState: 'pending', pendingReads: 2, omitPendingCredits: true });
+    const order = { file: VIDEO, to: '1080p' as const, out: OUT, noWait: true };
+    const source = await readSource(rt, order);
+    const wallet = new Wallet(100);
+    const res = await upscale(rt, order, source, wallet);
+    expect(res).toEqual({ width: null, height: null, chargedCredits: 0, pending: true, job: 'e-1' });
+    expect(wallet.spent).toBe(60);
+    const receipt = JSON.parse(await fs.readText(OUT + '.upscale.json')) as Record<string, unknown>;
+    expect(receipt.id).toBe('e-1');
+    expect(receipt.chargedCredits).toBeUndefined();
+  });
+
+  it('refunds held quoted credits when a deferred-billing pending job fails', async () => {
+    const { rt, account } = await setup({ startState: 'pending', pendingReads: 1, fail: true, omitPendingCredits: true });
+    const order = { file: VIDEO, to: '1080p' as const, out: OUT };
+    const source = await readSource(rt, order);
+    const wallet = new Wallet(100);
+    await expect(upscale(rt, order, source, wallet)).rejects.toThrow(/nothing was charged/);
+    expect(wallet.spent).toBe(0);
+    expect(account.charged).toBe(0);
   });
 });

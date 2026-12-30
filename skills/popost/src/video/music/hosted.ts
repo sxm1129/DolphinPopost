@@ -336,14 +336,14 @@ const written = async (rt: Runtime, o: MusicOrder, receipt: Receipt, job: Music)
 };
 
 /** A new order: its length (with the margin when it is free) quoted and held against what is left, then sent. */
-const ordered = async (rt: Runtime, o: MusicOrder, receipt: Receipt, wallet: Wallet): Promise<{ job: Music; receipt: Receipt }> => {
+const ordered = async (rt: Runtime, o: MusicOrder, receipt: Receipt, wallet: Wallet): Promise<{ job: Music; receipt: Receipt; quoted: number }> => {
   const order = await orderLength(rt, o.seconds);
   wallet.check(order.quote.credits, 'Making ' + o.seconds + ' s of music with popost.ai');
   const job = await asked(rt, o, receipt, order.seconds, wallet.left);
-  if (job.state === 'failed') return { job, receipt };
+  if (job.state === 'failed') return { job, receipt, quoted: order.quote.credits };
   const sent: Receipt = { ...receipt, id: job.id, ...(o.agreed ? { agreed: o.agreed } : {}), ...(order.seconds !== o.seconds ? { ordered: order.seconds } : {}) };
   await keep(rt, o.out, sent);
-  return { job, receipt: sent };
+  return { job, receipt: sent, quoted: order.quote.credits };
 };
 
 /**
@@ -356,17 +356,28 @@ export const makeMusic = async (rt: Runtime, o: MusicOrder, wallet: Wallet): Pro
   const paidBefore = kept.id !== undefined;
   if (!paidBefore) await assertAsked(rt, o);
   if (paidBefore && (await inPlace(rt, o.out, kept))) return { ...(await lengthOf(rt, o, kept.fileSeconds)), chargedCredits: 0, kept: true };
-  const sent = kept.id !== undefined ? { job: await readMusic(rt, kept.id), receipt: kept } : await ordered(rt, o, kept, wallet);
+  const sent = kept.id !== undefined ? { job: await readMusic(rt, kept.id), receipt: kept, quoted: 0 } : await ordered(rt, o, kept, wallet);
   const { receipt } = sent;
+  let held = 0;
+  if (!paidBefore && sent.job.state !== 'failed') {
+    // Deferred-billing jobs may omit chargedCredits while pending/running; hold the quote in the wallet so sibling
+    // calls cannot overspend --max-credits, without reporting a fabricated charge.
+    held = sent.job.chargedCredits > 0 ? sent.job.chargedCredits : (sent.job.state === 'pending' || sent.job.state === 'running' ? sent.quoted : sent.job.chargedCredits);
+    wallet.pay(held);
+  }
   if (o.noWait && (sent.job.state === 'pending' || sent.job.state === 'running')) {
-    if (paidBefore) return { seconds: null, chargedCredits: 0, pending: true, job: sent.job.id };
-    wallet.pay(sent.job.chargedCredits);
-    return { seconds: null, chargedCredits: sent.job.chargedCredits, pending: true, job: sent.job.id };
+    return { seconds: null, chargedCredits: paidBefore ? 0 : sent.job.chargedCredits, pending: true, job: sent.job.id };
   }
   const job = await untilDone(rt, sent.job);
-  if (job.state === 'failed') return failed(rt, o.out, receipt, job);
+  if (job.state === 'failed') {
+    if (!paidBefore) wallet.refund(held);
+    return failed(rt, o.out, receipt, job);
+  }
+  if (job.state === 'ready' && !paidBefore) {
+    wallet.settle(held, job.chargedCredits);
+    held = job.chargedCredits;
+  }
   const made = await written(rt, o, receipt, job);
   if (paidBefore) return { ...made, chargedCredits: 0, kept: true };
-  wallet.pay(job.chargedCredits);
-  return { ...made, chargedCredits: job.chargedCredits };
+  return { ...made, chargedCredits: held };
 };

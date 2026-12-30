@@ -523,4 +523,135 @@ describe('account scoping and project switch races', () => {
     expect(afterStale).not.toHaveProperty('error');
     service.dispose();
   });
+
+  it('resets uploading phase when switching credentials mid-upload and ignores stale resolve/reject', async () => {
+    const keyA = 'pat_race_a_' + '1'.repeat(32);
+    const keyB = 'pat_race_b_' + '2'.repeat(32);
+    for (const outcome of ['resolve', 'reject'] as const) {
+      let active = { key: keyA, scope: 'cred-a' };
+      let syncStarted!: () => void;
+      let releaseSync!: () => void;
+      const inFlight = new Promise<void>((resolve) => (syncStarted = resolve));
+      const gate = new Promise<void>((resolve) => (releaseSync = resolve));
+      let pauseFirst = true;
+
+      const scene = await cloudScene({
+        env: { POPOST_API_KEY: keyA },
+        fetchHandler: (stub) => async (request) => {
+          if (!new URL(request.url).pathname.endsWith('/projects/sync') || !pauseFirst) return stub.fetch(request);
+          pauseFirst = false;
+          syncStarted();
+          await gate;
+          if (outcome === 'reject') {
+            return Response.json(
+              { success: false, error: { code: 'INTERNAL_ERROR', message: 'stale failure from A' } },
+              { status: 500 },
+            );
+          }
+          return stub.fetch(request);
+        },
+      });
+      scene.stub.me = { user: { id: 'user-a' }, cloudSync: { enabled: true } };
+      const rt = {
+        ...scene.rt,
+        refreshAccount: () => ({ env: { ...scene.rt.env, POPOST_API_KEY: active.key }, credentialScope: active.scope }),
+      };
+      const service = new CloudService(rt, () => scene.project.root, { session: scene.session });
+
+      const pushA = service.push({});
+      await inFlight;
+      expect((await service.status()).state).toBe('uploading');
+
+      // Switch to account B while A's upload is still in flight.
+      active = { key: keyB, scope: 'cred-b' };
+      scene.stub.me = { user: { id: 'user-b' }, cloudSync: { enabled: true } };
+      const whileInFlightB = await service.status();
+      expect(whileInFlightB).toMatchObject({ ok: true, mode: 'keyed', state: 'idle', dirty: true });
+      expect(whileInFlightB).not.toHaveProperty('error');
+
+      // Settle A's stale upload: account B must remain idle with no error or deck from A.
+      releaseSync();
+      const afterStale = await pushA;
+      expect(afterStale).toMatchObject({ ok: true, mode: 'keyed', state: 'idle', dirty: true });
+      expect(afterStale).not.toHaveProperty('deckId');
+      expect(afterStale).not.toHaveProperty('error');
+
+      // Account B can immediately push cleanly.
+      const pushedB = await service.push({});
+      expect(pushedB).toMatchObject({ ok: true, mode: 'keyed', state: 'saved', dirty: false, deckId: 'deck-1' });
+      service.dispose();
+    }
+  });
+
+  it('guards in-flight push and CLOUD_SYNC_OFF refusal across A -> B -> A credential switches and disconnect', async () => {
+    const keyA = 'pat_aba_a_' + '1'.repeat(32);
+    const keyB = 'pat_aba_b_' + '2'.repeat(32);
+    let active = { key: keyA, scope: 'cred-a' };
+    let syncStarted!: () => void;
+    let releaseSync!: () => void;
+    let inFlight = new Promise<void>((resolve) => (syncStarted = resolve));
+    let gate = new Promise<void>((resolve) => (releaseSync = resolve));
+    let mode: 'conflict' | 'sync_off' | 'normal' = 'sync_off';
+
+    const scene = await cloudScene({
+      env: { POPOST_API_KEY: keyA },
+      fetchHandler: (stub) => async (request) => {
+        if (!new URL(request.url).pathname.endsWith('/projects/sync') || mode === 'normal') return stub.fetch(request);
+        const currentMode = mode;
+        syncStarted();
+        await gate;
+        if (currentMode === 'sync_off') {
+          return Response.json(
+            { success: false, error: { code: 'CLOUD_SYNC_OFF', message: 'stale switch off from A' } },
+            { status: 409 },
+          );
+        }
+        return Response.json(
+          { success: false, error: { code: 'DECK_CONFLICT', message: 'stale conflict from A', details: { currentVersion: 9 } } },
+          { status: 409 },
+        );
+      },
+    });
+    scene.stub.me = { user: { id: 'user-a' }, cloudSync: { enabled: true } };
+    const rt = {
+      ...scene.rt,
+      refreshAccount: () => ({ env: { ...scene.rt.env, POPOST_API_KEY: active.key }, credentialScope: active.scope }),
+    };
+    const service = new CloudService(rt, () => scene.project.root, { session: scene.session });
+
+    // A -> B -> A while A's upload is in flight and rejects with CLOUD_SYNC_OFF.
+    const pushA1 = service.push({});
+    await inFlight;
+    active = { key: keyB, scope: 'cred-b' };
+    scene.stub.me = { user: { id: 'user-b' }, cloudSync: { enabled: true } };
+    expect(await service.status()).toMatchObject({ ok: true, mode: 'keyed', state: 'idle', dirty: true });
+    active = { key: keyA, scope: 'cred-a' };
+    scene.stub.me = { user: { id: 'user-a' }, cloudSync: { enabled: true } };
+    expect(await service.status()).toMatchObject({ ok: true, mode: 'keyed', state: 'idle', dirty: true });
+
+    releaseSync();
+    const afterAba = await pushA1;
+    expect(afterAba).toMatchObject({ ok: true, mode: 'keyed', state: 'idle', dirty: true });
+    expect(afterAba).not.toHaveProperty('error');
+
+    // Disconnect (keyed -> anonymous) mid-upload also resets uploading phase and ignores stale conflict.
+    mode = 'conflict';
+    inFlight = new Promise<void>((resolve) => (syncStarted = resolve));
+    gate = new Promise<void>((resolve) => (releaseSync = resolve));
+    const pushA2 = service.push({});
+    await inFlight;
+    active = { key: '', scope: '' };
+    expect(await service.status()).toMatchObject({ ok: true, mode: 'anonymous', state: 'idle', dirty: true });
+    releaseSync();
+    await pushA2;
+    const afterDisconnect = await service.status();
+    expect(afterDisconnect).toMatchObject({ ok: true, mode: 'anonymous', state: 'idle', dirty: true });
+    expect(afterDisconnect).not.toHaveProperty('error');
+
+    // Reconnect A and confirm the stale conflict did not block a fresh upload.
+    mode = 'normal';
+    active = { key: keyA, scope: 'cred-a' };
+    expect(await service.push({})).toMatchObject({ ok: true, mode: 'keyed', state: 'saved', dirty: false });
+    service.dispose();
+  });
 });

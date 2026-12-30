@@ -814,3 +814,248 @@ it('[Batch 6a P2] SettingsDrawer backdrop ignores drag-out clicks from inside dr
   });
   expect(onClose).toHaveBeenCalledTimes(1);
 });
+
+it('[Batch 7b P1-13] Step1Inputs queues valid upload during savingRecipe, rejects invalid preflight, queues post-confirm save race, and clears queue on job switch', async () => {
+  const { api } = await import('../api.ts');
+  const { createRecipeForPreset } = await import('../../../shared/recipe.ts');
+  const recipe = createRecipeForPreset('overseas_dub');
+  recipe.captionErase.endCardCta = { enabled: true, title: '原标题', subtitle: '原副标', durationSec: 2 };
+  const baseJob = makeJob({
+    anchorStrategy: 'faithful_bg',
+    voiceMode: 'clone_narration',
+    recipe,
+  });
+
+  const makeDeferredPatch = (targetJob: JobRecord) => {
+    let resolvePatch!: (nextTitle?: string) => void;
+    const promise = new Promise<Response>((resolve) => {
+      resolvePatch = () =>
+        resolve(
+          Response.json({
+            job: {
+              ...targetJob,
+              updatedAt: `2026-12-30T10:00:0${Math.floor(Math.random() * 9) + 1}.000Z`,
+            },
+          }),
+        );
+    });
+    return { promise, resolvePatch };
+  };
+
+  let patchQueue: Array<{ promise: Promise<Response>; resolvePatch: () => void }> = [];
+  let currentJob = baseJob;
+  const onError = vi.fn();
+  const renderStep1 = (jobProp: JobRecord) => {
+    currentJob = jobProp;
+    root.render(
+      createElement(
+        ConfirmDialogProvider,
+        null,
+        createElement(Step1Inputs, {
+          job: jobProp,
+          config: FALLBACK_CONFIG,
+          models: EMPTY_MODELS,
+          onJobUpdated: (next) => {
+            currentJob = next;
+          },
+          onError,
+        }),
+      ),
+    );
+  };
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === 'PATCH') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { recipe?: typeof recipe };
+        const d = makeDeferredPatch({ ...currentJob, recipe: body.recipe ?? currentJob.recipe });
+        patchQueue.push(d);
+        return d.promise;
+      }
+      return Promise.resolve(Response.json({ job: currentJob }));
+    }),
+  );
+
+  const uploadSpy = vi.spyOn(api, 'uploadAsset').mockImplementation(async (jobId, role, file) => ({
+    asset: {
+      id: `asset-${role}-${file.name}`,
+      jobId,
+      role,
+      filename: file.name,
+      relPath: `inputs/${file.name}`,
+      sizeBytes: file.size,
+      mime: file.type || 'application/octet-stream',
+      url: `/api/jobs/${jobId}/files/inputs/${file.name}`,
+      createdAt: new Date().toISOString(),
+    },
+    durationSec: null,
+    job: currentJob,
+  }));
+
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  const pickFile = (input: HTMLInputElement, file: File) => {
+    Object.defineProperty(input, 'files', { value: [file], configurable: true });
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const triggerRecipeSave = (title: string) => {
+    const titleInput = container.querySelector<HTMLInputElement>('input[name="endCardCtaTitle"]')!;
+    setter.call(titleInput, title);
+    titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+    titleInput.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+  };
+  const flushMicrotasks = async () => {
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+  };
+
+  try {
+    // (a) Valid upload picked while savingRecipe is in flight is queued and flushed after save settles
+    patchQueue = [];
+    onError.mockClear();
+    uploadSpy.mockClear();
+    act(() => renderStep1(baseJob));
+    const audioInputA = container.querySelector<HTMLInputElement>('#step1-upload-audio')!;
+    const validAudio = new File(['wav-bytes'], 'queued.wav', { type: 'audio/wav' });
+    await act(async () => {
+      triggerRecipeSave('保存中标题A');
+      pickFile(audioInputA, validAudio);
+      await flushMicrotasks();
+    });
+    expect(patchQueue).toHaveLength(1);
+    expect(uploadSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      patchQueue[0]!.resolvePatch();
+      await flushMicrotasks();
+    });
+    expect(uploadSpy).toHaveBeenCalledTimes(1);
+    expect(uploadSpy).toHaveBeenCalledWith(
+      'job-b4',
+      'ref_audio',
+      validAudio,
+      expect.any(Object),
+    );
+
+    // (b) Invalid file picked during savingRecipe fails preflight via onError instead of queueing
+    patchQueue = [];
+    onError.mockClear();
+    uploadSpy.mockClear();
+    await act(async () => {
+      triggerRecipeSave('保存中标题B');
+      pickFile(audioInputA, new File(['bad'], 'bad.txt', { type: 'text/plain' }));
+      await flushMicrotasks();
+    });
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining('不支持的文件格式'));
+    await act(async () => {
+      patchQueue[0]!.resolvePatch();
+      await flushMicrotasks();
+    });
+    expect(uploadSpy).not.toHaveBeenCalled();
+
+    // (c) Recipe save starting while confirmDialog is open queues confirmed upload instead of dropping/colliding
+    patchQueue = [];
+    onError.mockClear();
+    uploadSpy.mockClear();
+    const confirmJob = makeJob({
+      anchorStrategy: 'faithful_bg',
+      voiceMode: 'clone_narration',
+      recipe,
+      assets: [
+        {
+          id: 'a-audio-old',
+          jobId: 'job-b4',
+          role: 'ref_audio',
+          filename: 'old.wav',
+          relPath: 'inputs/old.wav',
+          sizeBytes: 128,
+          mime: 'audio/wav',
+          url: '/api/jobs/job-b4/files/inputs/old.wav',
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'a-preview-old',
+          jobId: 'job-b4',
+          role: 'cloned_preview',
+          filename: 'preview.wav',
+          relPath: 'inputs/preview.wav',
+          sizeBytes: 128,
+          mime: 'audio/wav',
+          url: '/api/jobs/job-b4/files/inputs/preview.wav',
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    });
+    act(() => renderStep1(confirmJob));
+    const audioInputC = container.querySelector<HTMLInputElement>('#step1-upload-audio')!;
+    const replacementAudio = new File(['new-wav'], 'replace.wav', { type: 'audio/wav' });
+    await act(async () => {
+      pickFile(audioInputC, replacementAudio);
+      await flushMicrotasks();
+    });
+    expect(btn('确认替换')).toBeTruthy();
+
+    await act(async () => {
+      triggerRecipeSave('弹窗期间保存');
+      btn('确认替换')!.click();
+      await flushMicrotasks();
+    });
+    expect(patchQueue).toHaveLength(1);
+    expect(uploadSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      patchQueue[0]!.resolvePatch();
+      await flushMicrotasks();
+    });
+    // Re-prompts cleanly against post-save state, then executes queued upload once confirmed
+    expect(btn('确认替换')).toBeTruthy();
+    expect(uploadSpy).not.toHaveBeenCalled();
+    await act(async () => {
+      btn('确认替换')!.click();
+      await flushMicrotasks();
+    });
+    expect(uploadSpy).toHaveBeenCalledTimes(1);
+    expect(uploadSpy).toHaveBeenCalledWith(
+      'job-b4',
+      'ref_audio',
+      replacementAudio,
+      expect.any(Object),
+    );
+
+    // (d) Switching job.id while an upload is queued clears pendingUploadRef so old job's file never uploads to new job
+    patchQueue = [];
+    onError.mockClear();
+    uploadSpy.mockClear();
+    const jobD1 = makeJob({
+      id: 'job-d1',
+      anchorStrategy: 'faithful_bg',
+      voiceMode: 'clone_narration',
+      recipe,
+    });
+    const jobD2 = makeJob({
+      id: 'job-d2',
+      anchorStrategy: 'faithful_bg',
+      voiceMode: 'clone_narration',
+      recipe,
+    });
+    act(() => renderStep1(jobD1));
+    const audioInputD = container.querySelector<HTMLInputElement>('#step1-upload-audio')!;
+    const staleAudio = new File(['stale-wav'], 'stale.wav', { type: 'audio/wav' });
+    await act(async () => {
+      triggerRecipeSave('切任务前保存');
+      pickFile(audioInputD, staleAudio);
+      await flushMicrotasks();
+    });
+    expect(patchQueue).toHaveLength(1);
+    expect(uploadSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      renderStep1(jobD2);
+      patchQueue[0]!.resolvePatch();
+      await flushMicrotasks();
+    });
+    expect(uploadSpy).not.toHaveBeenCalled();
+  } finally {
+    uploadSpy.mockRestore();
+  }
+});

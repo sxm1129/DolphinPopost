@@ -151,6 +151,7 @@ export class CloudService {
   private switchOn = true;
   private switchAt: number | undefined;
   private switchScope: string | undefined;
+  private credentialEpoch = 0;
   private accountUserId: string | undefined;
   private switchRead: Promise<void> | undefined;
 
@@ -188,20 +189,25 @@ export class CloudService {
     return `${client.baseUrl}|${this.credentialScopeOf(runtime)}`;
   }
 
-  private syncCredential(runtime: Runtime, client: PopostClient): string {
-    const scope = this.switchScopeOf(runtime, client);
-    if (scope !== this.switchScope) {
-      const switched = this.switchScope !== undefined;
-      this.switchScope = scope;
-      this.switchOn = true;
-      this.switchAt = undefined;
-      this.accountUserId = undefined;
-      this.switchRead = undefined;
-      if (switched && this.phase !== 'waiting' && this.phase !== 'uploading') {
+  private resetCredential(nextScope: string | undefined): void {
+    const switched = this.switchScope !== undefined;
+    this.switchScope = nextScope;
+    this.switchOn = true;
+    this.switchAt = undefined;
+    this.accountUserId = undefined;
+    this.switchRead = undefined;
+    if (switched) {
+      this.credentialEpoch += 1;
+      if (this.phase !== 'waiting') {
         this.phase = 'idle';
         this.error = undefined;
       }
     }
+  }
+
+  private syncCredential(runtime: Runtime, client: PopostClient): string {
+    const scope = this.switchScopeOf(runtime, client);
+    if (scope !== this.switchScope) this.resetCredential(scope);
     return scope;
   }
 
@@ -223,21 +229,25 @@ export class CloudService {
    * the last known value (on, when there is none) and is not asked again before the 30 s are over.
    */
   private refreshSwitch(): Promise<void> {
-    if (this.credentialMode() !== 'keyed') return Promise.resolve();
+    if (this.credentialMode() !== 'keyed') {
+      if (this.switchScope !== undefined) this.resetCredential(undefined);
+      return Promise.resolve();
+    }
     const runtime = this.runtime;
     const client = new PopostClient(runtime);
     const scope = this.syncCredential(runtime, client);
+    const readEpoch = this.credentialEpoch;
     if (this.switchRead) return this.switchRead;
     if (this.switchAt !== undefined && this.now() - this.switchAt < SWITCH_TTL_MS) return Promise.resolve();
     const read = readAccount(client)
       .then((account) => {
-        if (this.switchScope !== scope) return;
+        if (this.switchScope !== scope || this.credentialEpoch !== readEpoch) return;
         this.switchOn = account.cloudSync;
         this.accountUserId = account.userId;
       })
       .catch(() => undefined)
       .finally(() => {
-        if (this.switchScope !== scope) return;
+        if (this.switchScope !== scope || this.credentialEpoch !== readEpoch) return;
         this.switchAt = this.now();
         if (this.switchRead === read) this.switchRead = undefined;
       });
@@ -259,8 +269,8 @@ export class CloudService {
   }
 
   /** The platform refused a sync because the switch is off: the cache learns it without another request. */
-  private switchRefused(scope: string): void {
-    if (this.switchScope !== scope) return;
+  private switchRefused(scope: string, credEpoch: number): void {
+    if (this.switchScope !== scope || this.credentialEpoch !== credEpoch) return;
     this.switchOn = false;
     this.switchAt = this.now();
   }
@@ -477,8 +487,9 @@ export class CloudService {
       return;
     }
     const activeScope = this.syncCredential(runtime, client);
+    const activeCredEpoch = this.credentialEpoch;
     const accountScope = this.accountScopeFor(runtime);
-    const isCurrent = (): boolean => isCurrentProject() && this.switchScope === activeScope;
+    const isCurrent = (): boolean => isCurrentProject() && this.switchScope === activeScope && this.credentialEpoch === activeCredEpoch;
     if (!isCurrent()) return;
     this.phase = 'uploading';
     this.error = undefined;
@@ -491,7 +502,7 @@ export class CloudService {
       const failure = failureOf(error);
       if (failure.code === CLOUD_SYNC_OFF && mode === 'keyed') {
         // The user turned the switch off on popost.ai since it was last read: this is the paused mode, not a failure.
-        this.switchRefused(activeScope);
+        this.switchRefused(activeScope, activeCredEpoch);
         if (isCurrent()) {
           this.phase = 'idle';
           this.error = undefined;

@@ -168,13 +168,14 @@ const soundOf = (rt: Runtime, clip: string): Promise<Uint8Array> =>
   });
 
 /** A new order: quoted and held against what is left, the sound uploaded, the job run (charged once). */
-const ordered = async (rt: Runtime, o: SeparateOrder, source: Source, receipt: Receipt, wallet: Wallet): Promise<SoundSeparation> => {
-  wallet.check(await quoted(rt, source.seconds), 'Taking the music out of ' + o.clip + ' with popost.ai');
+const ordered = async (rt: Runtime, o: SeparateOrder, source: Source, receipt: Receipt, wallet: Wallet): Promise<{ job: SoundSeparation; quoted: number }> => {
+  const quote = await quoted(rt, source.seconds);
+  wallet.check(quote, 'Taking the music out of ' + o.clip + ' with popost.ai');
   const wav = await soundOf(rt, full(rt, o, o.clip));
   const job = await startSoundSeparation(rt, { operationKey: nextKey(receipt), sizeBytes: wav.length });
   if (job.uploadUrl) await uploadWav(rt, job.uploadUrl, wav, 'the sound of ' + o.clip);
   try {
-    return await runSoundSeparation(rt, job.id, wallet.left, HINT);
+    return { job: await runSoundSeparation(rt, job.id, wallet.left, HINT), quoted: quote };
   } catch (e) {
     if (e instanceof AmbiguousSubmitError) throw new ToolError(e.message);
     if (e instanceof PopostApiError && e.code === 'CONTENT_REJECTED') return failed(rt, o, receipt, job.id, 'rejected');
@@ -277,22 +278,30 @@ export const separate = async (rt: Runtime, o: SeparateOrder, source: Source, wa
   const kept = await receiptOf(rt, o, source), out = full(rt, o, o.out);
   const paidBefore = kept.id !== undefined;
   if (paidBefore && kept.videoSha256 && (await rt.fs.readFile(out).then((b) => sha256(b) === kept.videoSha256, () => false))) return { chargedCredits: 0, musicFound: kept.musicFound ?? true, kept: true };
-  const first = kept.id !== undefined ? await paidJob(rt, o, kept, kept.id) : await ordered(rt, o, source, kept, wallet);
-  const receipt: Receipt = { ...kept, ...(o.agreed ? { agreed: o.agreed } : {}), id: first.id };
-  const charged = paidBefore || first.state === 'failed' ? 0 : first.chargedCredits;
+  const sent = kept.id !== undefined ? { job: await paidJob(rt, o, kept, kept.id), quoted: 0 } : await ordered(rt, o, source, kept, wallet);
+  const first = sent.job;
+  const receipt: Receipt = { ...kept, ...(o.agreed ? { agreed: o.agreed } : {}), id: first.id, ...(first.chargedCredits > 0 ? { chargedCredits: first.chargedCredits } : {}) };
+  let held = 0;
   if (!paidBefore && first.state !== 'failed') {
+    // Deferred-billing jobs may omit chargedCredits while pending/running; hold the quote in the wallet so sibling
+    // calls cannot overspend --max-credits, without recording a fabricated charge in the receipt.
+    held = first.chargedCredits > 0 ? first.chargedCredits : (first.state === 'pending' || first.state === 'running' ? sent.quoted : 0);
+    wallet.pay(held);
     await keep(rt, o, receipt);
-    wallet.pay(charged);
   }
   const job = await untilDone(rt, first);
   if (job.state === 'failed') {
-    if (!paidBefore) wallet.refund(charged);
+    if (!paidBefore) wallet.refund(held);
     return failed(rt, o, kept, job.id, job.failure);
   }
   if (job.state !== 'ready') throw new ToolError('The popost.ai job is ' + (job.state || 'not ready') + '; run the same command again.');
+  if (!paidBefore) {
+    wallet.settle(held, job.chargedCredits);
+    held = job.chargedCredits;
+  }
   const rest = job.tracks.filter((t) => t.kind !== 'music'), musicFound = rest.length < job.tracks.length;
   const drift = await remade(rt, full(rt, o, o.clip), out, rest, job.seconds || source.seconds);
   await carryRecords(rt, o, rest.length === 0);
   await keep(rt, o, { ...receipt, chargedCredits: job.chargedCredits, videoSha256: sha256(await rt.fs.readFile(out)), musicFound });
-  return { chargedCredits: charged, musicFound, ...(rest.length ? {} : { silent: true as const }), ...(drift > DRIFT_SECONDS ? { drift: Math.round(drift * 100) / 100 } : {}), ...(paidBefore ? { kept: true as const } : {}) };
+  return { chargedCredits: paidBefore ? 0 : held, musicFound, ...(rest.length ? {} : { silent: true as const }), ...(drift > DRIFT_SECONDS ? { drift: Math.round(drift * 100) / 100 } : {}), ...(paidBefore ? { kept: true as const } : {}) };
 };

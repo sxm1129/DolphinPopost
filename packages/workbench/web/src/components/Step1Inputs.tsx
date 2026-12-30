@@ -159,6 +159,7 @@ export function Step1Inputs({
   const uploadingLayerIdRef = useRef<string | null>(null);
   const uploadingBgmRef = useRef(false);
   const pendingRecipeSaveCountRef = useRef(0);
+  const savingRecipeStateRef = useRef(false);
   const savingRecipeRef = useRef(false);
   const cloningRef = useRef(false);
   const startingRef = useRef(false);
@@ -195,7 +196,11 @@ export function Step1Inputs({
   const [uploadProgress, setUploadProgress] = useState<number>(0);
   const [dragOverRole, setDragOverRole] = useState<'ref_video' | 'person_image' | 'ref_audio' | null>(null);
   const [trimNumDrafts, setTrimNumDrafts] = useState<{ start?: string; end?: string }>({});
-  const pendingUploadRef = useRef<{ role: 'ref_video' | 'person_image' | 'ref_audio'; file: File } | null>(null);
+  const pendingUploadRef = useRef<{
+    role: 'ref_video' | 'person_image' | 'ref_audio';
+    file: File;
+    jobId: string;
+  } | null>(null);
   const handleUploadLatestRef = useRef<(role: 'ref_video' | 'person_image' | 'ref_audio', file: File | undefined) => Promise<void>>(async () => undefined);
   const [cloning, setCloning] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -335,6 +340,7 @@ export function Step1Inputs({
     confirmingAnalyzeRef.current = false;
     startingRef.current = false;
     switchingModeRef.current = false;
+    pendingUploadRef.current = null;
     setStarting(false);
     setSwitchingMode(false);
   }, [job.id]);
@@ -346,17 +352,31 @@ export function Step1Inputs({
   const effectiveClonedAudioUrl = previewResultUrl ?? serverClonedAudioUrl ?? null;
 
   const handleUpload = async (role: 'ref_video' | 'person_image' | 'ref_audio', file: File | undefined) => {
-    if (!file || isLocked || uploadingLayerIdRef.current || uploadingBgmRef.current || savingRecipeRef.current || cloningRef.current || startingRef.current || switchingModeRef.current) return;
+    if (
+      !file ||
+      isLockedRef.current ||
+      uploadingLayerIdRef.current ||
+      uploadingBgmRef.current ||
+      cloningRef.current ||
+      startingRef.current ||
+      switchingModeRef.current
+    ) {
+      return;
+    }
     if (uploadingRef.current) {
       if (uploadingRef.current !== role) {
-        pendingUploadRef.current = { role, file };
+        pendingUploadRef.current = { role, file, jobId: jobIdRef.current };
       }
       return;
     }
 
     const preflight = computeUploadPreflight(role, file);
     if (!preflight.ok) {
-      onError(preflight.error || '文件校验未通过');
+      onErrorRef.current(preflight.error || '文件校验未通过');
+      return;
+    }
+    if (savingRecipeRef.current) {
+      pendingUploadRef.current = { role, file, jobId: jobIdRef.current };
       return;
     }
 
@@ -370,13 +390,27 @@ export function Step1Inputs({
         cancelLabel: '取消',
         danger: true,
       });
-      if (!ok || !mountedRef.current || jobIdRef.current !== confirmJobId || isLockedRef.current || cloningRef.current || startingRef.current || switchingModeRef.current) {
+      if (
+        !ok ||
+        !mountedRef.current ||
+        jobIdRef.current !== confirmJobId ||
+        isLockedRef.current ||
+        uploadingLayerIdRef.current ||
+        uploadingBgmRef.current ||
+        cloningRef.current ||
+        startingRef.current ||
+        switchingModeRef.current
+      ) {
         return;
       }
       if (uploadingRef.current) {
         if (uploadingRef.current !== role) {
-          pendingUploadRef.current = { role, file };
+          pendingUploadRef.current = { role, file, jobId: confirmJobId };
         }
+        return;
+      }
+      if (savingRecipeRef.current) {
+        pendingUploadRef.current = { role, file, jobId: confirmJobId };
         return;
       }
       const latestReplaceWarning = buildAssetReplaceConfirmMessage(jobRef.current, role, trimDirtyRef.current);
@@ -392,7 +426,7 @@ export function Step1Inputs({
     uploadingRef.current = role;
     setUploading(role);
     setUploadProgress(0);
-    onError('');
+    onErrorRef.current('');
 
     try {
       const hadPlanOrDeliverables = Boolean(jobRef.current.plan || hasJobDeliverables(jobRef.current));
@@ -458,13 +492,26 @@ export function Step1Inputs({
   };
   handleUploadLatestRef.current = handleUpload;
 
-  useEffect(() => {
-    if (uploading !== null || isLocked || cloning || starting) return;
+  const flushPendingUpload = useCallback(() => {
+    if (
+      !mountedRef.current ||
+      uploadingRef.current ||
+      isLockedRef.current ||
+      cloningRef.current ||
+      startingRef.current ||
+      switchingModeRef.current ||
+      savingRecipeRef.current ||
+      uploadingLayerIdRef.current ||
+      uploadingBgmRef.current
+    ) {
+      return;
+    }
     const queued = pendingUploadRef.current;
     if (!queued) return;
     pendingUploadRef.current = null;
+    if (queued.jobId !== jobIdRef.current) return;
     void handleUploadLatestRef.current(queued.role, queued.file);
-  }, [uploading, isLocked, cloning, starting]);
+  }, []);
 
   const handleCancelUpload = () => {
     uploadAbortRef.current?.abort();
@@ -875,7 +922,21 @@ export function Step1Inputs({
   });
   uploadingLayerIdRef.current = uploadingLayerId;
   uploadingBgmRef.current = uploadingBgm;
-  savingRecipeRef.current = savingRecipe || pendingRecipeSaveCountRef.current > 0;
+  savingRecipeStateRef.current = savingRecipe;
+  savingRecipeRef.current = savingRecipeStateRef.current || pendingRecipeSaveCountRef.current > 0;
+  useEffect(() => {
+    flushPendingUpload();
+  }, [
+    uploading,
+    isLocked,
+    cloning,
+    starting,
+    switchingMode,
+    savingRecipe,
+    uploadingLayerId,
+    uploadingBgm,
+    flushPendingUpload,
+  ]);
   const trackRecipeSave = useCallback(
     async <T,>(run: () => Promise<T>): Promise<T> => {
       pendingRecipeSaveCountRef.current += 1;
@@ -885,9 +946,12 @@ export function Step1Inputs({
       } finally {
         pendingRecipeSaveCountRef.current = Math.max(0, pendingRecipeSaveCountRef.current - 1);
         savingRecipeRef.current = pendingRecipeSaveCountRef.current > 0;
+        if (!savingRecipeRef.current && !savingRecipeStateRef.current) {
+          flushPendingUpload();
+        }
       }
     },
-    [],
+    [flushPendingUpload],
   );
   const handlePersistRecipe = useCallback(
     (...args: Parameters<typeof persistRecipe>) => trackRecipeSave(() => persistRecipe(...args)),

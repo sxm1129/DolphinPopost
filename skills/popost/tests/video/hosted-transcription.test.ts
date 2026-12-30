@@ -361,6 +361,179 @@ describe('the hosted transcriber', () => {
     await expect(expTx.transcribe('/work/stay3.wav')).rejects.toThrow(/Not enough credits|credit/i);
     expect(expWallet.spent).toBe(10);
   });
+
+  it('[Batch7b] does not double-charge when concurrent calls fail, throw ambiguously, or finish after a job already settled', async () => {
+    const deferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+
+    const inner = fakePlatform({ price: () => 10 });
+    let createCount = 0;
+    let runCount = 0;
+    let getCount = 0;
+    let waitingCount = 0;
+    const allInFlightReady = deferred();
+    const releaseAfterC2 = deferred();
+    const markWaiting = () => {
+      waitingCount += 1;
+      if (waitingCount === 3) allInFlightReady.resolve();
+    };
+    const words = [{ text: '你', start: 0.1, end: 0.3 }];
+
+    const rt = createTestRuntime({
+      env: ENV,
+      now: () => new Date(Date.UTC(2026, 10, 27)),
+      sleep: async () => undefined,
+      fetchHandler: async (req) => {
+        const url = new URL(req.url);
+        if (url.pathname.endsWith('/transcriptions') && req.method === 'POST') {
+          createCount += 1;
+          // C1, C3, C4, C1b get 'created'; C2 sees 'running'; C5 sees 'ready'.
+          const state = createCount <= 4 ? 'created' : createCount === 5 ? 'running' : 'ready';
+          return Response.json({
+            success: true,
+            data: { id: 'j1', uploadUrl: state === 'created' ? 'https://uploads.example.test/transcriptions/j1' : null, state },
+            error: null,
+          });
+        }
+        if (url.pathname === '/api/open/v1/transcriptions/j1/run' && req.method === 'POST') {
+          runCount += 1;
+          if (runCount <= 3) {
+            return Response.json({
+              success: true,
+              data: { id: 'j1', state: 'running', language: 'zh', seconds: 4, chargedCredits: 0, words: [] },
+              error: null,
+            });
+          }
+          if (runCount === 4) {
+            // C1b stalls inside runTranscription, then fails ambiguously (524 x3) after C2 settles.
+            markWaiting();
+            await releaseAfterC2.promise;
+          }
+          return new Response('<html>origin timed out</html>', { status: 524 });
+        }
+        if (url.pathname === '/api/open/v1/transcriptions/j1' && req.method === 'GET') {
+          getCount += 1;
+          if (getCount === 1) {
+            // C1 fails immediately in untilDone so ran holds 10 for j1.
+            return Response.json(
+              { success: false, data: null, error: { code: 'UPSTREAM_ERROR', message: 'c1 read failed' } },
+              { status: 502 },
+            );
+          }
+          if (getCount === 2) {
+            // C3 fails in untilDone after C2 settles.
+            markWaiting();
+            await releaseAfterC2.promise;
+            return Response.json(
+              { success: false, data: null, error: { code: 'UPSTREAM_ERROR', message: 'c3 read failed' } },
+              { status: 502 },
+            );
+          }
+          if (getCount === 3) {
+            // C4 completes ready(8) in the run branch after C2 settles.
+            markWaiting();
+            await releaseAfterC2.promise;
+            return Response.json({
+              success: true,
+              data: { id: 'j1', state: 'ready', language: 'zh', seconds: 4, chargedCredits: 8, words },
+              error: null,
+            });
+          }
+          // C2 (getCount === 4) and C5 (getCount === 5) both observe ready(8).
+          return Response.json({
+            success: true,
+            data: { id: 'j1', state: 'ready', language: 'zh', seconds: 4, chargedCredits: 8, words },
+            error: null,
+          });
+        }
+        return inner.handler(req);
+      },
+    });
+
+    await rt.fs.writeFile('/work/race.wav', wav({ seconds: 4 }));
+    const wallet = new Wallet(60);
+    const tx = hostedTranscriber(rt, wallet)!;
+
+    // 1) C1 fails in untilDone -> holds 10 in ran for j1.
+    await expect(tx.transcribe('/work/race.wav')).rejects.toThrow();
+    expect(wallet.spent).toBe(10);
+
+    // 2) C3 (will fail in untilDone), C4 (will return ready(8)), and C1b (will throw AmbiguousSubmitError) all enter flight.
+    const c3 = tx.transcribe('/work/race.wav');
+    const c4 = tx.transcribe('/work/race.wav');
+    const c1b = tx.transcribe('/work/race.wav');
+    await allInFlightReady.promise;
+    expect(wallet.spent).toBe(40);
+
+    // 3) C2 enters early 'running' branch, settles priorHeld (10) + reserved (10) -> 8.
+    await expect(tx.transcribe('/work/race.wav')).resolves.toMatchObject({ words: [{ text: '你' }] });
+    expect(wallet.spent).toBe(38);
+
+    // 4) C5 enters early 'ready' branch after C2 settled -> releases its duplicate reservation (0 net).
+    await expect(tx.transcribe('/work/race.wav')).resolves.toMatchObject({ words: [{ text: '你' }] });
+    expect(wallet.spent).toBe(38);
+
+    // 5) Release C3, C4, and C1b after C2 already settled j1.
+    releaseAfterC2.resolve();
+    const outcomes = await Promise.allSettled([c3, c4, c1b]);
+    expect(outcomes[0]?.status).toBe('rejected');
+    expect(outcomes[1]?.status).toBe('fulfilled');
+    expect(outcomes[2]?.status).toBe('rejected');
+    expect(outcomes[2]?.status === 'rejected' && outcomes[2].reason).toBeInstanceOf(TranscriptionOutcomeUnknown);
+
+    expect(wallet.spent).toBe(8);
+    expect(wallet.left).toBe(52);
+
+    // Also guard terminal 'failed' discovered by currentJob while another call is still in-flight on that job.
+    const failInner = fakePlatform({ price: () => 10 });
+    let fCreate = 0;
+    const inflightParked = deferred();
+    const releaseInflight = deferred();
+    const failRt = createTestRuntime({
+      env: ENV,
+      now: () => new Date(Date.UTC(2026, 10, 27)),
+      sleep: async () => undefined,
+      fetchHandler: async (req) => {
+        const url = new URL(req.url);
+        if (url.pathname.endsWith('/transcriptions') && req.method === 'POST') {
+          fCreate += 1;
+          if (fCreate === 1) {
+            return Response.json({ success: true, data: { id: 'j2', uploadUrl: 'https://uploads.example.test/transcriptions/j2', state: 'created' }, error: null });
+          }
+          if (fCreate === 2) {
+            return Response.json({ success: true, data: { id: 'j2', uploadUrl: null, state: 'failed' }, error: null });
+          }
+          return Response.json({ success: true, data: { id: 'j3', uploadUrl: null, state: 'ready' }, error: null });
+        }
+        if (url.pathname === '/api/open/v1/transcriptions/j2/run' && req.method === 'POST') {
+          return Response.json({ success: true, data: { id: 'j2', state: 'running', language: 'zh', seconds: 4, chargedCredits: 0, words: [] }, error: null });
+        }
+        if (url.pathname === '/api/open/v1/transcriptions/j2' && req.method === 'GET') {
+          inflightParked.resolve();
+          await releaseInflight.promise;
+          return Response.json({ success: false, data: null, error: { code: 'UPSTREAM_ERROR', message: 'late read failure' } }, { status: 502 });
+        }
+        if (url.pathname === '/api/open/v1/transcriptions/j3' && req.method === 'GET') {
+          return Response.json({ success: true, data: { id: 'j3', state: 'ready', language: 'zh', seconds: 4, chargedCredits: 5, words }, error: null });
+        }
+        return failInner.handler(req);
+      },
+    });
+    await failRt.fs.writeFile('/work/fail-race.wav', wav({ seconds: 4 }));
+    const failWallet = new Wallet(30);
+    const failTx = hostedTranscriber(failRt, failWallet)!;
+    const inflight = failTx.transcribe('/work/fail-race.wav');
+    await inflightParked.promise;
+    // Second call walks past failed j2 into ready j3 (charged 0 here since prior CLI ran j3).
+    await expect(failTx.transcribe('/work/fail-race.wav')).resolves.toMatchObject({ words: [{ text: '你' }] });
+    releaseInflight.resolve();
+    await expect(inflight).rejects.toThrow();
+    expect(failWallet.spent).toBe(0);
+    expect(failWallet.left).toBe(30);
+  });
 });
 
 /** A runtime whose clock moves only when it sleeps: polls and progress lines are counted, not waited for. */

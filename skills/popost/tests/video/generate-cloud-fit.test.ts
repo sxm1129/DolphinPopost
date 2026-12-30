@@ -8,11 +8,11 @@ import { sniffImage } from '../../src/core/image';
 import { sha256 } from '../../src/core/util';
 import { PopostClient } from '../../src/providers/api';
 import { defaultTaskDir } from '../../src/providers/paths';
-import { agreeToPrice, GenerateError, makeClip, requestKey, type CloudSettings } from '../../src/video/generate/cloud';
+import { cloudSettings, agreeToPrice, GenerateError, makeClip, requestKey, type CloudSettings } from '../../src/video/generate/cloud';
 import { DEFAULT_PICTURE_LIMITS, fitKey, fitPlan } from '../../src/video/generate/picture-fit';
 import type { TestRuntime } from '../../src/testing/memory';
-import { cli, ok, tinyPng, type Json } from '../image-helpers';
-import { MODEL, scene } from './video-api-fake';
+import { cli, ok, ORIGIN, tinyPng, type Json } from '../image-helpers';
+import { CLIP, MODEL, scene } from './video-api-fake';
 
 const TALL = tinyPng([200, 10, 10], 362, 1086);
 
@@ -223,6 +223,107 @@ describe('credit validation on quotes and tasks', () => {
     } as unknown as PopostClient;
     rtOk.stub.set('POST', '/videos/quote', () => ok({ quoteId: 'vq_ok', quoteExpiresAt: '2026-12-30T23:59:59Z', credits: 25, balance: 500 }));
     await expect(makeClip(rtOk.rt, okClient, { ...s, noWait: true }, { prompt: 'omitted', seconds: 5 }, '/work/out.mp4')).rejects.toMatchObject({ pending: { task: 'vt_ok', chargedCredits: 25 } });
+  });
+
+  it('[Batch7b] records paidUnrecorded tasks once on retry (immediate findTask, deferred poll, quote fallback) and skips legacy retries', async () => {
+    const setupApproved = async (rt: TestRuntime) => {
+      await rt.fs.mkdir('/proj/production');
+      await rt.fs.mkdir('/proj/clips');
+      await rt.fs.writeFile('/proj/production/approved-clips.json', JSON.stringify({
+        plan: [{ file: 'clips/shot.mp4', request: 'req-1' }],
+        clips: [],
+      }));
+      return '/proj/production/approved-clips.json';
+    };
+    const readApproved = async (rt: TestRuntime, file: string) => JSON.parse(await rt.fs.readText(file)) as {
+      plan: Array<{ file: string; request: string; key?: string }>;
+      clips: Array<{ key: string; credits: number; by: string }>;
+    };
+    const env = { POPOST_GEN_MAX_CREDITS: '60', POPOST_GEN_PROJECT: '/proj', POPOST_GEN_FILE: 'clips/shot.mp4', POPOST_GEN_REQUEST: 'req-1' };
+    const video = { url: ORIGIN + '/files/clip.mp4', bytes: CLIP.length };
+    const call = (rt: TestRuntime, prompt: string, noWait = false) =>
+      makeClip(rt, new PopostClient(rt), cloudSettings(rt, { yes: false, noWait }), { prompt, seconds: 5 }, '/proj/clips/shot.mp4');
+
+    // 1) Immediate findTask returns valid credits: records once, clears paidUnrecorded, 3rd run does not double-record.
+    const s1 = await scene(env);
+    const approved1 = await setupApproved(s1.rt);
+    s1.stub.set('POST', '/videos/generations', () => {
+      s1.api.tasks.set('vt_rec', { id: 'vt_rec', status: 'succeeded', credits: 25, video } as never);
+      return ok({ id: 'vt_rec', status: 'queued', credits: -1 });
+    });
+    s1.stub.set('GET', '/videos/generations', () => ok({ id: 'vt_rec', status: 'succeeded', credits: 25, video }));
+    await expect(call(s1.rt, 'recover immediate', true)).rejects.toThrow(/invalid credit charge/);
+    const dir1 = s1.rt.path.join(defaultTaskDir(s1.rt), 'videos');
+    const recFile1 = s1.rt.path.join(dir1, (await s1.rt.fs.readdir(dir1))[0]!);
+    expect(JSON.parse(await s1.rt.fs.readText(recFile1))).toMatchObject({ taskId: 'vt_rec', paidUnrecorded: true });
+    expect((await readApproved(s1.rt, approved1)).clips).toEqual([]);
+
+    const retry1 = await call(s1.rt, 'recover immediate');
+    expect(retry1).toMatchObject({ task: 'vt_rec', credits: 25, chargedCredits: 25 });
+    const saved1 = JSON.parse(await s1.rt.fs.readText(recFile1)) as Json;
+    expect(saved1.paid).toBe(25);
+    expect(saved1.paidUnrecorded).toBeUndefined();
+    expect((await readApproved(s1.rt, approved1)).clips).toHaveLength(1);
+    expect((await readApproved(s1.rt, approved1)).clips[0]).toMatchObject({ credits: 25, by: 'plan' });
+
+    const third1 = await call(s1.rt, 'recover immediate');
+    expect(third1).toMatchObject({ task: 'vt_rec', chargedCredits: 0 });
+    expect((await readApproved(s1.rt, approved1)).clips).toHaveLength(1);
+
+    // 2) Deferred credits after --no-wait and polling: keeps paidUnrecorded while running without credits, records done.credits once.
+    const s2 = await scene(env);
+    const approved2 = await setupApproved(s2.rt);
+    s2.stub.set('POST', '/videos/generations', () => ok({ id: 'vt_poll', status: 'queued', credits: 'bad' }));
+    let polls = 0;
+    s2.stub.set('GET', '/videos/generations', () => {
+      polls += 1;
+      if (polls <= 2) return ok({ id: 'vt_poll', status: 'queued' });
+      return ok({ id: 'vt_poll', status: 'succeeded', credits: 30, video });
+    });
+    await expect(call(s2.rt, 'recover after poll', true)).rejects.toThrow(/invalid credit charge/);
+    const dir2 = s2.rt.path.join(defaultTaskDir(s2.rt), 'videos');
+    const recFile2 = s2.rt.path.join(dir2, (await s2.rt.fs.readdir(dir2))[0]!);
+    await expect(call(s2.rt, 'recover after poll', true)).rejects.toMatchObject({ pending: { task: 'vt_poll', chargedCredits: 0 } });
+    expect(JSON.parse(await s2.rt.fs.readText(recFile2))).toMatchObject({ paidUnrecorded: true });
+    expect((await readApproved(s2.rt, approved2)).clips).toEqual([]);
+
+    const done2 = await call(s2.rt, 'recover after poll');
+    expect(done2).toMatchObject({ task: 'vt_poll', credits: 30, chargedCredits: 30 });
+    const saved2 = JSON.parse(await s2.rt.fs.readText(recFile2)) as Json;
+    expect(saved2.paid).toBe(30);
+    expect(saved2.paidUnrecorded).toBeUndefined();
+    expect((await readApproved(s2.rt, approved2)).clips).toHaveLength(1);
+    expect((await readApproved(s2.rt, approved2)).clips[0]).toMatchObject({ credits: 30, by: 'plan' });
+
+    const third2 = await call(s2.rt, 'recover after poll');
+    expect(third2).toMatchObject({ task: 'vt_poll', chargedCredits: 0 });
+    expect((await readApproved(s2.rt, approved2)).clips).toHaveLength(1);
+
+    // 3) Quote fallback when succeeded task omits credits and paidUnrecorded is true.
+    const s3 = await scene(env);
+    const approved3 = await setupApproved(s3.rt);
+    s3.stub.set('POST', '/videos/generations', () => ok({ id: 'vt_fb', status: 'queued', credits: -1 }));
+    s3.stub.set('GET', '/videos/generations', () => ok({ id: 'vt_fb', status: 'succeeded', video }));
+    await expect(call(s3.rt, 'recover quote fallback', true)).rejects.toThrow(/invalid credit charge/);
+    const done3 = await call(s3.rt, 'recover quote fallback');
+    expect(done3).toMatchObject({ task: 'vt_fb', chargedCredits: 25 });
+    expect((await readApproved(s3.rt, approved3)).clips).toHaveLength(1);
+    expect((await readApproved(s3.rt, approved3)).clips[0]).toMatchObject({ credits: 25, by: 'plan' });
+
+    // 4) Legacy retry record without paidUnrecorded does NOT call recordClip.
+    const s4 = await scene(env);
+    const approved4 = await setupApproved(s4.rt);
+    s4.stub.set('POST', '/videos/generations', () => ok({ id: 'vt_leg', status: 'queued', credits: -1 }));
+    s4.stub.set('GET', '/videos/generations', () => ok({ id: 'vt_leg', status: 'succeeded', credits: 25, video }));
+    await expect(call(s4.rt, 'legacy retry', true)).rejects.toThrow(/invalid credit charge/);
+    const dir4 = s4.rt.path.join(defaultTaskDir(s4.rt), 'videos');
+    const recFile4 = s4.rt.path.join(dir4, (await s4.rt.fs.readdir(dir4))[0]!);
+    const legacy = JSON.parse(await s4.rt.fs.readText(recFile4)) as Json;
+    delete legacy.paidUnrecorded;
+    await s4.rt.fs.writeFile(recFile4, JSON.stringify(legacy));
+    const done4 = await call(s4.rt, 'legacy retry');
+    expect(done4).toMatchObject({ task: 'vt_leg', chargedCredits: 0 });
+    expect((await readApproved(s4.rt, approved4)).clips).toEqual([]);
   });
 });
 

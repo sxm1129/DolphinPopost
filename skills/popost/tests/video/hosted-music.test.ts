@@ -9,33 +9,38 @@
  */
 import { describe, expect, it } from 'vitest';
 import { createMemoryFileSystem, createTestRuntime, runCli } from '../../src/testing/memory';
-import { musicSeconds } from '../../src/video/music/hosted';
+import { makeMusic, musicSeconds } from '../../src/video/music/hosted';
 import { writeMusicPlan } from '../../src/video/music/provenance';
+import { Wallet } from '../../src/video/wallet';
 import { ENV, fakeAudioPrograms, fakePlatform, timedMp3, type FakeOptions } from './hosted-fake';
 
 const OUT = '/work/p/assets/music.mp3';
 const PROMPT = 'warm lo-fi hip hop, relaxed, 80 bpm, soft piano and vinyl crackle';
 
 /** The generator delivers the length it was asked for unless musicFile says otherwise; noFfmpeg: no program can run. */
-type SetupOptions = FakeOptions & { noFfmpeg?: true; startState?: 'pending' | 'running'; pendingReads?: number };
+type SetupOptions = FakeOptions & { noFfmpeg?: true; startState?: 'pending' | 'running'; pendingReads?: number; omitPendingCredits?: boolean };
 
 const withMusicState = (handler: (request: Request) => Promise<Response>, o: SetupOptions) => {
   let pendingLeft = o.pendingReads ?? 0;
   return async (request: Request): Promise<Response> => {
     const res = await handler(request);
-    if (!o.startState && !o.pendingReads) return res;
+    if (!o.startState && !o.pendingReads && !o.omitPendingCredits) return res;
     const path = new URL(request.url).pathname;
     const isPost = request.method === 'POST' && path.endsWith('/music');
     const isGet = request.method === 'GET' && /\/music\/[^/]+$/.test(path);
     if (!isPost && !isGet) return res;
-    const json = (await res.clone().json().catch(() => null)) as { success?: boolean; data?: { state?: string } } | null;
-    if (!json?.success || json.data?.state !== 'running') return res;
-    if (isPost && o.startState === 'pending') return Response.json({ ...json, data: { ...json.data, state: 'pending' } }, { status: res.status });
-    if (isGet && pendingLeft > 0) {
+    const json = (await res.clone().json().catch(() => null)) as { success?: boolean; data?: Record<string, unknown> } | null;
+    if (!json?.success || !json.data) return res;
+    let state = json.data.state;
+    if (state === 'running' && isPost && o.startState === 'pending') state = 'pending';
+    else if (state === 'running' && isGet && pendingLeft > 0) {
       pendingLeft -= 1;
-      return Response.json({ ...json, data: { ...json.data, state: 'pending' } }, { status: res.status });
+      state = 'pending';
     }
-    return res;
+    const nextData: Record<string, unknown> = { ...json.data, state };
+    if (o.omitPendingCredits && (state === 'pending' || state === 'running')) delete nextData.chargedCredits;
+    if (state === json.data.state && nextData.chargedCredits === json.data.chargedCredits) return res;
+    return Response.json({ ...json, data: nextData }, { status: res.status });
   };
 };
 
@@ -448,5 +453,29 @@ describe('pending music jobs', () => {
     expect(rt.json()).toMatchObject({ ok: true, chargedCredits: 54 });
     expect(new Set(posts().map((p) => p.body?.operationKey)).size).toBe(2);
     expect(platform.account.charged).toBe(54);
+  });
+
+  it('holds quoted credits in wallet while reporting honest 0 on --no-wait when chargedCredits is omitted', async () => {
+    const { rt, sleeps } = setup({ startState: 'pending', pendingReads: 1, musicReads: 3, omitPendingCredits: true });
+    const wallet = new Wallet(60);
+    const res = await makeMusic(rt, { prompt: PROMPT, seconds: 30, vocals: false, out: OUT, noWait: true, asked: 'make me some music', agreed: 'yes, go ahead' }, wallet);
+    expect(res).toEqual({ seconds: null, chargedCredits: 0, pending: true, job: 'm-1' });
+    expect(wallet.spent).toBe(54);
+    expect(sleeps).toEqual([]);
+  });
+
+  it('settles wallet on ready and refunds on failed when a deferred-billing pending music job omits chargedCredits', async () => {
+    const okCase = setup({ startState: 'pending', pendingReads: 1, musicReads: 3, omitPendingCredits: true });
+    const okWallet = new Wallet(60);
+    const res = await makeMusic(okCase.rt, { prompt: PROMPT, seconds: 30, vocals: false, out: OUT, asked: 'make me some music', agreed: 'yes, go ahead' }, okWallet);
+    expect(res).toMatchObject({ seconds: 30, chargedCredits: 54 });
+    expect(okWallet.spent).toBe(54);
+    expect(okCase.platform.account.charged).toBe(54);
+
+    const failCase = setup({ startState: 'pending', pendingReads: 1, musicReads: 3, musicFailures: ['unavailable'], omitPendingCredits: true });
+    const failWallet = new Wallet(60);
+    await expect(makeMusic(failCase.rt, { prompt: PROMPT, seconds: 30, vocals: false, out: OUT, asked: 'make me some music', agreed: 'yes, go ahead' }, failWallet)).rejects.toThrow(/could not make the music/);
+    expect(failWallet.spent).toBe(0);
+    expect(failCase.platform.account.charged).toBe(0);
   });
 });

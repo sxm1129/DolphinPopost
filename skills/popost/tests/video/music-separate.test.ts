@@ -28,7 +28,7 @@ const CLIP = 'assets/talk.mp4', OUT = 'assets/talk-no-music.mp4';
 const YES = ['--confirm', '--max-credits', '20', '--agreed', 'yes, 5 credits is fine'];
 
 /** A project with one generated speaking clip of 4 s: a 300 Hz "voice" and a 2000 Hz "music" in one sound track. */
-type SetupOptions = FakeOptions & { seconds?: number; startState?: 'pending' | 'running'; pendingReads?: number; abortFirstRead?: boolean };
+type SetupOptions = FakeOptions & { seconds?: number; startState?: 'pending' | 'running'; pendingReads?: number; abortFirstRead?: boolean; omitPendingCredits?: boolean };
 
 const withSeparationState = (handler: (request: Request) => Promise<Response>, o: SetupOptions) => {
   let pendingLeft = o.pendingReads ?? 0;
@@ -42,16 +42,20 @@ const withSeparationState = (handler: (request: Request) => Promise<Response>, o
       return Response.json({ success: false, data: null, error: { code: 'INVALID_REQUEST', message: 'Temporary abort.' } }, { status: 400 });
     }
     const res = await handler(request);
-    if (!o.startState && !o.pendingReads) return res;
+    if (!o.startState && !o.pendingReads && !o.omitPendingCredits) return res;
     if (!isRun && !isGet) return res;
-    const json = (await res.clone().json().catch(() => null)) as { success?: boolean; data?: { state?: string } } | null;
-    if (!json?.success || json.data?.state !== 'running') return res;
-    if (isRun && o.startState === 'pending') return Response.json({ ...json, data: { ...json.data, state: 'pending' } }, { status: res.status });
-    if (isGet && pendingLeft > 0) {
+    const json = (await res.clone().json().catch(() => null)) as { success?: boolean; data?: Record<string, unknown> } | null;
+    if (!json?.success || !json.data) return res;
+    let state = json.data.state;
+    if (state === 'running' && isRun && o.startState === 'pending') state = 'pending';
+    else if (state === 'running' && isGet && pendingLeft > 0) {
       pendingLeft -= 1;
-      return Response.json({ ...json, data: { ...json.data, state: 'pending' } }, { status: res.status });
+      state = 'pending';
     }
-    return res;
+    const nextData: Record<string, unknown> = { ...json.data, state };
+    if (o.omitPendingCredits && (state === 'pending' || state === 'running')) delete nextData.chargedCredits;
+    if (state === json.data.state && nextData.chargedCredits === json.data.chargedCredits) return res;
+    return Response.json({ ...json, data: nextData }, { status: res.status });
   };
 };
 
@@ -237,5 +241,39 @@ describe.skipIf(!ffmpeg)('popost video music separate', () => {
     expect((await run(...YES)).code).toBe(2);
     expect(platform.separations.size).toBe(2);
     expect(platform.account.charged).toBe(0);
+  }, 60_000);
+
+  it('settles wallet and returns chargedCredits when a deferred-billing pending separation finishes ready', async () => {
+    const { rt, platform, at } = await setup({ startState: 'pending', pendingReads: 1, separationReads: 3, omitPendingCredits: true });
+    const order = { dir: at(''), clip: CLIP, out: OUT, asked: ASKED, agreed: 'yes, 5 credits is fine' };
+    const source = await readSource(rt, order);
+    const wallet = new Wallet(20);
+    const res = await separate(rt, order, source, wallet);
+    expect(res).toMatchObject({ chargedCredits: 5, musicFound: true });
+    expect(wallet.spent).toBe(5);
+    expect(platform.account.charged).toBe(5);
+    expect(await readJson(rt, at(OUT) + '.separation.json')).toMatchObject({ id: 'ss-1', chargedCredits: 5, failed: [] });
+  }, 60_000);
+
+  it('refunds held quoted credits when a deferred-billing pending separation fails', async () => {
+    const { rt, platform, at } = await setup({ separation: 'fails', startState: 'pending', pendingReads: 1, separationReads: 3, omitPendingCredits: true });
+    const order = { dir: at(''), clip: CLIP, out: OUT, asked: ASKED, agreed: 'yes, 5 credits is fine' };
+    const source = await readSource(rt, order);
+    const wallet = new Wallet(20);
+    await expect(separate(rt, order, source, wallet)).rejects.toThrow(/nothing was charged/);
+    expect(wallet.spent).toBe(0);
+    expect(platform.account.charged).toBe(0);
+  }, 60_000);
+
+  it('holds quoted credits in wallet when polling a deferred-billing pending separation throws', async () => {
+    const { rt, at } = await setup({ startState: 'pending', pendingReads: 1, separationReads: 3, omitPendingCredits: true, abortFirstRead: true });
+    const order = { dir: at(''), clip: CLIP, out: OUT, asked: ASKED, agreed: 'yes, 5 credits is fine' };
+    const source = await readSource(rt, order);
+    const wallet = new Wallet(20);
+    await expect(separate(rt, order, source, wallet)).rejects.toThrow();
+    expect(wallet.spent).toBe(5);
+    const receipt = (await readJson<Record<string, unknown>>(rt, at(OUT) + '.separation.json')) ?? {};
+    expect(receipt.id).toBe('ss-1');
+    expect(receipt.chargedCredits).toBeUndefined();
   }, 60_000);
 });

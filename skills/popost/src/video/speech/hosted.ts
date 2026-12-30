@@ -147,10 +147,18 @@ export const FAILED = 'The popost.ai transcription failed; run the same command 
  * The job of this sound and language that has not failed: the first key's, else the job of the key after each failed
  * one, at most FAILED_LINKS steps along. Any failed job this transcriber previously held a reservation for is refunded.
  */
-const currentJob = async (rt: Runtime, bytes: Uint8Array, language: string | undefined, wallet: Wallet, ran: Map<string, number>): Promise<TranscriptionJob> => {
+const currentJob = async (
+  rt: Runtime,
+  bytes: Uint8Array,
+  language: string | undefined,
+  wallet: Wallet,
+  ran: Map<string, number>,
+  settled: Set<string>,
+): Promise<TranscriptionJob> => {
   const sound = sha256(bytes), lang = language ?? '';
   const start = (operationKey: string) => startTranscription(rt, { operationKey, sizeBytes: bytes.length, ...(language ? { language } : {}) });
   const releaseFailed = (id: string): void => {
+    settled.add(id);
     const priorHeld = ran.get(id);
     if (priorHeld !== undefined) {
       ran.delete(id);
@@ -171,8 +179,10 @@ const currentJob = async (rt: Runtime, bytes: Uint8Array, language: string | und
 
 /**
  * ran: the jobs this transcriber sent a run for whose reservation is still held in `wallet` after an ambiguous or
- * post-submit failure. A job found running or ready that it ran itself reconciles that prior reservation once;
- * a job a command before ran settles this call's reservation back to 0.
+ * post-submit failure. settled: the terminal jobs already reconciled or refunded by this transcriber, so late
+ * concurrent failures or duplicate completions release their reservation without double-charging. A job found running
+ * or ready that it ran itself reconciles that prior reservation once; a job a command before ran settles this call's
+ * reservation back to 0.
  */
 const sendAndRun = async (
   rt: Runtime,
@@ -183,19 +193,26 @@ const sendAndRun = async (
   seconds: number,
   wallet: Wallet,
   ran: Map<string, number>,
+  settled: Set<string>,
 ): Promise<Transcription> => {
   let settleFrom = reserved;
   let settleTo = 0;
   try {
-    const job = await currentJob(rt, bytes, language, wallet, ran);
+    const job = await currentJob(rt, bytes, language, wallet, ran, settled);
     const earlier = { id: job.id, state: job.state, language: '', seconds, chargedCredits: 0, words: [] };
     if (job.state === 'ready' || job.state === 'running') {
       const result = job.state === 'ready' ? await readTranscription(rt, job.id) : await untilDone(rt, earlier, seconds);
-      const priorHeld = ran.get(job.id);
-      if (priorHeld !== undefined && (result.state === 'ready' || result.state === 'failed')) {
-        ran.delete(job.id);
-        settleFrom = reserved + priorHeld;
-        settleTo = result.state === 'ready' ? result.chargedCredits : 0;
+      if (result.state === 'ready' || result.state === 'failed') {
+        const priorHeld = ran.get(job.id);
+        if (priorHeld !== undefined && !settled.has(job.id)) {
+          settled.add(job.id);
+          ran.delete(job.id);
+          settleFrom = reserved + priorHeld;
+          settleTo = result.state === 'ready' ? result.chargedCredits : 0;
+        } else if (result.state === 'failed') {
+          settled.add(job.id);
+          ran.delete(job.id);
+        }
       }
       return result;
     }
@@ -205,8 +222,9 @@ const sendAndRun = async (
     try {
       started = await runTranscription(rt, job.id, maxCredits, hint);
     } catch (e) {
-      // Ambiguous or unexpected failure after submit leaves the charge unknown: accumulate the reservation held.
-      if (!(e instanceof PopostApiError)) {
+      // Ambiguous or unexpected failure after submit leaves the charge unknown: accumulate the reservation held,
+      // unless another concurrent call already settled this terminal job.
+      if (!(e instanceof PopostApiError) && !settled.has(job.id)) {
         ran.set(job.id, (ran.get(job.id) ?? 0) + reserved);
         settleTo = reserved;
       }
@@ -217,17 +235,25 @@ const sendAndRun = async (
     try {
       result = await untilDone(rt, started, seconds);
     } catch (e) {
-      // The job was submitted and may still finish and charge on the platform: accumulate the reservation held.
-      ran.set(job.id, (ran.get(job.id) ?? 0) + reserved);
-      settleTo = reserved;
+      // The job was submitted and may still finish and charge on the platform: accumulate the reservation held,
+      // unless another concurrent call already settled this terminal job.
+      if (!settled.has(job.id)) {
+        ran.set(job.id, (ran.get(job.id) ?? 0) + reserved);
+        settleTo = reserved;
+      }
       throw e;
     }
     if (result.state === 'ready' || result.state === 'failed') {
-      const priorHeld = ran.get(job.id) ?? 0;
-      ran.delete(job.id);
-      settleFrom = reserved + priorHeld;
-      settleTo = result.state === 'ready' ? result.chargedCredits : 0;
-    } else {
+      if (settled.has(job.id)) {
+        settleTo = 0;
+      } else {
+        settled.add(job.id);
+        const priorHeld = ran.get(job.id) ?? 0;
+        ran.delete(job.id);
+        settleFrom = reserved + priorHeld;
+        settleTo = result.state === 'ready' ? result.chargedCredits : 0;
+      }
+    } else if (!settled.has(job.id)) {
       ran.set(job.id, (ran.get(job.id) ?? 0) + reserved);
       settleTo = reserved;
     }
@@ -241,6 +267,7 @@ const sendAndRun = async (
 export const hostedTranscriber = (rt: Runtime, wallet: Wallet = NOTHING()): Transcriber | undefined => {
   if (!connected(rt)) return undefined;
   const ran = new Map<string, number>();
+  const settled = new Set<string>();
   const transcribe = async (file: string, language?: string): Promise<RawTranscript> => {
     const wav = readWav(await rt.fs.readFile(file));
     if (!isMono16(wav) || wav.sampleRate !== 16000) throw new ToolError('popost.ai transcribes 16 kHz, one-channel, 16-bit PCM WAV; ' + file + ' is not one.');
@@ -251,7 +278,7 @@ export const hostedTranscriber = (rt: Runtime, wallet: Wallet = NOTHING()): Tran
     const reserved = await quoteTranscription(rt, seconds);
     const maxCredits = wallet.left;
     wallet.reserve(reserved, 'Transcribing ' + seconds.toFixed(1) + ' s of sound with popost.ai');
-    const result = await sendAndRun(rt, bytes, language, maxCredits, reserved, seconds, wallet, ran);
+    const result = await sendAndRun(rt, bytes, language, maxCredits, reserved, seconds, wallet, ran, settled);
     if (result.state === 'failed') throw new ToolError(FAILED);
     if (result.state !== 'ready') throw new ToolError('The popost.ai transcription is ' + (result.state || 'not ready') + '; run the same command again.');
     return rawTranscriptOf(result.language || language || '', result.words);
