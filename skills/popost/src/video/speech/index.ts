@@ -16,7 +16,7 @@ import type { OnStage } from '../progress';
 import { runTool, ToolError } from '../tool';
 import type { Wallet } from '../wallet';
 import { hasHostedTranscription, hostedTranscriber } from './hosted';
-import { localState, localTranscriber, PREPARE } from './local';
+import { isRawWord, localState, localTranscriber, PREPARE } from './local';
 import type { Phrase, RawTranscript, SpokenWord, Transcriber, Transcript } from './types';
 
 export type { Phrase, RawTranscript, SpokenWord, Transcriber, Transcript } from './types';
@@ -24,7 +24,10 @@ export type { Phrase, RawTranscript, SpokenWord, Transcriber, Transcript } from 
 const VARIABLE = 'POPOST_ASR_CMD';
 
 const isRaw = (v: unknown): v is RawTranscript =>
-  typeof v === 'object' && v !== null && typeof (v as RawTranscript).language === 'string' && Array.isArray((v as RawTranscript).words);
+  typeof v === 'object' && v !== null
+  && typeof (v as RawTranscript).language === 'string'
+  && Array.isArray((v as RawTranscript).words)
+  && (v as RawTranscript).words.every(isRawWord);
 
 export type TranscriberKind = 'own' | 'local' | 'hosted';
 

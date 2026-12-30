@@ -296,6 +296,78 @@ describe('strict registered-speech provenance', () => {
 
 const disk = await createDiskRuntime();
 afterAll(async () => { await disk.cleanup(); });
+describe('strict provenance symlink guards', () => {
+  it('rejects symlinked and dangling provenance sidecars and manifests pointing outside the project', async () => {
+    const dir = disk.dir + '/provenance-symlinks';
+    const outside = disk.dir + '/provenance-outside';
+    await disk.fs.mkdir(dir + '/assets');
+    await disk.fs.mkdir(outside);
+    const expectRejected = async (label: string) => {
+      const checked = await checkReplicationSound(disk, dir, 'assets/audio.wav');
+      expect(checked.source).toBeUndefined();
+      expect(checked.problems).toMatchObject([{ level: 'error', at: 'replication.audio.provenance' }]);
+      expect(checked.problems[0]?.message).toContain(label);
+      expect(checked.problems[0]?.message).toMatch(/resolves outside the project or through a broken link/);
+    };
+
+    const writeProject = async (c: ReplicationContract, role: 'music' | 'narration', speech: 'present' | 'absent') => {
+      await disk.fs.writeFile(dir + '/source.mp4', sourceBytes);
+      await disk.fs.writeFile(dir + '/replication.json', JSON.stringify(c));
+      await disk.fs.writeFile(dir + '/assets/audio.wav', audioBytes);
+      await disk.fs.writeFile(dir + '/' + AUDIO_FILE, JSON.stringify({ version: 1, items: [audioItem(role, speech)] }));
+    };
+
+    await writeProject(contract(), 'music', 'absent');
+    await disk.fs.rm(dir + '/' + AUDIO_FILE);
+    const outsideInv = outside + '/inv.json';
+    await disk.fs.writeFile(outsideInv, JSON.stringify({ version: 1, items: [audioItem('music', 'absent')] }));
+    await symlink(outsideInv, dir + '/' + AUDIO_FILE);
+    await expectRejected('audio inventory');
+
+    await disk.fs.rm(dir + '/' + AUDIO_FILE);
+    await writeProject(contract(), 'music', 'absent');
+    const outsideReceipt = outside + '/receipt.json';
+    await disk.fs.writeFile(outsideReceipt, '{}');
+    const receiptLink = dir + '/assets/audio.wav' + REFERENCE_SOUND_RECEIPT;
+    await symlink(outsideReceipt, receiptLink);
+    await expectRejected('soundtrack receipt');
+
+    await disk.fs.rm(receiptLink);
+    await symlink(outside + '/missing-receipt.json', receiptLink);
+    await expectRejected('soundtrack receipt');
+    await disk.fs.rm(receiptLink);
+
+    const speechContract = contract();
+    speechContract.audio.sourceSpeech = 'present';
+    speechContract.audio.sourceRoles = ['narration'];
+    speechContract.audio.music = 'none';
+    await writeProject(speechContract, 'narration', 'present');
+    await disk.fs.writeFile(dir + '/assets/voice-reference.wav', 'voice reference');
+    const refHash = sha256(await disk.fs.readFile(dir + '/assets/voice-reference.wav'));
+    const voicePayload = JSON.stringify({ version: 1, speaker: 'host', text: 'A spoken line.', tool: 'popost-hosted-voice', voiceReferenceHash: refHash, audioSha256: audioHash });
+    const voicesPayload = JSON.stringify({ version: 1, speakers: [{ id: 'host', mode: 'audio-first', reference: 'assets/voice-reference.wav', sha256: refHash }] });
+    const outsideVoice = outside + '/voice.json';
+    const outsideVoices = outside + '/voices.json';
+    await disk.fs.writeFile(outsideVoice, voicePayload);
+    await disk.fs.writeFile(outsideVoices, voicesPayload);
+    const voiceLink = dir + '/assets/audio.wav.voice.json';
+    await symlink(outsideVoice, voiceLink);
+    await expectRejected('voice receipt');
+
+    await disk.fs.rm(voiceLink);
+    await symlink(outside + '/missing-voice.json', voiceLink);
+    await expectRejected('voice receipt');
+
+    await disk.fs.rm(voiceLink);
+    await disk.fs.writeFile(voiceLink, voicePayload);
+    await symlink(outsideVoices, dir + '/voices.json');
+    await expectRejected('voices manifest');
+
+    await disk.fs.rm(dir + '/voices.json');
+    await disk.fs.writeFile(dir + '/voices.json', voicesPayload);
+    expect(await checkReplicationSound(disk, dir, 'assets/audio.wav')).toEqual({ source: 'registered-voice', problems: [] });
+  });
+});
 describe.skipIf(!(await hasFfmpeg(disk)))('verified source soundtrack extraction', () => {
   it('levels sustained changes in the isolated bed while keeping its source clock and silent breaks', async () => {
     const input = disk.dir + '/varying-bed.wav', output = disk.dir + '/leveled-bed.wav';

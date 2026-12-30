@@ -346,6 +346,20 @@ describe('the background update', () => {
     expect((await m.cli(...ANY)).stderr).toBe(`popost ${NEWER_PATCH} is available (this is ${VERSION}); run: popost update\n`);
   });
 
+  it('leaves attempt.json untouched at started when another live background updater for the same version holds the lock', async () => {
+    const m = await knowing(NEWER_PATCH);
+    await m.cli(...ANY);
+    const before = await m.state('attempt.json');
+    expect(before).toMatchObject({ version: NEWER_PATCH, status: 'started' });
+    m.alive.add(777);
+    await m.putState('update.lock', { pid: 777, at: new Date(m.clock.now).toISOString(), mode: 'background', version: NEWER_PATCH });
+    const r = await m.cli(...m.spawned[0]!.argv.slice(2));
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.stdout)).toMatchObject({ ok: false, from: VERSION, to: NEWER_PATCH, status: 'skipped' });
+    expect(m.programs.calls).toEqual([]);
+    expect(await m.state('attempt.json')).toEqual(before);
+  });
+
   it('needs --to with --background', async () => {
     const m = machine();
     expect((await m.cli('update', '--background')).code).toBe(2);

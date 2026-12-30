@@ -61,6 +61,8 @@ export interface LockState {
   readonly pid: number;
   readonly at: string;
   readonly token?: string;
+  readonly mode?: 'background' | 'foreground';
+  readonly version?: string;
 }
 
 export interface UpdatePaths {
@@ -211,11 +213,21 @@ const removeIfUnchanged = async (rt: Runtime, file: string, expected: string): P
  * serialized through the sibling `.reclaim` mutex so contenders cannot race an uncoordinated fast-path lock creation
  * against stale-lock reclamation (which previously could restore an abandoned token) or both claim ownership.
  */
-export const takeLock = async (rt: Runtime, paths: UpdatePaths): Promise<boolean> => {
+export const takeLock = async (
+  rt: Runtime,
+  paths: UpdatePaths,
+  meta?: { readonly mode?: 'background' | 'foreground'; readonly version?: string },
+): Promise<boolean> => {
   const install = rt.install;
   if (!install) return false;
   const token = rt.randomUUID();
-  const mine = JSON.stringify({ pid: install.pid, at: rt.now().toISOString(), token } satisfies LockState);
+  const mine = JSON.stringify({
+    pid: install.pid,
+    at: rt.now().toISOString(),
+    token,
+    ...(meta?.mode !== undefined ? { mode: meta.mode } : {}),
+    ...(meta?.version !== undefined ? { version: meta.version } : {}),
+  } satisfies LockState);
   const reclaimPath = reclaimPathOf(paths);
   const alreadyMine = getHeldToken(install, paths.lock);
   const isAlreadyMineLive = async (): Promise<boolean> => {

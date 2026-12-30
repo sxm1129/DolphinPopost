@@ -59,8 +59,8 @@ const readCappedWithSignal = async (response: Response, limit: number, signal: A
   let onAbort: (() => void) | undefined;
   const aborted = new Promise<never>((_, reject) => {
     onAbort = () => {
-      void reader.cancel().catch(() => undefined);
       reject(abortErrorOf(signal));
+      void reader.cancel().catch(() => undefined);
     };
     signal.addEventListener('abort', onAbort, { once: true });
   });
@@ -70,6 +70,7 @@ const readCappedWithSignal = async (response: Response, limit: number, signal: A
     let total = 0;
     for (;;) {
       const { done, value } = await Promise.race([reader.read(), aborted]);
+      if (signal.aborted) throw abortErrorOf(signal);
       if (done) break;
       total += value.byteLength;
       if (total > limit) {
@@ -87,6 +88,11 @@ const readCappedWithSignal = async (response: Response, limit: number, signal: A
     return out;
   } finally {
     if (onAbort) signal.removeEventListener('abort', onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      /* pending read/cancel still draining */
+    }
   }
 };
 

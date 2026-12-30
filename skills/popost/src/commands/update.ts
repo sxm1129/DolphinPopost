@@ -15,7 +15,7 @@ import { REFRESH_COMMAND, installKind, type InstallKind } from '../update/instal
 import { MANUAL_COMMAND, performUpdate, restartHint, skillFailedMessage, updatePlan, type GlobalInstall } from '../update/perform';
 import { safeText } from '../update/report';
 import { offer } from '../update/semver';
-import { lockHolder, othersRunning, ownsLock, readState, releaseLock, takeLock, updatePaths, writeState, type AttemptState, type CheckState, type RunningState, type SettingsState, type UpdatePaths } from '../update/state';
+import { lockHolder, othersRunning, ownsLock, readState, releaseLock, takeLock, updatePaths, writeState, type AttemptState, type CheckState, type LockState, type RunningState, type SettingsState, type UpdatePaths } from '../update/state';
 import { VERSION } from '../version';
 
 const OUTPUT = `output: {"ok": true, "previous", "version", "updated": true|false, "checked": "integrity+signature|integrity" (how the package was checked against the registry before it was installed), "install": what popost install --existing reported ({"installed": [{"agent", "skillDir", "status"}], "note" when no Skill copy was found}), "next"}
@@ -153,12 +153,16 @@ const background = async (rt: Runtime, paths: UpdatePaths | undefined, version: 
   if (offer(VERSION, version) !== 'compatible') return finish('failed', msg(`${version} is not a newer patch or minor version of ${VERSION}`, `${version} 不是 ${VERSION} 之后的补丁或次版本`));
   const { target, reason } = await updatable(rt, paths);
   if (!target) return finish('failed', reason ?? '');
-  if (!(await takeLock(rt, paths))) {
-    // Another update is at work: a background one writes the outcome itself, popost update typed by hand tells its user
-    // directly. This attempt is closed without news, so it does not stay "started" and is not reported as unfinished.
-    const started = await readState<AttemptState>(rt, paths.attempt);
-    if (started?.version === version && started.status === 'started')
-      await writeState(rt, paths.attempt, { ...started, status: 'failed', finishedAt: rt.now().toISOString(), reason: msg('another popost update was running', '另一个 popost 更新正在进行'), reported: true });
+  if (!(await takeLock(rt, paths, { mode: 'background', version }))) {
+    // Another update is at work: a background one for the same version writes attempt.json itself, while popost update
+    // typed by hand tells its user directly. Close this attempt without news only when no active background updater
+    // for this version owns it, so it does not stay "started" and is not reported as unfinished.
+    const holder = await readState<LockState>(rt, paths.lock);
+    if (!(holder?.mode === 'background' && holder.version === version)) {
+      const started = await readState<AttemptState>(rt, paths.attempt);
+      if (started?.version === version && started.status === 'started')
+        await writeState(rt, paths.attempt, { ...started, status: 'failed', finishedAt: rt.now().toISOString(), reason: msg('another popost update was running', '另一个 popost 更新正在进行'), reported: true });
+    }
     printJson(rt, { ok: false, at: rt.now().toISOString(), from: VERSION, to: version, status: 'skipped', reason: 'another popost update holds the lock' });
     return 0;
   }
@@ -234,7 +238,7 @@ const run = async (rt: Runtime, args: ParsedArgs): Promise<number> => {
   const force = args.flag('force');
   const running = force ? [] : await busy(rt, paths);
   if (running.length) return fail(rt, msg(`popost was not updated: ${busyMessage(running)}`, `popost 没有更新：${busyMessage(running)}`), 1, { current: VERSION, running: running.map(({ pid, command }) => ({ pid, command })) });
-  if (!(await takeLock(rt, paths))) {
+  if (!(await takeLock(rt, paths, { mode: 'foreground' }))) {
     const holder = await lockHolder(rt, paths);
     return fail(rt, msg(`another popost update is running${holder ? ` (process ${holder.pid})` : ''}; try again when it has finished`, `另一个 popost 更新正在进行${holder ? `（进程 ${holder.pid}）` : ''}；等它结束后再试`), 1, { current: VERSION });
   }

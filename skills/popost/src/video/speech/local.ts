@@ -115,7 +115,7 @@ export const setOf = (state: LocalState): LocalSet => (state.text ? 'full' : 'li
 /** The script that hears (and the one that downloads), in the package. */
 export const scriptOf = (rt: Runtime, name: 'transcribe' | 'fetch'): string => rt.path.join(rt.skillRoot, 'assets', 'video', 'local-transcriber', name + '.cjs');
 
-const isRawWord = (w: unknown): w is RawTranscript['words'][number] => {
+export const isRawWord = (w: unknown): w is RawTranscript['words'][number] => {
   if (typeof w !== 'object' || w === null) return false;
   const word = w as Record<string, unknown>;
   return typeof word.text === 'string'

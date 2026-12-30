@@ -205,7 +205,8 @@ export const preserveReferenceSound = async (rt: Runtime, o: {
 const useSchema = z.object({ file: z.string(), sha256: hash, kind: z.enum(['speak', 'sound', 'native', 'bed']),
   role: z.enum(['dialogue', 'narration', 'music', 'effects', 'ambient', 'unknown']), speech: z.enum(['present', 'absent', 'unknown']), evidence: z.array(evidenceSchema) });
 const inventoryUse = async (rt: Runtime, dir: string, relative: string, actual: string): Promise<ReplicationAudioUse | undefined> => {
-  const v = await json(rt, rt.path.join(dir, 'replication.audio.json')) as { version?: number; items?: unknown[] };
+  const inventoryFile = await safeProjectPath(rt, dir, 'replication.audio.json', 'audio inventory');
+  const v = await json(rt, inventoryFile) as { version?: number; items?: unknown[] };
   if (v.version !== 1 || !Array.isArray(v.items)) return undefined;
   const parsed = v.items.map(i => useSchema.safeParse(i)).filter(i => i.success).map(i => i.data!);
   const matches = parsed.filter(i => i.file === relative && i.sha256 === actual);
@@ -225,8 +226,9 @@ export const checkReplicationSound = async (rt: Runtime, dir: string, file: stri
     if (!use) return { problems: [issue('The actual audio file needs exactly one SHA-bound strict inventory entry.')] };
     const intent = checkReplicationAudio(c, [use]);
     if (intent.length) return { problems: intent };
-    if (await rt.fs.stat(full + REFERENCE_SOUND_RECEIPT)) {
-      const receipt = receiptSchema.parse(await json(rt, full + REFERENCE_SOUND_RECEIPT));
+    const receiptFile = await safeProjectPath(rt, dir, file + REFERENCE_SOUND_RECEIPT, 'soundtrack receipt');
+    if (await rt.fs.stat(receiptFile)) {
+      const receipt = receiptSchema.parse(await json(rt, receiptFile));
       problems.push(...(receipt.version === 2 ? stemProblems(c) : preservedMusicProblems(c)));
       const speech = receipt.version === 2 ? 'absent' : c.audio.sourceSpeech;
       if (use.role !== 'music' || use.speech !== speech || receipt.sourceFingerprint !== c.source.fingerprint || receipt.audioSha256 !== actual || receipt.authorizationSha256 !== authorizationHash(c))
@@ -241,10 +243,12 @@ export const checkReplicationSound = async (rt: Runtime, dir: string, file: stri
       if (!await comparePcm(rt, reference, full, sourceHash, actual, receipt.pcmSha256)) problems.push(issue('The soundtrack does not match the actual reference decoded PCM.'));
       return { ...(problems.length ? {} : { source: 'reference' as const }), problems };
     }
-    if (await rt.fs.stat(full + '.voice.json')) {
+    const voiceReceiptFile = await safeProjectPath(rt, dir, file + '.voice.json', 'voice receipt');
+    if (await rt.fs.stat(voiceReceiptFile)) {
       if (!['dialogue', 'narration'].includes(use.role) || use.speech !== 'present') return { problems: [issue('Registered speech must retain its actual dialogue/narration role.')] };
-      const voice = z.object({ version: z.literal(1), speaker: z.string().min(1), text: z.string().trim().min(1), tool: z.string().trim().min(1), audioSha256: hash, voiceReferenceHash: hash }).parse(await json(rt, full + '.voice.json'));
-      const voices = z.object({ version: z.literal(1), speakers: z.array(z.object({ id: z.string(), reference: z.string(), sha256: hash, mode: z.enum(['audio-first', 'native-reference']) })) }).parse(await json(rt, rt.path.join(dir, 'voices.json')));
+      const voice = z.object({ version: z.literal(1), speaker: z.string().min(1), text: z.string().trim().min(1), tool: z.string().trim().min(1), audioSha256: hash, voiceReferenceHash: hash }).parse(await json(rt, voiceReceiptFile));
+      const voicesFile = await safeProjectPath(rt, dir, 'voices.json', 'voices manifest');
+      const voices = z.object({ version: z.literal(1), speakers: z.array(z.object({ id: z.string(), reference: z.string(), sha256: hash, mode: z.enum(['audio-first', 'native-reference']) })) }).parse(await json(rt, voicesFile));
       const registered = voices.speakers.filter(v => v.id === voice.speaker);
       if (registered.length !== 1 || voice.audioSha256 !== actual || registered[0]!.sha256 !== voice.voiceReferenceHash || await sha256File(rt, await localFile(rt, dir, registered[0]!.reference)) !== voice.voiceReferenceHash)
         return { problems: [issue('Registered speech or its shared voice reference changed after synthesis.')] };

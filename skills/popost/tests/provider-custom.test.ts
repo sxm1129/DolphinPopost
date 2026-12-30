@@ -395,4 +395,72 @@ describe('outbound URL, redirect, and response body bounds', () => {
     await expect(pending).rejects.toThrow(/GET \/v1\/models failed/);
     expect(hangCancelled).toBe(true);
   });
+
+  it('releases the stream reader lock on completion, over-limit truncation, and abort', async () => {
+    const track = (source: UnderlyingSource<Uint8Array>) => {
+      const stream = new ReadableStream<Uint8Array>(source);
+      const response = new Response(stream, { status: 200, headers: { 'content-type': 'application/json' } });
+      const body = response.body!;
+      const origGetReader = body.getReader.bind(body);
+      let released = 0;
+      Object.defineProperty(body, 'getReader', {
+        value: (...args: Parameters<ReadableStream<Uint8Array>['getReader']>) => {
+          const reader = origGetReader(...args) as ReadableStreamDefaultReader<Uint8Array>;
+          const origRelease = reader.releaseLock.bind(reader);
+          reader.releaseLock = () => {
+            released += 1;
+            return origRelease();
+          };
+          return reader;
+        },
+      });
+      return { response, stream, body, getReleased: () => released };
+    };
+
+    const ok = track({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ data: [{ id: 'img-1', price: 3 }] })));
+        controller.close();
+      },
+    });
+    const tOk = await setup(openai, { handler: () => async () => ok.response });
+    expect((await new CustomHttpProvider(tOk.rt, { config: openai }).models()).map((r) => r.value)).toEqual(['img-1']);
+    expect(ok.body.locked).toBe(false);
+    expect(ok.stream.locked).toBe(false);
+    expect(ok.getReleased()).toBe(1);
+
+    const chunk = new Uint8Array(1024 * 1024);
+    let sent = 0;
+    const big = track({
+      pull(controller) {
+        sent += 1;
+        if (sent <= 10) controller.enqueue(chunk);
+        else controller.close();
+      },
+    });
+    const tBig = await setup(openai, { handler: () => async () => big.response });
+    await expect(new CustomHttpProvider(tBig.rt, { config: openai }).models()).rejects.toThrow(/exceeded/);
+    expect(big.body.locked).toBe(false);
+    expect(big.stream.locked).toBe(false);
+    expect(big.getReleased()).toBe(1);
+
+    let abortCancelled = false;
+    const hung = track({
+      pull() {
+        return new Promise(() => undefined);
+      },
+      cancel() {
+        abortCancelled = true;
+      },
+    });
+    const tAbort = await setup(openai, { handler: () => async () => hung.response });
+    const controller = new AbortController();
+    const pending = new CustomHttpProvider({ ...tAbort.rt, signal: controller.signal }, { config: openai }).models();
+    setTimeout(() => controller.abort(new Error('timeout')), 10);
+    await expect(pending).rejects.toThrow(/GET \/v1\/models failed.*timeout/);
+    expect(abortCancelled).toBe(true);
+    expect(hung.body.locked).toBe(false);
+    expect(hung.stream.locked).toBe(false);
+    expect(hung.getReleased()).toBe(1);
+  });
 });

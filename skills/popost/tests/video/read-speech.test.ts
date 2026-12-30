@@ -1,6 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import type { LocalPrograms } from '../../src/runtime';
+import { createTestRuntime } from '../../src/testing/memory';
 import { describeReference } from '../../src/video/describe/index';
-import { joinWords, phrasesOf, toFrames } from '../../src/video/speech/index';
+import { commandTranscriber, joinWords, phrasesOf, toFrames } from '../../src/video/speech/index';
+import { ToolError } from '../../src/video/tool';
 import type { Measure } from '../../src/video/types';
 
 const raw = {
@@ -64,5 +67,54 @@ describe('speech', () => {
     expect(d.files['timeline.md']).toContain('\n0 0.00-1.00 spoken only "这种动效,"\n1 1.50-2.30 spoken only "Anime is good" (unsure)\n');
     expect(d.files['REFERENCE.md']).toContain('Speech: language zh, 6 words in 2 phrases');
     expect(d.files['shots/02.md']).toContain('Anime@45 is@57 good@60');
+  });
+
+  it('rejects POPOST_ASR_CMD output with invalid word timestamps with ToolError before toFrames', async () => {
+    const makeRt = (payload: string) => {
+      const base = createTestRuntime({ env: { POPOST_ASR_CMD: 'my-asr' } });
+      const programs: LocalPrograms = {
+        parallelism: 1,
+        tempDir: async () => '/scratch',
+        run: async (argv) => {
+          await base.fs.writeFile(argv[2] ?? '', payload);
+          return { code: 0, stdout: new Uint8Array(), stderr: '' };
+        },
+      };
+      return Object.assign(base, { programs });
+    };
+    const badJsonCases = [
+      '{"language":"en","words":[{"text":"hi","start":1e309,"end":1,"confidence":0.9}]}',
+      '{"language":"en","words":[{"text":"hi","start":0,"end":1e309,"confidence":0.9}]}',
+      '{"language":"en","words":[{"text":"hi","start":-0.1,"end":0.3,"confidence":0.9}]}',
+      '{"language":"en","words":[{"text":"hi","start":0.5,"end":0.2,"confidence":0.9}]}',
+      '{"language":"en","words":[{"text":"hi","start":"0.1","end":0.3,"confidence":0.9}]}',
+      '{"language":"en","words":[{"text":"hi","start":0,"end":1,"confidence":1e309}]}',
+      '{"language":"en","words":[null]}',
+    ];
+    for (const payload of badJsonCases) {
+      const rt = makeRt(payload);
+      await rt.fs.writeFile('/work/a.wav', 'wav');
+      const transcriber = await commandTranscriber(rt);
+      expect(transcriber).toBeDefined();
+      await expect(transcriber!.transcribe('/work/a.wav')).rejects.toSatisfy(
+        (err: unknown) => err instanceof ToolError && /not \{ language, words \}/.test(err.message),
+      );
+    }
+
+    const rt = makeRt('{}');
+    await rt.fs.writeFile('/work/a.wav', 'wav');
+    const transcriber = await commandTranscriber(rt);
+    expect(transcriber).toBeDefined();
+    const parseSpy = vi.spyOn(JSON, 'parse').mockReturnValueOnce({
+      language: 'en',
+      words: [{ text: 'hi', start: Number.NaN, end: 0.3, confidence: 0.9 }],
+    });
+    try {
+      await expect(transcriber!.transcribe('/work/a.wav')).rejects.toSatisfy(
+        (err: unknown) => err instanceof ToolError && /not \{ language, words \}/.test(err.message),
+      );
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 });

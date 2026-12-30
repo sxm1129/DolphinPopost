@@ -404,6 +404,73 @@ describe('font install from the public font bucket', () => {
     expect(streamCancelled).toBe(true);
   });
 
+  it('releases the stream reader lock on completion, over-limit truncation, and abort', async () => {
+    const role = demoRole('serif-a', 1);
+    const data = role.files['serif-a-0.woff2']!;
+    const track = (source: UnderlyingSource<Uint8Array>) => {
+      const stream = new ReadableStream<Uint8Array>(source);
+      const response = new Response(stream);
+      const body = response.body!;
+      const origGetReader = body.getReader.bind(body);
+      let released = 0;
+      Object.defineProperty(body, 'getReader', {
+        value: (...args: Parameters<ReadableStream<Uint8Array>['getReader']>) => {
+          const reader = origGetReader(...args) as ReadableStreamDefaultReader<Uint8Array>;
+          const origRelease = reader.releaseLock.bind(reader);
+          reader.releaseLock = () => {
+            released += 1;
+            return origRelease();
+          };
+          return reader;
+        },
+      });
+      return { response, stream, body, getReleased: () => released };
+    };
+
+    const ok = track({
+      start(controller) {
+        controller.enqueue(data.slice());
+        controller.close();
+      },
+    });
+    const okRt = await runtimeWith([role], { withFiles: false, fetchHandler: () => ok.response });
+    expect(await readFontAsset(okRt.rt, await loadLibrary(okRt.rt), 'serif-a/serif-a-0.woff2')).toEqual(data);
+    expect(ok.body.locked).toBe(false);
+    expect(ok.stream.locked).toBe(false);
+    expect(ok.getReleased()).toBe(1);
+
+    const big = track({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(64));
+      },
+    });
+    const bigRt = await runtimeWith([role], { withFiles: false, fetchHandler: () => big.response });
+    await expect(readFontAsset(bigRt.rt, await loadLibrary(bigRt.rt), 'serif-a/serif-a-0.woff2', undefined, { maxBytes: 128 })).rejects.toThrow(
+      /exceeds 128 byte limit/,
+    );
+    expect(big.body.locked).toBe(false);
+    expect(big.stream.locked).toBe(false);
+    expect(big.getReleased()).toBe(1);
+
+    let abortCancelled = false;
+    const hung = track({
+      pull() {
+        return new Promise(() => undefined);
+      },
+      cancel() {
+        abortCancelled = true;
+      },
+    });
+    const hungRt = await runtimeWith([role], { withFiles: false, fetchHandler: () => hung.response });
+    await expect(readFontAsset(hungRt.rt, await loadLibrary(hungRt.rt), 'serif-a/serif-a-0.woff2', undefined, { timeoutMs: 25 })).rejects.toThrow(
+      /cannot download font file/,
+    );
+    expect(abortCancelled).toBe(true);
+    expect(hung.body.locked).toBe(false);
+    expect(hung.stream.locked).toBe(false);
+    expect(hung.getReleased()).toBe(1);
+  });
+
   it('isolates cached CSS by POPOST_FONT_BASE_URL origin and verifies cssSha256 when provided', async () => {
     const role = demoRole('serif-a', 1);
     const cssA = `@font-face { font-family: 'Family serif-a'; src: url('../serif-a/serif-a-0.woff2') format('woff2'); } /* origin-a */`;
