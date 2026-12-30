@@ -225,3 +225,84 @@ describe('credit validation on quotes and tasks', () => {
     await expect(makeClip(rtOk.rt, okClient, { ...s, noWait: true }, { prompt: 'omitted', seconds: 5 }, '/work/out.mp4')).rejects.toMatchObject({ pending: { task: 'vt_ok', chargedCredits: 25 } });
   });
 });
+
+describe('uploadUrl security hardening', () => {
+  const settings: CloudSettings = { maxCredits: 60, waitMinutes: 1, yes: false, gate: { approve: [] } };
+
+  it.each([
+    'http://storage.example/upload',
+    'https://169.254.169.254/latest/meta-data/',
+    'https://10.0.0.1/upload',
+    'https://172.16.0.1/upload',
+    'https://192.168.1.1/upload',
+    'https://[::ffff:a9fe:a9fe]/latest/meta-data/',
+    'https://[::ffff:127.0.0.1]/upload',
+    'https://metadata.google.internal/upload',
+    'https://127.0.0.1:9000/upload',
+    'http://127.0.0.1:9000/upload',
+  ])('rejects disallowed uploadUrl %s when baseUrl is non-loopback without calling fetch', async (badUrl) => {
+    const { rt, stub } = await scene({ POPOST_GEN_MAX_CREDITS: '60' });
+    const putCalls: string[] = [];
+    const guardedRt: TestRuntime = {
+      ...rt,
+      fetch: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (init?.method === 'PUT' || (input instanceof Request && input.method === 'PUT')) putCalls.push(url);
+        return rt.fetch(input, init);
+      },
+    };
+    stub.set('POST', '/videos/uploads', () => ok({ uploadId: 'vu_bad', uploadUrl: badUrl, method: 'PUT', headers: {}, expiresAt: '2026-12-30T23:59:59Z' }));
+    const client = new PopostClient(guardedRt, { baseUrl: 'https://popost.ai/api/open/v1' });
+    await expect(makeClip(guardedRt, client, settings, { prompt: 'bad-' + badUrl, seconds: 5, images: ['/work/product.png'] }, '/work/out.mp4')).rejects.toMatchObject({ code: 'BAD_URL' });
+    expect(putCalls).toEqual([]);
+  });
+
+  it('sends redirect: error, cancels and refuses 307 redirects without echoing location, handles BlockedFetchError, and permits loopback upload only for loopback baseUrl', async () => {
+    const location = 'https://169.254.169.254/secret-redirect';
+    let bodyCanceled = false;
+    const seen: Array<{ url: string; method: string | undefined; redirect: RequestRedirect | undefined }> = [];
+    const { rt, stub } = await scene({ POPOST_GEN_MAX_CREDITS: '60' });
+    let mode: 'redirect' | 'blocked' | 'ok' = 'redirect';
+    const customRt: TestRuntime = {
+      ...rt,
+      fetch: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        const method = init?.method ?? (input instanceof Request ? input.method : undefined);
+        const redirect = init?.redirect ?? (input instanceof Request ? input.redirect : undefined);
+        if (url.startsWith('https://storage.example/') || url.startsWith('http://127.0.0.1:3000/storage/')) {
+          seen.push({ url, method, redirect });
+          if (mode === 'blocked') throw Object.assign(new Error('raw blocked detail'), { name: 'BlockedFetchError' });
+          if (mode === 'redirect') {
+            const body = new ReadableStream({
+              cancel: () => { bodyCanceled = true; },
+            });
+            return new Response(body, { status: 307, headers: { location } });
+          }
+          return new Response('', { status: 200 });
+        }
+        return rt.fetch(input, init);
+      },
+    };
+    const client = new PopostClient(customRt, { baseUrl: 'https://popost.ai/api/open/v1' });
+
+    stub.set('POST', '/videos/uploads', () => ok({ uploadId: 'vu_r', uploadUrl: 'https://storage.example/r', method: 'PUT', headers: {}, expiresAt: '2026-12-30T23:59:59Z' }));
+    const redirErr = await makeClip(customRt, client, settings, { prompt: 'redir', seconds: 5, images: ['/work/product.png'] }, '/work/out.mp4').catch((e: unknown) => e);
+    expect(redirErr).toBeInstanceOf(GenerateError);
+    expect((redirErr as Error).message).toContain('redirect refused, HTTP 307');
+    expect((redirErr as Error).message).not.toContain(location);
+    expect(bodyCanceled).toBe(true);
+    expect(seen).toEqual([{ url: 'https://storage.example/r', method: 'PUT', redirect: 'error' }]);
+
+    mode = 'blocked';
+    const blockedErr = await makeClip(customRt, client, settings, { prompt: 'blocked', seconds: 5, images: ['/work/product.png'] }, '/work/out.mp4').catch((e: unknown) => e);
+    expect(blockedErr).toBeInstanceOf(GenerateError);
+    expect((blockedErr as Error).message).toContain('this environment does not allow connections to storage.example');
+    expect((blockedErr as Error).message).not.toContain('raw blocked detail');
+
+    mode = 'ok';
+    stub.set('POST', '/videos/uploads', () => ok({ uploadId: 'vu_local', uploadUrl: 'http://127.0.0.1:3000/storage/up_1', method: 'PUT', headers: {}, expiresAt: '2026-12-30T23:59:59Z' }));
+    const localClient = new PopostClient(customRt, { baseUrl: 'http://127.0.0.1:3000/api/open/v1' });
+    await expect(makeClip(customRt, localClient, { ...settings, noWait: true }, { prompt: 'local', seconds: 5, images: ['/work/product.png'] }, '/work/out.mp4')).rejects.toMatchObject({ pending: { task: 'vt_1' } });
+    expect(seen.at(-1)).toEqual({ url: 'http://127.0.0.1:3000/storage/up_1', method: 'PUT', redirect: 'error' });
+  });
+});

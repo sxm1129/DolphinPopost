@@ -74,6 +74,7 @@ describe('reading a source', () => {
     expect([hexOf('#0A8'), hexOf('rgb(1,2,3)'), hexOf('red')]).toEqual(['#00aa88', '#010203', undefined]);
     expect(ownHosts(['acme.test', 'docs.acme.test', 'discord.gg', 'someone-else.test', 'github.com'], { page: 'raw.githubusercontent.com', pictureHosts: ['static.acme.test'], names: ['acme', 'studio'] })).toEqual(['acme.test', 'docs.acme.test']);
     expect(ownHosts(['getacme.io', 'other.test'], { pictureHosts: [], names: ['acme'] })).toEqual(['getacme.io']);
+    expect(ownHosts(['xiaohongshu.com', 'rednote.com', 'www.rednote.com', 'xhslink.com', 'xhslink.cn', 'acme.test'], { page: 'xhslink.com', pictureHosts: ['ci.rednote.com', 'static.acme.test'], names: ['xiaohongshu', 'rednote', 'xhslink', 'acme'] })).toEqual(['acme.test']);
   });
 });
 

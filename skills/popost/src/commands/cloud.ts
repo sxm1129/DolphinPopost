@@ -6,7 +6,8 @@
  * `{"ok": false, "error", "code"}` with exit code 2; for `DECK_CONFLICT` (the web copy was edited since the last sync)
  * `currentVersion` is added, and `--force` overwrites it.
  */
-import { fail, printJson } from '../core/util';
+import { fail, printJson, sha256 } from '../core/util';
+import { readAccount } from '../cloud/account';
 import { conflictNext } from '../cloud/deliver';
 import { CloudError } from '../cloud/errors';
 import { pushProject } from '../cloud/push';
@@ -31,6 +32,19 @@ const pushVideo = async (rt: Runtime, dir: string, force: boolean, lang: 'zh' | 
   return fail(rt, error.message, 2, { code: error.code, ...(conflict && status.webUrl ? { webUrl: status.webUrl } : {}), ...(conflict ? { next: conflictNext(dir) } : {}) });
 };
 
+/** Match `handoff.ts` and `CloudService.accountScopeFor`: isolate upload caches by endpoint and account (or credential). */
+const resolveAccountScope = async (rt: Runtime, client: PopostClient): Promise<string | undefined> => {
+  if (!client.hasKey()) return undefined;
+  try {
+    const account = await readAccount(client);
+    if (account.userId) return sha256(JSON.stringify([client.baseUrl, account.userId]));
+  } catch {
+    // Older servers or transient /me errors fall back to a domain-separated credential hash.
+  }
+  const cred = rt.credentialScope ?? rt.env.POPOST_API_KEY ?? '';
+  return cred.trim() ? sha256(JSON.stringify([client.baseUrl, 'credential', cred])) : undefined;
+};
+
 const push = (): Subcommand => ({
   spec: {
     description: msg('sync the project (an image post, or a video project folder with video.json) to your popost.ai account (needs a connected account with cloud sync on); prints the web address', '把工程（图文，或带 video.json 的视频工程目录）同步到你的 popost.ai 账号（需要已连接账号，且云端同步打开）；打印网页地址'),
@@ -45,9 +59,13 @@ const push = (): Subcommand => ({
     if (await rt.fs.stat(rt.path.join(rt.path.resolve(rt.cwd, args.req('dir')), 'video.json')))
       return pushVideo(rt, args.req('dir'), args.flag('force'), lang === 'en' || lang === 'zh' ? lang : undefined);
     try {
+      const client = new PopostClient(rt);
+      const accountScope = await resolveAccountScope(rt, client);
       const result = await pushProject(rt, {
         dir: args.req('dir'),
-        client: new PopostClient(rt),
+        client,
+        accountScope,
+        preserveConflict: true,
         force: args.flag('force'),
         locale: lang === 'en' || lang === 'zh' ? lang : undefined,
       });

@@ -2,10 +2,13 @@
  * `reference`, `review`, `build` and `settings` (ports of test_popost_workflow.py). The series plan, the project ZIP, the
  * template commands and the post bundle have their own files.
  */
+import { mkdir, symlink, writeFile } from 'node:fs/promises';
+import nodePath from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { pageFingerprint } from '../src/core/fingerprint';
 import { Project } from '../src/core/project';
 import { sha256 } from '../src/core/util';
+import { createDiskRuntime } from '../src/testing/disk';
 import { buildProject } from '../src/workflow/build';
 import * as seriesPlan from '../src/workflow/series-plan';
 import { runCli } from '../src/testing/memory';
@@ -226,6 +229,124 @@ describe('build', () => {
     expect(await blockersFor('<div class=post data-layer-id=a><!-- <div class="x"> --></div>')).toEqual([]);
     expect(await blockersFor('<div class="my-post" data-layer-id="a"></div>')).toEqual(['page p1 has no class=post/page root']);
     expect(await blockersFor('<div class="x  page" data-layer-id="a"></div>')).toEqual([]);
+  });
+
+  it('blocks ../ and absolute paths in referenceBlockers and profilePath without probing outside project.root', async () => {
+    const rt = await newRuntime();
+    await newProject(rt);
+    await rt.fs.writeFile('/work/outside.png', PNG_1X1);
+    await rt.fs.writeFile('/work/outside-profile.json', '{}');
+
+    const probed: string[] = [];
+    const trackedRt = {
+      ...rt,
+      fs: {
+        ...rt.fs,
+        stat: async (p: string) => {
+          probed.push(p);
+          return rt.fs.stat(p);
+        },
+        readFile: async (p: string) => {
+          probed.push(p);
+          return rt.fs.readFile(p);
+        },
+      },
+    };
+
+    for (const refPath of ['../outside.png', '/work/outside.png']) {
+      for (const profilePath of ['../outside-profile.json', '/work/outside-profile.json']) {
+        probed.length = 0;
+        const loaded = await Project.load(trackedRt, 'project');
+        loaded.manifest.sources = [
+          { kind: 'local-reference', path: refPath, role: 'style', pageId: null, sha256: sha256(PNG_1X1) },
+          { kind: 'template', path: 'missing-skill', profilePath },
+        ];
+        const report = await buildProject(loaded, true);
+        expect(report.blockers).toContain('a reference file is missing or changed: look at it again and register it again');
+        expect(report.warnings).toContain('the template has no design-rule profile bound yet');
+        expect(report.reviewGaps).toContain('template: the design rules are not bound yet');
+        expect(probed.filter((p) => p === '/work/outside.png' || p === '/work/outside-profile.json')).toEqual([]);
+      }
+    }
+  });
+
+  it('blocks symlink escapes and dangling symlinks in referenceBlockers and profilePath while allowing real in-project files', async () => {
+    const rt = await createDiskRuntime();
+    try {
+      const project = await Project.create(rt, 'project', 'brief', 'original', 300, 400);
+      const outsideDir = nodePath.join(rt.dir, 'outside');
+      const refDir = nodePath.join(project.root, 'reference');
+      await mkdir(outsideDir, { recursive: true });
+      await mkdir(refDir, { recursive: true });
+
+      const outsideRef = nodePath.join(outsideDir, 'secret.png');
+      const outsideProfile = nodePath.join(outsideDir, 'profile.json');
+      await writeFile(outsideRef, PNG_1X1);
+      await writeFile(outsideProfile, '{}');
+      await writeFile(nodePath.join(refDir, 'valid.png'), PNG_1X1);
+      await writeFile(nodePath.join(project.root, 'design-profile.json'), '{}');
+
+      await symlink(outsideRef, nodePath.join(refDir, 'escape.png'));
+      await symlink(nodePath.join(outsideDir, 'missing.png'), nodePath.join(refDir, 'dangling.png'));
+      await symlink(outsideProfile, nodePath.join(project.root, 'escape-profile.json'));
+      await symlink(nodePath.join(outsideDir, 'missing-profile.json'), nodePath.join(project.root, 'dangling-profile.json'));
+
+      const digest = sha256(PNG_1X1);
+      const probed: string[] = [];
+      const trackedRt = {
+        ...rt,
+        fs: {
+          ...rt.fs,
+          stat: async (p: string) => {
+            probed.push(p);
+            return rt.fs.stat(p);
+          },
+          readFile: async (p: string) => {
+            probed.push(p);
+            return rt.fs.readFile(p);
+          },
+        },
+      };
+
+      for (const [refPath, profilePath] of [
+        ['reference/escape.png', 'escape-profile.json'],
+        ['reference/dangling.png', 'dangling-profile.json'],
+      ] as const) {
+        probed.length = 0;
+        const loaded = await Project.load(trackedRt, project.root);
+        loaded.manifest.sources = [
+          { kind: 'local-reference', path: refPath, role: 'style', pageId: null, sha256: digest },
+          { kind: 'template', path: 'missing-skill', profilePath },
+        ];
+        const report = await buildProject(loaded, true);
+        expect(report.blockers).toContain('a reference file is missing or changed: look at it again and register it again');
+        expect(report.warnings).toContain('the template has no design-rule profile bound yet');
+        expect(report.reviewGaps).toContain('template: the design rules are not bound yet');
+        expect(
+          probed.filter(
+            (p) =>
+              p === outsideRef ||
+              p === outsideProfile ||
+              p.endsWith('escape.png') ||
+              p.endsWith('dangling.png') ||
+              p.endsWith('escape-profile.json') ||
+              p.endsWith('dangling-profile.json'),
+          ),
+        ).toEqual([]);
+      }
+
+      const validLoaded = await Project.load(rt, project.root);
+      validLoaded.manifest.sources = [
+        { kind: 'local-reference', path: 'reference/valid.png', role: 'style', pageId: null, sha256: digest },
+        { kind: 'template', path: 'missing-skill', profilePath: 'design-profile.json' },
+      ];
+      const validReport = await buildProject(validLoaded, true);
+      expect(validReport.blockers).not.toContain('a reference file is missing or changed: look at it again and register it again');
+      expect(validReport.warnings).not.toContain('the template has no design-rule profile bound yet');
+      expect(validReport.reviewGaps).not.toContain('template: the design rules are not bound yet');
+    } finally {
+      await rt.cleanup();
+    }
   });
 });
 

@@ -6,8 +6,9 @@ import { Parser } from 'htmlparser2';
 import { INIT_NOTE_PREFIX, OBSERVATION_LOG, type Project } from '../core/project';
 import { pageFingerprint } from '../core/fingerprint';
 import { isObject, deepEqual, truthy } from '../core/pyjson';
-import { isFile, sha256File, writeJson } from '../core/util';
+import { isFile, isInside, sha256File, writeJson } from '../core/util';
 import { msg } from '../i18n';
+import type { Runtime } from '../runtime';
 import { fromCwd, readUserJson, splitLines } from './io';
 import * as postBundle from './post-bundle';
 import * as seriesPlan from './series-plan';
@@ -94,9 +95,34 @@ const pageBlockers = async (project: Project): Promise<string[]> => {
 
 type Source = Record<string, unknown>;
 
+const isStrictlyInside = (rt: Runtime, root: string, target: string): boolean => {
+  const rel = rt.path.relative(root, target);
+  return rel !== '' && isInside(rt, root, target);
+};
+
+/**
+ * Resolve a path only when it stays strictly inside `root` both lexically and after symlink resolution.
+ * Read-only checks treat any `realpath` failure (missing entry, dangling symlink, loop) as invalid so
+ * nothing outside `root` is ever probed or read.
+ */
+const resolveInsideProject = async (rt: Runtime, root: string, value: unknown): Promise<string | null> => {
+  if (typeof value !== 'string' || !value || value.includes('\0')) return null;
+  const base = rt.path.resolve(root);
+  const candidate = rt.path.resolve(base, value);
+  if (!isStrictlyInside(rt, base, candidate)) return null;
+  if (!rt.fs.realpath) return candidate;
+  try {
+    const realBase = await rt.fs.realpath(base);
+    const realCandidate = await rt.fs.realpath(candidate);
+    return isStrictlyInside(rt, realBase, realCandidate) ? realCandidate : null;
+  } catch {
+    return null;
+  }
+};
+
 const referenceBlockers = async (project: Project, source: Source): Promise<string[]> => {
   const { rt } = project;
-  const path = typeof source.path === 'string' ? rt.path.resolve(project.root, source.path) : null;
+  const path = await resolveInsideProject(rt, project.root, source.path);
   const intact = path !== null && (await isFile(rt, path)) && (await sha256File(rt, path)) === source.sha256;
   return intact ? [] : [msg('a reference file is missing or changed: look at it again and register it again', 'reference 文件缺失或已变更，请重新观察并登记')];
 };
@@ -114,8 +140,8 @@ const templateBlockers = async (project: Project, source: Source, notes: SourceN
   if (!loc.ok || !loc.resourcesPresent) blockers.push(msg('template resources are missing', 'template 资源缺失'));
   if (truthy(source.sha256) && (loc.ok ? loc.sha256 : undefined) !== source.sha256)
     blockers.push(msg('the template source changed: read it again and update the rules', 'template 来源已变更，请重读并更新规则'));
-  const profile = source.profilePath;
-  if (typeof profile !== 'string' || !profile || !(await isFile(rt, rt.path.resolve(project.root, profile)))) {
+  const profilePath = await resolveInsideProject(rt, project.root, source.profilePath);
+  if (profilePath === null || !(await isFile(rt, profilePath))) {
     notes.profileMissing = true;
     notes.warnings.push(msg('the template has no design-rule profile bound yet', 'template 尚未绑定设计规则 profile'));
   }

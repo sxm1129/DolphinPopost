@@ -136,7 +136,7 @@ export const isBadge = (url: URL, alt: string): boolean =>
 export const isLogo = (src: string, alt: string): boolean => /logo|wordmark|brand[-_ ]?mark/i.test(alt) || /logo|wordmark/i.test(src.split(/[?#]/)[0]?.split('/').pop() ?? '');
 
 /** Hosts of code, packages and social platforms: a link there is not the product's own site. */
-const PLATFORMS = /(^|\.)(github\.com|githubusercontent\.com|github\.io|gitlab\.com|bitbucket\.org|npmjs\.com|pypi\.org|crates\.io|x\.com|twitter\.com|youtube\.com|youtu\.be|discord\.gg|discord\.com|linkedin\.com|facebook\.com|instagram\.com|tiktok\.com|t\.me|medium\.com|reddit\.com|producthunt\.com|weibo\.com|bilibili\.com|zhihu\.com|xiaohongshu\.com)$/i;
+const PLATFORMS = /(^|\.)(github\.com|githubusercontent\.com|github\.io|gitlab\.com|bitbucket\.org|npmjs\.com|pypi\.org|crates\.io|x\.com|twitter\.com|youtube\.com|youtu\.be|discord\.gg|discord\.com|linkedin\.com|facebook\.com|instagram\.com|tiktok\.com|t\.me|medium\.com|reddit\.com|producthunt\.com|weibo\.com|bilibili\.com|zhihu\.com|xiaohongshu\.com|rednote\.com|xhslink\.com|xhslink\.cn)$/i;
 
 /** The last two labels of a host: enough to say that static.example.com and www.example.com are one site. */
 export const siteOf = (host: string): string => host.toLowerCase().split('.').slice(-2).join('.');

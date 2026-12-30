@@ -5,6 +5,7 @@
  * account. No network and no ffmpeg: the only programs are the generator and the length of a sound.
  */
 import { describe, expect, it } from 'vitest';
+import { parseArgs, UsageError } from '../../src/args';
 import { sha256 } from '../../src/core/util';
 import { run } from '../../src/main';
 import { readMusic, readSoundAnalysis, readSoundSeparation, readTranscription, readVideoEnhancement, speechAnswerOf } from '../../src/video/hosted-api';
@@ -373,5 +374,28 @@ describe('invalid credit values from platform responses', () => {
       });
       await expect(call(rt), label).rejects.toThrow(/Invalid .* response\./);
     }
+  });
+});
+
+describe('safe integer validation for --max-credits and kind: int', () => {
+  const spec = { prog: 'popost test', options: [{ flag: '--max-credits', kind: 'int' as const }] };
+
+  it('accepts safe integer boundaries and rejects overflowing or precision-losing ints', () => {
+    expect(parseArgs(['--max-credits', String(Number.MAX_SAFE_INTEGER)], spec).number('max-credits')).toBe(Number.MAX_SAFE_INTEGER);
+    expect(parseArgs(['--max-credits', String(Number.MIN_SAFE_INTEGER)], spec).number('max-credits')).toBe(Number.MIN_SAFE_INTEGER);
+    expect(parseArgs(['--max-credits', '0'], spec).number('max-credits')).toBe(0);
+    for (const bad of ['9'.repeat(400), '-' + '9'.repeat(400), '9007199254740993', '-9007199254740992']) {
+      expect(() => parseArgs(['--max-credits', bad], spec), bad.slice(0, 24)).toThrow(UsageError);
+      expect(() => parseArgs(['--max-credits', bad], spec), bad.slice(0, 24)).toThrow(/invalid int value \(out of safe range\)/);
+    }
+  });
+
+  it.each(['9'.repeat(400), '9007199254740993'])('materials rejects --max-credits %s cleanly before spending', async (bad) => {
+    const { rt, stub, api } = await setup();
+    await list(rt, TWO);
+    const res = await materials(rt, '--confirm', '--max-credits', bad);
+    expect(res.code).toBe(2);
+    expect(res.stderr).toMatch(/--max-credits: invalid int value \(out of safe range\)/);
+    expect([api.balance, stub.calls('POST', '/videos/generations').length]).toEqual([500, 0]);
   });
 });

@@ -3,8 +3,11 @@ import { CloudError } from '../../cloud/errors';
 import { staleFileIndexes } from '../../cloud/push';
 import { CloudService, type CloudProjectAdapter, type CloudStatus } from '../../cloud/service';
 import type { CloudRecord } from '../../cloud/state';
+import { isHostBlocked } from '../../core/error-text';
 import { sha256 } from '../../core/util';
-import { PopostClient, isTimeout } from '../../providers/api';
+import { PopostClient, checkUrl, isTimeout } from '../../providers/api';
+import { isLoopbackHost } from '../../providers/base';
+import { PopostApiError } from '../../providers/errors';
 import { inProject } from '../../providers/task';
 import { timeoutSignal } from '../../providers/time';
 import type { Runtime } from '../../runtime';
@@ -115,13 +118,21 @@ export const createVideoCloud = (base: Runtime, dir: string, state: ()=>Promise<
    let uploadId=uploads[file.hash];
    if(!uploadId){
     const ticket=object(await client.request('POST','/uploads',{body:{purpose:'video-project',projectId:local.projectId,fileName:rt.path.basename(file.path),mimeType:'application/octet-stream',bytes:file.bytes,sha256:file.hash},timeoutSec:limits.baseMs/1000}));
-    const url=new URL(String(ticket.uploadUrl));if(url.protocol!=='https:')throw new Error('Cloud upload requires HTTPS.');
+    const url=checkUrl(String(ticket.uploadUrl??''),'uploadUrl');
+    const parsed=new URL(url);
+    let baseIsLoopback=false;
+    try{baseIsLoopback=isLoopbackHost(new URL(client.baseUrl).hostname);}catch{baseIsLoopback=false;}
+    if(!baseIsLoopback&&isLoopbackHost(parsed.hostname))throw new PopostApiError('uploadUrl points to a disallowed loopback host',{code:'BAD_URL'});
     const wait=cloudTimeoutMs(file.bytes,limits);
-    const response=await rt.fetch(url.href,{method:'PUT',headers:object(ticket.headers) as Record<string,string>,body:Uint8Array.from(await rt.fs.readFile(file.absolute)).buffer,signal:timeoutSignal(rt,wait)}).catch((error:unknown)=>{
+    const body=Uint8Array.from(await rt.fs.readFile(file.absolute)).buffer;
+    const response=await rt.fetch(url,{method:'PUT',headers:object(ticket.headers) as Record<string,string>,redirect:'error',body,signal:timeoutSignal(rt,wait)}).catch((error:unknown)=>{
      // A stalled upload ends here, as a failure of the sync that names the file; the output of the command stands.
      if(isTimeout(error)&&!rt.signal?.aborted)throw new CloudError('UPLOAD_TIMEOUT','Cloud upload timed out after '+Math.round(wait/1000)+' s: '+file.path);
+     if(isHostBlocked(error))throw new CloudError('UPLOAD_FAILED','Cloud upload failed (this environment does not allow connections to '+parsed.host+'): '+file.path);
      throw error;
     });
+    await response.body?.cancel().catch(()=>undefined);
+    if(response.status>=300&&response.status<400)throw new CloudError('UPLOAD_FAILED','Cloud upload failed (redirect refused, HTTP '+response.status+'): '+file.path);
     if(!response.ok)throw new Error('Cloud upload failed: '+response.status);
     uploadId=String(ticket.uploadId);uploads[file.hash]=uploadId;await write({...baseSaved,uploads});
    }

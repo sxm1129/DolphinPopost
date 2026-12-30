@@ -4,6 +4,7 @@ import { assetUrlsOf, pushProject, staleAssetIndexes } from '../src/cloud/push';
 import { readCloudRecord } from '../src/cloud/state';
 import { CloudError } from '../src/cloud/errors';
 import { Project } from '../src/core/project';
+import { sha256 } from '../src/core/util';
 import type { DeckSession } from '../src/deck/types';
 import { PopostClient } from '../src/providers/api';
 import { PopostApiError } from '../src/providers/errors';
@@ -262,5 +263,85 @@ describe('popost cloud push (CLI)', () => {
     const scene = await cloudScene();
     expect((await cli(scene.rt, 'cloud', 'push', '--dir', 'P', '--lang', 'fr')).code).toBe(2);
     expect((await cli(scene.rt, 'cloud', '--help')).stdout).toContain('push');
+  });
+
+  it('passes canonical accountScope, reuses uploads for the same account, and isolates different accounts', async () => {
+    const scene = await cloudScene();
+    scene.stub.me = { user: { id: 'u1' } };
+    const { exportDeck } = await import('../src/deck/export-deck');
+    vi.spyOn(await import('../src/deck/export-deck'), 'exportDeck').mockImplementation((rt, dir, options) => exportDeck(rt, dir, { ...options, session: scene.session }));
+    try {
+      const baseUrl = new PopostClient(scene.rt).baseUrl;
+      const scopeU1 = sha256(JSON.stringify([baseUrl, 'u1']));
+      const scopeU2 = sha256(JSON.stringify([baseUrl, 'u2']));
+
+      const first = await cli(scene.rt, 'cloud', 'push', '--dir', 'P');
+      expect(first.code).toBe(0);
+      expect(first.data.assets).toEqual({ uploaded: 2, reused: 0 });
+      expect((await readCloudRecord(await Project.load(scene.rt, 'P')))?.accountScope).toBe(scopeU1);
+
+      // Same authenticated user (even with a rotated key) reuses the cached uploadIds.
+      const rotatedRt = { ...scene.rt, env: { ...scene.rt.env, POPOST_API_KEY: 'rotated-key-same-user' } };
+      const second = await cli(rotatedRt, 'cloud', 'push', '--dir', 'P');
+      expect(second.code).toBe(0);
+      expect(second.data.assets).toEqual({ uploaded: 0, reused: 2 });
+      expect(scene.stub.calls('POST', '/uploads')).toHaveLength(2);
+
+      // Different user must not reuse u1's uploads or clobber u1's saved record when sync fails.
+      scene.stub.me = { user: { id: 'u2' } };
+      scene.stub.set('POST', '/projects/sync', err(500, 'INTERNAL_ERROR', 'boom'));
+      const failedU2 = await cli(scene.rt, 'cloud', 'push', '--dir', 'P');
+      expect(failedU2.code).toBe(2);
+      expect(scene.stub.calls('POST', '/uploads')).toHaveLength(4);
+      expect((await readCloudRecord(await Project.load(scene.rt, 'P')))?.accountScope).toBe(scopeU1);
+
+      scene.stub.clear('POST', '/projects/sync');
+      const okU2 = await cli(scene.rt, 'cloud', 'push', '--dir', 'P');
+      expect(okU2.code).toBe(0);
+      expect(okU2.data.assets).toEqual({ uploaded: 2, reused: 0 });
+      expect((await readCloudRecord(await Project.load(scene.rt, 'P')))?.accountScope).toBe(scopeU2);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('falls back to a domain-separated credential scope when /me omits user id or is unavailable', async () => {
+    const scene = await cloudScene();
+    const { exportDeck } = await import('../src/deck/export-deck');
+    vi.spyOn(await import('../src/deck/export-deck'), 'exportDeck').mockImplementation((rt, dir, options) => exportDeck(rt, dir, { ...options, session: scene.session }));
+    try {
+      const baseUrl = new PopostClient(scene.rt).baseUrl;
+      const credScope = sha256(JSON.stringify([baseUrl, 'credential', KEY]));
+
+      // Default stub has no /me route (404): falls back to credential-scoped cache key.
+      const first = await cli(scene.rt, 'cloud', 'push', '--dir', 'P');
+      expect(first.code).toBe(0);
+      expect(first.data.assets).toEqual({ uploaded: 2, reused: 0 });
+      expect((await readCloudRecord(await Project.load(scene.rt, 'P')))?.accountScope).toBe(credScope);
+
+      // /me returning no user.id still reuses the same credential scope.
+      scene.stub.me = { user: { id: '' }, cloudSync: { enabled: true } };
+      const second = await cli(scene.rt, 'cloud', 'push', '--dir', 'P');
+      expect(second.code).toBe(0);
+      expect(second.data.assets).toEqual({ uploaded: 0, reused: 2 });
+      expect(scene.stub.calls('POST', '/uploads')).toHaveLength(2);
+
+      // Different credential with no user.id must not reuse the previous credential's uploads.
+      const otherRt = { ...scene.rt, env: { ...scene.rt.env, POPOST_API_KEY: 'other-key' } };
+      const third = await cli(otherRt, 'cloud', 'push', '--dir', 'P');
+      expect(third.code).toBe(0);
+      expect(third.data.assets).toEqual({ uploaded: 2, reused: 0 });
+      expect(scene.stub.calls('POST', '/uploads')).toHaveLength(4);
+      expect((await readCloudRecord(await Project.load(scene.rt, 'P')))?.accountScope).toBe(sha256(JSON.stringify([baseUrl, 'credential', 'other-key'])));
+
+      // Device auth without credentialScope and without user.id leaves accountScope undefined (no cache reuse).
+      const anonScopeRt = { ...scene.rt, env: { ...scene.rt.env, POPOST_API_KEY: '' }, deviceAccess: async () => 'ephemeral-token' };
+      const fourth = await cli(anonScopeRt, 'cloud', 'push', '--dir', 'P');
+      expect(fourth.code).toBe(0);
+      expect(fourth.data.assets).toEqual({ uploaded: 2, reused: 0 });
+      expect((await readCloudRecord(await Project.load(scene.rt, 'P')))?.accountScope).toBeUndefined();
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });

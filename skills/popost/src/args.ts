@@ -81,7 +81,9 @@ const describeChoices = (choices: readonly string[]) => choices.map((c) => `'${c
 const convert = (spec: OptionSpec, raw: string): string | number => {
   if (spec.kind === 'int') {
     if (!/^[-+]?\d+$/.test(raw.trim())) throw new UsageError(`argument ${spec.flag}: invalid int value: '${raw}'`);
-    return Number.parseInt(raw, 10);
+    const value = Number.parseInt(raw, 10);
+    if (!Number.isSafeInteger(value)) throw new UsageError(`argument ${spec.flag}: invalid int value (out of safe range): '${raw}'`);
+    return value;
   }
   if (spec.kind === 'number') {
     const value = Number(raw);

@@ -142,4 +142,85 @@ describe('video cloud serialization',()=>{
   cloud.dispose();
  });
 
+ it('[Batch 6a] rejects private/metadata/loopback uploadUrls for non-loopback baseUrl, passes redirect: error, cancels and refuses 307 without echoing location, handles BlockedFetchError, and permits loopback upload only for loopback baseUrl',async()=>{
+  const p:Project={version:1,canvas:{width:320,height:180,fps:30},materials:[{id:'card',kind:'image',file:'assets/card.png'}],segments:[{id:'a',frames:30,base:{color:'#111111'}}],tracks:[]};
+  const state:PreviewState={generation:0,project:{dir:'/work/P',name:'Video'},source:p,resolved:resolve(p),problems:[],measure:null,referenceMeasure:null,score:null,notes:null,reference:null,messages:[]};
+  const badUrls=[
+   'http://storage.test/upload',
+   'https://169.254.169.254/latest/meta-data/',
+   'https://10.0.0.1/upload',
+   'https://172.16.0.1/upload',
+   'https://192.168.1.1/upload',
+   'https://[::ffff:a9fe:a9fe]/latest/meta-data/',
+   'https://[::ffff:127.0.0.1]/upload',
+   'https://metadata.google.internal/upload',
+   'https://127.0.0.1:9000/upload',
+   'http://127.0.0.1:9000/upload',
+  ];
+  for(const badUrl of badUrls){
+   const puts:string[]=[];
+   const rt=createTestRuntime({env:{POPOST_API_KEY:'video-test-key',POPOST_BASE_URL:'https://popost.ai/api/open/v1'},files:{'/work/P/assets/card.png':'picture-bytes'},fetchHandler:async request=>{
+    const url=new URL(request.url);
+    if(request.method==='PUT'){puts.push(request.url);return new Response('',{status:200});}
+    if(url.pathname.endsWith('/uploads'))return Response.json({success:true,data:{uploadId:'up-bad',uploadUrl:badUrl,headers:{}}});
+    throw new Error('Unexpected '+request.url);
+   }});
+   const cloud=createVideoCloud(rt,'/work/P',async()=>state);
+   const status=await cloud.push({lang:'en'});
+   expect(status.state,badUrl).toBe('failed');
+   expect(status.error?.code,badUrl).toBe('BAD_URL');
+   expect(puts,badUrl).toEqual([]);
+   cloud.dispose();
+  }
+
+  const location='https://169.254.169.254/secret-hop';
+  let bodyCanceled=false;
+  const seen:Array<{url:string;method:string;redirect:RequestRedirect|undefined}>=[];
+  const redirRt=createTestRuntime({env:{POPOST_API_KEY:'video-test-key',POPOST_BASE_URL:'https://popost.ai/api/open/v1'},files:{'/work/P/assets/card.png':'picture-bytes'},fetchHandler:async request=>{
+   const url=new URL(request.url);
+   if(url.hostname==='storage.test'){
+    seen.push({url:request.url,method:request.method,redirect:request.redirect});
+    return new Response(new ReadableStream({cancel:()=>{bodyCanceled=true;}}),{status:307,headers:{location}});
+   }
+   if(url.pathname.endsWith('/uploads'))return Response.json({success:true,data:{uploadId:'up-r',uploadUrl:'https://storage.test/r',headers:{}}});
+   throw new Error('Unexpected '+request.url);
+  }});
+  const redirCloud=createVideoCloud(redirRt,'/work/P',async()=>state);
+  const redirStatus=await redirCloud.push({lang:'en'});
+  expect(redirStatus.state).toBe('failed');
+  expect(redirStatus.error?.code).toBe('UPLOAD_FAILED');
+  expect(redirStatus.error?.message).toContain('redirect refused, HTTP 307');
+  expect(redirStatus.error?.message).not.toContain(location);
+  expect(bodyCanceled).toBe(true);
+  expect(seen).toEqual([{url:'https://storage.test/r',method:'PUT',redirect:'error'}]);
+  redirCloud.dispose();
+
+  const blockedRt=createTestRuntime({env:{POPOST_API_KEY:'video-test-key',POPOST_BASE_URL:'https://popost.ai/api/open/v1'},files:{'/work/P/assets/card.png':'picture-bytes'},fetchHandler:async request=>{
+   const url=new URL(request.url);
+   if(url.hostname==='storage.test')throw Object.assign(new Error('raw blocked text'),{name:'BlockedFetchError'});
+   if(url.pathname.endsWith('/uploads'))return Response.json({success:true,data:{uploadId:'up-b',uploadUrl:'https://storage.test/b',headers:{}}});
+   throw new Error('Unexpected '+request.url);
+  }});
+  const blockedCloud=createVideoCloud(blockedRt,'/work/P',async()=>state);
+  const blockedStatus=await blockedCloud.push({lang:'en'});
+  expect(blockedStatus.state).toBe('failed');
+  expect(blockedStatus.error?.code).toBe('UPLOAD_FAILED');
+  expect(blockedStatus.error?.message).toContain('this environment does not allow connections to storage.test');
+  expect(blockedStatus.error?.message).not.toContain('raw blocked text');
+  blockedCloud.dispose();
+
+  const localSeen:Array<{url:string;redirect:RequestRedirect|undefined}>=[];
+  const localRt=createTestRuntime({env:{POPOST_API_KEY:'video-test-key',POPOST_BASE_URL:'http://127.0.0.1:3000/api/open/v1'},files:{'/work/P/assets/card.png':'picture-bytes'},fetchHandler:async request=>{
+   const url=new URL(request.url);
+   if(url.pathname==='/storage/up-local'){localSeen.push({url:request.url,redirect:request.redirect});return new Response('',{status:200});}
+   if(url.pathname.endsWith('/uploads'))return Response.json({success:true,data:{uploadId:'up-local',uploadUrl:'http://127.0.0.1:3000/storage/up-local',headers:{}}});
+   if(url.pathname.endsWith('/projects/sync'))return Response.json({success:true,data:{deckId:'saved-local',webUrl:'http://127.0.0.1:3000/zh/workspace/projects/saved-local',assetsUrl:'http://127.0.0.1:3000/zh/assets',version:1}});
+   throw new Error('Unexpected '+request.url);
+  }});
+  const localCloud=createVideoCloud(localRt,'/work/P',async()=>state);
+  expect((await localCloud.push({lang:'en'})).state).toBe('saved');
+  expect(localSeen).toEqual([{url:'http://127.0.0.1:3000/storage/up-local',redirect:'error'}]);
+  localCloud.dispose();
+ });
+
 });

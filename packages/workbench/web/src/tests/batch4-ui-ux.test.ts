@@ -650,3 +650,167 @@ it('[P1-29] Step1Inputs blocks leave synchronously while savingRecipe is in flig
   });
   expect(leaveResult).toBe(true);
 });
+
+it('[Batch 6a P2] SettingsDrawer preserves existing model list on transient refresh/save probe errors and resets only when endpoint/key changed', async () => {
+  const existingModels = {
+    ...EMPTY_MODELS,
+    all: ['llm-1', 'img-1', 'vid-1', 'tts-1'],
+    llm: ['llm-1'],
+    image: ['img-1'],
+    video: ['vid-1'],
+    tts: ['tts-1'],
+  };
+  const cfg = {
+    ...FALLBACK_CONFIG,
+    baseUrl: 'https://maas.example',
+    hasApiKey: true,
+    maskedApiKey: 'sk-***',
+    defaults: { llm: 'llm-1', image: 'img-1', video: 'vid-1', videoResolution: '720P' as const, tts: 'tts-1' },
+  };
+  const onSaved = vi.fn();
+  const onClose = vi.fn();
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/api/config' && init?.method === 'PUT') {
+      const body = JSON.parse(String(init.body ?? '{}')) as { baseUrl?: string; apiKey?: string };
+      return Response.json({
+        ...cfg,
+        baseUrl: body.baseUrl ?? cfg.baseUrl,
+        hasApiKey: true,
+      });
+    }
+    if (url === '/api/maas/models') {
+      return new Response('502 Bad Gateway', { status: 502 });
+    }
+    return Response.json({});
+  });
+  vi.stubGlobal('fetch', fetchMock);
+
+  act(() =>
+    root.render(
+      createElement(SettingsDrawer, {
+        config: cfg,
+        models: existingModels,
+        onClose,
+        onSaved,
+      }),
+    ),
+  );
+
+  // 1. Transient refresh failure keeps dropdown options and notifies parent with existingModels
+  await act(async () => {
+    btn('刷新模型列表')!.click();
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  const videoOptsAfterRefresh = Array.from(
+    container.querySelectorAll<HTMLOptionElement>('#settings-model-video option'),
+    (o) => o.value,
+  );
+  expect(videoOptsAfterRefresh).toContain('vid-1');
+  expect(onSaved).toHaveBeenLastCalledWith(null, existingModels, 'error', expect.stringContaining('502'));
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain('已保留当前模型列表');
+
+  // 2. Saving defaults without changing endpoint/key on transient 502 also preserves existingModels
+  const resSelect = container.querySelector<HTMLSelectElement>('#settings-video-resolution')!;
+  act(() => {
+    resSelect.value = '480P';
+    resSelect.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await act(async () => {
+    btn('保存配置')!.click();
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  const videoOptsAfterSave = Array.from(
+    container.querySelectorAll<HTMLOptionElement>('#settings-model-video option'),
+    (o) => o.value,
+  );
+  expect(videoOptsAfterSave).toContain('vid-1');
+  expect(onSaved).toHaveBeenLastCalledWith(
+    expect.objectContaining({ baseUrl: 'https://maas.example' }),
+    existingModels,
+    'error',
+    expect.stringContaining('502'),
+  );
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain('已保留当前模型列表');
+
+  // 3. Explicitly changing endpoint and failing model fetch resets catalog to EMPTY_MODELS
+  const urlInput = container.querySelector<HTMLInputElement>('#settings-base-url')!;
+  const keyInput = container.querySelector<HTMLInputElement>('#settings-api-key')!;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  act(() => {
+    setter.call(urlInput, 'https://other-maas.example');
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    setter.call(keyInput, 'sk-new-secret');
+    keyInput.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => {
+    btn('保存配置')!.click();
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  const videoOptsAfterEndpointChange = Array.from(
+    container.querySelectorAll<HTMLOptionElement>('#settings-model-video option'),
+    (o) => o.value,
+  );
+  expect(videoOptsAfterEndpointChange).not.toContain('vid-1');
+  expect(onSaved).toHaveBeenLastCalledWith(
+    expect.objectContaining({ baseUrl: 'https://other-maas.example' }),
+    EMPTY_MODELS,
+    'error',
+    expect.stringContaining('502'),
+  );
+  expect(onClose).not.toHaveBeenCalled();
+});
+
+it('[Batch 6a P2] SettingsDrawer backdrop ignores drag-out clicks from inside drawer and closes on clean backdrop click', () => {
+  const onClose = vi.fn();
+  const cfg = {
+    ...FALLBACK_CONFIG,
+    baseUrl: 'https://maas.example',
+    hasApiKey: true,
+    maskedApiKey: 'sk-***',
+  };
+  act(() =>
+    root.render(
+      createElement(SettingsDrawer, {
+        config: cfg,
+        models: EMPTY_MODELS,
+        onClose,
+        onSaved: vi.fn(),
+      }),
+    ),
+  );
+
+  const backdrop = container.querySelector<HTMLDivElement>('.wb-drawer-backdrop')!;
+  const keyInput = container.querySelector<HTMLInputElement>('#settings-api-key')!;
+
+  // Drag starting inside an input and releasing on the backdrop must NOT close
+  act(() => {
+    keyInput.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+    backdrop.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }));
+    backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
+  });
+  expect(onClose).not.toHaveBeenCalled();
+
+  // Drag starting on backdrop and releasing inside the drawer must NOT close
+  act(() => {
+    backdrop.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+    keyInput.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }));
+    backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
+  });
+  expect(onClose).not.toHaveBeenCalled();
+
+  // Right-click on backdrop must NOT close
+  act(() => {
+    backdrop.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 2 }));
+    backdrop.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 2 }));
+    backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 2 }));
+  });
+  expect(onClose).not.toHaveBeenCalled();
+
+  // Clean primary click directly on backdrop closes drawer
+  act(() => {
+    backdrop.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+    backdrop.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }));
+    backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
+  });
+  expect(onClose).toHaveBeenCalledTimes(1);
+});

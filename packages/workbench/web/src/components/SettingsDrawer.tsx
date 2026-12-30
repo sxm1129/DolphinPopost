@@ -259,6 +259,9 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   const [notice, setNotice] = useState('');
 
   const actionSeqRef = useRef(0);
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
+  const backdropDownRef = useRef(false);
   const baselineBaseUrlRef = useRef(config.baseUrl);
   const baselineDefaultsRef = useRef<JobModels>({ ...config.defaults });
   const baseUrlDirtyRef = useRef(false);
@@ -279,6 +282,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   const isDirty = gatewayDirty || dirtyDefaultsCount > 0;
 
   const requestClose = useCallback(() => {
+    backdropDownRef.current = false;
     if (closeLocked) return;
     if (isDirty) {
       const active = document.activeElement;
@@ -425,6 +429,8 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
         ...(trimmedKey ? { apiKey: trimmedKey } : {}),
         ...(Object.keys(dirtyDefaults).length > 0 ? { defaults: dirtyDefaults } : {}),
       };
+      const prevBaselineBaseUrl = baselineBaseUrlRef.current;
+      const endpointOrKeyChanged = Boolean(patch.baseUrl || patch.apiKey);
       const updated = await api.updateConfig(patch);
       if (seq !== actionSeqRef.current) return;
       baselineBaseUrlRef.current = updated.baseUrl;
@@ -512,9 +518,23 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
         } catch (modelErr) {
           if (seq !== actionSeqRef.current) return;
           const msg = modelErr instanceof Error ? modelErr.message : String(modelErr);
-          setCatalog(EMPTY_MODELS);
-          onSaved(updated, EMPTY_MODELS, 'error', msg);
-          setErr(`配置已保存，但拉取 MaaS 模型列表失败：${msg}`);
+          const currentCatalog = catalogRef.current;
+          const preserveCatalog =
+            !endpointOrKeyChanged &&
+            !originChanged &&
+            !updated.apiKeyCleared &&
+            updated.baseUrl === prevBaselineBaseUrl &&
+            currentCatalog.all.length > 0;
+          const nextCatalog = preserveCatalog ? currentCatalog : EMPTY_MODELS;
+          if (!preserveCatalog) {
+            setCatalog(EMPTY_MODELS);
+          }
+          onSaved(updated, nextCatalog, 'error', msg);
+          setErr(
+            preserveCatalog
+              ? `配置已保存，但拉取 MaaS 模型列表失败（已保留当前模型列表）：${msg}`
+              : `配置已保存，但拉取 MaaS 模型列表失败：${msg}`,
+          );
           return;
         }
       }
@@ -548,6 +568,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
     setRefreshing(true);
     setErr('');
     setNotice('');
+    const prevBaselineBaseUrl = baselineBaseUrlRef.current;
     let effectiveCfg: WorkbenchPublicConfig | null = configLoadFailed ? null : config;
     try {
       if (configLoadFailed) {
@@ -619,9 +640,20 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
     } catch (e) {
       if (seq !== actionSeqRef.current) return;
       const msg = e instanceof Error ? e.message : String(e);
-      setCatalog(EMPTY_MODELS);
-      onSaved(configLoadFailed ? effectiveCfg : null, EMPTY_MODELS, 'error', msg);
-      setErr(msg);
+      const currentCatalog = catalogRef.current;
+      const endpointChangedExternally = Boolean(
+        effectiveCfg && prevBaselineBaseUrl && effectiveCfg.baseUrl !== prevBaselineBaseUrl,
+      );
+      const preserveCatalog =
+        currentCatalog.all.length > 0 &&
+        !endpointChangedExternally &&
+        (!effectiveCfg || (Boolean(effectiveCfg.baseUrl) && effectiveCfg.hasApiKey));
+      const nextCatalog = preserveCatalog ? currentCatalog : EMPTY_MODELS;
+      if (!preserveCatalog) {
+        setCatalog(EMPTY_MODELS);
+      }
+      onSaved(configLoadFailed ? effectiveCfg : null, nextCatalog, 'error', msg);
+      setErr(preserveCatalog ? `刷新模型列表失败（已保留当前模型列表）：${msg}` : msg);
     } finally {
       if (seq === actionSeqRef.current) setRefreshing(false);
     }
@@ -673,7 +705,29 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   }
 
   return (
-    <div className="wb-drawer-backdrop" onClick={requestClose}>
+    <div
+      className="wb-drawer-backdrop"
+      onPointerDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget && e.button === 0;
+      }}
+      onMouseDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget && e.button === 0;
+      }}
+      onPointerUp={(e) => {
+        if (e.target !== e.currentTarget) backdropDownRef.current = false;
+      }}
+      onMouseUp={(e) => {
+        if (e.target !== e.currentTarget) backdropDownRef.current = false;
+      }}
+      onPointerCancel={() => {
+        backdropDownRef.current = false;
+      }}
+      onClick={(e) => {
+        const shouldClose = backdropDownRef.current && e.target === e.currentTarget;
+        backdropDownRef.current = false;
+        if (shouldClose) requestClose();
+      }}
+    >
       <div
         ref={drawerRef}
         tabIndex={-1}

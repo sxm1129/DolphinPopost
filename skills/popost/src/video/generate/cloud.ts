@@ -26,11 +26,11 @@
  * (picture-fit.ts): padded, never cut, to the model's limits from GET /videos/models, or the defaults. The request key
  * holds the user's original picture. Its record keeps the fit and sound settings chosen for that attempt.
  */
-import { networkReason } from '../../core/error-text';
+import { isHostBlocked, networkReason } from '../../core/error-text';
 import { sha256, writeAtomic } from '../../core/util';
 import { checkUrl, downloadResult, sniffImageMime, type PopostClient } from '../../providers/api';
 import { creditsHelpEn, describeError } from '../../providers/api-errors';
-import { isRecord, type JsonRecord } from '../../providers/base';
+import { isLoopbackHost, isRecord, type JsonRecord } from '../../providers/base';
 import { AmbiguousSubmitError, PopostApiError } from '../../providers/errors';
 import { defaultTaskDir } from '../../providers/paths';
 import { sleep, timeoutSignal } from '../../providers/time';
@@ -324,18 +324,34 @@ const text = (value: unknown): string | undefined => (typeof value === 'string' 
 
 // ---------- uploads ----------
 
-const putBytes = async (rt: Runtime, ticket: JsonRecord, ref: Reference): Promise<void> => {
+const putBytes = async (rt: Runtime, ticket: JsonRecord, ref: Reference, baseUrl?: string): Promise<void> => {
   const url = checkUrl(String(ticket.uploadUrl), 'uploadUrl');
+  const parsed = new URL(url);
+  let baseIsLoopback = false;
+  try {
+    baseIsLoopback = Boolean(baseUrl) && isLoopbackHost(new URL(baseUrl!).hostname);
+  } catch {
+    baseIsLoopback = false;
+  }
+  if (!baseIsLoopback && isLoopbackHost(parsed.hostname)) {
+    throw new PopostApiError('uploadUrl points to a disallowed loopback host', { code: 'BAD_URL' });
+  }
   const headers = Object.fromEntries(Object.entries(isRecord(ticket.headers) ? ticket.headers : {}).map(([k, v]) => [k, String(v)]));
   if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) headers['Content-Type'] = ref.mimeType;
   let response: Response;
   try {
     // The bytes go to the storage address as the ticket says, without the platform's key.
-    response = await rt.fetch(url, { method: String(ticket.method || 'PUT').toUpperCase(), headers, body: ref.bytes as Uint8Array<ArrayBuffer>, signal: timeoutSignal(rt, UPLOAD_TIMEOUT_MS) });
+    response = await rt.fetch(url, { method: String(ticket.method || 'PUT').toUpperCase(), headers, redirect: 'error', body: ref.bytes as Uint8Array<ArrayBuffer>, signal: timeoutSignal(rt, UPLOAD_TIMEOUT_MS) });
   } catch (error) {
+    if (isHostBlocked(error)) {
+      throw new GenerateError('Uploading ' + ref.name + ' failed (this environment does not allow connections to ' + parsed.host + '); nothing was charged. Run the command again.');
+    }
     throw new GenerateError('Uploading ' + ref.name + ' failed (' + networkReason(error, url) + '); nothing was charged. Run the command again.');
   }
   await response.body?.cancel().catch(() => undefined);
+  if (response.status >= 300 && response.status < 400) {
+    throw new GenerateError('Uploading ' + ref.name + ' failed (redirect refused, HTTP ' + response.status + '); nothing was charged. Run the command again.');
+  }
   if (!response.ok) throw new GenerateError('The storage service refused the upload of ' + ref.name + ' (HTTP ' + response.status + '); nothing was charged. Run the command again.');
 };
 
@@ -343,7 +359,7 @@ const upload = async (rt: Runtime, client: PopostClient, ref: Reference): Promis
   const ticket = await client.request('POST', '/videos/uploads', { body: { kind: ref.kind, mimeType: ref.mimeType, bytes: ref.bytes.length, sha256: ref.sha256 } });
   if (!isRecord(ticket) || typeof ticket.uploadId !== 'string' || typeof ticket.uploadUrl !== 'string')
     throw new GenerateError('popost.ai answered the upload of ' + ref.name + ' without an upload address; nothing was charged. Try again later.');
-  await putBytes(rt, ticket, ref);
+  await putBytes(rt, ticket, ref, client.baseUrl);
   return { uploadId: ticket.uploadId, expiresAt: text(ticket.expiresAt) ?? null };
 };
 
