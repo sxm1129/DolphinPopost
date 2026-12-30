@@ -15,10 +15,14 @@ popost video describe reference.mp4 --out ref --project project --confirm --max-
 
 With `transcribe` `"popost.ai"` this pays for the transcription the user agreed to in step 0 (`<left>` is here the
 quote's `credits`; `--project project`: under the video's task, though the project has no files yet); when the user
-said no to it, write `--no-speech` instead of `--confirm --max-credits`. A transcription that fails does not stop
+said no to it, write `--no-speech` instead of `--confirm --max-credits` (and `--no-sound-analysis` when they said no
+to the sound analysis too: the sound is then only measured). With `transcribe` `"local"` or a variable name the
+speech costs nothing. When the balance does not cover popost.ai's part, `describe` still finishes: it leaves that
+part out, charges nothing and lists in `leftOut` how to add it (credits, `popost video transcriber prepare`, or the
+lines by hand; [video-tools.md](video-tools.md)): pass those on to the user once. A reference with sound that nobody heard is not a silent one: before deciding that it has no narrator, set up the local transcriber within the preparation the user allowed in step 0 (`popost video transcriber prepare --light` is enough to learn whether someone speaks) and run `describe` again. A transcription that fails does not stop
 the reading (`leftOut` says so): run the same command again, which starts a new one. `describe` measures shots, cuts, transitions, camera, motion, how much the picture moves, colours (captions and speech with those tools) and draws
 the pictures to open, consecutive frames with the time of each under it: `ref/opening.jpg` (the first 3 s, 6 frames a
-second), `ref/shots/NN-frames.jpg` (each shot from just before the change into it to its end, up to 12 frames) and
+second), `ref/shots/NN-frames.jpg` (each shot from just before the change into it to its end, up to 12 frames), `ref/shots/NN-part-PP.jpg` (a long animation without cuts, part by part) and
 `ref/transitions/NN.jpg` (each change that is not a plain cut, frame by frame from 0.2 s before to 0.2 s after, named
 by the shot it leads into). A time on an orange band is a frame inside a measured transition. With a text reader and a
 transcriber `describe` can take a few minutes; every 15 s it writes a line on stderr saying which part is where
@@ -108,7 +112,7 @@ what the re-make does with a voice:
 | `narration` | heard while nobody on screen says it | a voice-over (steps 4 and 6) |
 | `on-camera` | a visible person says it: a talking head, an interview, a presenter in a window | the person of a generated clip says the lines (step 3); no voice-over reads them |
 | `sung` | the lyrics of the music | no voice |
-| `fragments` | a few exclamations or single words, no script | no voice |
+| `fragments` | a few exclamations or single words, no script; not a voice that reads the words on the screen aloud, which is `narration` however short its lines are | no voice |
 | `none` | nothing is said | no voice |
 | `unknown` | not transcribed (skipped, failed, no transcriber) | treated as no narration: no voice; say so in the delivery notes |
 
@@ -142,7 +146,9 @@ costs anything, so prepare it first; the user answers once, for the budget and f
 alone only when paid work must run before the list can exist, and then only for that work.
 
 - For non-AI footage only, voice-over when the kinds include `narration`: `popost video voice quote --voice default-male --text "<a
-  script as long as the reference's narration>"` (an estimate until the lines are written), and a little for pace
+  script as long as the reference's narration>"` (an estimate until the lines are written; `default-male` and
+  `default-female` are free while the catalog has a free voice: say so, and add `wordTimes.credits` of the quote when
+  it is above 0, the timing of the words), and a little for pace
   calibration (`plan --voice` speaks one sentence). No narration: no voice-over in the overview, and none is made,
   unless the user asks for one in their own words.
 - Generated clips and pictures: their price per second or per picture (`popost video generate --models`) times what
@@ -157,7 +163,7 @@ alone only when paid work must run before the list can exist, and then only for 
   reference's sound (one bed: the user's file first; else the reference's own music, kept as it is, when nobody speaks
   over it; else none); put its `show` lines
   in this overview, so the user confirms the music together with the budget: which music the video gets, and that a
-  music file of their own replaces it. Record what they agree to (`video-sound.md`). When the reference speaks over
+  music file of their own replaces it. The reference's own music is the default and free: record it without waiting for an answer, and use it when the user says nothing about music (`video-sound.md`). When the reference speaks over
   its music, ask for their own file. Never propose generated music; a user who asks for it themselves gets it as
   `video-sound.md`, "Generated music", says.
 

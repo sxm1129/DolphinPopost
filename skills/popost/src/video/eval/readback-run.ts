@@ -7,6 +7,7 @@
  * (readback-kept.ts): only the frames the fix changed are read again. A line on stderr says first what will be done
  * and how long it takes, then how far it is.
  */
+import { localState } from '../speech/local';
 import { sha256 } from '../../core/util';
 import type { Runtime } from '../../runtime';
 import { cpuBudgetOf, partsSideBySide, withTempDir } from '../host';
@@ -49,8 +50,8 @@ export const readbackEstimate = (o: { frames: number; soundSeconds: number; cpus
 };
 
 /** What a kept transcript is kept for: the render's sound, the language asked for, the transcriber and the frame rate. */
-const transcriptKey = (rt: Runtime, wav: Uint8Array, language: string | undefined, fps: number): string =>
-  sha256(sha256(wav) + '|' + (language ?? '') + '|' + (rt.env.POPOST_ASR_CMD || 'popost.ai') + '|' + fps);
+const transcriptKey = async (rt: Runtime, wav: Uint8Array, language: string | undefined, fps: number): Promise<string> =>
+  sha256(sha256(wav) + '|' + (language ?? '') + '|' + (rt.env.POPOST_ASR_CMD || ((await localState(rt)) ? 'local' : 'popost.ai')) + '|' + fps);
 
 const keptTranscript = async (rt: Runtime, cacheFile: string, key: string): Promise<Transcript | undefined> => {
   const kept = await rt.fs.readText(cacheFile).then((t) => JSON.parse(t) as { format?: string; key?: string; transcript?: Transcript }).catch(() => undefined);
@@ -59,7 +60,7 @@ const keptTranscript = async (rt: Runtime, cacheFile: string, key: string): Prom
 
 /** Whether the project keeps a transcript of this sound (the render's WAV as the transcribers hear it): hearing it again is free. */
 export const keptFor = (rt: Runtime, dir: string, language?: string) => async (wav: Uint8Array, fps: number): Promise<boolean> =>
-  (await keptTranscript(rt, rt.path.join(dir, TRANSCRIPT_CACHE), transcriptKey(rt, wav, language, fps))) !== undefined;
+  (await keptTranscript(rt, rt.path.join(dir, TRANSCRIPT_CACHE), await transcriptKey(rt, wav, language, fps))) !== undefined;
 
 /** The render's sound as the transcriber hears it, and its transcript: the kept one when the sound is the same. */
 export const hear = async (rt: Runtime, o: { video: string; cacheFile: string; transcriber: Transcriber; language?: string; onStage?: OnStage }): Promise<{ transcript?: Transcript; reused: boolean }> => {
@@ -69,7 +70,7 @@ export const hear = async (rt: Runtime, o: { video: string; cacheFile: string; t
     const wav = rt.path.join(dir, 'audio.wav');
     o.onStage?.('taking the sound out');
     await speechWav(rt, o.video, wav);
-    const key = transcriptKey(rt, await rt.fs.readFile(wav), o.language, info.fps);
+    const key = await transcriptKey(rt, await rt.fs.readFile(wav), o.language, info.fps);
     const kept = await keptTranscript(rt, o.cacheFile, key);
     if (kept) return { transcript: kept, reused: true };
     o.onStage?.('the transcriber is listening to ' + info.duration.toFixed(1) + ' s of sound');

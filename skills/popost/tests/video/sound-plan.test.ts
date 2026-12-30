@@ -91,6 +91,10 @@ describe('the plan helpers', () => {
     expect(proposal({ reading: reading('yes'), ownFile: true })).toMatchObject({ music: 'own' });
     expect(proposal({ reading: reading('no'), ownFile: false })).toMatchObject({ music: 'none' });
     expect(proposal({ reading: reading('likely'), ownFile: false })).toMatchObject({ music: 'ask' });
+    // Nobody listened, but a steady pulse was measured and the transcript was heard: no spoken words keeps the soundtrack.
+    expect(proposal({ reading: reading('likely', {}, ['fragments']), ownFile: false })).toMatchObject({ music: 'reference', says: expect.stringContaining('Nobody listened') });
+    expect(proposal({ reading: reading('likely', {}, []), ownFile: false })).toMatchObject({ music: 'reference' });
+    expect(proposal({ reading: reading('likely', {}, ['narration']), ownFile: false })).toMatchObject({ music: 'ask' });
     expect(proposal({ ownFile: false })).toMatchObject({ music: 'ask' });
     // Generated music needs the user's words whatever the reference has, and without a reading too.
     for (const r of [reading('yes'), reading('yes', {}, ['narration']), reading('no'), reading('likely'), undefined]) {

@@ -42,7 +42,8 @@ export const checkReplicationReadiness = (c: ReplicationContract): Problem[] => 
   if (c.audio.sourceSpeech === 'unknown' || !mediaEvidence(c.audio.evidence, AUDIBLE))
     out.push(problem('audio.sourceSpeech', 'Reference speech is not confirmed; a failed or skipped transcription is not proof of silence.'));
   if (c.audio.targetSpeech === 'unknown') out.push(problem('audio.targetSpeech', 'Resolve an explicitly uncertain target speech intent before generation.'));
-  if (c.audio.music && c.audio.music !== 'none' && !c.audio.musicEvidence?.some(e => e.kind === 'user'))
+  // Generated music is the user's request; the reference's own soundtrack is kept by default and needs a record of why.
+  if (c.audio.music && c.audio.music !== 'none' && !c.audio.musicEvidence?.some(e => e.kind === 'user' || c.audio.music === 'preserve'))
     out.push(problem('audio.musicEvidence', 'Separate music needs actual user approval evidence.'));
   if (c.audio.music === 'preserve' && !c.audio.sourceRoles.includes('music'))
     out.push(problem('audio.music', 'The source has no confirmed music role to preserve.'));

@@ -13,6 +13,12 @@
 <p align="center"><strong><a href="#quick-start">安装 Skill</a> &nbsp;·&nbsp; <a href="#video-examples">看视频复刻</a> &nbsp;·&nbsp; <a href="#carousel-examples">看图文复刻</a> &nbsp;·&nbsp; <a href="https://popost.ai">网页版体验</a> &nbsp;·&nbsp; <a href="./README.md">English</a></strong></p>
 
 <p align="center">
+  <a href="https://trendshift.io/repositories/366281?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-366281" target="_blank" rel="noopener noreferrer"><picture><source media="(prefers-color-scheme: dark)" srcset="https://trendshift.io/api/badge/trendshift/repositories/366281/daily?language=HTML&amp;theme=dark"><img src="https://trendshift.io/api/badge/trendshift/repositories/366281/daily?language=HTML" alt="Trendshift #1 HTML Repository of the Day" width="250" height="55"></picture></a>
+  <a href="https://trendshift.io/repositories/366281?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-366281" target="_blank" rel="noopener noreferrer"><picture><source media="(prefers-color-scheme: dark)" srcset="https://trendshift.io/api/badge/trendshift/repositories/366281/weekly?language=HTML&amp;theme=dark"><img src="https://trendshift.io/api/badge/trendshift/repositories/366281/weekly?language=HTML" alt="Trendshift #1 HTML Repository of the Week" width="250" height="55"></picture></a>
+  <a href="https://trendshift.io/repositories/366281?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-366281" target="_blank" rel="noopener noreferrer"><picture><source media="(prefers-color-scheme: dark)" srcset="https://trendshift.io/api/badge/trendshift/repositories/366281/daily?theme=dark"><img src="https://trendshift.io/api/badge/trendshift/repositories/366281/daily" alt="Trendshift #4 Repository of the Day" width="250" height="55"></picture></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/PopostAI/popost/stargazers"><img src="https://img.shields.io/github/stars/PopostAI/popost?style=flat-square&logo=github&label=Stars&color=facc15" alt="GitHub Stars" width="88" height="24"></a>
   <a href="https://www.npmjs.com/package/popost"><img src="https://img.shields.io/npm/v/popost?style=flat-square&logo=npm&label=npm" alt="npm version" width="116" height="24"></a>
   <a href="./package.json"><img src="https://img.shields.io/badge/Node.js-%5E20.19%20%7C%7C%20%3E%3D22.12-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js ^20.19 or >=22.12" width="224" height="24"></a>
@@ -380,7 +386,7 @@ npm run build:skill
 
 获取最新产品资讯和技术支持。扫码入群，或在 [Popost 官网](https://popost.ai/zh) 的微信入口查看最新二维码。
 
-<img src="https://static.popost.ai/site-assets/wechat-feedback-group/2e1425f3-7350-4466-a36e-ca81ee505dc0.jpg" alt="Popost 微信反馈群二维码" width="240">
+<img src="https://static.popost.ai/site-assets/wechat-feedback-group/16ae5d0d-cc36-46c8-9269-8b1f997a0789.jpg" alt="Popost 微信反馈群二维码" width="240">
 
 ## 许可证
 

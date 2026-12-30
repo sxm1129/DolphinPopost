@@ -12,7 +12,9 @@ import { createDiskRuntime } from '../../src/testing/disk';
 import { createTestRuntime } from '../../src/testing/memory';
 import { hasFfmpeg, runFfmpegOk } from '../../src/video/media/ffmpeg';
 import { reflow, type RetargetPlan } from '../../src/video/retarget/index';
-import { speakRetarget, spokenPrice } from '../../src/video/retarget/speak';
+import { speakRetarget, spokenCost, spokenPrice } from '../../src/video/retarget/speak';
+import { readWav } from '../../src/video/media/wav';
+import type { Transcriber } from '../../src/video/speech/types';
 import { quietRuns } from '../../src/video/retarget/pauses';
 import { flowOf, lengthCap, lineSpans, pauseBetween, piecesOf, punctuates, sentencesOf, takesOf, takeText, TAKE_MAX } from '../../src/video/retarget/takes';
 import { decodeMono } from '../../src/video/sound/pcm';
@@ -120,6 +122,46 @@ describe('takes of a narration', () => {
     const rt = createTestRuntime({ env: { ...ENV, POPOST_VIDEO_CACHE: 'off' }, fetchHandler: platform.handler });
     const items = await spokenPrice(rt, { shots: [], captions: ['甲乙', '丙丁', '', '庚辛'] }, []);
     expect(items.map((i) => i.what.split('"')[1])).toEqual(['甲乙，丙丁', '庚辛']);
+  });
+
+  it('quotes line-by-line (matching execution) for a voice without word times even when narration is set', async () => {
+    const male = { id: '40ae377c-7f86-4a57-ab15-aa2bd917cf37', name: 'Default male', description: '', language: 'zh', official: true, sampleUrl: 'https://audio.example.test/sample.wav', defaultFor: 'male' as const, cloneState: 'ready' };
+    const free = { ...male, id: '11111111-2222-4333-8444-555555555555', name: 'Default male (free)', defaultFor: null, freeDefaultFor: 'male' as const, creditsPer1k: 0, wordTimes: false, speedControl: false };
+    const quotedTx: number[] = [];
+    const quotedVoice: string[] = [];
+    const mem = createTestRuntime({
+      env: { ...ENV, POPOST_VIDEO_CACHE: 'off' },
+      fetchHandler: async (request) => {
+        const url = new URL(request.url);
+        const ok = (data: unknown) => Response.json({ success: true, data, error: null });
+        if (url.pathname.endsWith('/voices')) return ok({ items: [male, free], total: 2 });
+        if (url.pathname.endsWith('/voices/quote')) {
+          const { text: line } = (await request.json()) as { text: string };
+          quotedVoice.push(line);
+          return ok({ credits: 0 });
+        }
+        if (url.pathname.endsWith('/transcriptions/quote')) {
+          const { seconds } = (await request.json()) as { seconds: number };
+          quotedTx.push(seconds);
+          return ok({ credits: Math.max(1, Math.ceil(seconds * 0.022)) });
+        }
+        if (url.pathname.endsWith('/me')) return ok({ credits: { balance: 100 } });
+        throw new Error('Unexpected test request ' + url.pathname);
+      },
+    });
+    const planWithNarration: RetargetPlan = { shots: [], captions: ['甲乙', '丙丁', '', '庚辛'], narration: ['甲乙丙丁。', '庚辛。'] };
+    const price = await spokenPrice(mem, planWithNarration, []);
+    expect(price.map((i) => i.what.split('"')[1])).toEqual(['甲乙', '丙丁', '庚辛']);
+    expect(quotedVoice).toEqual(['甲乙', '丙丁', '庚辛']);
+
+    const cost = await spokenCost(mem, planWithNarration, []);
+    expect(cost.hear).toBe(true);
+    expect(quotedTx).toEqual([2, 2, 2]);
+    expect(cost.items.find((i) => i.kind === 'transcription')).toMatchObject({ seconds: 6, credits: 3 });
+
+    // A paid voice (wordTimes !== false) still quotes in takes.
+    const paidPrice = await spokenPrice(mem, { ...planWithNarration, voice: 'popost:paid-male' }, []);
+    expect(paidPrice.map((i) => i.what.split('"')[1])).toEqual(['甲乙丙丁。', '庚辛。']);
   });
 });
 
@@ -274,5 +316,108 @@ describe.skipIf(!ffmpeg)('a narration spoken in takes (ffmpeg)', () => {
     expect(never.r.result.timing?.total).toBeGreaterThan(300);
     const short = await run('short');
     expect(short.r.notes.find((n) => n.startsWith('The narration gives'))).toMatch(/: the video is that much shorter \(the picture follows the voice\)\.$/);
+  });
+});
+
+describe.skipIf(!ffmpeg)('line-by-line transcription of unpadded clips (ffmpeg)', () => {
+  const longMeasure: Measure = {
+    version: 1,
+    source: { width: 720, height: 1280, fps: 30, frames: 1800, duration: 60, hasAudio: true },
+    boundaries: [{ frame: 90, kind: 'cut', start: 89, end: 90, confidence: 1 }],
+    shots: [shot(0, 0, 90), shot(1, 90, 1800)],
+    rhythm: { step: 3, change: Array.from({ length: 10 }, () => 0.01) },
+    signature: { every: 3, width: 16, height: 16, count: 0, data: '' },
+  };
+  const longText: TextTrack = {
+    step: 6,
+    sampled: 100,
+    cues: [cue('甲乙', 0, 90), cue('停顿', 90, 1650), cue('丙丁', 1650, 1740)],
+  };
+  const longPlan: RetargetPlan = { shots: [{ color: '#1d3557' }, { color: '#f4a261' }], captions: ['甲乙', '', '丙丁'] };
+  const plainSpeaker: Speaker = {
+    timed: () => false,
+    speak: async (_line, out) => {
+      await runFfmpegOk(rt, ['-y', '-f', 'lavfi', '-i', 'sine=frequency=330:duration=0.6', '-ac', '1', out]);
+    },
+  };
+
+  it('sends individual unpadded line clips (never the 60s padded mix) and maps word times onto placed slot offsets', async () => {
+    const seenSeconds: number[] = [];
+    const transcriber: Transcriber = {
+      transcribe: async (wav) => {
+        const info = readWav(await readFile(wav));
+        seenSeconds.push(info.seconds);
+        const chars = seenSeconds.length === 1 ? ['甲', '乙'] : ['丙', '丁'];
+        return {
+          language: 'zh',
+          words: [
+            { text: chars[0] as string, start: 0, end: 0.3, confidence: 0.99 },
+            { text: chars[1] as string, start: 0.3, end: 0.6, confidence: 0.99 },
+          ],
+        };
+      },
+    };
+    const outDir = path.join(rt.dir, 'unpadded-lines');
+    const r = await speakRetarget(rt, { input: { measure: longMeasure, text: longText, plan: longPlan }, outDir, speaker: plainSpeaker, transcriber, hold: true });
+    // Two non-empty lines transcribed individually, each ~0.6 s (never the 60 s apad-padded voice.m4a).
+    expect(seenSeconds).toHaveLength(2);
+    for (const s of seenSeconds) {
+      expect(s).toBeGreaterThan(0.4);
+      expect(s).toBeLessThan(1.5);
+    }
+    expect(r.result.timing?.total).toBe(1800);
+    const starts = r.result.timing?.starts ?? [];
+    expect(starts[0]).toBe(0);
+    expect(starts[2]).toBe(1650);
+    const words = JSON.parse(await readFile(path.join(outDir, 'assets', 'voice.words.json'), 'utf8')) as { tokens: { text: string; start: number; end: number; matched: boolean }[] };
+    expect(words.tokens.map((t) => [t.text, t.start, t.matched])).toEqual([
+      ['甲', 0, true],
+      ['乙', 9, true],
+      ['丙', 1650, true],
+      ['丁', 1659, true],
+    ]);
+    expect(r.notes.some((n) => n.includes('(from a transcript of the voice)'))).toBe(true);
+  });
+
+  it('keeps transcribed word times for surviving lines when one line fails transcription', async () => {
+    let calls = 0;
+    const transcriber: Transcriber = {
+      transcribe: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error('upstream boom');
+        return {
+          language: 'zh',
+          words: [
+            { text: '丙', start: 0, end: 0.3, confidence: 0.99 },
+            { text: '丁', start: 0.3, end: 0.6, confidence: 0.99 },
+          ],
+        };
+      },
+    };
+    const outDir = path.join(rt.dir, 'unpadded-partial-fail');
+    const r = await speakRetarget(rt, { input: { measure: longMeasure, text: longText, plan: longPlan }, outDir, speaker: plainSpeaker, transcriber, hold: true });
+    expect(calls).toBe(2);
+    const words = JSON.parse(await readFile(path.join(outDir, 'assets', 'voice.words.json'), 'utf8')) as { tokens: { text: string; start: number; matched: boolean }[] };
+    expect(words.tokens.map((t) => [t.text, t.start, t.matched])).toEqual([
+      ['甲', 0, false],
+      ['乙', 9, false],
+      ['丙', 1650, true],
+      ['丁', 1659, true],
+    ]);
+    expect(r.notes.some((n) => n.includes('captions[0] could not be transcribed (upstream boom)'))).toBe(true);
+    expect(r.notes.some((n) => n.includes('1 line(s) estimated'))).toBe(true);
+  });
+
+  it('does not invoke the transcriber when there are zero spoken lines', async () => {
+    let calls = 0;
+    const transcriber: Transcriber = {
+      transcribe: async () => {
+        calls += 1;
+        return { language: 'zh', words: [] };
+      },
+    };
+    const outDir = path.join(rt.dir, 'unpadded-zero-lines');
+    await expect(speakRetarget(rt, { input: { measure: longMeasure, text: longText, plan: { ...longPlan, captions: ['', '', ''] } }, outDir, speaker: plainSpeaker, transcriber, hold: true })).rejects.toThrow('There is no spoken line to mix.');
+    expect(calls).toBe(0);
   });
 });

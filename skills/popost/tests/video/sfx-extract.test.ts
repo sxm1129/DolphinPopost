@@ -78,6 +78,8 @@ describe.skipIf(!ffmpeg)('popost video sfx extract, keep, get and place --prefer
     expect((await runCli(local, ['video', 'sfx', 'get', 'mine-air-puff', 'q'])).code).toBe(0);
     expect(local.json()).toMatchObject({ file: 'assets/sfx/mine/air-puff.wav', added: true });
 
+    // A re-make with no music has its decision on record, or the check asks for one.
+    await local.fs.writeFile(at('p/music-plan.json'), JSON.stringify({ version: 1, music: 'none' }));
     expect((await runCli(local, ['video', 'sfx', 'place', 'p', '--prefer', 'reference', '--reading', 'R'])).code).toBe(0);
     expect(local.json()).toMatchObject({ placed: 1, fromReference: 1, effects: [{ cue: 'whoosh', sound: whoosh?.id }] });
     expect(local.json().check).toBeUndefined();

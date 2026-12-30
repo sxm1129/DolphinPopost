@@ -30,13 +30,13 @@ export const finalSpeech = async (args: ParsedArgs, rt: Runtime): Promise<number
     printJson(rt, { ok: true, project: dir, render: video, lines: 0, findings: [], problems: [], chargedCredits: 0, note: 'The project has no script to hold the sound against: no speaking clip with a speech receipt is heard in it, and no voice-over with words.' });
     return 0;
   }
-  const kind = transcriberKind(rt);
+  const kind = await transcriberKind(rt);
   if (!kind) throw new VideoCommandError('Nothing can hear the video: ' + NO_TRANSCRIBER + '. To check its sound track, ' + TRANSCRIBER_HINT + '.');
   const language = args.string('language') ?? script.languages[0];
   const say = (line: string): void => rt.stderr(line + '\n');
   const items = kind === 'hosted' ? await retryPassing(rt, 'Pricing the video', () => transcriptionPrice(rt, video, 'the sound of the finished video', keptFor(rt, dir, language)), { say }) : [];
   const wallet = kind === 'hosted' ? await walletFor(rt, args, items) : undefined;
-  const transcriber = commandTranscriber(rt, wallet);
+  const transcriber = await commandTranscriber(rt, wallet);
   if (!transcriber) throw new VideoCommandError('Nothing can hear the video: ' + NO_TRANSCRIBER + '.');
   const heard = await retryPassing(rt, 'Hearing the video', () => hear(rt, { video, cacheFile: rt.path.join(dir, TRANSCRIPT_CACHE), transcriber, ...(language ? { language } : {}) }), { say });
   const run = await runSoundtrackCheck(rt, { dir, video, resolved: built.resolved, script, ...(heard.transcript ? { transcript: heard.transcript } : {}) });

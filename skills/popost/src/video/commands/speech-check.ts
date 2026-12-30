@@ -156,11 +156,11 @@ export const speechCheck = command(
     }
     const kept = await keptOf(rt, dir, files);
     const todo = files.filter((f) => !kept.has(f));
-    const kind = transcriberKind(rt);
+    const kind = await transcriberKind(rt);
     if (todo.length && !kind) throw new VideoCommandError('Nothing can hear the clips: ' + NO_TRANSCRIBER + '. To check what they say, ' + TRANSCRIBER_HINT + '.');
     const items = kind === 'hosted' ? await priceOf(rt, dir, todo) : [];
     const wallet = todo.length && kind === 'hosted' ? await walletFor(rt, args, items) : undefined;
-    const transcriber = todo.length ? commandTranscriber(rt, wallet) : undefined;
+    const transcriber = todo.length ? await commandTranscriber(rt, wallet) : undefined;
     const heard = await hearAll(rt, dir, files, kept, transcriber);
     if (heard.failed) return stopped(rt, dir, files, heard, heard.failed, wallet);
     const { clips, problems } = heard;

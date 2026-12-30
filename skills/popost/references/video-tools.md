@@ -36,9 +36,10 @@ manager merely to run these examples. System changes outside the agreed preparat
 
 No mandatory Python, uv or WhisperX setup comes with video replication. Prepare a selected local model only when
 that capability is needed and the user chose its preparation scope, including substantial downloads. A cloud quote
-or login is not permission to run a paid capability test. Preserve a user's selected host image tool for image
-assets inside videos too: use its real [prepare/complete workflow](providers.md#宿主) and import the completed asset,
-rather than silently routing those images through the built-in cloud generator.
+or login is not permission to run a paid capability test. For images used in videos, follow the
+[Skill's image service selection and balance rule](../SKILL.md#image-service-selection-and-insufficient-balance).
+When the user selects an Agent image tool, use its [prepare/complete workflow](providers.md#宿主) and import
+the completed asset. Use the user's chosen video generator for video clips.
 
 The text reader, transcriber, speaker and generator are optional and installed separately. A `null` entry means
 that capability is unavailable, rather than a broken core installation. Verify only a capability this task needs on
@@ -119,12 +120,12 @@ promising a fixed tariff or a subscription entitlement.
   once and give each command a non-overlapping allowance; do not hand every process the same remaining budget.
   `transcript`, `describe` and `voice create` also need `--project P` for their task attribution.
 - A price confirmation exits 3 without submitting that blocked operation. Apply existing scope/cost coverage and
-  continue with the request cap; ask only when coverage is missing. A clip outside its recorded plan remains
+  continue with the request cap if the account can cover the price. A clip outside its recorded plan remains
   blocked with `reason: "unplanned"` until an exact covered key is passed to `--approve-unplanned` (below).
-- `INSUFFICIENT_CREDITS` is distinct from authentication/permission failure. Read `popost account` for the real
-  balance, report the gap once with the pricing page the message names, say that the user may instead use their
-  own Agent's image or video tools or another API service, and preserve the checkpoint. Never top up or switch billing
-  routes automatically. Reconcile ambiguous requests under their original keys before any new paid submission.
+- For new clips, follow the [Skill's video balance rule](../SKILL.md#insufficient-balance-for-new-video-clips)
+  as soon as a live quote exceeds the current balance, or when submission returns `INSUFFICIENT_CREDITS`.
+  For other operations and for authentication or permission errors, see [onboarding](onboarding.md#exceptions-and-delivery).
+  Reconcile ambiguous requests under their original keys before any new paid submission.
 - A paid video request whose answer is lost (dropped connection, timeout) is asked again under the same key a few
   times by the command itself. When its error still says the outcome is unknown, running the same command again is
   safe: it sends the same key, which is never charged twice.
@@ -135,14 +136,20 @@ promising a fixed tariff or a subscription entitlement.
 
 With a connected account, `popost video voice list` shows the live voice catalog; use `popost:default-male`,
 `popost:default-female` or `popost:VOICE_ID` (recommended over a speaker of your own) and follow
-[people and shared voices](video-performers.md). Listing and quoting are free. Hosted speech comes with the time of
-every word, so a spoken fill needs no transcriber to time its captions. `popost video voice create` makes a personal
+[people and shared voices](video-performers.md). Listing and quoting are free. The defaults speak with a voice that is
+free for a limited time while the catalog shows one, which it does to accounts with a current plan (`paid-male` / `paid-female` name the paid defaults). A paid voice
+comes with the time of every word, so a spoken fill needs no transcriber to time its captions; a free one is timed by
+a transcriber on this machine, else by popost.ai's transcription at a price shown first (`--no-word-times` goes without). `popost video voice create` makes a personal
 voice from the user's own recording (with their consent, on a paid plan; same page). `popost video voice narrator`
 gives the narration of a mixed video the voice of its AI clips: cloned from them once they are made, or the voice the
 user gave ([video-sound.md](video-sound.md#one-voice-for-clips-and-narration)). Provider credentials and clone ids
 stay on the server.
 
-Transcription is popost.ai's with a connected account, unless `POPOST_ASR_CMD` names a transcriber of the user's own:
+Who transcribes, in this order: a transcriber of the user's own when `POPOST_ASR_CMD` names one; else the local
+transcriber when it was prepared on this machine (below); else popost.ai's with a connected account, which is what a
+new user gets and the recommended way (nothing to install, the most accurate text); else nobody, and speech is left
+out. `popost video doctor` says which (`tools.transcribe`: the variable, `"local"`, `"popost.ai"` or `null`), and so
+do `describe` and `transcript` (`transcribe`). With popost.ai's:
 
 ```bash
 popost video describe reference.mp4 --out ref --project project                # free: the price of the whole reading, exit code 3
@@ -154,14 +161,46 @@ popost video transcript reference.mp4 --quote                                  #
 (`describe`, `readback`): nothing is transcribed or paid. popost.ai transcribes at most 30 min of sound. A long one
 writes a line on stderr every 30 s while the command waits (at most 30 min); when the command stops before it is done,
 run it again: it waits for the same job instead of starting a new one. After a transcription that failed, running the
-command again starts one new job. A transcriber in `POPOST_ASR_CMD` is used instead whenever it is set.
+command again starts one new job.
+
+**The local transcriber** hears on this machine, on the CPU, with no account and no charge, and sends nothing
+anywhere. It is not part of the package; one command sets it up, and no other command downloads anything:
+
+```bash
+popost video transcriber prepare          # once, with the network: about 1 GB into ~/.popost/transcriber (POPOST_HOME moves it)
+popost video transcriber prepare --light  # about 170 MB: one model only; weaker on English words and names
+popost video transcriber status           # what is there, and which transcriber the commands use now
+popost video transcriber remove           # deletes it; the commands use popost.ai's again
+```
+
+`prepare` installs the speech runtime `sherpa-onnx-node` (Apache-2.0) from the npm registry and downloads the models
+from their release page, each checked against its SHA-256: Qwen3-ASR 0.6B (Alibaba Cloud, Apache-2.0) writes the
+text, SenseVoice Small (FunAudioLLM, FunASR Model Open Source License 1.1) gives every character its time, Silero VAD
+(MIT) finds the stretches of speech. A download that stops goes on where it stopped when the command is run again;
+`POPOST_TRANSCRIBER_MODELS_URL` names a mirror that serves the same files. It needs `tar` (with bzip2) on the machine
+and a system the runtime has a build for (Linux and macOS on x64 and arm64, Windows on x64). Run it when the user
+wants transcription without an account or without credits, with their word: it is a large download. Expect a
+20 to 50 s video to take 10 to 25 s on four CPUs. Its times are about as close as popost.ai's on clear speech
+(within 0.1 s); its text has more wrong characters under music and on names, so check the lines against the captions.
+
+**Without credits nothing stops.** When the account's balance does not cover what `describe` would ask popost.ai
+for and no local transcriber is prepared, `describe` does not fail: it does everything that is free, leaves out
+what it could not pay (the sound analysis first, then the transcription), charges nothing, and says so in `leftOut`
+with the ways forward in this order: credits (the pricing page, recommended), `popost video transcriber prepare`,
+or the lines taken from the captions or the user. Tell the user those, once. An account that can pay sees the price
+first (exit code 3) as always. `--no-sound-analysis` (`describe`) says the same for the sound analysis alone: the
+sound is still measured here (tempo, onsets, breaks), nobody listens to say what the music, ambience and effects
+are, and nothing is paid for it.
+
+The whole contract for services of the user's own, capability by capability, is in [own-services.md](own-services.md).
 
 Each variable holds a command line: the program and its first arguments, split at spaces (so no spaces inside a
 path). The engine adds the arguments below, waits for the command to end, and reads the file it wrote; a non-zero
 exit is a failure, reported with the last lines of its stderr. Which model or service runs behind a tool is the
-tool's business. Examples to start from (a text reader on RapidOCR, a transcriber on faster-whisper, a speaker on
-sherpa-onnx with Kokoro), each with its setup and its voices:
-https://github.com/PopostAI/popost/tree/main/skills/popost/tools/video
+tool's business. Examples to start from (a text reader on RapidOCR, a speaker on sherpa-onnx with Kokoro), each with
+its setup and its voices, are in the repository, not in the installed package:
+https://github.com/PopostAI/popost/tree/main/skills/popost/tools/video . For transcription without an account use
+`popost video transcriber prepare` (above) instead of a tool of your own.
 
 | Variable | Called as | Must write |
 |---|---|---|
@@ -335,13 +374,16 @@ by id is fetched at render. Nothing is paid. How to choose, place and level them
 
 ### Bring a video provider
 
-On any Agent host, keep a video provider or API key the user selected. Make its adapter a command behind
-`POPOST_GEN_CMD`; keep the API key in the adapter's credential store or environment. Use
-`popost video materials ... --check` first, then let `materials` invoke the adapter per clip. For a paid adapter, verify
-its quote, billing unit, available budget and resumable task contract before submission. Popost owns the reference,
-requests, product and cast constraints, timeline, render, final review and Studio. The adapter makes one requested
-asset at the output path. Import previously made clips as existing footage with their real source; keep them
-distinct from clips made by the CLI.
+Once the user selects their video provider, check that its model supports the required reference inputs, clip
+lengths and aspect ratios. For a paid adapter, verify its billing terms, quote, billing unit, available budget and
+resumable task contract before submission. Set `POPOST_GEN_CMD` to the adapter command. Configure the API key in
+the adapter's credential store or environment. The user can identify the service by name in chat and enter the
+key in their credential settings.
+
+Use `popost video materials ... --check` first, then let `materials` invoke the adapter per clip. Popost owns the
+reference analysis, requests, product and cast constraints, timeline, render, final review and editable Studio.
+The adapter makes one requested asset at the output path. Import previously made clips as existing footage
+and record their original source.
 
 Set `POPOST_GEN_FRAMES=true` only if the external adapter sends `firstFrame` and `lastFrame` as exact frame constraints
 and the model it uses supports them. Set it to `false` for a references-only route. The CLI rejects exact-frame
@@ -356,9 +398,9 @@ Preexisting footage without a receipt has unknown generation provenance. Popost 
 verify external charges with the external provider's receipts.
 
 `popost video materials requests.json --out project --template template --confirm --max-credits <left>` makes the clips and
-pictures of a list through the generator (`POPOST_GEN_CMD`); `--check` only reads the list. The clips and pictures are
-sent all at once and made on popost.ai at the same time (a clip that starts from another, or takes a frame of the anchor
-clip, is sent once that one is there); without `--no-wait` the command waits until they are all there.
+pictures of a list through the selected generator (`POPOST_GEN_CMD`). The `--check` flag only reads the list.
+Independent clips and pictures run concurrently, and a clip that needs another clip waits for that input.
+By default the command waits for the files. Use `--no-wait` to return while they are being made.
 
 **Do not wait for generation.** A clip takes minutes, a picture or the music about one. Right after the user agreed to
 the plan and its price, send the clips and pictures with `--no-wait` and the music with `music make ... --no-wait`, then do the steps that
@@ -422,6 +464,9 @@ the platform's free quotes (the reference pictures of a clip are uploaded for it
 ```
 
 - One request per run of shots in which the person talks on, every line in order: `popost video takes` writes them from any list and says what each shot plays (`video-performers.md`, "One take per run"). `"start": "line"` in `speech` starts a clip with its first line where that line begins in the middle of a shot; `"ownTake": "<why>"` on a request keeps it a call of its own.
+- Several people the reference cuts between: `"shots": [{ "shot": 3, "shows": "close-up of the guest" }]`, one entry per
+  template shot the clip plays over; the program writes their seconds (`video-performers.md`, "A conversation the
+  reference cuts through").
 - An off-camera participant in the conversation uses `"offscreen": true` on each of their lines. Keep that role out of the visible cast when the role never appears. The model hears the off-camera speaker and only lip-syncs the visible speaker on their own lines.
 - `language`: a tag such as `en-US`, `zh-CN`, `ja`; the lines are written in it. `speaker`: a role of the clip's
   `cast`; several speakers are several roles. `beat`: the template's beat the line re-makes (TEMPLATE.md marks them
@@ -614,7 +659,8 @@ and exits with 3; `popost video materials` puts that price on the file (`confirm
 `confirm.credits` and `items`, makes nothing that waits for it, and exits with 3. Within the agreed budget (the money
 rule above), run `materials` again with `--confirm --max-credits <left>`: it submits independent clips concurrently within
 that command's allocation (it hands what is left to the generator as `POPOST_GEN_MAX_CREDITS`) and prints `chargedCredits`. A price
-above what is left asks again. Without enough credits it fails before asking (`popost account` shows the balance).
+above the remaining authorized budget needs a new authorization. When the quote exceeds the account balance
+or submission refuses the charge, follow the [Skill's video balance rule](../SKILL.md#insufficient-balance-for-new-video-clips).
 A clip paid when it was sent that then fails is refunded, and what this command paid for it goes back to its
 allocation: the clips it sends later (queued after the anchor or another clip) are still made within the same N.
 `chargedCredits` is then net and `refundedCredits` says what came back; a failed clip is not sent again in the same
@@ -727,12 +773,16 @@ under the band). Pointer, boxes and zoom are drawn into the recording, the same 
 | `template save`: the speech kind is unconfirmed | `popost video speech-kind show ref`, open the pictures, then `popost video speech-kind confirm ref` with a kind for every phrase (video-step-1-read.md). |
 | `template check` or `template fill`: the reference has no narration | Leave the voice out, as the fix says. `--voice-asked "<the user's words>"` only when the user asked for a narration. |
 | `"sound"` or an audio track has no record of where it came from | A sound is a file the user gave (`popost video music own`) or generated music the user agreed to; an effect comes from `sfx get` or `sfx place`. Remove anything else; never mix a narration by hand or take sound from the reference. |
-| `sfx place`: `Nothing placed: the reading of the reference says it has no sound effects` (or nobody listened) | That is the rule (R5): deliver without effects and say so in the notes. `--asked "<the user's words>"` only when the user asked for effects. `no reading of its sound was found`: add `--reading ref`. |
+| `sfx place`: `Nothing placed: the reading of the reference says it has no sound effects` | That is the rule (R5): deliver without effects and say so in the notes. `--asked "<the user's words>"` only when the user asked for effects. `no reading of its sound was found`: add `--reading ref`. |
 | `check`: an effect is heard over a spoken line, jumps out of the video, or `effects start between` | Write the `"gain"` the fix names, or delete the effect; `sfx place --density low` thins them all. After a fill, `sfx place` again (video-step-6-voice.md). |
 | `render`: `The effect "..." could not be downloaded` | No network and the sound was never fetched on this machine: connect and render again, or delete its `sfx` tracks and say so in the notes. |
 | `materials`: `N speaking clips are ordered apart` | The same person talks on through those shots: `popost video takes <list> --template T --out P --write <new list>`, then use the new list and name each take's file in every shot of its run. Only for another outfit or place per shot: `"ownTake": "<the reason>"` on each. |
+| `materials`: `The reference cuts N times in this conversation` | Add `"shots"` with what each named shot shows, or `"shots": "continuous"` for one shot on purpose (`video-performers.md`, "A conversation the reference cuts through") |
+| `materials`: `A raw reference video can copy its creator’s face` | `popost video motion-guide <reference> --from S --to S --out assets/<name>.guide.mp4`, then name that file in `"videos"` (`video-performers.md`, "A movement words cannot carry") |
+| `template fill` ends with exit code 3 and `confirm.reason` `routes` | A shot shows something photographed or rendered on a designed page: `popost video routes show`, decide each shot, `popost video routes confirm --judged` (video-step-3-content.md, "First, how each mixed shot is made"). |
+| `ground clip`: `The ground of this clip is not flat` | The model built a studio. Make the clip again with `"firstFrame"` from `popost video ground picture` (`video-motion.md`, "A living thing on a designed page"). |
 | An on-camera beat is said by no clip | Make the clip of that shot with `speech.lines` naming the beat ("Lines a person says"). When it costs more than is left, stop and tell the user the price. |
-| A paid command ends with exit code 3 and `confirm` | Nothing was made or charged. Within what is left of the agreed budget: run it again with `--confirm --max-credits <left>` (never `music make` and `music separate`: show the user their price and wait for a yes, `--agreed`). Above it, or the scope changed: show the user `confirm` and ask. `"reason": "unplanned"`: "The built-in generator". |
+| A paid command ends with exit code 3 and `confirm` | Nothing was made or charged for the blocked operation. For a new-clip quote above the account balance, follow the [Skill's video balance rule](../SKILL.md#insufficient-balance-for-new-video-clips). With sufficient balance and within the agreed budget: run it again with `--confirm --max-credits <left>` (never `music make` and `music separate`: show the user their price and wait for a yes, `--agreed`). Above it, or the scope changed: show the user `confirm` and ask. `"reason": "unplanned"`: "The built-in generator". |
 | `materials` / `generate`: a clip failed with `VIDEO_REQUEST_REJECTED` or `VIDEO_OPTION_UNSUPPORTED` | The model will not take the request as it is; nothing was charged (a paid clip was refunded). Read `failure.reason` (`error.reason` of `generate`): it names the part, for example a picture's aspect ratio or a setting. Running it again unchanged fails again: change that part (a setting the model lists in `--models`; a picture of the user's only after asking them), then run again. Do not change the model on your own. |
 | `materials` / `generate`: `CONTENT_REJECTED` with `"sound": true` (the voice sample was refused) | Stop and ask the user: another voice sample (`popost video voice sample` with another stretch or another recording) or another model they name. Never drop the voice reference or switch voices on your own: the clips would speak with different voices. Refunded. |
 | `materials` / `generate`: `CONTENT_REJECTED` (other content) | Refunded. Change the wording of the prompt (no names of brands, characters or well-known works); ask the user before changing or leaving out a picture of theirs. The same request is refused again. |

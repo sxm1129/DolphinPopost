@@ -23,7 +23,7 @@ export type PhraseKind = (typeof PHRASE_KINDS)[number];
 export type SpeechKind = PhraseKind | 'none' | 'unknown';
 
 /** Why there is, or is not, a transcript: read, a video without sound, --no-speech, a transcription that failed, no transcriber. */
-export type SpeechStatus = 'transcribed' | 'silent' | 'skipped' | 'failed' | 'no-tool';
+export type SpeechStatus = 'transcribed' | 'silent' | 'skipped' | 'failed' | 'no-tool' | 'no-credits';
 
 /**
  * Fragments: speech that is no script. Words are heard for less than FRAGMENT_SHARE of the video's length and its
@@ -50,7 +50,7 @@ export interface SpeechFile {
   format: typeof SPEECH_FORMAT;
   version: 1;
   status: SpeechStatus;
-  /** With skipped, failed and no-tool: the reason in a few words. */
+  /** With skipped, failed, no-tool and no-credits: the reason in a few words. */
   why?: string;
   fps: number;
   /** Seconds words are heard, and the video's length. */
@@ -220,6 +220,7 @@ const WHY: Readonly<Record<Exclude<SpeechStatus, 'transcribed' | 'silent'>, stri
   skipped: 'the transcription was skipped (--no-speech)',
   failed: 'the transcription failed',
   'no-tool': 'no transcriber was available',
+  'no-credits': 'the balance of the popost.ai account did not cover the transcription, and no local transcriber is prepared',
 };
 
 /** What each kind means for the re-make, in a few words. */
@@ -235,7 +236,7 @@ export const KIND_MEANS: Readonly<Record<SpeechKind, string>> = {
 /** The line of REFERENCE.md about the kind of the speech. */
 export const kindLine = (f: SpeechFile): string => {
   if (f.status === 'silent') return '- Speech: none (the video has no sound): no voice-over';
-  if (f.status !== 'transcribed') return '- Speech was not transcribed: ' + WHY[f.status] + (f.why && f.status === 'failed' ? ' (' + f.why + ')' : '') + '. Speech kind: unknown, ' + KIND_MEANS.unknown + (f.status === 'failed' ? '. Run describe again to transcribe it' : '');
+  if (f.status !== 'transcribed') return '- Speech was not transcribed: ' + WHY[f.status] + (f.why && f.status === 'failed' ? ' (' + f.why + ')' : '') + '. Speech kind: unknown, ' + KIND_MEANS.unknown + (f.status === 'failed' ? '. Run describe again to transcribe it' : f.status === 'no-credits' ? '. Not heard is not silent: a narrated reference re-made without its voice-over misses its script. popost video transcriber prepare --light (free, on this machine, about 170 MB) is enough to learn whether it has a narrator; then run describe again' : '');
   if (!f.phrases.length) return '- Speech: none recognised: no voice-over';
   if (!f.confirmed) return '- Speech kind: unconfirmed. Whether these words are narration, said on camera or sung is not something a program hears: open the pictures of the phrases and confirm it (popost video speech-kind show <this directory>)';
   if (f.kinds.length === 1 && f.kinds[0] === 'fragments' && f.phrases.every((p) => p.kind === 'fragments'))

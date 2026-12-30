@@ -1,0 +1,2 @@
+# Exclude bundled skill assets from GitHub Linguist language statistics
+skills/popost/assets/** linguist-vendored

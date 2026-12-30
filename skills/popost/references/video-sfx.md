@@ -51,12 +51,13 @@ popost video sfx place project --density low       # thinner: each shot's main m
 ```
 
 - **When**: after the scenes and the timeline are final (scene cues, transitions, captions) and before the last
-  render; again after every `template fill`, which writes `video.json` anew and drops them (video-step-6-voice.md). It reads the cues the scenes declare (`popost video scene cues`), the transitions no cue marks (a slide,
+  render; once is enough: a later `template fill`, which writes `video.json` anew, places them again by itself with the same options, on the new timing (its `effects` says how many). It reads the cues the scenes declare (`popost video scene cues`), the transitions no cue marks (a slide,
   wipe, whip, zoom or spin takes a whoosh, a glitch a glitch, a flash or shake an impact; a fade, dissolve or blur
   none) and, when the reading says the reference sounds them, captions that type (`type`) or pop in (`pop`);
   `--captions` sounds them when the user asks.
-- **The reading decides** (R5): where it says the reference has no effects, or nobody listened, `place` writes
-  nothing unless the user asked: `--asked "<their words>"`. A project made without a reference has nothing to
+- **The reading decides** (R5): where it says the reference has no effects, `place` writes
+  nothing unless the user asked: `--asked "<their words>"`. Where nobody listened (no sound analysis), `place` still
+  sounds the project's own events, its cues and transitions, and leaves the caption reveals silent. A project made without a reference has nothing to
   follow and is placed by its events.
 - **What it keeps out**: a cue under the density's level (`low` keeps cues of 0.5 and up, `normal` 0.4, `high`
   all), a weaker event within the density's gap of a stronger one (0.8, 0.4 or 0.2 s), more than 5, 8 or 10 effects

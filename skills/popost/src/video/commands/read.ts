@@ -34,9 +34,11 @@ import { readFacts } from '../template/facts';
 import { comparisonScope } from './compare-scope';
 import { withMotionEvidence } from './compare-motion';
 import { quoteVideoSpeech, transcriptionPrice } from '../speech/hosted';
-import { commandTranscriber, NO_TRANSCRIBER, phrasesOf, transcribe, TRANSCRIBER_HINT, transcriberKind } from '../speech/index';
+import { commandTranscriber, HEARD_BY, NO_TRANSCRIBER, phrasesOf, transcribe, TRANSCRIBER_HINT, transcriberKind } from '../speech/index';
+import { balanceFor, hearingWays, shortFor, shortText, type Short } from '../afford';
 import { Wallet, type PriceItem } from '../wallet';
 import { CREDIT_OPTIONS, walletFor } from './credits';
+import { pricingPage } from '../hosted-api';
 import { synthCase } from '../synth/generate';
 import { writeCase } from '../synth/write';
 import { commandTextReader, cuesOf, readSamples, withCaptionLook, type TextReading, type TextTrack } from '../text/index';
@@ -55,32 +57,50 @@ const outDir = (what: string): OptionSpec => ({ flag: '--out', metavar: 'DIR', r
 /** How often describe writes a progress line on stderr. */
 const PROGRESS_MS = 15_000;
 
-/** Where to get a text reader or a transcriber; skills/popost/tools/video/ has the development loop's. */
-const OCR_HINT = 'set POPOST_OCR_CMD (skills/popost/tools/video/ocr-rapidocr/ocr.py explains one way)';
+/** Where to get a text reader or a transcriber. */
+const OCR_HINT = 'set POPOST_OCR_CMD to a text reader of your own: a command called as <command> <list.json> <out.json> (references/video-tools.md)'
 const ASR_HINT = TRANSCRIBER_HINT;
 const NO_SPEECH: OptionSpec = { flag: '--no-speech', kind: 'flag', help: 'do not transcribe what is said (nothing is charged for it)' };
 
 /**
  * The transcriber of a command that hears `video`, and its wallet: popost.ai's is priced first and paid only with
- * --confirm --max-credits N (exit code 3 with the price without them); the user's own costs nothing here.
+ * --confirm --max-credits N (exit code 3 with the price without them); the user's own and the local one cost nothing.
  */
 const hearing = async (rt: Runtime, args: ParsedArgs, video: string, what: string) => {
-  if (transcriberKind(rt) !== 'hosted') return { transcriber: commandTranscriber(rt), wallet: undefined as Wallet | undefined };
+  const kind = await transcriberKind(rt);
+  if (kind !== 'hosted') return { transcriber: await commandTranscriber(rt), wallet: undefined as Wallet | undefined, kind };
   const wallet = await walletFor(rt, args, await transcriptionPrice(rt, video, what));
-  return { transcriber: commandTranscriber(rt, wallet), wallet };
+  return { transcriber: await commandTranscriber(rt, wallet), wallet, kind };
+};
+
+/** Said with a quote when popost.ai would not be the one to hear. */
+const freeHearingNote = async (rt: Runtime): Promise<string> => {
+  const kind = await transcriberKind(rt);
+  return kind === 'own' ? '. POPOST_ASR_CMD is set, so your own transcriber is used instead, at no charge here' : kind === 'local' ? '. The local transcriber is prepared, so it is used instead, at no charge' : '';
 };
 
 const NO_SOUND_ANALYSIS: OptionSpec = { flag: '--no-sound-analysis', kind: 'flag', help: 'do not have popost.ai listen to the sound (music, ambience, effects); the sound is still measured here, at no charge' };
 
+const creditsOf = (items: readonly PriceItem[]): number => items.reduce((n, i) => n + i.credits, 0);
+
 /**
  * What describe pays popost.ai for, priced before anything is done: the transcription (unless the user's own
- * transcriber hears it) and the sound analysis. One price, one agreement (--confirm --max-credits N), one wallet.
+ * transcriber or the local one hears it) and the sound analysis. One price, one agreement (--confirm --max-credits N),
+ * one wallet. A balance that does not cover them does not stop the description (afford.ts): the sound analysis is left
+ * out first, then the transcription when the balance does not cover it alone; `unpaid` says which, for leftOut.
  */
 const describeHearing = async (rt: Runtime, args: ParsedArgs, video: string, o: { speech: boolean; sound: AnalysisPlan }) => {
-  const hosted = o.speech && transcriberKind(rt) === 'hosted';
-  const items: PriceItem[] = [...(hosted ? await transcriptionPrice(rt, video, 'the speech of the reference') : []), ...(o.sound.kind === 'run' ? [o.sound.item] : [])];
-  const wallet = hosted || o.sound.kind === 'run' ? await walletFor(rt, args, items) : undefined;
-  return { transcriber: o.speech ? commandTranscriber(rt, wallet) : undefined, wallet };
+  const kind = o.speech ? await transcriberKind(rt) : undefined;
+  const speechItems = kind === 'hosted' ? await transcriptionPrice(rt, video, 'the speech of the reference') : [];
+  const soundItems = o.sound.kind === 'run' ? [o.sound.item] : [];
+  const balance = await balanceFor(rt, creditsOf(speechItems) + creditsOf(soundItems));
+  const noSound = soundItems.length ? shortFor(creditsOf(speechItems) + creditsOf(soundItems), balance) : undefined;
+  const noSpeech = shortFor(creditsOf(speechItems), balance);
+  const sound: AnalysisPlan = noSound ? { kind: 'none', record: { status: 'no-credits', why: 'what describe asks popost.ai for costs ' + noSound.credits + ' credits and the balance is ' + noSound.balance } } : o.sound;
+  const hosted = kind === 'hosted' && !noSpeech;
+  const items: PriceItem[] = [...(hosted ? speechItems : []), ...(sound.kind === 'run' ? [sound.item] : [])];
+  const wallet = hosted || sound.kind === 'run' ? await walletFor(rt, args, items) : undefined;
+  return { transcriber: o.speech && !noSpeech ? await commandTranscriber(rt, wallet) : undefined, wallet, sound, kind, unpaid: { ...(noSpeech ? { speech: noSpeech } : {}), ...(noSound ? { sound: noSound } : {}) } as { speech?: Short; sound?: Short } };
 };
 
 /**
@@ -216,12 +236,12 @@ const transcript = command(
       const q = await quoteVideoSpeech(rt, video);
       printJson(rt, {
         ok: true, video, ...q, chargedCredits: 0,
-        ...(q.sound ? { next: 'show the user the credits; with their agreement transcribe with --confirm --max-credits ' + q.credits + ' (or more)' + (transcriberKind(rt) === 'own' ? '. POPOST_ASR_CMD is set, so your own transcriber is used instead, at no charge here' : '') } : { note: 'The video has no sound: nothing to transcribe.' }),
+        ...(q.sound ? { next: 'show the user the credits; with their agreement transcribe with --confirm --max-credits ' + q.credits + ' (or more)' + (await freeHearingNote(rt)) } : { note: 'The video has no sound: nothing to transcribe.' }),
       });
       return;
     }
     const video = await inputFile(rt, args.req('video'));
-    const { transcriber, wallet } = await hearing(rt, args, video, 'the sound of ' + rt.path.basename(video));
+    const { transcriber, wallet, kind } = await hearing(rt, args, video, 'the sound of ' + rt.path.basename(video));
     if (!transcriber) throw new VideoCommandError('Transcribing needs a transcriber (' + NO_TRANSCRIBER + '): ' + ASR_HINT + '.');
     const started = Date.now();
     const t = await transcribe(rt, video, transcriber, args.string('language'));
@@ -233,7 +253,7 @@ const transcript = command(
     if (out) await writeJsonFile(rt, out, t);
     const phrases = phrasesOf(t);
     printJson(rt, {
-      ok: true, video, sound: true, words: t.words.length, language: t.language, seconds: secondsSince(started), phrases: phrases.length, chargedCredits: wallet?.spent ?? 0,
+      ok: true, video, sound: true, words: t.words.length, language: t.language, seconds: secondsSince(started), phrases: phrases.length, ...(kind ? { transcribe: HEARD_BY[kind] } : {}), chargedCredits: wallet?.spent ?? 0,
       ...(out ? { file: out } : { listing: { phrases: phrases.map((p) => ({ start: p.start, end: p.end, confidence: p.confidence, text: p.text })) } }),
     });
   },
@@ -280,9 +300,9 @@ const describe = command(
     // The sound as a listener hears it, and what the listener will do for it (kept from an earlier describe, run, or not at all).
     const heard = (await probe(rt, video)).hasAudio ? await heardSound(rt, video) : undefined;
     const soundBefore = await rt.fs.readText(rt.path.join(dir, SOUND_FILE)).then((t) => JSON.parse(t) as unknown, () => undefined);
-    const soundPlan = await planAnalysis(rt, heard, { skip: args.flag('no-sound-analysis'), before: soundBefore });
+    const planned = await planAnalysis(rt, heard, { skip: args.flag('no-sound-analysis'), before: soundBefore });
     // With popost.ai the speech and the sound analysis are priced before anything else is done: without --confirm the price is all there is.
-    const { transcriber, wallet } = await describeHearing(rt, args, video, { speech: !skipped, sound: soundPlan });
+    const { transcriber, wallet, sound: soundPlan, kind: heardBy, unpaid } = await describeHearing(rt, args, video, { speech: !skipped, sound: planned });
     const language = args.string('language');
     const listening = listenEarly(rt, heard, soundPlan, wallet);
     await removeOldPictures(rt, dir);
@@ -298,7 +318,7 @@ const describe = command(
     // text.json keeps the roles the speech gives (and why each cue has its role).
     const cues = read ? rolesWithSpeech(read, spoken) : undefined;
     // Why there is, or is not, a transcript: a failed transcription is not a skipped one, and neither is a missing tool.
-    const status: SpeechStatus = !m.source.hasAudio ? 'silent' : spoken ? 'transcribed' : got.speechFailed !== undefined ? 'failed' : skipped ? 'skipped' : 'no-tool';
+    const status: SpeechStatus = !m.source.hasAudio ? 'silent' : spoken ? 'transcribed' : got.speechFailed !== undefined ? 'failed' : skipped ? 'skipped' : unpaid.speech ? 'no-credits' : 'no-tool';
     const boundaries = m.boundaries.map((b) => b.frame);
     const before = await rt.fs.readText(rt.path.join(dir, SPEECH_FILE)).then((t) => JSON.parse(t) as unknown, () => undefined);
     const measuredSound = await readSound(rt, video, m, heard, soundPlan, wallet, listening);
@@ -329,9 +349,10 @@ const describe = command(
       ...(spoken || !m.source.hasAudio ? [] : [
         skipped ? { part: 'speech', because: '--no-speech was given' }
           : got.speechFailed !== undefined ? { part: 'speech', because: 'the transcription failed: ' + got.speechFailed, toAdd: 'run the same command again: a failed transcription starts a new one, and nothing was charged for the failed one' }
-          : { part: 'speech', because: NO_TRANSCRIBER, toAdd: ASR_HINT },
+          : unpaid.speech ? { part: 'speech', because: 'the balance of the popost.ai account does not cover the transcription (' + shortText(unpaid.speech) + '); nothing was charged', toAdd: hearingWays(rt) + ' Then describe again.' }
+            : { part: 'speech', because: NO_TRANSCRIBER, toAdd: ASR_HINT },
       ]),
-      ...(['done', 'silent'].includes(sound.analysis.status) ? [] : [{ part: 'sound analysis (what the music, ambience and effects are)', because: sound.analysis.status + (sound.analysis.why ? ': ' + sound.analysis.why : ''), ...(sound.analysis.status === 'no-account' ? { toAdd: 'popost auth login, then describe again' } : sound.analysis.status === 'failed' ? { toAdd: 'run the same command again: nothing was charged for a failed analysis' } : {}) }]),
+      ...(['done', 'silent'].includes(sound.analysis.status) ? [] : [{ part: 'sound analysis (what the music, ambience and effects are)', because: sound.analysis.status + (sound.analysis.why ? ': ' + sound.analysis.why : ''), ...(sound.analysis.status === 'no-credits' ? { toAdd: 'Plans and credits: ' + pricingPage(rt) + ' (give the user this address; buying is their choice), then describe again. The sound was still measured here (tempo, onsets, breaks); --no-sound-analysis says the same without asking popost.ai' } : sound.analysis.status === 'no-account' ? { toAdd: 'popost auth login, then describe again' } : sound.analysis.status === 'failed' ? { toAdd: 'run the same command again: nothing was charged for a failed analysis' } : {}) }]),
     ];
     const typed = args.req('out');
     printJson(rt, {
@@ -339,7 +360,7 @@ const describe = command(
       files: ['REFERENCE.md', 'timeline.md', 'measure.json', TRACKS_FILE, UNRECOVERED_FILE, SPEECH_FILE, SOUND_FILE, ...(cues ? ['text.json'] : []), ...(spoken ? ['transcript.json'] : []), ...(inset ? [INSET_FILE] : [])],
       shotFiles: m.shots.length, paths: m.tracks?.length ?? 0, notRecovered: d.unrecovered.length,
       tokens: { 'REFERENCE.md': d.tokens['REFERENCE.md'], 'timeline.md': d.tokens['timeline.md'] },
-      sound: m.source.hasAudio, text: cues !== undefined, ...(got.textReused ? { textReused: got.textReused } : {}), speech: spoken !== undefined, chargedCredits: wallet?.spent ?? 0,
+      sound: m.source.hasAudio, text: cues !== undefined, ...(got.textReused ? { textReused: got.textReused } : {}), speech: spoken !== undefined, ...(spoken && heardBy ? { transcribe: HEARD_BY[heardBy] } : {}), chargedCredits: wallet?.spent ?? 0,
       // What kind of speech it is decides whether the re-make has a voice-over (describe/speech-kind.ts).
       speechKind: speech.confirmed
         ? { status: speech.status, kinds: speech.kinds }

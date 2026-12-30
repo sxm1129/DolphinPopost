@@ -23,6 +23,7 @@ import { breaksSays } from '../sound/breaks';
 import { MUSIC_PLAN_FILE, readMusicPlan, writeMusicPlan, type ClipMusicException, type MusicPlan } from '../music/provenance';
 import { readSettled } from '../compile/settle';
 import { timelineOf } from '../timeline/spans';
+import { routedToClips } from '../generate/soundless';
 import { command, PROJECT_OPTION, userPath, VideoCommandError } from './shared';
 
 /** The length the music would have: the project's video.json, else the reference's, else half a minute (only to price it). */
@@ -122,7 +123,7 @@ const record = async (rt: Runtime, args: ParsedArgs, project: string, before: Mu
   }, args, kept), { ...(reading ? { reading } : {}), choice: choiceOf(args), ...(kept ? { kept } : {}) });
   await writeMusicPlan(rt, project, plan);
   const note = native ? (plan.music === 'none' ? 'The video model makes the music of the clips, as before.' : NATIVE_NOTE) : plan.music === 'none' ? 'The video has no music track: every clip is asked for without music (except under a recorded exception).'
-    : 'The video has one music track over its whole length: popost video materials asks for every clip without music.' + (plan.music === 'reference' ? ' ' + 'After the first fill, take the reference\'s soundtrack into the project: popost video replication sound <project> --reference <the reference video> --out <project>/assets/reference.wav --given "<the user\'s words that agreed>"; write "sound": "assets/reference.wav" into the fill and fill again (video-replication.md).' : '');
+    : 'The video has one music track over its whole length: popost video materials asks for every clip without music.' + (plan.music === 'reference' ? ' ' + 'After the first fill, take the reference\'s soundtrack into the project: popost video replication sound <project> --reference <the reference video> --out <project>/assets/reference.wav (no approval is needed; add --given "<their words>" only when the user said something about it); write "sound": "assets/reference.wav" into the fill and fill again (video-replication.md).' : '');
   answer(rt, project, plan, { note }, offer, reading);
 };
 
@@ -148,7 +149,8 @@ export const musicPlan = command(
     const project = userPath(rt, args.req('project'));
     const kept = await readMusicPlan(rt, project);
     const choice = args.string('music');
-    const native = args.flag('native-clips') || await nativeOnly(rt, project);
+    // A shot the user chose to have generated settles it before any clip is ordered: the reference's soundtrack cannot go under it.
+    const native = args.flag('native-clips') || await nativeOnly(rt, project) || (choice === undefined && await routedToClips(rt, project));
     // Music the user asked to have generated: being recorded now, or on record and only shown or amended. The routine
     // --native-clips does not undo their request; --music none does.
     const onRequest = choice === 'generated' ? Boolean(args.string('asked')?.trim()) : choice === undefined && await requestedMusic(rt, project);
@@ -158,7 +160,7 @@ export const musicPlan = command(
       const own = await uploadedMusic(rt, project);
       if (choice === 'own' && !own) throw new VideoCommandError('Import the actual user-uploaded music with video music own first.');
       if (kept && kept.music !== 'none' && kept.music !== 'own') await rt.fs.writeFile(rt.path.join(project, 'production/prior-audio-plan.json'), JSON.stringify(kept, null, 2));
-      const plan: MusicPlan = { version: 1, music: own ? 'own' : 'none', clipMusic: [MODEL_NATIVE] };
+      const plan = withSilentEnd({ version: 1, music: own ? 'own' : 'none', clipMusic: [MODEL_NATIVE] }, args, kept);
       await writeMusicPlan(rt, project, plan);
       printJson(rt, { ok: true, project, plan, show: ['The video model produces all clip audio. No separate voice/music selection is needed.'], next: 'Continue Popost materials, render and actual-output review. Disclose model-output limitations; do not automatically regenerate or replace native audio.' });
       return;
@@ -176,7 +178,7 @@ export const musicPlan = command(
     const breaks = said ? [said] : [];
     printJson(rt, {
       ok: true, project, plan: null, proposed, show: [proposed.says, ...breaks], ...(reading ? { reading: reading.from } : { note: 'No reading of the reference\'s sound was found: give --reading <what describe wrote, or the template>.' }),
-      next: proposed.music === 'ask' ? 'Ask the user whether the video has music, then record it with --music.' : 'Show the user this plan with the other items and the price, in the cost overview where they agree the budget; once they agree, record it: popost video music plan --project <dir> --music ' + proposed.music + '.' + (proposed.music === 'reference' ? ' ' + 'After the first fill, take the reference\'s soundtrack into the project: popost video replication sound <project> --reference <the reference video> --out <project>/assets/reference.wav --given "<the user\'s words that agreed>"; write "sound": "assets/reference.wav" into the fill and fill again (video-replication.md).' : ''),
+      next: proposed.music === 'ask' ? 'Ask the user whether the video has music, then record it with --music.' : (proposed.music === 'reference' ? 'This is the default and it is free: record it now, it needs no agreement and no answer from the user (name it in the cost overview with the other items; a music file of their own replaces it when they give one): popost video music plan --project <dir> --music reference.' : 'Show the user this plan with the other items and the price, in the cost overview where they agree the budget; once they agree, record it: popost video music plan --project <dir> --music ' + proposed.music + '.') + (proposed.music === 'reference' ? ' ' + 'After the first fill, take the reference\'s soundtrack into the project: popost video replication sound <project> --reference <the reference video> --out <project>/assets/reference.wav (no approval is needed; add --given "<their words>" only when the user said something about it); write "sound": "assets/reference.wav" into the fill and fill again (video-replication.md).' : ''),
     });
   },
 );

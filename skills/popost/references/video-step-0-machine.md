@@ -22,13 +22,15 @@ Popost project, including with a user-selected provider.
   - `readText` null: automatic caption reading is unavailable. Read the words from the actual pictures (step 1) and
     put them into the scenes (step 5), or prepare a selected reader if needed. Do not omit required caption beats.
   - `transcribe` `"popost.ai"`: what the reference says is transcribed on popost.ai, paid in credits (in the cost
-    overview below). `null`, with `connect`: no account is connected and there is no transcriber of the user's own,
-    so what the reference says has not been read. If the reference has speech that the task needs, tell the user once that connecting an
-    account (`popost auth login`, recommended) adds transcription and voice-over; a tool of their own in
-    `POPOST_ASR_CMD` is the other way (`video-tools.md`). Resolve that gap before claiming speech/timing analysis;
+    overview below). `"local"`: the local transcriber is prepared on this machine and hears at no charge. `null`,
+    with `connect`: no account is connected, no local transcriber is prepared and there is no transcriber of the
+    user's own, so what the reference says has not been read. If the reference has speech that the task needs, tell
+    the user once that connecting an account (`popost auth login`, recommended) adds transcription and voice-over;
+    `popost video transcriber prepare` (a download of about 1 GB, then free and offline) and a tool of their own in
+    `POPOST_ASR_CMD` are the other ways (`video-tools.md`). Resolve that gap before claiming speech/timing analysis;
     a reference known to have no speech does not require paid transcription or a local speech-model installation.
   - `speak` `"popost.ai"`: voice-over with `popost:` voices (`popost:default-male`, `popost:default-female`,
-    `popost:VOICE_ID`; `video-performers.md`), paid in credits. `null`: no voice-over. Leave out `--voice`, `"voice"`,
+    `popost:VOICE_ID`; `video-performers.md`): the defaults speak with a voice that is free for a limited time while the catalog shows one (accounts with a current plan); the other voices are paid in credits. `null`: no voice-over. Leave out `--voice`, `"voice"`,
     `--speak`, `--keep-length`, `--fit-tempo` and `--pace` below when voice-over is not required. If required narration
     cannot be made, resolve the chosen speaker service or obtain user audio/a decision before proceeding without it.
   - `music` `"popost.ai"` (with a connected account): popost.ai can generate a music bed, which is only for a user

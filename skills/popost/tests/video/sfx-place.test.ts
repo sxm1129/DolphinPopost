@@ -97,7 +97,7 @@ const project = (tracks: unknown[] = []) => ({
   segments: [{ id: 's1', frames: 90, base: { color: '#101014' } }, { id: 's2', frames: 90, base: { color: '#202024' }, in: { transition: 'slide', frames: 12 } }, { id: 's3', frames: 90, base: { color: '#303034' }, in: { transition: 'fade', frames: 12 } }],
   tracks: [{ id: 'cap', type: 'caption', box: [0.1, 0.7, 0.8, 0.15], style: 'caption', enter: { preset: 'type' }, cues: [{ text: 'Hello there', during: { segment: 's3', from: 20, to: 70 } }] }, ...tracks],
 });
-const soundFile = (sfx: 'yes' | 'no', effects: { at: number; what: string; kind: string }[] = []) => JSON.stringify({ format: 'popost-video-sound', version: 1, analysis: { status: 'done' }, facts: { music: 'no', ambience: 'no', effects, sfx, plan: { music: 'none', sfx, ambience: 'no', says: [] } } });
+const soundFile = (sfx: 'yes' | 'no' | 'unknown', effects: { at: number; what: string; kind: string }[] = []) => JSON.stringify({ format: 'popost-video-sound', version: 1, analysis: { status: 'done' }, facts: { music: 'no', ambience: 'no', effects, sfx, plan: { music: 'none', sfx, ambience: 'no', says: [] } } });
 
 const setup = (files: Record<string, string>) => {
   const sent: string[] = [];
@@ -115,10 +115,13 @@ describe('popost video sfx place', () => {
   it('places the transition\'s whoosh with its material, replaces it on the next run, keeps an item placed by hand; --dry-run writes nothing', async () => {
     const { rt, json } = setup({ '/work/p/video.json': JSON.stringify(project()) });
     expect((await runCli(rt, ['video', 'sfx', 'place', 'p', '--dry-run'])).code).toBe(0);
+    expect(await rt.fs.stat('/work/p/sfx-placed.json')).toBeFalsy();
     expect(rt.json()).toMatchObject({ dryRun: true, placed: 1, transitions: 2, skippedBy: { soft: 1 } });
     expect((await json()).tracks).toHaveLength(1);
     expect((await runCli(rt, ['video', 'sfx', 'place', 'p'])).code).toBe(0);
     expect(rt.json()).toMatchObject({ ok: true, placed: 1, replaced: 0, effects: [{ cue: 'whoosh', from: 'transition' }] });
+    // A dry run records nothing; a placement records its options, which template fill places the effects again with.
+    expect(JSON.parse(await rt.fs.readText('/work/p/sfx-placed.json'))).toEqual({ version: 1, density: 'normal' });
     const first = await json();
     const placed = first.tracks.filter((t) => t.note === 'placed by popost video sfx place');
     expect(placed.map((t) => [t.id, t.cue])).toEqual([['sfx-placed-1', 'whoosh']]);
@@ -132,7 +135,7 @@ describe('popost video sfx place', () => {
   });
 
   it('follows the reading: none where the reference has no effects or nobody listened, unless the user asked; captions sounded when the reference types', async () => {
-    const files = { '/work/p/video.json': JSON.stringify(project()), '/work/p/reference.facts.json': '{}', '/work/no/sound.json': soundFile('no'), '/work/yes/sound.json': soundFile('yes', [{ at: 1, what: 'keyboard typing', kind: 'typing' }]) };
+    const files = { '/work/p/video.json': JSON.stringify(project()), '/work/p/reference.facts.json': '{}', '/work/no/sound.json': soundFile('no'), '/work/unheard/sound.json': soundFile('unknown'), '/work/yes/sound.json': soundFile('yes', [{ at: 1, what: 'keyboard typing', kind: 'typing' }]) };
     const { rt, json } = setup(files);
     expect((await runCli(rt, ['video', 'sfx', 'place', 'p'])).code).toBe(0);
     expect(rt.json()).toMatchObject({ placed: 0, why: expect.stringContaining('no reading of its sound was found') });
@@ -141,6 +144,9 @@ describe('popost video sfx place', () => {
     expect((await json()).tracks).toHaveLength(1);
     expect((await runCli(rt, ['video', 'sfx', 'place', 'p', '--reading', 'no', '--asked', 'add some whooshes please'])).code).toBe(0);
     expect(rt.json()).toMatchObject({ placed: 1, asked: 'add some whooshes please' });
+    // Nobody listened: the project's own events are sounded, the caption reveals are not.
+    expect((await runCli(rt, ['video', 'sfx', 'place', 'p', '--reading', 'unheard'])).code).toBe(0);
+    expect(rt.json()).toMatchObject({ placed: 1, captions: 0 });
     expect((await runCli(rt, ['video', 'sfx', 'place', 'p', '--reading', 'yes'])).code).toBe(0);
     expect(rt.json()).toMatchObject({ placed: 2, captions: 1, replaced: 1 });
   });

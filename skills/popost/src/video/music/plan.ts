@@ -86,8 +86,14 @@ const SPOKEN = ['narration', 'on-camera'];
 /** The spoken kinds the reference has (narration, on-camera); sung words and fragments are part of the music or noise. */
 export const spokenKinds = (r: Reading | undefined): string[] => (r?.speech ?? []).filter((k) => SPOKEN.includes(k));
 
-/** Whether the reference's own music can be kept as the bed: a listener heard music, and nobody speaks over it. */
-export const keepable = (r: Reading | undefined): boolean => r?.facts.music === 'yes' && spokenKinds(r).length === 0;
+/**
+ * Music nobody listened to but the measurement finds (a steady pulse through the sound), in a reference whose speech
+ * was heard and confirmed to have no spoken words: enough to keep its soundtrack, which needs no listener.
+ */
+export const measuredOnly = (r: Reading | undefined): boolean => r?.facts.music === 'likely' && r.speech !== undefined && !r.speech.includes('unknown') && spokenKinds(r).length === 0;
+
+/** Whether the reference's own music can be kept as the bed: music heard (or measured, above), and nobody speaks over it. */
+export const keepable = (r: Reading | undefined): boolean => (r?.facts.music === 'yes' && spokenKinds(r).length === 0) || measuredOnly(r);
 
 /** The confirmed kinds of the speech describe recorded beside a sound.json (speech.json), when they are confirmed. */
 const confirmedKinds = async (rt: Runtime, dir: string): Promise<string[] | undefined> => {
@@ -163,6 +169,7 @@ export const proposal = (o: { reading?: Reading; ownFile: boolean }): Proposal =
   const music = o.reading?.facts.music;
   if (o.ownFile) return { music: 'own', says: 'Music: the user\'s own file, as the one bed of the video.' };
   if (music === 'no') return { music: 'none', says: 'Music: none, as in the reference. A track is added only when the user gives a file of their own or asks for one.' };
+  if (measuredOnly(o.reading)) return { music: 'reference', says: KEPT_SAYS + ' Nobody listened to it: the measurement finds a steady pulse through the sound and the transcript finds no spoken words, so the soundtrack is kept as it is. ' + RIGHTS_SAYS };
   if (music !== 'yes') return { music: 'ask', says: 'Music: the reading cannot tell whether the reference has music (' + (music ?? 'no reading') + '). Ask the user, or run describe with the sound analysis; until then no music is planned.' };
   if (keepable(o.reading)) return { music: 'reference', says: KEPT_SAYS + ' ' + RIGHTS_SAYS };
   return { music: 'none', says: 'Music: the reference has music under spoken words (' + spokenKinds(o.reading).join(', ') + '), so its soundtrack cannot be kept without them. Ask the user for a music file of their own (popost video music own); without one the video has no separate music track.' };
@@ -176,7 +183,7 @@ const referenceProblem = (reading: Reading, asked: string | undefined): string |
   const spoken = spokenKinds(reading);
   if (spoken.length) return 'The reference speaks over its music (' + spoken.join(', ') + '): its soundtrack cannot be kept without its words, and they must not come into the new video. Plan the user\'s own file (--music own), or none.';
   if (reading.facts.music === 'no') return 'The reference has no music (' + reading.from + '): there is none to keep.';
-  if (reading.facts.music === 'yes' || asked?.trim()) return undefined;
+  if (reading.facts.music === 'yes' || measuredOnly(reading) || asked?.trim()) return undefined;
   return 'The reading cannot tell whether the reference has music (' + reading.facts.music + '): listen first (describe with the sound analysis), or record it on the user\'s words: --asked "<their words>".';
 };
 
@@ -190,7 +197,7 @@ export const departure = (music: MusicPlan['music'], reading: Reading | undefine
   if (music === 'own' || !reading) return undefined;
   if (music === 'reference') return referenceProblem(reading, asked);
   if (asked?.trim()) return undefined;
-  if (music === 'none' && keepable(reading)) return 'The reference has music (' + reading.from + '): its plan is one bed (video-sound.md, R2), its own music kept (--music reference) unless the user gives a file of their own. Record none only when the user said so: --asked "<their words>".';
+  if (music === 'none' && keepable(reading) && !measuredOnly(reading)) return 'The reference has music (' + reading.from + '): its plan is one bed (video-sound.md, R2), its own music kept (--music reference) unless the user gives a file of their own. Record none only when the user said so: --asked "<their words>".';
   return undefined;
 };
 

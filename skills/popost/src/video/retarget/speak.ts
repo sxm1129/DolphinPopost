@@ -13,7 +13,8 @@ import { withTempDir } from '../host';
 import { runFfmpegOk } from '../media/ffmpeg';
 import { toFrames } from '../speech/index';
 import type { Transcriber, Transcript } from '../speech/types';
-import { speechPrice } from '../voice/hosted';
+import { selectHostedVoice, speechPrice } from '../voice/hosted';
+import { wordTimesPlan, type WordTimesPlan } from '../voice/word-times';
 import { mixLines, mixPieces, speakLines, speaksHosted, type Speaker, type SpokenTime, type VoiceLine, type VoicePiece } from '../voice/index';
 import type { PriceItem } from '../wallet';
 import { targetFps } from './fps';
@@ -33,27 +34,49 @@ export const WORDS_FILE = 'assets/voice.words.json';
 
 export interface SpokenRetarget { result: RetargetOutput; lines: VoiceLine[]; words?: VoiceWords; notes: string[] }
 
-/** What a transcriber hears in the mixed voice, in project frames. undefined (with a note) when it fails: words are then estimated. */
-const hear = (rt: Runtime, voice: string, fps: number, transcriber: Transcriber, language: string | undefined, notes: string[]): Promise<Transcript | undefined> =>
+/** What a transcriber hears in a clip, in project frames. undefined (with a note) when it fails: words are then estimated. */
+const hear = (rt: Runtime, voice: string, fps: number, transcriber: Transcriber, language: string | undefined, notes: string[], what = 'The voice'): Promise<Transcript | undefined> =>
   withTempDir(rt, 'popost-video-voice-', async (dir) => {
     try {
       const wav = rt.path.join(dir, 'voice.wav');
       await runFfmpegOk(rt, ['-y', '-i', voice, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wav]);
       return toFrames(await transcriber.transcribe(wav, language), fps);
     } catch (e) {
-      notes.push('The voice could not be transcribed (' + (e instanceof Error ? e.message.split('\n')[0] : String(e)) + '); word times are spread evenly over each line.');
+      notes.push(what + ' could not be transcribed (' + (e instanceof Error ? e.message.split('\n')[0] : String(e)) + '); word times are spread evenly over ' + (what === 'The voice' ? 'each line.' : 'the line.'));
       return undefined;
     }
+  });
+
+const offsetWords = (words: readonly SpokenTime[], start: number, fps: number): SpokenWord[] =>
+  words.map((w) => {
+    const at = start + Math.round(w.start * fps);
+    return { text: w.text, start: at, end: Math.max(at + 1, start + Math.round(w.end * fps)), confidence: 1 };
   });
 
 /** The speaker's own word times as a transcript on the project's clock, when every spoken line has them. */
 const spokenTranscript = (lines: VoiceLine[], starts: number[], fps: number): Transcript | undefined => {
   const spoken = lines.map((l, i) => ({ l, start: starts[i] ?? 0 })).filter((x) => x.l.file);
   if (!spoken.length || spoken.some((x) => !x.l.words?.length)) return undefined;
-  return {
-    language: '', fps,
-    words: spoken.flatMap(({ l, start }) => (l.words ?? []).map((w) => ({ text: w.text, start: start + Math.round(w.start * fps), end: start + Math.max(Math.round(w.start * fps) + 1, Math.round(w.end * fps)), confidence: 1 }))),
-  };
+  return { language: '', fps, words: spoken.flatMap(({ l, start }) => offsetWords(l.words ?? [], start, fps)) };
+};
+
+/** Transcribes each unpadded spoken line clip on its own and maps its word frames back onto the project's clock. */
+const hearLines = async (rt: Runtime, lines: VoiceLine[], starts: number[], fps: number, transcriber: Transcriber, language: string | undefined, notes: string[]): Promise<{ transcript?: Transcript; failed: number }> => {
+  const words: SpokenWord[] = [];
+  let detected = '', failed = 0;
+  for (const [i, l] of lines.entries()) {
+    if (!l.file) continue;
+    const start = starts[i] ?? 0;
+    if (l.words?.length) {
+      words.push(...offsetWords(l.words, start, fps));
+      continue;
+    }
+    const heard = await hear(rt, l.file, fps, transcriber, language, notes, 'captions[' + i + ']');
+    if (!heard) { failed += 1; continue; }
+    if (!detected && heard.language) detected = heard.language;
+    for (const w of heard.words) words.push({ ...w, start: start + w.start, end: start + w.end });
+  }
+  return { ...(words.length ? { transcript: { language: detected, fps, words } } : {}), failed };
 };
 
 export interface SpeakOptions {
@@ -88,10 +111,31 @@ export const narrationOf = (plan: RetargetPlan, spoken: readonly string[]): Sent
 /** The takes a plan is spoken in: by its narration's sentences when it has them, else by its caption lines. */
 const takesOfPlan = (plan: RetargetPlan, spoken: readonly string[]): Take[] => takesOf(spoken, narrationOf(plan, spoken));
 
+/** Shared branch condition so quote estimation and execution always choose takes vs line-by-line identically. */
+const speaksInTakes = async (spoken: readonly string[], isTimed: () => boolean | Promise<boolean> | undefined): Promise<boolean> =>
+  spoken.some((l) => l.trim()) && Boolean(await isTimed());
+
 /** What speaking a plan costs with popost.ai (free quotes): nothing when a speaker of the user's own speaks its voice. */
-export const spokenPrice = (rt: Runtime, plan: RetargetPlan, dialogue: readonly number[] = []): Promise<PriceItem[]> =>
-  // popost.ai times its words, so it speaks the narration in takes (takes.ts): one price a take.
-  speaksHosted(rt, plan.voice) ? speechPrice(rt, takesOfPlan(plan, spokenLinesOf(plan, dialogue)).map((t) => t.text), plan.voice, plan.speed ?? 1) : Promise.resolve([]);
+export const spokenPrice = async (rt: Runtime, plan: RetargetPlan, dialogue: readonly number[] = []): Promise<PriceItem[]> => {
+  if (!speaksHosted(rt, plan.voice)) return [];
+  const spoken = spokenLinesOf(plan, dialogue);
+  if (!spoken.some((l) => l.trim())) return [];
+  // A voice that times its own words reads in takes; one without word times reads each line on its own.
+  const inTakes = await speaksInTakes(spoken, () => selectHostedVoice(rt, plan.voice).then((v) => v.wordTimes !== false));
+  const texts = inTakes ? takesOfPlan(plan, spoken).map((t) => t.text) : spoken;
+  return speechPrice(rt, texts, plan.voice, plan.speed ?? 1);
+};
+
+/**
+ * What a spoken plan costs and how its words are timed: the speech, and for a voice that gives no word times the
+ * hearing of it (voice/word-times.ts). `hear` false: no transcriber is given to speakRetarget.
+ */
+export const spokenCost = async (rt: Runtime, plan: RetargetPlan, dialogue: readonly number[] = [], o: { noWordTimes?: boolean } = {}): Promise<WordTimesPlan> => {
+  const speech = await spokenPrice(rt, plan, dialogue);
+  if (!speaksHosted(rt, plan.voice)) return { items: speech, hear: true };
+  const timing = await wordTimesPlan(rt, spokenLinesOf(plan, dialogue), plan.voice, { ...(o.noWordTimes ? { declined: true } : {}) });
+  return { ...timing, items: [...speech, ...timing.items] };
+};
 
 /**
  * A take as spoken: its clip, the words in it (seconds from its first sound), where its lines are, where the speaker
@@ -237,7 +281,7 @@ export const speakRetarget = async (rt: Runtime, o: SpeakOptions): Promise<Spoke
     if (!spokenLinesOf(plan, o.input.dialogue).some(line => line.trim())) throw new Error('AI video narration stays native. Fill without --speak; uploaded timbre is a video-model reference.');
   }
   // A speaker that times its words reads the narration in takes; one that does not says each line on its own.
-  if (o.speaker.timed?.(plan.voice) && spokenLinesOf(plan, o.input.dialogue).some((l) => l.trim())) return speakInTakes(rt, o);
+  if (await speaksInTakes(spokenLinesOf(plan, o.input.dialogue), () => o.speaker.timed?.(plan.voice))) return speakInTakes(rt, o);
   const notes: string[] = [];
   if (plan.narration?.some((t) => t.trim())) notes.push('"narration" is read only by a speaker that times its words (popost.ai): this speaker says each caption line on its own.');
   const fps = targetFps(measure.source.fps, o.input.fps);
@@ -261,9 +305,18 @@ export const speakRetarget = async (rt: Runtime, o: SpeakOptions): Promise<Spoke
   // The record that this voice is the one the engine spoke and mixed (project/check-sound.ts).
   await writeVoiceReceipt(rt, rt.path.join(o.outDir, VOICE_FILE), lines.filter((l) => l.file).length);
   const own = spokenTranscript(lines, result.timing.starts, fps);
-  const transcript = own ?? (o.transcriber ? await hear(rt, rt.path.join(o.outDir, VOICE_FILE), fps, o.transcriber, o.language, notes) : undefined);
+  const heard = own ? undefined : o.transcriber ? await hearLines(rt, lines, result.timing.starts, fps, o.transcriber, o.language, notes) : undefined;
+  const transcript = own ?? heard?.transcript;
+  const failed = heard?.failed ?? 0;
   const words = voiceWords({ lines: captions, starts: result.timing.starts, frames: lines.map((l) => l.frames), fps, ...(plan.say ? { say: plan.say } : {}), ...(transcript ? { transcript } : {}) });
   await rt.fs.writeFile(rt.path.join(o.outDir, WORDS_FILE), JSON.stringify({ fps: words.fps, tokens: words.tokens }, null, 1) + '\n');
-  notes.push(words.tokens.length + ' word times written to ' + WORDS_FILE + (words.estimated ? ' (estimated: no transcriber, so each line\'s time is shared evenly among its words).' : (own ? ' (the speaker\'s own word times).' : ' (from a transcript of the voice).')));
+  notes.push(
+    words.tokens.length + ' word times written to ' + WORDS_FILE +
+      (words.estimated
+        ? (failed ? ' (estimated: transcription failed, so each line\'s time is shared evenly among its words).' : ' (estimated: no transcriber, so each line\'s time is shared evenly among its words).')
+        : own
+          ? ' (the speaker\'s own word times).'
+          : ' (from a transcript of the voice' + (failed ? '; ' + failed + ' line(s) estimated' : '') + ').'),
+  );
   return { result, lines, words, notes };
 };

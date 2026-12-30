@@ -34,6 +34,10 @@ keep their previous behavior; an approved repair uses a separate project and doe
   background is not imitated by a fixed shape over a moving person ([video-overlays.md](video-overlays.md), "No fake
   matte"). An object the reference moves like a layer in an editor is composited from pictures, not asked of a video
   model ([video-motion.md](video-motion.md), "A layer move is composited").
+- **Something real on a designed page is generated, and you decide how.** A hand, or a product that turns, on a page of flat
+  colour and lettering is a clip under a drawn scene; a hand that works on the lettering is made together with it, after
+  the reference's own span: `popost video routes show` lists such shots with the method that suits each. Never draw a
+  hand or a real thing in code because it is free (step 3).
 - Before planning multiple generated clips of one scene, read [video-continuity.md](video-continuity.md). Plan action and audio handoffs before generation and inspect every actual cut after rendering.
 - Inputs first: before the first paid generation of a video, show the user everything that was prepared as the
   input of a model and wait for their yes. `popost video inputs show project --requests requests.json --lang <the
@@ -68,11 +72,12 @@ keep their previous behavior; an approved repair uses a separate project and doe
   separate` instead need the user's yes to their own price (`--agreed`). The
   `chargedCredits` each command prints is a quick check, not the count. Exit code 3 with `confirm` blocks the named
   operation without charging it; other items of a batch may already have been submitted or paid, so reconcile them.
-  Ask again only when its work/account/price is outside the agreement; otherwise continue within the remaining
-  allocation. Keep an Agent-side record of the authorization,
-  reservations and any covered repairs as [onboarding.md](onboarding.md#commission-budget-and-reuse) describes. `INSUFFICIENT_CREDITS`:
-  the balance is short; `popost account` shows it and where to add credits. Tell the user once that the video's
-  charges show as one line, "Task: <the title step 0 gave it>", with its items, on their popost.ai account page.
+  Ask again only when its work/account/price is outside the agreement. Continue when the price fits both the account
+  balance and the remaining allocation. Keep an Agent-side record of the authorization,
+  reservations and any covered repairs as [onboarding.md](onboarding.md#commission-budget-and-reuse) describes.
+  When a quote for new clips exceeds the account balance or submission returns `INSUFFICIENT_CREDITS`, follow
+  the [Skill's video balance rule](../SKILL.md#insufficient-balance-for-new-video-clips). Tell the user once that
+  the video's charges show as one line, "Task: <the title step 0 gave it>", with its items, on their popost.ai account page.
 - Model: clips on popost.ai are made with the platform's default model (`"default"` in `popost video generate
   --models`) unless the user names another. Leave `POPOST_VIDEO_MODEL` unset and choose no model by your own
   judgment (native speech, price, length or reference limits); name the model in the cost overview. When the default

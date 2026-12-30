@@ -175,7 +175,7 @@ describe('Deep audit Batch 4 security, cloud, and PaidGate regressions', () => {
       fs: {
         ...base.fs,
         writeFile: async (p: string, data: string | Uint8Array) => {
-          if (failWrites && p.endsWith('cloud.json.tmp')) throw new Error('disk full');
+          if (failWrites && /cloud\.json\.[^/\\]+\.tmp$/.test(p)) throw new Error('disk full');
           return base.fs.writeFile(p, data);
         },
       },

@@ -26,7 +26,7 @@ export interface Speaker {
    * True when the speaker times every word it says in `voice` (<out>.words.json): a narration is then spoken in takes,
    * several lines a call (retarget/takes.ts), and the lines are found in it by those times.
    */
-  timed?(voice?: string): boolean;
+  timed?(voice?: string): boolean | Promise<boolean>;
 }
 
 const VARIABLE = 'POPOST_TTS_CMD';
@@ -45,7 +45,7 @@ export const commandSpeaker = (rt: Runtime, wallet: Wallet = NOTHING()): Speaker
   const hosted = hostedSpeaker(rt, wallet);
   return {
     remote: (voice) => !custom || Boolean(voice?.startsWith('popost:')),
-    timed: (voice) => !custom || Boolean(voice?.startsWith('popost:')),
+    timed: (voice) => (!custom || voice?.startsWith('popost:') ? hosted.timed!(voice) : false),
     speak: async (text, out, opts = {}) => { await assertSeparateAudio(rt, rt.project?.dir); return !custom || opts.voice?.startsWith('popost:') ? hosted.speak(text, out, opts) : speakOwn(rt, custom, text, out, opts); },
   };
 };

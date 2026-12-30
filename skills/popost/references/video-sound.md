@@ -8,7 +8,10 @@ why and what to do.
 
 For any clip produced by an AI video model, that model makes all required speech, off-camera narration, music, ambience and effects together with the pictures. Follow the actual reference and brief in its prompt; do not ask the user to choose voice/music services, and never ask them to upload or record a voice: without one the clips keep the model's own voice. The only exceptions are the user's own choices: a voice they upload or name (a catalog voice, in their words) goes to the video model as the voice reference, music they upload is used directly, and music they ask to have generated is made as a separate track ([below](#generated-music)). A text-only request for narration, or a catalog voice you picked, is neither. A dedicated speech API field is not required for prompt-driven native dialogue.
 
-Across clips preserve one speaker, language, timbre and delivery; use a supported reference from the accepted take when possible. Complete words and synchronized cuts matter. Background music/effect continuity is best effort, not a delivery gate or a reason to ask for separate music. Missing audio, omissions and imperfect speech are model-output limitations to describe honestly. Preserve the generated file; do not automatically regenerate, replace the native voice, or mark the provider generation failed. Actual editing mistakes still need fixing. A review must report what was heard, never infer success from requested lines.
+Across clips preserve one speaker, language, timbre and delivery; use a supported reference from the accepted take when possible. Complete words and synchronized cuts matter. Background music/effect continuity is best effort, not a delivery gate or a reason to ask for separate music. For a strict replication where the user asks to keep the reference music and effects under new speech, follow
+[the separated reference stem workflow](video-replication.md#preserve-music-under-replaced-speech). Its single
+verified music track can continue under isolated native dialogue, with the clip's picture and speech still aligned.
+Missing audio, omissions and imperfect speech are model-output limitations to describe honestly. Preserve the generated file; do not automatically regenerate, replace the native voice, or mark the provider generation failed. Actual editing mistakes still need fixing. A review must report what was heard, never infer success from requested lines.
 
 Only one lead voice should be heard at a time. Native picture and audio use identical source trims and speed. Never overlay duplicate TTS on native speech. Separate synthesis tools below are for non-AI-video production; they are not additional setup steps for AI-generated clips. `clipMusic: "model-native"` is the standard generated soundtrack route and requires no exception confirmation.
 
@@ -94,8 +97,11 @@ silence. A speaking clip that comes back that way has a model-output limitation:
 
 Skip this section for AI-generated clips using their native soundtrack. Do not run music planning, music generation or voice selection as mandatory onboarding for those clips.
 
-Agree the music with the user in the cost overview at the end of step 1 (`video-step-1-read.md`), where they agree the budget,
-before any clip is made: say which music the video will have and that a file of their own replaces it. Then record it:
+Name the music in the cost overview at the end of step 1 (`video-step-1-read.md`), before any clip is made: say which
+music the video will have and that a file of their own replaces it. The reference's own music (`reference`) is the
+default where it has music and nobody speaks over it: it is free, needs no agreement, and is used when the user says
+nothing about music or cannot be asked; the delivery says once that it is the original's music. Only generated music
+needs the user's request and their yes to its price. Then record it:
 
 ```bash
 popost video music plan --project project --reading ref                 # prints what the reading proposes, free
@@ -108,14 +114,15 @@ popost video music plan --project project --music generated --style "<genre, moo
 
 - `--reading` is what describe wrote (its `sound.json`) or the template; without it the plan reads the template the
   project was filled from. Without `--music` the command prints the plan on record, or the proposal: `own` when a
-  file of the user's is in `assets/`; `reference` when the reference has music and nobody speaks over it (free);
+  file of the user's is in `assets/`; `reference` when the reference has music and nobody speaks over it (free; also when nobody listened but the measurement finds a steady pulse and the transcript finds no spoken words);
   `none` when it has none, or has it under spoken words (ask the user for a file of their own); `ask` when the reading cannot tell (ask the user, or run describe with
   the sound analysis).
 - `reference` keeps the reference's soundtrack whole: its music, effects and ambience, at the reference's timing (its
   breaks are its own). It is never possible where the reference has narration or on-camera lines: its old words must
-  not come into the new video, so the plan refuses it; plan the user's file there, or none. After the first
+  not come into the new video, so the plan refuses whole-track extraction. Where the user asks to preserve the music and effects under replacement
+speech, use the [separated reference stem workflow](video-replication.md#preserve-music-under-replaced-speech). After the first
   fill, `popost video replication sound <project> --reference <the reference video> --out <project>/assets/reference.wav
-  --given "<the user's words that agreed>"` takes it out and verifies it; write `"sound": "assets/reference.wav"`
+  [--given "<the user's words, when they said some>"]` takes it out and verifies it; write `"sound": "assets/reference.wav"`
   into the fill and fill again (`video-replication.md`). It is the original's music: say so once with the plan (the
   `show` line), so the user posts where that music may be used or gives a file of their own.
 - `none` where the reference's own music could be kept needs the user's own words: `--asked "<their words>"`.
@@ -262,7 +269,7 @@ screen recording, a designed scene, footage that was not generated). Nobody is a
 | The user | The AI clips speak with | The narration of the other spans speaks with |
 |---|---|---|
 | gave no voice (the default) | the model's own voice: the first clip of a speaker sets it, their later clips get it as the reference sound | a personal voice cloned from that speaker's speech in the clips |
-| named a catalog voice | that voice: its preview is the reference sound of every speaking clip of the speaker | that catalog voice |
+| named a catalog voice | that voice: its preview is the reference sound of every speaking clip of the speaker | a personal voice cloned from that speaker's speech in the clips (matching the model's rendered timbre and room tone; falls back to that catalog voice if cloning is not possible; used directly only when the speaker is in no AI clip) |
 | uploaded a voice | that voice: the upload is the reference sound | a personal voice cloned from the upload, with the user's statement (`--consent`) |
 
 Register the user's choice before any clip of the speaker is made:
@@ -278,14 +285,18 @@ In a mixed video whose AI clips speak, the order is fixed: the narration's voice
 
 1. Make the clips (`materials`).
 2. `popost video voice narrator project --speaker host --fallback default-female` makes the narration voice and
-   records it (`production/narration-voice.json`). The model's own voice is cloned from the speaker's speech in the
-   generated clips: the first clip's, joined with the spoken stretches of their next clips while it is under the 10 s a
-   good voice needs (a voice is made from as little as 3 s, with a note that 10 to 20 s gives a closer one). That voice is no real person's: the command makes the consent statement itself, for speech of the
-   project's own generated clips only. An upload needs the user's statement (`--consent`, as `voice create`); a catalog
-   voice the user named is used as it is. Before the clips are made it makes nothing (exit code 4: run it again once
-   they are). When the voice cannot be cloned (no account, under 3 s of the speaker speaking alone, the platform
-   refuses, no statement for an upload), it records the `--fallback` catalog voice with the reason: choose the one that
-   fits the speaker. Making a voice charges nothing; the new personal voice is listed by `voice list --scope mine`.
+   records it (`production/narration-voice.json`). Whether the AI clips use the model's own voice or a catalog voice the
+   user named as reference, the narration voice is cloned from the speaker's actual speech in the generated clips: the
+   first clip's, joined with the spoken stretches of their next clips while it is under the 10 s a good voice needs (a
+   voice is made from as little as 3 s, with a note that 10 to 20 s gives a closer one). Video models introduce timbre
+   and acoustic drift relative to studio catalog TTS, so cloning from the clips keeps AI and non-AI spans in one voice.
+   That speech was generated by a video model and is no real person's: the command makes the consent statement itself,
+   for speech of the project's own generated clips only. An upload needs the user's statement (`--consent`, as `voice
+   create`); a catalog voice for a speaker in no AI clip is used as it is. Before the clips are made it makes nothing
+   (exit code 4: run it again once they are). When the voice cannot be cloned (no account, under 3 s of the speaker
+   speaking alone, the platform refuses, no statement for an upload), it records the `--fallback` catalog voice (or the
+   user's named catalog voice automatically when there is one) with the reason: choose the one that fits the speaker.
+   Making a voice charges nothing; the new personal voice is listed by `voice list --scope mine`.
 3. Write `"voice": "speaker:host"` in the fill, and in the voice plan with the other inputs
    (`popost video inputs voice project --speaker host --voice speaker:host --fill fill.json`). Shown before the clips,
    it is the voice of host's clips, priced with the default voice; making it later asks nothing again.
@@ -338,15 +349,15 @@ popost video speech-check project                                     # prices p
 popost video speech-check project --confirm --max-credits <left>
 ```
 
-Never skip it. Each clip with a script is transcribed once (the user's own transcriber, or popost.ai's, priced
-first), and its measurement is written into its receipt as soon as it is made. A dropped connection, a timeout, a
+Never skip it. Each clip with a script is transcribed once (the user's own transcriber, the local one, or
+popost.ai's, priced first), and its measurement is written into its receipt as soon as it is made. A dropped connection, a timeout, a
 5xx or a failed upload is tried again by itself (three tries, 5 s and 20 s apart; the same sound finds its job again
 and is never paid twice). When a clip still fails, the command stops with exit code 2 and says which clips are
 `measured` and which are `left`: run the same command again; it prices and hears only the clips left. The captions,
 the mix and the checks of the cuts then follow the measured times. `popost video render` refuses a project that
 plays a speaking clip without a measurement of the clip as it is now (exit code 2, naming the clips and this
-command). When nothing can measure speech here (no account connected, no transcriber of your own) it is a warning
-instead: the render, `readback` (`clipSpeech`) and the delivery notes say the captions and the cuts follow the
+command). When nothing can measure speech here (no account connected or a balance that does not cover it, no
+local transcriber, no transcriber of your own) it is a warning instead, with the ways to measure it in its `fix`: the render, `readback` (`clipSpeech`) and the delivery notes say the captions and the cuts follow the
 asked slots. `render --draft` renders a project whose clips are not measured yet, as a draft to look at: it is never
 delivered (`compare` and `readback` say `deliverable: false`); render again without it once they are measured.
 

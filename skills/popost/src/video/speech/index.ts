@@ -1,10 +1,12 @@
 /**
  * Speech of a video: extract the sound, have a transcriber recognise it, keep the words in source frames.
- * With a connected popost.ai account the transcriber is popost.ai's (hosted.ts), paid in credits that the command
- * prices first and spends only with --confirm --max-credits N. A transcriber of the user's own goes first when it is
- * set: a command named by POPOST_ASR_CMD, called as: <command> <audio.wav> <out.json> [language]
+ * Which transcriber hears, in this order: one of the user's own, a command named by POPOST_ASR_CMD, called as
+ *   <command> <audio.wav> <out.json> [language]
  *   out.json  { "language": "zh", "words": [{ "text": "...", "start": 1.02, "end": 1.16, "confidence": 0.99 }] }
- * with times in seconds. skills/popost/tools/video/asr-faster-whisper is one such command for the development loop.
+ * with times in seconds; then the local transcriber, when `popost video transcriber prepare` put it on this machine
+ * (local.ts: the same contract, no account, nothing sent); then popost.ai's with a connected account (hosted.ts), paid
+ * in credits that the command prices first and spends only with --confirm --max-credits N. With none of them speech
+ * is simply not read. popost.ai's is the one a new user gets and the recommended one: it needs nothing installed.
  */
 import type { Runtime } from '../../runtime';
 import { toolCommand, withTempDir } from '../host';
@@ -14,6 +16,7 @@ import type { OnStage } from '../progress';
 import { runTool, ToolError } from '../tool';
 import type { Wallet } from '../wallet';
 import { hasHostedTranscription, hostedTranscriber } from './hosted';
+import { localState, localTranscriber, PREPARE } from './local';
 import type { Phrase, RawTranscript, SpokenWord, Transcriber, Transcript } from './types';
 
 export type { Phrase, RawTranscript, SpokenWord, Transcriber, Transcript } from './types';
@@ -23,17 +26,25 @@ const VARIABLE = 'POPOST_ASR_CMD';
 const isRaw = (v: unknown): v is RawTranscript =>
   typeof v === 'object' && v !== null && typeof (v as RawTranscript).language === 'string' && Array.isArray((v as RawTranscript).words);
 
-/** Which transcriber a command gets: the user's own (POPOST_ASR_CMD), else popost.ai's with an account, else none. */
-export const transcriberKind = (rt: Runtime): 'own' | 'hosted' | undefined =>
-  toolCommand(rt, VARIABLE) ? 'own' : hasHostedTranscription(rt) ? 'hosted' : undefined;
+export type TranscriberKind = 'own' | 'local' | 'hosted';
+
+/** Which transcriber a command gets: the user's own (POPOST_ASR_CMD), else the prepared local one, else popost.ai's with an account, else none. */
+export const transcriberKind = async (rt: Runtime): Promise<TranscriberKind | undefined> =>
+  toolCommand(rt, VARIABLE) ? 'own' : (await localState(rt)) ? 'local' : hasHostedTranscription(rt) ? 'hosted' : undefined;
+
+/** A transcriber that costs nothing here: the user's own, or the local one. Only popost.ai's is priced. */
+export const hearsFree = (kind: TranscriberKind | undefined): boolean => kind === 'own' || kind === 'local';
+
+/** Who heard, as results name it. */
+export const HEARD_BY: Readonly<Record<TranscriberKind, string>> = { own: VARIABLE, local: 'local', hosted: 'popost.ai' };
 
 /**
- * The transcriber behind POPOST_ASR_CMD when the user set it; else popost.ai's for a connected account, paying within
- * `wallet` (nothing without one); else undefined (speech is then simply not read). The transcriber runs its command
+ * The transcriber of a command, in the order of transcriberKind; popost.ai's pays within `wallet` (nothing without
+ * one). Undefined with none (speech is then simply not read). A transcriber of the user's own runs its command
  * through `rt`, the runtime of the command that asked for it.
  */
-export const commandTranscriber = (rt: Runtime, wallet?: Wallet): Transcriber | undefined => {
-  if (!toolCommand(rt, VARIABLE)) return hostedTranscriber(rt, wallet);
+export const commandTranscriber = async (rt: Runtime, wallet?: Wallet): Promise<Transcriber | undefined> => {
+  if (!toolCommand(rt, VARIABLE)) return (await localTranscriber(rt)) ?? hostedTranscriber(rt, wallet);
   return {
     transcribe: (file, language) =>
       withTempDir(rt, 'popost-video-asr-', async (dir) => {
@@ -47,11 +58,11 @@ export const commandTranscriber = (rt: Runtime, wallet?: Wallet): Transcriber | 
 };
 
 /** Why there is no transcriber, for "leftOut" and errors. */
-export const NO_TRANSCRIBER = 'no popost.ai account is connected and ' + VARIABLE + ' is not set';
+export const NO_TRANSCRIBER = 'no popost.ai account is connected, the local transcriber is not prepared and ' + VARIABLE + ' is not set';
 /** How to get one: the hosted route first. */
 export const TRANSCRIBER_HINT =
-  'connect a popost.ai account with popost auth login (recommended: transcription then needs no local tool; it is priced first and charged only with --confirm --max-credits N), or set ' +
-  VARIABLE + ' to a transcriber of your own (skills/popost/tools/video/asr-faster-whisper explains one way)';
+  'connect a popost.ai account with popost auth login (recommended: transcription then needs nothing installed; it is priced first and charged only with --confirm --max-credits N), or run ' +
+  PREPARE + ' once (the local transcriber: no account and no charge, a download of about 1 GB), or set ' + VARIABLE + ' to a transcriber of your own';
 
 const CJK = /[\u{3040}-\u{30ff}\u{3400}-\u{9fff}\u{ac00}-\u{d7af}]/u;
 

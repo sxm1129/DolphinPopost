@@ -27,11 +27,11 @@ import { planMessages, planRules } from '../plan/prompt';
 import { pictureUrl } from '../scene/pictures';
 import { roughTokens } from '../describe/index';
 import { reflowMeasure, retarget, type RetargetPlan } from '../retarget/index';
-import { speakRetarget, spokenLinesOf, spokenPrice, VOICE_FILE, WORDS_FILE } from '../retarget/speak';
+import { speakRetarget, spokenCost, spokenLinesOf, VOICE_FILE, WORDS_FILE } from '../retarget/speak';
 import { clipFacts } from '../retarget/clips';
 import { writtenProject } from '../retarget/speech-lengths';
 import { transcriptionPrice } from '../speech/hosted';
-import { commandTranscriber, NO_TRANSCRIBER, transcriberKind } from '../speech/index';
+import { commandTranscriber, hearsFree, NO_TRANSCRIBER, transcriberKind } from '../speech/index';
 import { keptFor } from '../eval/readback-run';
 import { deliveryFor, draftOf, recordLook, unseenOf, type Delivery } from '../render/record';
 import { speechGate, type SpeechGate } from '../sound/speech-gate';
@@ -52,7 +52,7 @@ import { FIT_TEMPO, fitTempoOf, looping } from './loop-shared';
 import { briefOf } from './make';
 import { materials } from './materials';
 import { briefTitle, captionTitle, command, userPath, VideoCommandError, type Commands } from './shared';
-import { templateCommands, VOICE_ASKED } from './template';
+import { NO_WORD_TIMES, templateCommands, VOICE_ASKED } from './template';
 import { speechIn } from './speech-kind';
 import { factsOfSpeech, kindRanges } from '../describe/speech-kind';
 import { soundProblems } from '../music/provenance';
@@ -61,7 +61,7 @@ import { sourceBeats } from '../template/structure';
 
 const TEMPLATE: PositionalSpec = { name: 'template-dir', help: 'a directory written by template save' };
 const TTS_HINT = 'connect a popost.ai account with popost auth login (recommended: popost: voices need no local tool; they are priced first and charged only with --confirm --max-credits N), or set POPOST_TTS_CMD to a speaker of your own (skills/popost/tools/video/ has examples)';
-const OCR_HINT = 'set POPOST_OCR_CMD (skills/popost/tools/video/ocr-rapidocr/ocr.py explains one way)';
+const OCR_HINT = 'set POPOST_OCR_CMD to a text reader of your own: a command called as <command> <list.json> <out.json> (references/video-tools.md)';
 
 const errorsIn = (problems: readonly Problem[]): number => problems.filter((p) => p.level === 'error').length;
 const optionalJson = <T>(rt: Runtime, file: string): Promise<T | undefined> => rt.fs.readText(file).then((t) => JSON.parse(t) as T, () => undefined);
@@ -224,6 +224,7 @@ const retargetCommand = command(
       { flag: '--keep-pauses', kind: 'flag', help: 'with --speak: preserve long silent reference holds between phrases' },
       FIT_TEMPO,
       { flag: '--language', help: 'what the voice speaks, such as zh, for the transcriber that times its words when the voice gives no word times' },
+      NO_WORD_TIMES,
       ...CREDIT_OPTIONS,
     ],
   },
@@ -267,12 +268,13 @@ const retargetCommand = command(
     }
     // The lines a popost.ai voice speaks are priced before anything is written: without --confirm the price is all there is.
     if (args.flag('speak') && speaksHosted(rt, given.voice)) await holdVoice(rt, outDir, args.req('out'), args.flag('confirm'), { ...(written.voice ? { voice: written.voice } : {}), lines: spokenLinesOf(given, dialogue) });
-    const wallet = args.flag('speak') ? await walletFor(rt, args, await spokenPrice(rt, given, dialogue)) : undefined;
+    const cost = args.flag('speak') ? await spokenCost(rt, given, dialogue, { noWordTimes: args.flag('no-word-times') }) : undefined;
+    const wallet = cost ? await walletFor(rt, args, cost.items) : undefined;
     await rt.fs.mkdir(outDir);
     if (askedVoice && speech && !factsOfSpeech(speech).kinds.includes('narration') && voiceWanted(given, { speak: args.flag('speak') }).length) await recordVoiceAsked(rt, outDir, askedVoice);
     const speaker = args.flag('speak') ? commandSpeaker(rt, wallet) : undefined;
     if (args.flag('speak') && !speaker) throw new VideoCommandError('--speak needs a speaker: ' + TTS_HINT + '.');
-    const transcriber = commandTranscriber(rt, wallet);
+    const transcriber = cost?.hear === false ? undefined : await commandTranscriber(rt, wallet);
     const language = args.string('language');
     const spoken = speaker ? await speakRetarget(rt, { input: { ...reference, plan: given }, outDir, speaker, ...(transcriber ? { transcriber } : {}), ...(language ? { language } : {}), ...(args.flag('keep-length') ? { hold: true } : {}), ...(args.flag('keep-pauses') ? { keepPauses: true } : {}), ...(fitTempo ? { fitTempo } : {}) }) : undefined;
     const r = spoken ? spoken.result : first;
@@ -292,7 +294,7 @@ const retargetCommand = command(
       written: ['video.json', 'reference.measure.json', ...(spoken ? [VOICE_FILE, WORDS_FILE, 'assets/voice/'] : [])],
       segments: r.project.segments.length, tracks: r.project.tracks.length,
       ...(spoken ? { spoken: { lines: spoken.lines.filter((l) => l.file).length, seconds: Number((spoken.lines.reduce((n, l) => n + l.frames, 0) / fps).toFixed(1)) } } : {}),
-      problems: r.problems, notes: [...(spoken ? [...spoken.notes, ...voiced.notes] : []), ...r.notes], chargedCredits: wallet?.spent ?? 0, next: 'popost video check ' + outDir,
+      problems: r.problems, notes: [...(spoken ? [...spoken.notes, ...voiced.notes, ...(cost?.note ? [cost.note] : [])] : []), ...r.notes], chargedCredits: wallet?.spent ?? 0, next: 'popost video check ' + outDir,
     });
   },
   (args) => args.string('out'),
@@ -345,9 +347,9 @@ const readbackCommand = command(
     // The language the clips' receipts name, so that this and speech-check --final share one kept transcript.
     const language = args.string('language') ?? script?.languages[0];
     // popost.ai hears only a project that speaks, priced first (a kept transcript of the same sound is free).
-    const kind = args.flag('no-speech') ? undefined : transcriberKind(rt);
+    const kind = args.flag('no-speech') ? undefined : await transcriberKind(rt);
     const wallet = kind === 'hosted' && speaks ? await walletFor(rt, args, await transcriptionPrice(rt, video, 'the voice of the render', keptFor(rt, dir, language))) : undefined;
-    const transcriber = kind === 'own' || wallet ? commandTranscriber(rt, wallet) : undefined;
+    const transcriber = hearsFree(kind) || wallet ? await commandTranscriber(rt, wallet) : undefined;
     const { text, transcript, contrast, took } = await runReadback(rt, { dir, video, resolved: page.resolved, reader, ...(transcriber ? { transcriber } : {}), ...(language ? { language } : {}), write: (line) => rt.stderr(line + '\n') });
     const planned = await optionalJson<RetargetPlan>(rt, rt.path.join(dir, 'plan.json'));
     const read = readback(page.resolved, text, { contrast, ...(transcript && voiced ? { transcript, spokenTrack: 'captions', ...(planned?.say ? { say: planned.say } : {}) } : {}) });
@@ -409,7 +411,7 @@ const lookLike = async (rt: Runtime, video: string, typed: string, out: string):
   printJson(rt, {
     ok: true, video, like, dir: out, scale: r.scale,
     pictures: r.sheets.map((s) => ({ file: s.file, frames: s.frames.length, from: s.seconds[0] ?? 0, to: s.seconds[s.seconds.length - 1] ?? 0 })),
-    ...reviewFields(delivery, 'Hold each against the reference\'s picture of the same name in ' + like + ' (shots/NN-frames.jpg, transitions/NN.jpg, opening.jpg): the same frames, the same effects, each effect as visible as there? An effect, motion or transition the reference has and yours lacks or hides is fixed, not noted. Open a reference picture again only for a detail your notes lack. After a fix, look only at what the new render drew anew (its next names popost video look <render> --unseen) and at the worst shots of its compare: every picture opened is sent to the model.'),
+    ...reviewFields(delivery, 'Hold each against the reference\'s picture of the same name in ' + like + ' (shots/NN-frames.jpg, shots/NN-part-PP.jpg, transitions/NN.jpg, opening.jpg): the same frames, the same effects, each effect as visible as there? An effect, motion or transition the reference has and yours lacks or hides is fixed, not noted. Open a reference picture again only for a detail your notes lack. After a fix, look only at what the new render drew anew (its next names popost video look <render> --unseen) and at the worst shots of its compare: every picture opened is sent to the model.'),
     ...(r.notes.length ? { notes: r.notes } : {}),
   });
 };

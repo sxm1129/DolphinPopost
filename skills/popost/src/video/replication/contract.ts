@@ -128,7 +128,8 @@ export const contractSchema = z.strictObject({
     issue(['audio', 'userOverride'], 'Changing speech presence needs the explicit user instruction and user evidence.');
   if (v.audio.narration === 'requested' && !explicitSpeechOverride(v.audio.userOverride))
     issue(['audio', 'userOverride'], 'Requested narration needs the explicit speech instruction and user evidence.');
-  if (v.audio.music && v.audio.music !== 'none' && !v.audio.musicEvidence?.some(e => e.kind === 'user'))
+  // Generated music is the user's request; the reference's own soundtrack is kept by default and needs a record of why.
+  if (v.audio.music && v.audio.music !== 'none' && !v.audio.musicEvidence?.some(e => e.kind === 'user' || v.audio.music === 'preserve'))
     issue(['audio', 'musicEvidence'], 'A separate soundtrack needs explicit user music approval evidence.');
   if (v.audio.music === 'preserve' && !v.audio.sourceRoles.includes('music'))
     issue(['audio', 'music'], 'Preserved music must be an observed source audio role.');

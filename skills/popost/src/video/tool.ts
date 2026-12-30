@@ -42,7 +42,7 @@ export const toolEnv = (rt: Runtime, threads?: number): Record<string, string> =
  */
 export const runTool = async (rt: Runtime, variable: string, what: string, args: readonly string[], o: { threads?: number } = {}): Promise<void> => {
   const words = toolCommand(rt, variable);
-  if (!words) throw new ToolError(what + ' is not set up: set ' + variable + ' to a tool of yours; skills/popost/tools/video/ has examples.');
+  if (!words) throw new ToolError(what + ' is not set up: set ' + variable + ' to a tool of yours (references/video-tools.md says how it is called).');
   const r = await programsOf(rt).run([...words, ...args], { onStdout: () => undefined, env: toolEnv(rt, o.threads), lowPriority: true }).catch((e: unknown) => {
     throw new ToolError(what + ' could not be started (' + (e instanceof Error ? e.message : String(e)) + '). Check ' + variable + '.');
   });

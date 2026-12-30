@@ -61,9 +61,9 @@ too). `scene check` also warns when a scene is far emptier than its reference sh
 densely) and when a scene or a caption shows the reference's own words or figures (say what your sources say instead).
 
 `sfx place` lays the sound effects on what moves: the cues the scenes declare, the transitions no cue marks, and the
-caption reveals the reference sounds. `template fill` writes `video.json` anew and drops them, so it runs after every
-fill, as here. It follows the reading: where the reference has no effects, or nobody listened, it places nothing and
-says why (`--asked "<the user's words>"` only when the user asked for effects). Where the reading names effects and the
+caption reveals the reference sounds. `template fill` writes `video.json` anew and places them again by itself (its `effects`),
+so one run is enough. It follows the reading: where the reference has no effects it places nothing and
+says why; where nobody listened it sounds the cues and transitions only (`--asked "<the user's words>"` only when the user asked for effects). Where the reading names effects and the
 user wants the re-make to sound like the reference, cut its own effect sounds first (`popost video sfx extract project
 --reference reference.mp4 --reading ref`) and place with `--prefer reference`: for the user's own re-make only. It
 prints each effect (`effects`: where it meets its picture, its cue and sound) and what it left out (`skippedBy`). Busier than the reference: run

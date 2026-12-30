@@ -14,9 +14,10 @@ export const SOUND_FORMAT = 'popost-video-sound';
 
 /**
  * Why there is, or is not, a listener's reading: done; the video has no sound; --no-sound-analysis; no account is
- * connected; the platform does not offer it (an older server); the sound is longer than it takes; it failed.
+ * connected; the account's balance does not cover it; the platform does not offer it (an older server); the sound is
+ * longer than it takes; it failed.
  */
-export type AnalysisStatus = 'done' | 'silent' | 'skipped' | 'no-account' | 'unavailable' | 'too-long' | 'failed';
+export type AnalysisStatus = 'done' | 'silent' | 'skipped' | 'no-account' | 'no-credits' | 'unavailable' | 'too-long' | 'failed';
 
 export interface SoundAnalysisRecord { status: AnalysisStatus; why?: string; id?: string; chargedCredits?: number; result?: SoundAnalysisResult }
 
@@ -72,6 +73,7 @@ export const CUTS_FOLLOW = { timesChance: 2, share: 0.5 } as const;
 const WHY: Readonly<Record<Exclude<AnalysisStatus, 'done' | 'silent'>, string>> = {
   skipped: 'the sound analysis was skipped (--no-sound-analysis)',
   'no-account': 'no popost.ai account is connected, so nobody listened (popost auth login)',
+  'no-credits': 'the balance of the popost.ai account does not cover the sound analysis, so nobody listened',
   unavailable: 'this popost.ai server does not offer the sound analysis',
   'too-long': 'the sound is longer than the sound analysis takes',
   failed: 'the sound analysis failed',
@@ -86,10 +88,11 @@ export const planOf = (f: Omit<SoundFacts, 'plan'>, status: AnalysisStatus): Sou
   const breaks = music === 'bed' ? breaksSays(f.musicBreaks ?? [], f.dipsUnderSpeech) : undefined;
   if (breaks) says.push(breaks);
   else if (music === 'none') says.push('Music: none, the reference has none. A music track is added only when the user gives a file of their own or asks for one.');
-  else says.push('Music: not known (' + (status === 'done' ? 'the listener could not tell' : WHY[status as keyof typeof WHY] ?? 'nobody listened') + (f.music === 'likely' ? '; the measurement finds a steady pulse, which is most often music' : '') + '). Ask the user, or run describe with the sound analysis; until then no music is planned.');
+  else if (f.music === 'likely') says.push('Music: most likely there (' + (WHY[status as keyof typeof WHY] ?? 'nobody listened') + ', but the measurement finds a steady pulse through the sound). Unless the reference has narration or people speaking to the camera, the re-make keeps the reference\'s own soundtrack as its one bed: this is the default, it is free and needs no agreement. Once the speech kind is known, run popost video music plan --project <project> --reading <this directory> and do what it says (video-sound.md). A video delivered silent here is a mistake unless the user asked for silence.');
+  else says.push('Music: not known (' + (status === 'done' ? 'the listener could not tell' : WHY[status as keyof typeof WHY] ?? 'nobody listened') + '). Ask the user, or run describe with the sound analysis; until then no music is planned.');
   says.push(f.sfx === 'yes' ? 'Effects: the reference has sound effects on its actions (' + f.effects.length + ' named): place effects on the re-make\'s own events (popost video sfx place).'
     : f.sfx === 'no' ? 'Effects: none heard in the reference: none are added unless the user asks.'
-      : 'Effects: not known; none are added unless the user asks or the reference is listened to.');
+      : 'Effects: not known (nobody listened). The re-make sounds its own events all the same: after the fill, run popost video sfx place <project> (free): it puts effects on the cues the scenes declare and on the transitions. Do not leave it out because the reference\'s effects are unknown; only the caption reveals stay silent.');
   says.push(f.ambience === 'yes' ? 'Ambience: the reference has the sound of its places' + (f.ambienceWhat ? ' (' + f.ambienceWhat + ')' : '') + ': clips that show a place keep theirs ("sound": "ambience").'
     : f.ambience === 'no' ? 'Ambience: none in the reference: clips under narration are made silent ("sound": "silent") unless their sound is wanted.'
       : 'Ambience: not known.');
@@ -152,7 +155,12 @@ export const factsWithBreaks = (file: SoundFile): SoundFacts => {
  * with speech, the dips are taken out of the music breaks and counted, the silences stay, and the plan says so. Facts
  * without dips are returned as they are.
  */
+const KEEP_UNHEARD = 'Music: one bed under the whole video, the reference\'s own soundtrack kept as it is. Nobody listened to it, but the measurement finds a steady pulse through the sound and the transcript finds no spoken words, which is enough to keep it. The user\'s own file goes first when they gave one (popost video music own). Record it: popost video music plan --project <project> --reading <this directory> --music reference; after the first fill, popost video replication sound takes it out (video-sound.md). It is the original\'s music: say so once in the delivery, so the user posts where that music may be used.';
 export const factsUnderSpeech = (f: SoundFacts, kinds: readonly string[] | undefined): SoundFacts => {
+  // Nobody listened, a steady pulse was measured, and the confirmed transcript has no spoken words: the reference's own
+  // soundtrack can be kept as the bed without a listener, and the plan says what to run instead of asking.
+  if (kinds !== undefined && !kinds.includes('unknown') && !speaks(kinds) && f.music === 'likely' && f.plan.music === 'ask')
+    return { ...f, plan: { ...f.plan, music: 'bed', says: [KEEP_UNHEARD, ...f.plan.says.slice(1)] } };
   const dips = (f.musicBreaks ?? []).filter((b) => b.kind === 'dip').length;
   if (!speaks(kinds) || !dips) return f;
   const kept = (f.musicBreaks ?? []).filter((b) => b.kind !== 'dip');

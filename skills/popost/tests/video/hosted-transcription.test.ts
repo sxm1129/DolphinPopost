@@ -22,14 +22,14 @@ const setup = (env: Record<string, string> = {}, o: FakeOptions = {}) => {
 };
 
 describe('which transcriber', () => {
-  it('is popost.ai by default with a connected account, one of your own when POPOST_ASR_CMD is set, none without either', () => {
+  it('is popost.ai by default with a connected account, one of your own when POPOST_ASR_CMD is set, none without either', async () => {
     const none = createTestRuntime({ env: {} });
-    expect([transcriberKind(none), commandTranscriber(none)]).toEqual([undefined, undefined]);
+    expect([await transcriberKind(none), await commandTranscriber(none)]).toEqual([undefined, undefined]);
     const connected = createTestRuntime({ env: ENV });
-    expect(transcriberKind(connected)).toBe('hosted');
-    expect(commandTranscriber(connected)).toBeDefined();
-    expect(transcriberKind(createTestRuntime({ env: { ...ENV, POPOST_ASR_CMD: 'my-asr' } }))).toBe('own');
-    expect(transcriberKind(createTestRuntime({ env: { POPOST_ASR_CMD: 'my-asr' } }))).toBe('own');
+    expect(await transcriberKind(connected)).toBe('hosted');
+    expect(await commandTranscriber(connected)).toBeDefined();
+    expect(await transcriberKind(createTestRuntime({ env: { ...ENV, POPOST_ASR_CMD: 'my-asr' } }))).toBe('own');
+    expect(await transcriberKind(createTestRuntime({ env: { POPOST_ASR_CMD: 'my-asr' } }))).toBe('own');
   });
 
   it('keeps the local command first when POPOST_ASR_CMD is set, with an account connected too', async () => {
@@ -41,7 +41,7 @@ describe('which transcriber', () => {
       return { code: 0, stdout: new Uint8Array(), stderr: '' };
     } } };
     await local.fs.writeFile('/work/a.wav', wav());
-    expect(await commandTranscriber(local)?.transcribe('/work/a.wav')).toEqual({ language: 'en', words: [] });
+    expect(await (await commandTranscriber(local))?.transcribe('/work/a.wav')).toEqual({ language: 'en', words: [] });
     expect(argv[0]?.slice(0, 2)).toEqual(['my-asr', '--fast']);
     expect(platform.sent).toHaveLength(0);
   });
@@ -66,7 +66,7 @@ describe('the hosted transcriber', () => {
   it('prices, uploads the plain WAV to the signed address and runs within the budget', async () => {
     const { rt, platform } = setup();
     await rt.fs.writeFile('/work/audio.wav', wav({ seconds: 12, list: true }));
-    const raw = await commandTranscriber(rt, new Wallet(5))!.transcribe('/work/audio.wav', 'zh');
+    const raw = await (await commandTranscriber(rt, new Wallet(5)))!.transcribe('/work/audio.wav', 'zh');
     expect(platform.paths()).toEqual(['POST /transcriptions/quote', 'POST /transcriptions', 'POST /transcriptions/t-1/run']);
     expect(platform.sent[0]?.body).toEqual({ seconds: 12 });
     expect(platform.sent[1]?.body).toMatchObject({ sizeBytes: 44 + 12 * 32000, language: 'zh' });
