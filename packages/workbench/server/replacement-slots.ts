@@ -182,7 +182,10 @@ export function detachDeletedAssetFromRecipe(job: JobRecord, assetId: string): R
   return changed ? next : null;
 }
 
-export function clearRecipeBoxes(recipe: ReplicationRecipe | null | undefined): ReplicationRecipe | undefined {
+export function clearRecipeBoxes(
+  recipe: ReplicationRecipe | null | undefined,
+  options: { clearShotPolicies?: boolean } = {},
+): ReplicationRecipe | undefined {
   if (!recipe) return undefined;
   let changed = false;
   const next = structuredClone(recipe);
@@ -195,6 +198,10 @@ export function clearRecipeBoxes(recipe: ReplicationRecipe | null | undefined): 
       delete layer.editBox;
       changed = true;
     }
+  }
+  if (options.clearShotPolicies && next.shotPolicies?.length) {
+    delete next.shotPolicies;
+    changed = true;
   }
   return changed ? next : recipe;
 }

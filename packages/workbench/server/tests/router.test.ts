@@ -2896,4 +2896,267 @@ describe('Workbench HTTP Router security & API invariants', () => {
     expect(up.job.recipe?.layers.find((l) => l.id === 'layer-person-1')?.refAssetIds).toEqual([up.asset.id]);
     expect(up.job.recipe?.layers.find((l) => l.id === 'layer-product-1')?.refAssetIds).toEqual([]);
   });
+
+  it('[Batch 4][P1-24] clears stale shotPolicies only when ref_video is replaced, preserving them on unrelated uploads', async () => {
+    const { createRecipeForPreset } = await import('../../shared/recipe.ts');
+    const h = await startHarness({ withDecoder: true });
+    const recipe = createRecipeForPreset('portrait_swap');
+    recipe.captionErase.boxes = [];
+    recipe.shotPolicies = [
+      { shotIndex: 0, policy: 'keep_original' },
+      { shotIndex: 1, policy: 'local_edit' },
+    ];
+    const created = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Shot policies ref_video replace',
+          anchorStrategy: 'source_edit',
+          editTarget: 'person',
+          voiceMode: 'native_host',
+          recipe,
+        }),
+      })
+    ).json()) as { job: { id: string } };
+    const jobId = created.job.id;
+
+    // Seed unrelated asset uploads first -> shotPolicies MUST survive
+    const imgUp = await fetch(`${h.baseUrl}/api/jobs/${jobId}/upload?role=person_image&filename=face.png`, {
+      method: 'POST',
+      body: Buffer.from('PNG_DATA'),
+    });
+    expect(imgUp.status).toBe(200);
+    expect(h.db.getJob(jobId)?.recipe?.shotPolicies).toEqual(recipe.shotPolicies);
+
+    const brollUp = await fetch(`${h.baseUrl}/api/jobs/${jobId}/upload?role=broll_video&filename=broll.mp4`, {
+      method: 'POST',
+      body: Buffer.from('BROLL_DATA'),
+    });
+    expect(brollUp.status).toBe(200);
+    expect(h.db.getJob(jobId)?.recipe?.shotPolicies).toEqual(recipe.shotPolicies);
+
+    const audioUp = await fetch(`${h.baseUrl}/api/jobs/${jobId}/upload?role=ref_audio&filename=voice.wav`, {
+      method: 'POST',
+      body: Buffer.from('WAV_DATA'),
+    });
+    expect(audioUp.status).toBe(200);
+    expect(h.db.getJob(jobId)?.recipe?.shotPolicies).toEqual(recipe.shotPolicies);
+
+    // Seed plan/estimate/result + boxes to verify full invalidation on ref_video replacement
+    const withBoxes = structuredClone(h.db.getJob(jobId)!.recipe!);
+    withBoxes.captionErase.boxes = [
+      { id: 'c1', role: 'caption', startFrame: 0, endFrame: 12, rect: [0.1, 0.8, 0.8, 0.1], text: 'hi', erase: true },
+    ];
+    h.db.updateJob(jobId, {
+      recipe: withBoxes,
+      status: 'awaiting_confirm',
+      stage: 'plan',
+      plan: {
+        planVersion: 'v-old',
+        referenceDurationSec: 5,
+        shotCount: 2,
+        hasSplitScreen: false,
+        beats: [],
+        anchorPrompt: '',
+        shots: [{ id: 's1', kind: 'host_talk', seconds: 5, aspect: '9:16', prompt: 'p' }],
+      },
+      estimate: { currency: 'CNY', totalCny: 1, omittedCosts: [], items: [] },
+      result: { outputMp4Url: '/old.mp4' },
+    });
+
+    const refUp = await fetch(`${h.baseUrl}/api/jobs/${jobId}/upload?role=ref_video&filename=new-ref.mp4`, {
+      method: 'POST',
+      body: Buffer.from('NEW_REF_VIDEO'),
+    });
+    expect(refUp.status).toBe(200);
+    const refJson = (await refUp.json()) as {
+      job: {
+        status: string;
+        stage: string;
+        plan: unknown;
+        estimate: unknown;
+        result: unknown;
+        recipe?: { shotPolicies?: unknown; captionErase: { boxes: unknown[] } };
+      };
+    };
+    expect(refJson.job.recipe?.shotPolicies).toBeUndefined();
+    expect(refJson.job.recipe?.captionErase.boxes).toEqual([]);
+    expect(refJson.job.plan).toBeNull();
+    expect(refJson.job.estimate).toBeNull();
+    expect(refJson.job.result).toBeNull();
+    expect(refJson.job.status).toBe('draft');
+    expect(refJson.job.stage).toBe('upload');
+    expect(h.db.getJob(jobId)?.recipe?.shotPolicies).toBeUndefined();
+  });
+
+  it('[Batch 4][P1-25] clears final deliverables and reverts completed status when captionErase boxes change', async () => {
+    const { createRecipeForPreset } = await import('../../shared/recipe.ts');
+    const { sourceEditPlan } = await import('../source-edit.ts');
+    const { selectionContext } = await import('../../shared/types.ts');
+    const h = await startHarness();
+    const recipe = createRecipeForPreset('portrait_swap');
+    recipe.captionErase.enabled = true;
+    recipe.captionErase.boxes = [
+      { id: 'cue-1', role: 'caption', startFrame: 0, endFrame: 12, rect: [0.1, 0.8, 0.8, 0.1], text: 'hi', erase: true },
+    ];
+    const created = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Caption erase completed invalidation',
+          anchorStrategy: 'source_edit',
+          editTarget: 'person',
+          voiceMode: 'native_host',
+          recipe,
+        }),
+      })
+    ).json()) as { job: { id: string; workDir: string } };
+    const jobId = created.job.id;
+    const workDir = created.job.workDir;
+    mkdirSync(join(workDir, 'inputs'), { recursive: true });
+    mkdirSync(join(workDir, 'project/out'), { recursive: true });
+    mkdirSync(join(workDir, 'project/.studio/exports'), { recursive: true });
+    writeFileSync(join(workDir, 'inputs/ref-clip.mp4'), 'orig-clip');
+    writeFileSync(join(workDir, 'inputs/ref-clip-clean.mp4'), 'clean-clip');
+    writeFileSync(join(workDir, 'inputs/ref-clip-clean.key'), '{"key":"k1"}');
+    writeFileSync(join(workDir, 'inputs/person_image.png'), 'face-bytes');
+    writeFileSync(join(workDir, 'project/out/final.mp4'), 'stale-final');
+    writeFileSync(join(workDir, 'project/out.mp4'), 'stale-studio-out');
+    writeFileSync(join(workDir, 'project/.studio/exports/exp-1.mp4'), 'stale-export');
+
+    h.db.upsertAsset({
+      id: 'ref_clip',
+      jobId,
+      role: 'ref_clip',
+      filename: 'ref-clip.mp4',
+      relPath: 'inputs/ref-clip.mp4',
+      mime: 'video/mp4',
+      sizeBytes: 9,
+    });
+    h.db.upsertAsset({
+      id: 'person_image',
+      jobId,
+      role: 'person_image',
+      filename: 'person_image.png',
+      relPath: 'inputs/person_image.png',
+      mime: 'image/png',
+      sizeBytes: 10,
+    });
+    h.db.upsertAsset({
+      id: 'final-asset-1',
+      jobId,
+      role: 'final_mp4',
+      filename: 'final.mp4',
+      relPath: 'project/out/final.mp4',
+      mime: 'video/mp4',
+      sizeBytes: 11,
+    });
+    recipe.layers[0]!.refAssetIds = ['person_image'];
+    const editing = h.db.updateJob(jobId, { recipe })!;
+    const plan = sourceEditPlan(editing, 6, 2, 576, 1024, '9:16');
+    const completed = h.db.updateJob(jobId, {
+      plan,
+      status: 'completed',
+      stage: 'done',
+      errorMessage: 'stale error',
+      result: {
+        outputMp4Url: '/api/jobs/old/final.mp4',
+        reviewSheetUrl: '/api/jobs/old/review.png',
+        quality: { status: 'accepted', issues: [], reasons: [] } as never,
+        studioExportAvailable: true,
+        studioModifiedAt: '2026-12-30T00:00:00Z',
+      },
+    })!;
+
+    const nextRecipe = structuredClone(recipe);
+    nextRecipe.captionErase.boxes[0]!.erase = false;
+    const res = await fetch(`${h.baseUrl}/api/jobs/${jobId}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        recipe: nextRecipe,
+        selectionContext: selectionContext(completed),
+      }),
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      job: {
+        status: string;
+        stage: string;
+        errorMessage: string | null;
+        result: Record<string, unknown> | null;
+      };
+    };
+    expect(existsSync(join(workDir, 'project/out/final.mp4'))).toBe(false);
+    expect(existsSync(join(workDir, 'project/out.mp4'))).toBe(false);
+    expect(existsSync(join(workDir, 'project/.studio/exports'))).toBe(false);
+    expect(existsSync(join(workDir, 'inputs/ref-clip-clean.mp4'))).toBe(false);
+    expect(existsSync(join(workDir, 'inputs/ref-clip-clean.key'))).toBe(false);
+    expect(h.db.getAssetByRole(jobId, 'final_mp4')).toBeNull();
+    expect(json.job.status).toBe('awaiting_confirm');
+    expect(json.job.stage).toBe('plan');
+    expect(json.job.errorMessage).toBeNull();
+    expect(json.job.result?.outputMp4Url).toBeUndefined();
+    expect(json.job.result?.reviewSheetUrl).toBeUndefined();
+    expect(json.job.result?.quality).toBeUndefined();
+    expect(json.job.result?.studioExportAvailable).toBeUndefined();
+    expect(json.job.result?.studioModifiedAt).toBeUndefined();
+  });
+
+  it('[Batch 4][P1-28] rejects stale or malformed selectionContext on recipe-only PATCH with 409', async () => {
+    const { createRecipeForPreset } = await import('../../shared/recipe.ts');
+    const { selectionContext } = await import('../../shared/types.ts');
+    const h = await startHarness();
+    const recipe = createRecipeForPreset('portrait_and_product');
+    const created = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Multi-layer optimistic concurrency',
+          anchorStrategy: 'source_edit',
+          editTarget: 'person',
+          voiceMode: 'native_host',
+          recipe,
+        }),
+      })
+    ).json()) as { job: { id: string } };
+    const jobId = created.job.id;
+    const basePlan = {
+      planVersion: 'v1',
+      referenceDurationSec: 5,
+      shotCount: 1,
+      hasSplitScreen: false,
+      beats: [],
+      anchorPrompt: '',
+      shots: [{ id: 's1', kind: 'host_talk' as const, seconds: 5, aspect: '9:16', prompt: 'p' }],
+    };
+    const initial = h.db.updateJob(jobId, { plan: basePlan })!;
+    const staleCtx = selectionContext(initial);
+    const current = h.db.updateJob(jobId, { plan: { ...basePlan, planVersion: 'v2' } })!;
+
+    const nextRecipe = structuredClone(recipe);
+    nextRecipe.conflictPolicy = 'source_wins';
+    for (const badCtx of [staleCtx, null, '']) {
+      const staleRes = await fetch(`${h.baseUrl}/api/jobs/${jobId}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ recipe: nextRecipe, selectionContext: badCtx }),
+      });
+      expect(staleRes.status).toBe(409);
+    }
+    expect(h.db.getJob(jobId)?.recipe?.conflictPolicy).toBe(recipe.conflictPolicy);
+    expect(h.db.getJob(jobId)?.plan?.planVersion).toBe('v2');
+
+    const okRes = await fetch(`${h.baseUrl}/api/jobs/${jobId}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ recipe: nextRecipe, selectionContext: selectionContext(current) }),
+    });
+    expect(okRes.status).toBe(200);
+    const okJson = (await okRes.json()) as { job: { recipe?: { conflictPolicy?: string } } };
+    expect(okJson.job.recipe?.conflictPolicy).toBe('source_wins');
+  });
 });

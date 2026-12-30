@@ -340,4 +340,109 @@ describe('Wave 2 stage hooks, Transcript frame conversion & source_edit clean/vo
     expect(ctaCalls).toHaveLength(1);
     expect(JSON.parse(ctaCalls[0]!)).not.toHaveProperty('imagePath');
   });
+
+  it('[Batch 4][P1-25] commits erased clip data before cache key and removes cache key before data on disable', async () => {
+    const { vi } = await import('vitest');
+    const dir = mkdtempSync(join(tmpdir(), 'wb-caption-order-'));
+    dirs.push(dir);
+    mkdirSync(join(dir, 'inputs'), { recursive: true });
+    const origClip = join(dir, 'inputs/ref-clip.mp4');
+    const cleanClip = join(dir, 'inputs/ref-clip-clean.mp4');
+    const cleanModel = `${cleanClip}.model.mp4`;
+    const cleanKey = join(dir, 'inputs/ref-clip-clean.key');
+    writeFileSync(origClip, 'orig-bytes');
+    writeFileSync(cleanClip, 'OLD_CLEAN');
+    writeFileSync(join(dir, 'inputs/a.png'), 'face-bytes');
+    writeFileSync(cleanKey, 'OLD_KEY');
+
+    const recipe = createRecipeForPreset('portrait_swap');
+    recipe.captionErase.enabled = true;
+    recipe.captionErase.boxes = [
+      { id: 'c1', role: 'caption', startFrame: 0, endFrame: 12, rect: [0.1, 0.8, 0.8, 0.1], text: 'hi', erase: true },
+    ];
+    const job = { ...makeSourceEditJob(dir, recipe), voiceMode: 'native_host' as const };
+    job.plan = {
+      ...sourceEditPlan(job, 5, 1, 1920, 1080, '16:9', undefined, { width: 1280, height: 720, sha256: 'old' }),
+      editReference: { width: 1280, height: 720, sha256: 'old' },
+    };
+
+    const runner = async (_cmd: string, args: readonly string[]) => {
+      const out = args[args.length - 1]!;
+      writeFileSync(out, 'NEW_MODEL');
+      return { code: 0, stdout: '', stderr: '' };
+    };
+
+    let faultMode: 'block_clean' | 'block_model' | 'none' = 'none';
+    vi.resetModules();
+    vi.doMock('../hard-caption-erase.ts', () => ({
+      runHardCaptionErase: async ({ workDir }: { workDir: string }) => {
+        const stagedInputs = join(workDir, 'inputs');
+        mkdirSync(stagedInputs, { recursive: true });
+        const stagedClean = join(stagedInputs, 'ref-clip-clean.mp4');
+        writeFileSync(stagedClean, 'NEW_CLEAN');
+        writeFileSync(join(stagedInputs, 'ref-clip-clean.key'), 'NEW_KEY');
+        if (faultMode === 'block_clean') {
+          rmSync(cleanClip, { force: true });
+          mkdirSync(join(cleanClip, 'nested'), { recursive: true });
+        } else if (faultMode === 'block_model') {
+          rmSync(cleanModel, { force: true });
+          mkdirSync(join(cleanModel, 'nested'), { recursive: true });
+        }
+        return {
+          ok: true,
+          outputPath: stagedClean,
+          report: { engine: 'opencv_inpaint' as const, erasedCount: 1, keyframesUsed: 1, elapsedSec: 0.1 },
+        };
+      },
+    }));
+    try {
+      const { refreshCaptionInput } = await import('../caption-update.ts');
+
+      // 1. Failing clean.mp4 rename must leave ref-clip-clean.key untouched.
+      faultMode = 'block_clean';
+      await expect(refreshCaptionInput(job, recipe, tools, runner, { cwd: dir }, () => undefined)).rejects.toThrow();
+      expect(readFileSync(cleanKey, 'utf8')).toBe('OLD_KEY');
+      rmSync(cleanClip, { recursive: true, force: true });
+
+      // 2. Failing clean.model.mp4 rename commits clean.mp4 FIRST but leaves ref-clip-clean.key untouched.
+      writeFileSync(cleanClip, 'OLD_CLEAN');
+      faultMode = 'block_model';
+      await expect(refreshCaptionInput(job, recipe, tools, runner, { cwd: dir }, () => undefined)).rejects.toThrow();
+      expect(readFileSync(cleanClip, 'utf8')).toBe('NEW_CLEAN');
+      expect(readFileSync(cleanKey, 'utf8')).toBe('OLD_KEY');
+      rmSync(cleanModel, { recursive: true, force: true });
+
+      // 3. Normal run commits clean, model, and key and reports invalidated=true.
+      faultMode = 'none';
+      writeFileSync(cleanClip, 'OLD_CLEAN');
+      writeFileSync(cleanModel, 'OLD_MODEL');
+      const ok = await refreshCaptionInput(job, recipe, tools, runner, { cwd: dir }, () => undefined);
+      expect(ok.invalidated).toBe(true);
+      expect(readFileSync(cleanClip, 'utf8')).toBe('NEW_CLEAN');
+      expect(readFileSync(cleanModel, 'utf8')).toBe('NEW_MODEL');
+      expect(readFileSync(cleanKey, 'utf8')).toBe('NEW_KEY');
+
+      // 4. Disable path removes cache key FIRST even if removing clean.model.mp4 fails.
+      const disabledRecipe = structuredClone(recipe);
+      disabledRecipe.captionErase.boxes[0]!.erase = false;
+      writeFileSync(cleanClip, 'OLD_CLEAN');
+      rmSync(cleanModel, { recursive: true, force: true });
+      mkdirSync(join(cleanModel, 'nested'), { recursive: true });
+      writeFileSync(cleanKey, 'OLD_KEY');
+      const disableJob = {
+        ...job,
+        plan: {
+          ...sourceEditPlan(job, 5, 1, 1920, 1080, '16:9', undefined, { width: 1280, height: 720, sha256: 'old' }),
+          editReference: { width: 1280, height: 720, sha256: 'old' },
+        },
+      };
+      await expect(refreshCaptionInput(disableJob, disabledRecipe, tools, runner, { cwd: dir }, () => undefined)).rejects.toThrow();
+      expect(existsSync(cleanKey)).toBe(false);
+      expect(existsSync(cleanClip)).toBe(true);
+      rmSync(cleanModel, { recursive: true, force: true });
+    } finally {
+      vi.doUnmock('../hard-caption-erase.ts');
+      vi.resetModules();
+    }
+  });
 });

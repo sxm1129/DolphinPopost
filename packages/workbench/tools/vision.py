@@ -29,6 +29,17 @@ ACTIONS = {
     "a static scene or something else": None,
 }
 PHASES = (.08, .29, .5, .71, .92)
+DEFAULT_SOURCE_CLIP = "inputs/ref-clip.mp4"
+ALLOWED_SOURCE_CLIPS = frozenset({DEFAULT_SOURCE_CLIP, "inputs/ref-clip-clean.mp4"})
+
+
+def resolve_source_clip(request):
+    if "sourceClip" not in request:
+        return DEFAULT_SOURCE_CLIP
+    value = request["sourceClip"]
+    if type(value) is not str or value not in ALLOWED_SOURCE_CLIPS:
+        raise ValueError("invalid sourceClip")
+    return value
 
 
 def local_model():
@@ -286,6 +297,7 @@ def review_sample(row, subject, semantic):
 
 @torch.inference_mode()
 def inspect(request):
+    source_clip = resolve_source_clip(request)
     torch.set_num_threads(2)
     cv2.setNumThreads(1)
     model, processor = local_model()
@@ -325,7 +337,10 @@ def inspect(request):
                 if regions is not None and any(window.get("portrait") for window in windows):
                     from portrait_check import PortraitCheck
                     portrait = PortraitCheck(image)
-    reference = video_windows("inputs/ref-clip.mp4", windows, "reference", request.get("track"), ref_probes, clock, portrait)
+    source_path = Path(source_clip).resolve(strict=True)
+    if not source_path.is_relative_to(Path.cwd().resolve()):
+        raise ValueError("invalid sourceClip")
+    reference = video_windows(source_clip, windows, "reference", request.get("track"), ref_probes, clock, portrait)
     output_path = "project/out/main.mp4" if request.get("reviewMain") else "project/out/final.mp4"
     output = video_windows(output_path, windows, "other", request.get("track"), out_probes, clock, portrait) if paired else None
     results, recurring = [], []
@@ -361,7 +376,7 @@ def inspect(request):
                     from protection_detail import ProtectionDetail
                     from scene_context import measure_scene
                     window = {**windows[index], **clock}
-                    detail = ProtectionDetail(("inputs/ref-clip.mp4",output_path),
+                    detail = ProtectionDetail((source_clip, output_path),
                                               request["track"], window, temporal == "aligned")
                     row["instance"] = inspect_track(regions, request["track"], window, ref_probes,
                                                     out_probes, scoped_motion, detail=detail,

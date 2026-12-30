@@ -487,3 +487,200 @@ it('Wave 6 UX upgrades: Step 1 textarea & collapsible model details, Step 2 empt
     fakeModal.remove();
   }
 });
+
+it('[P1-27] Step2ReviewPlan prepareConfirmation sends normalized planRef.current (not stale closure plan) to edit-preflight', async () => {
+  const initialPlan = {
+    shotCount: 1,
+    referenceDurationSec: 6,
+    hasSplitScreen: false,
+    anchorPrompt: '',
+    planVersion: 'v1',
+    editInputKey: 'a'.repeat(64),
+    beats: [],
+    shots: [{ id: 'source-edit', kind: 'host_talk' as const, seconds: 6, aspect: '9:16', prompt: '  把杯子换成陶瓷杯  ' }],
+  };
+  const normalizedPlan = {
+    ...initialPlan,
+    planVersion: 'v2',
+    shots: [{ ...initialPlan.shots[0]!, prompt: '把杯子换成陶瓷杯' }],
+  };
+  const editJob = makeJob({
+    id: 'job-p127',
+    status: 'awaiting_confirm',
+    stage: 'plan',
+    trimStartSec: 0,
+    trimEndSec: 6,
+    refVideoDurationSec: 6,
+    anchorStrategy: 'source_edit',
+    editTarget: 'object',
+    models: { llm: '', image: '', video: 'vid-a', videoResolution: '720P', tts: '' },
+    plan: initialPlan,
+    assets: [
+      { id: 'p1', jobId: 'job-p127', role: 'person_image', filename: 'cup.png', relPath: 'inputs/cup.png', url: '/cup.png', mime: 'image/png', sizeBytes: 1, createdAt: '2026-12-30T00:00:00.000Z' },
+      { id: 'r1', jobId: 'job-p127', role: 'ref_clip', filename: 'ref.mp4', relPath: 'inputs/ref.mp4', url: '/ref.mp4', mime: 'video/mp4', sizeBytes: 1, createdAt: '2026-12-30T00:00:00.000Z' },
+    ],
+  });
+  let preflightBody: Record<string, unknown> | null = null;
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/api/jobs/job-p127/plan') {
+      return Response.json({ job: { ...editJob, plan: normalizedPlan, updatedAt: '2026-12-30T00:01:00.000Z' } });
+    }
+    if (url === '/api/jobs/job-p127/edit-preflight') {
+      preflightBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return Response.json({
+        preflight: {
+          ticket: 'ticket-1',
+          mode: 'quoted',
+          currency: 'CNY',
+          estimated: '1.20',
+          reserve: '1.50',
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+      });
+    }
+    return Response.json({});
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const onError = vi.fn();
+
+  act(() =>
+    root.render(
+      createElement(
+        ConfirmDialogProvider,
+        null,
+        createElement(Step2ReviewPlan, {
+          job: editJob,
+          config: { ...FALLBACK_CONFIG, baseUrl: 'https://maas.example', hasApiKey: true },
+          models: { ...EMPTY_MODELS, video: ['vid-a'], all: ['vid-a'] },
+          onJobUpdated: vi.fn(),
+          onError,
+        }),
+      ),
+    ),
+  );
+
+  act(() => btn('确认整段编辑与费用')!.click());
+  const preflightBtn = btn('同意上传并预检')!;
+  expect(preflightBtn).toBeTruthy();
+
+  await act(async () => {
+    preflightBtn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  expect(fetchMock.mock.calls.map(([u]) => u)).toEqual([
+    '/api/jobs/job-p127/plan',
+    '/api/jobs/job-p127/edit-preflight',
+  ]);
+  expect(preflightBody).not.toBeNull();
+  expect(preflightBody!['planVersion']).toBe('v2');
+  const confirmedPlan = preflightBody!['confirmedPlan'] as typeof normalizedPlan;
+  expect(confirmedPlan.planVersion).toBe('v2');
+  expect(confirmedPlan.shots[0]!.prompt).toBe('把杯子换成陶瓷杯');
+  expect(onError).toHaveBeenLastCalledWith('');
+});
+
+it('[P1-28] MultiLayerPlanReview sends selectionContext and aborts when job context or disabled state changes during confirm', async () => {
+  const { createRecipeForPreset } = await import('../../../shared/recipe.ts');
+  const { selectionContext } = await import('../../../shared/types.ts');
+  const { MultiLayerPlanReview } = await import('../components/MultiLayerPlanReview.tsx');
+  const recipe = createRecipeForPreset('portrait_and_product');
+  const basePlan = {
+    shotCount: 1,
+    referenceDurationSec: 6,
+    hasSplitScreen: false,
+    anchorPrompt: '',
+    planVersion: 'v1',
+    layerStrategyResolved: 'layered_mux' as const,
+    layerConflictPolicy: 'z_order' as const,
+    beats: [],
+    shots: [{ id: 'clip1', kind: 'host_talk' as const, seconds: 6, aspect: '9:16', prompt: 'edit' }],
+  };
+  const job1 = makeJob({
+    id: 'job-p128',
+    status: 'awaiting_confirm',
+    stage: 'plan',
+    anchorStrategy: 'source_edit',
+    updatedAt: '2026-12-30T00:00:00.000Z',
+    recipe,
+    plan: basePlan,
+  });
+  const patches: Array<Record<string, unknown>> = [];
+  const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    patches.push(body);
+    return Response.json({
+      job: {
+        ...job1,
+        recipe: body['recipe'],
+        updatedAt: '2026-12-30T00:01:00.000Z',
+        plan: null,
+        status: 'draft',
+        stage: 'upload',
+      },
+    });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const onJobUpdated = vi.fn();
+  const onError = vi.fn();
+
+  const renderPanel = (jobProp: JobRecord, disabled = false) =>
+    root.render(
+      createElement(
+        ConfirmDialogProvider,
+        null,
+        createElement(MultiLayerPlanReview, {
+          job: jobProp,
+          plan: jobProp.plan ?? basePlan,
+          disabled,
+          onJobUpdated,
+          onError,
+        }),
+      ),
+    );
+
+  act(() => renderPanel(job1));
+
+  // 1. Confirmed conflict policy change sends selectionContext matching job1
+  const conflictSelect = container.querySelector<HTMLSelectElement>('select[name="step2ConflictPolicy"]')!;
+  act(() => {
+    conflictSelect.value = 'source_wins';
+    conflictSelect.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await act(async () => {
+    btn('确认切换并重分析')!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(patches).toHaveLength(1);
+  expect(patches[0]!['selectionContext']).toBe(selectionContext(job1));
+  expect((patches[0]!['recipe'] as typeof recipe).conflictPolicy).toBe('source_wins');
+  expect(onJobUpdated).toHaveBeenCalledTimes(1);
+
+  // 2. Concurrent updatedAt change while confirm dialog is open aborts without PATCH
+  act(() => renderPanel(job1));
+  act(() => btn('改为单次联合编辑（需重分析）')!.click());
+  const concurrentJob = { ...job1, updatedAt: '2026-12-30T00:05:00.000Z' };
+  act(() => renderPanel(concurrentJob));
+  await act(async () => {
+    btn('确认切换并重分析')!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(patches).toHaveLength(1);
+  expect(onError).toHaveBeenLastCalledWith('任务已更新，请核对最新分层方案后重试。');
+
+  // 3. Becoming disabled while confirm dialog is open aborts without PATCH
+  act(() => renderPanel(concurrentJob));
+  act(() => btn('改为单次联合编辑（需重分析）')!.click());
+  act(() => renderPanel(concurrentJob, true));
+  await act(async () => {
+    btn('确认切换并重分析')!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(patches).toHaveLength(1);
+});

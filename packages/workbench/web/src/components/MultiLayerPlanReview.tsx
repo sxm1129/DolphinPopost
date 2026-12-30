@@ -5,7 +5,7 @@ import {
   type ConflictPolicy,
   type LayerStrategy,
 } from '../../../shared/recipe.ts';
-import type { JobAsset, JobPlan, JobRecord } from '../../../shared/types.ts';
+import { selectionContext, type JobAsset, type JobPlan, type JobRecord } from '../../../shared/types.ts';
 import { api } from '../api.ts';
 import { useConfirmDialog } from './ConfirmDialog.tsx';
 import { TrackReview } from './EditSelection.tsx';
@@ -36,8 +36,17 @@ export function MultiLayerPlanReview({
   const baseId = useId();
   const confirmDialog = useConfirmDialog();
   const mountedRef = useRef(true);
+  const jobRef = useRef(job);
   const jobIdRef = useRef(job.id);
+  const disabledRef = useRef(disabled);
+  const updatingRef = useRef(false);
+  const onJobUpdatedRef = useRef(onJobUpdated);
+  const onErrorRef = useRef(onError);
+  jobRef.current = job;
   jobIdRef.current = job.id;
+  disabledRef.current = disabled;
+  onJobUpdatedRef.current = onJobUpdated;
+  onErrorRef.current = onError;
   const recipe = job.recipe;
   const [activeLayerId, setActiveLayerId] = useState<string>(recipe?.layers[0]?.id ?? '');
   const [updating, setUpdating] = useState(false);
@@ -63,8 +72,13 @@ export function MultiLayerPlanReview({
     patch: { conflictPolicy?: ConflictPolicy; multiLayerStrategy?: LayerStrategy },
     actionLabel: string,
   ) => {
-    if (disabled || updating) return;
-    const startJobId = job.id;
+    if (disabledRef.current || updatingRef.current) return;
+    const startJob = jobRef.current;
+    const startRecipe = startJob.recipe;
+    if (!startRecipe || startRecipe.layers.length < 2) return;
+    const startJobId = startJob.id;
+    const expectedContext = selectionContext(startJob);
+    const expectedRecipeKey = JSON.stringify(startRecipe);
     const ok = await confirmDialog({
       title: `确认${actionLabel}？`,
       message: `${actionLabel}会清空当前分析方案、已生成分层缓存、成片与 Studio 精修，并返回步骤①重新分析。确定继续吗？`,
@@ -73,18 +87,36 @@ export function MultiLayerPlanReview({
       danger: true,
     });
     if (!ok || !mountedRef.current || jobIdRef.current !== startJobId) return;
+    if (disabledRef.current || updatingRef.current) return;
+    const latestJob = jobRef.current;
+    const latestRecipe = latestJob.recipe;
+    if (
+      selectionContext(latestJob) !== expectedContext ||
+      !latestRecipe ||
+      latestRecipe.layers.length < 2 ||
+      JSON.stringify(latestRecipe) !== expectedRecipeKey
+    ) {
+      onErrorRef.current('任务已更新，请核对最新分层方案后重试。');
+      return;
+    }
+    updatingRef.current = true;
     setUpdating(true);
-    onError('');
+    onErrorRef.current('');
     try {
-      const nextRecipe = { ...recipe, ...patch };
-      const { job: updated } = await api.updateJob(startJobId, { recipe: nextRecipe });
+      const nextRecipe = { ...latestRecipe, ...patch };
+      const { job: updated } = await api.updateJob(startJobId, {
+        recipe: nextRecipe,
+        selectionContext: expectedContext,
+      });
       if (!mountedRef.current || jobIdRef.current !== startJobId) return;
-      onJobUpdated(updated);
+      jobRef.current = updated;
+      onJobUpdatedRef.current(updated);
     } catch (err) {
       if (mountedRef.current && jobIdRef.current === startJobId) {
-        onError(err instanceof Error ? err.message : String(err));
+        onErrorRef.current(err instanceof Error ? err.message : String(err));
       }
     } finally {
+      updatingRef.current = false;
       if (mountedRef.current) setUpdating(false);
     }
   };

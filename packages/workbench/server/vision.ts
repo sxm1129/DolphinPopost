@@ -41,9 +41,25 @@ export function layoutChanged(job: JobRecord) {
   return !!job.result?.renderedLayout && job.result.renderedLayout !== layoutStamp(job.plan);
 }
 
+export const DEFAULT_SOURCE_CLIP_REL = 'inputs/ref-clip.mp4';
+export const CLEAN_SOURCE_CLIP_REL = 'inputs/ref-clip-clean.mp4';
+export type SourceClipRel = typeof DEFAULT_SOURCE_CLIP_REL | typeof CLEAN_SOURCE_CLIP_REL;
+const ALLOWED_SOURCE_CLIP_RELS: ReadonlySet<string> = new Set([
+  DEFAULT_SOURCE_CLIP_REL,
+  CLEAN_SOURCE_CLIP_REL,
+]);
+
+export function resolveAllowedSourceClipRel(sourceClipRel: string): SourceClipRel {
+  if (!ALLOWED_SOURCE_CLIP_RELS.has(sourceClipRel)) {
+    throw new Error(`不允许的参考视频路径：${sourceClipRel}`);
+  }
+  return sourceClipRel as SourceClipRel;
+}
+
 // Prompt edits alone must not invalidate the evidence used to apply a correction.
 export function visualStamp(job: JobRecord) {
   const anchor = subjectAnchor(job);
+  const sourceClip = resolveAllowedSourceClipRel(effectiveSourceClipRel(job));
   const targetAssets = job.anchorStrategy === 'source_edit' ? resolveEditTargetAssets(job) : [];
   const stamp = (file: string) => {
     try {
@@ -52,7 +68,7 @@ export function visualStamp(job: JobRecord) {
     } catch { return null; }
   };
   return createHash('sha256').update(JSON.stringify([
-    stamp(effectiveSourceClipRel(job)), anchor && [anchor.id, stamp(anchor.relPath)],
+    [sourceClip, stamp(sourceClip)], anchor && [anchor.id, stamp(anchor.relPath)],
     layoutStamp(job.plan),
     ...(job.anchorStrategy === 'source_edit'
       ? [
@@ -82,14 +98,28 @@ export type Evidence = Cue & Pick<VisualCheck, 'otherDirection' | 'otherAction' 
     scopedScene?: VisualCheck['scopedScene'] | null };
 
 // The adapter receives local times, never captions, topic, prompt text or credentials.
-export function localVision(tools: ResolvedToolPaths, cwd: string, runner: ChildRunner, signal: AbortSignal, reviewMain = false): VisionReader | null {
+export function localVision(
+  tools: ResolvedToolPaths,
+  cwd: string,
+  runner: ChildRunner,
+  signal: AbortSignal,
+  reviewMain = false,
+  sourceClipRel?: string,
+): VisionReader | null {
+  const sourceClip = sourceClipRel === undefined ? undefined : resolveAllowedSourceClipRel(sourceClipRel);
   const config = tools.vision;
   if (!config) return null;
   return async (windows, anchor) => {
     const script = join(tools.repoRoot, 'packages/workbench/tools/vision.py');
     const { PATH, HOME, SystemRoot, USERPROFILE, TMPDIR, TEMP, HF_HOME, HF_HUB_CACHE } = process.env;
     const track = windows.find(w => w.track)?.track;
-    const request = { ...(reviewMain && { reviewMain }), windows: windows.map(({ track: _, ...window }) => window), anchor, track };
+    const request = {
+      ...(reviewMain && { reviewMain }),
+      ...(sourceClip !== undefined && { sourceClip }),
+      windows: windows.map(({ track: _, ...window }) => window),
+      anchor,
+      track,
+    };
     const payload = JSON.stringify(request);
     const pipe = !!track?.segmentation || Buffer.byteLength(payload) > 24000;
     const result = await runner(config.python, ['-I', script, pipe ? '-' : payload], {

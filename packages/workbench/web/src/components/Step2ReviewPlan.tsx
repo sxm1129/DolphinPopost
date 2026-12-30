@@ -1251,20 +1251,35 @@ export function Step2ReviewPlan({
   const editableShots = plan.shots;
 
   const prepareConfirmation = async () => {
-    const confirmedQuote = productionQuoteKey({ ...job, voiceMode }, config);
+    const jobIdAtStart = jobIdRef.current;
+    const confirmedQuote = productionQuoteKey({ ...jobRef.current, voiceMode: voiceModeRef.current }, config);
     const saved = await savePlanInternal(undefined, 0, { allowDuringProduce: true, confirmedQuote });
-    if (!mountedRef.current || jobIdRef.current !== job.id || isLockedRef.current) return null;
+    if (!mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current) return null;
     if (!saved) {
       setShowCostConfirm(false);
       return null;
     }
-    const planVersion = planRef.current?.planVersion;
+    const latestPlan = planRef.current;
+    if (!latestPlan) {
+      setShowCostConfirm(false);
+      return null;
+    }
+    const planVersion = latestPlan.planVersion;
+    const currentJob = jobRef.current;
+    const latestRedoClipIds =
+      !isSourceDub(currentJob.anchorStrategy, currentJob.recipe) &&
+      currentJob.anchorStrategy !== 'source_edit' &&
+      Boolean(currentJob.result?.outputMp4Url)
+        ? latestPlan.shots
+            .filter((s) => isActiveClip(latestPlan, s) && redoSelection.includes(s.id))
+            .map((s) => s.id)
+        : [];
     return {
       planVersion,
       confirmClips: true as const,
-      confirmedPlan: sourceEdit ? { ...plan, planVersion } : plan,
+      confirmedPlan: latestPlan,
       confirmedQuote,
-      ...(redoClipIds.length ? { redoClipIds } : {}),
+      ...(latestRedoClipIds.length ? { redoClipIds: latestRedoClipIds } : {}),
     };
   };
 
@@ -1276,7 +1291,7 @@ export function Step2ReviewPlan({
       return;
     }
     if (confirmBlocked || isLockedRef.current || saving || regenLoadingRef.current || producingRef.current) return;
-    const jobIdAtStart = job.id;
+    const jobIdAtStart = jobIdRef.current;
     setShowCostConfirm(false);
     producingRef.current = true;
     setProducing(true);

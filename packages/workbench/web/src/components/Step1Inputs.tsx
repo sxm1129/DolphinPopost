@@ -158,6 +158,8 @@ export function Step1Inputs({
   const uploadingRef = useRef<string | null>(null);
   const uploadingLayerIdRef = useRef<string | null>(null);
   const uploadingBgmRef = useRef(false);
+  const pendingRecipeSaveCountRef = useRef(0);
+  const savingRecipeRef = useRef(false);
   const cloningRef = useRef(false);
   const startingRef = useRef(false);
   const switchingModeRef = useRef(false);
@@ -172,10 +174,21 @@ export function Step1Inputs({
       uploadingRef.current ||
         uploadingLayerIdRef.current ||
         uploadingBgmRef.current ||
+        savingRecipeRef.current ||
         cloningRef.current ||
         startingRef.current ||
         switchingModeRef.current,
     );
+  const getActionBusyMessage = () =>
+    uploadingRef.current || uploadingLayerIdRef.current || uploadingBgmRef.current
+      ? '素材正在上传中，请等待上传完成或先点击「取消上传」后再离开当前步骤'
+      : cloningRef.current
+        ? '正在生成声音克隆试听，请稍后再离开当前步骤'
+        : savingRecipeRef.current
+          ? '正在保存替换方案或字幕设置，请稍后再离开当前步骤'
+          : switchingModeRef.current
+            ? '正在切换编辑模式或保存选区，请稍后再离开当前步骤'
+            : '正在启动视频拆解任务，请稍后再离开当前步骤';
   const confirmDialog = useConfirmDialog();
 
   const [uploading, setUploading] = useState<string | null>(null);
@@ -257,15 +270,7 @@ export function Step1Inputs({
     if (!registerBeforeLeave) return;
     registerBeforeLeave(async () => {
       if (isActionBusyRef()) {
-        onErrorRef.current(
-          uploadingRef.current || uploadingLayerIdRef.current || uploadingBgmRef.current
-            ? '素材正在上传中，请等待上传完成或先点击「取消上传」后再离开当前步骤'
-            : cloningRef.current
-              ? '正在生成声音克隆试听，请稍后再离开当前步骤'
-              : switchingModeRef.current
-                ? '正在切换编辑模式或保存选区，请稍后再离开当前步骤'
-                : '正在启动视频拆解任务，请稍后再离开当前步骤',
-        );
+        onErrorRef.current(getActionBusyMessage());
         return 'busy';
       }
       if (trimDirty && hasExistingPlanOrResult) {
@@ -283,15 +288,7 @@ export function Step1Inputs({
             return true;
           }
           if (isActionBusyRef()) {
-            onErrorRef.current(
-              uploadingRef.current || uploadingLayerIdRef.current || uploadingBgmRef.current
-                ? '素材正在上传中，请等待上传完成或先点击「取消上传」后再离开当前步骤'
-                : cloningRef.current
-                  ? '正在生成声音克隆试听，请稍后再离开当前步骤'
-                  : switchingModeRef.current
-                    ? '正在切换编辑模式或保存选区，请稍后再离开当前步骤'
-                    : '正在启动视频拆解任务，请稍后再离开当前步骤',
-            );
+            onErrorRef.current(getActionBusyMessage());
             return 'busy';
           }
           if (!confirmed) {
@@ -349,7 +346,7 @@ export function Step1Inputs({
   const effectiveClonedAudioUrl = previewResultUrl ?? serverClonedAudioUrl ?? null;
 
   const handleUpload = async (role: 'ref_video' | 'person_image' | 'ref_audio', file: File | undefined) => {
-    if (!file || isLocked || uploadingLayerIdRef.current || uploadingBgmRef.current || cloningRef.current || startingRef.current || switchingModeRef.current) return;
+    if (!file || isLocked || uploadingLayerIdRef.current || uploadingBgmRef.current || savingRecipeRef.current || cloningRef.current || startingRef.current || switchingModeRef.current) return;
     if (uploadingRef.current) {
       if (uploadingRef.current !== role) {
         pendingUploadRef.current = { role, file };
@@ -878,6 +875,36 @@ export function Step1Inputs({
   });
   uploadingLayerIdRef.current = uploadingLayerId;
   uploadingBgmRef.current = uploadingBgm;
+  savingRecipeRef.current = savingRecipe || pendingRecipeSaveCountRef.current > 0;
+  const trackRecipeSave = useCallback(
+    async <T,>(run: () => Promise<T>): Promise<T> => {
+      pendingRecipeSaveCountRef.current += 1;
+      savingRecipeRef.current = true;
+      try {
+        return await run();
+      } finally {
+        pendingRecipeSaveCountRef.current = Math.max(0, pendingRecipeSaveCountRef.current - 1);
+        savingRecipeRef.current = pendingRecipeSaveCountRef.current > 0;
+      }
+    },
+    [],
+  );
+  const handlePersistRecipe = useCallback(
+    (...args: Parameters<typeof persistRecipe>) => trackRecipeSave(() => persistRecipe(...args)),
+    [persistRecipe, trackRecipeSave],
+  );
+  const handleSelectScenarioPreset = useCallback(
+    (...args: Parameters<typeof selectScenarioPreset>) => trackRecipeSave(() => selectScenarioPreset(...args)),
+    [selectScenarioPreset, trackRecipeSave],
+  );
+  const handleDeleteLayerAsset = useCallback(
+    (...args: Parameters<typeof deleteLayerAsset>) => trackRecipeSave(() => deleteLayerAsset(...args)),
+    [deleteLayerAsset, trackRecipeSave],
+  );
+  const handleSaveLayerBox = useCallback(
+    (...args: Parameters<typeof saveLayerBox>) => trackRecipeSave(() => saveLayerBox(...args)),
+    [saveLayerBox, trackRecipeSave],
+  );
   const liveRefAssetIds = new Set(
     (job.assets ?? [])
       .filter((a) => a.role === 'layer_ref_image' || a.role === 'person_image')
@@ -1017,7 +1044,7 @@ export function Step1Inputs({
         } else if (preset === 'portrait_swap') {
           void selectEntryMode('portrait');
         } else {
-          void selectScenarioPreset(preset);
+          void handleSelectScenarioPreset(preset);
         }
       }}
       onFreeEdit={() => {
@@ -1489,9 +1516,9 @@ export function Step1Inputs({
             disabled={controlsDisabled || savingDraft || uploadingBgm}
             saving={savingRecipe}
             uploadingLayerId={uploadingLayerId}
-            onChange={(next) => void persistRecipe(next)}
+            onChange={(next) => void handlePersistRecipe(next)}
             onUploadLayerImage={(layerId, file) => void uploadLayerImage(layerId, file)}
-            onDeleteAsset={(assetId) => void deleteLayerAsset(assetId)}
+            onDeleteAsset={(assetId) => void handleDeleteLayerAsset(assetId)}
           />
           {refVideo && activeRecipe.layers.length > 1 && (
             <MultiTargetSelection
@@ -1504,7 +1531,7 @@ export function Step1Inputs({
               isLocked={isLocked}
               trimDirty={trimDirty}
               rangeInvalid={editRangeInvalid}
-              onSaveLayerBox={saveLayerBox}
+              onSaveLayerBox={handleSaveLayerBox}
             />
           )}
           {refVideo && missingLayeredBoxes.length > 0 && (
@@ -1521,16 +1548,16 @@ export function Step1Inputs({
         config={config ?? null}
         disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm}
         uploadingBgm={uploadingBgm}
-        onChange={(next) => void persistRecipe(next)}
+        onChange={(next) => void handlePersistRecipe(next)}
         onUploadBgm={(file) => void uploadCustomBgm(file)}
-        onDeleteAsset={(assetId) => void deleteLayerAsset(assetId)}
+        onDeleteAsset={(assetId) => void handleDeleteLayerAsset(assetId)}
       />
 
       <CaptionEraseControl
         recipe={activeRecipe}
         config={config ?? null}
         disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm}
-        onChange={(next) => void persistRecipe(next)}
+        onChange={(next) => void handlePersistRecipe(next)}
       />
 
       <div className="wb-card">
@@ -1567,7 +1594,7 @@ export function Step1Inputs({
               trimDirty={trimDirty} rangeInvalid={editRangeInvalid}
               onSave={(box) =>
                 hasExplicitRecipeLayers && activeRecipe.layers[0]
-                  ? saveLayerBox(activeRecipe.layers[0].id, box)
+                  ? handleSaveLayerBox(activeRecipe.layers[0].id, box)
                   : changeBox(box)
               } />}
         </div>}

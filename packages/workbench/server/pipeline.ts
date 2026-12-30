@@ -2488,7 +2488,7 @@ export class ReplicationPipeline {
         ...mapping,
       };
 
-      const vision = localVision(resolved.tools, job.workDir, this.runner, signal);
+      const vision = localVision(resolved.tools, job.workDir, this.runner, signal, false, effectiveSourceClipRel(this.db.getJob(jobId) ?? job));
       if (vision && (plan.referenceShots || measuredSingleShot)) {
         const staged = await stageSubjects(plan, vision, !!personAsset, signal);
         if (!staged) this.log(jobId, 'warn', 'plan', '未取得完整的本地视觉提示，请核对主体与动作。');
@@ -2670,7 +2670,7 @@ export class ReplicationPipeline {
     rmSync(join(job.workDir, reviewDir), { recursive: true, force: true });
     const { quality, lookStdout } = await assessQuality({
       job, signal, env, runner: this.runner, cliPath: tools.cliPath, durationSec, hasAudio, ...options,
-      vision: localVision(tools, job.workDir, this.runner, signal, options.artifactRel === 'project/out/main.mp4'),
+      vision: localVision(tools, job.workDir, this.runner, signal, options.artifactRel === 'project/out/main.mp4', effectiveSourceClipRel(job)),
       templateFps: readOptionalJson<RawTemplateJson>(join(job.workDir, 'template/template.json'))?.canvas?.fps,
     });
     assertNotAborted(signal);

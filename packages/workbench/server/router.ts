@@ -882,13 +882,20 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim'
       rolesToDelete.push('voice_track');
     }
     db.deleteAssetsByRoles(job.id, rolesToDelete);
+    const latestRecipe = role === 'ref_video' ? (db.getJob(job.id)?.recipe ?? job.recipe) : undefined;
     db.updateJob(job.id, {
       plan: null,
       estimate: null,
       result: null,
       errorMessage: null,
       ...(role === 'ref_video'
-        ? { refVideoDurationSec: null, trimStartSec: 0, trimEndSec: 10.7, editBox: null, ...(job.recipe ? { recipe: clearRecipeBoxes(job.recipe) } : {}) }
+        ? {
+            refVideoDurationSec: null,
+            trimStartSec: 0,
+            trimEndSec: 10.7,
+            editBox: null,
+            ...(latestRecipe ? { recipe: clearRecipeBoxes(latestRecipe, { clearShotPolicies: true }) } : {}),
+          }
         : {}),
       status: 'draft',
       stage: 'upload',
@@ -2469,11 +2476,26 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                 assertSelectionCurrent();
                 const context = selectionContext(currentJob);
                 try {
-                  Object.assign(safePatch, await refreshCaptionInput(currentJob, safePatch.recipe,
+                  const { invalidated, plan: nextPlan, result: nextResult } = await refreshCaptionInput(currentJob, safePatch.recipe,
                     deps.configStore.getResolved().tools, defaultChildRunner,
                     { cwd: currentJob.workDir, env: stripApiSecrets(process.env), signal: op.signal }, () => {
                       if (selectionContext(requireLiveEditableJob(jobId, op)) !== context) throw new HttpError(409, '任务已更新。');
-                    }));
+                    });
+                  safePatch.plan = nextPlan;
+                  safePatch.result = nextResult;
+                  if (invalidated) {
+                    const { hadFinalArtifacts, statusReset } = clearFinalDeliverables(currentJob, deps.db, nextResult, {
+                      resetStatusStage: 'plan',
+                    });
+                    if (statusReset) {
+                      safePatch.status = 'awaiting_confirm';
+                      safePatch.stage = 'plan';
+                      safePatch.errorMessage = null;
+                    }
+                    if (hadFinalArtifacts || statusReset) {
+                      safePatch.result = Object.keys(nextResult).length > 0 ? nextResult : null;
+                    }
+                  }
                 } catch (error) {
                   if (error instanceof HttpError) throw error;
                   throw new HttpError(409, '字幕框未保存，请检查本地视觉环境和原片，必要时重新分析。');
@@ -2482,6 +2504,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             } else if (anchorStrategyCrossedRaw) {
               await deps.studioPool.closeJobAndWait(jobId);
               currentJob = requireLiveEditableJob(jobId, op);
+              assertSelectionCurrent();
               invalidateAnchorArtifacts(currentJob, deps.db);
               if (currentJob.result) {
                 const nextResult: JobResult = { ...currentJob.result };

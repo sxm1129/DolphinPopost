@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -515,5 +515,255 @@ ec.main()`,
         options: { cwd: workDir, signal: ac.signal },
       }),
     ).rejects.toThrow('user cancelled');
+  });
+
+  it('[Batch 4] transports large boxes JSON (>140KB) via temp file instead of argv and rejects oversized payloads cleanly', async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'wb-b4-argv-'));
+    dirs.push(workDir);
+    const inputsDir = join(workDir, 'inputs');
+    mkdirSync(inputsDir, { recursive: true });
+    const srcMp4 = join(inputsDir, 'ref-clip.mp4');
+    writeFileSync(srcMp4, 'video-bytes');
+
+    const manyBoxes = Array.from({ length: 2000 }, (_, i) => ({
+      id: `b-${i}`,
+      role: 'caption',
+      startFrame: i === 0 ? 0 : 1000 + i,
+      endFrame: i === 0 ? 25 : 1001 + i,
+      rect: [0.12, 0.77, 0.76, 0.15] as [number, number, number, number],
+      text: 'x',
+      erase: true,
+    }));
+    expect(Buffer.byteLength(JSON.stringify(manyBoxes), 'utf8')).toBeGreaterThan(140_000);
+
+    // 1. Verify argv stays tiny (<1024 bytes), payload file carries all 2,000 boxes, and temp file is removed.
+    let observedArgvBytes = -1;
+    let observedPayloadBoxes = -1;
+    let observedPayloadPath = '';
+    const spyRes = await runHardCaptionErase({
+      inputClipAbs: srcMp4,
+      workDir,
+      boxes: manyBoxes,
+      tools: { ...tools, vision: { python: process.execPath, model: 'stub' } },
+      runner: async (_cmd, args) => {
+        observedArgvBytes = args.reduce((sum, a) => sum + Buffer.byteLength(a, 'utf8'), 0);
+        observedPayloadPath = args[args.length - 1] ?? '';
+        const payload = JSON.parse(readFileSync(observedPayloadPath, 'utf8')) as { boxes: unknown[] };
+        observedPayloadBoxes = payload.boxes.length;
+        return { code: 1, stdout: '', stderr: 'stop' };
+      },
+      options: { cwd: workDir },
+    });
+    expect(spyRes.ok).toBe(false);
+    expect(observedArgvBytes).toBeGreaterThan(0);
+    expect(observedArgvBytes).toBeLessThan(1024);
+    expect(observedPayloadBoxes).toBe(2000);
+    expect(observedPayloadPath.endsWith('.tmp')).toBe(true);
+    expect(existsSync(observedPayloadPath)).toBe(false);
+    expect(readdirSync(inputsDir)).toEqual(['ref-clip.mp4']);
+
+    // 2. Oversized >4 MiB payload fails explicitly without invoking runner or leaving temp files.
+    const hugeBoxes = Array.from({ length: 65_000 }, (_, i) => ({
+      id: `h-${i}`,
+      role: 'caption',
+      startFrame: i,
+      endFrame: i + 1,
+      rect: [0.123456, 0.771234, 0.761234, 0.151234] as [number, number, number, number],
+      text: '',
+      erase: true,
+    }));
+    let runnerCalled = false;
+    const hugeRes = await runHardCaptionErase({
+      inputClipAbs: srcMp4,
+      workDir,
+      boxes: hugeBoxes,
+      tools: { ...tools, vision: { python: process.execPath, model: 'stub' } },
+      runner: async () => {
+        runnerCalled = true;
+        return { code: 0, stdout: '', stderr: '' };
+      },
+      options: { cwd: workDir },
+    });
+    expect(hugeRes.ok).toBe(false);
+    expect(hugeRes.report.fallbackReason).toContain('过大');
+    expect(runnerCalled).toBe(false);
+    expect(readdirSync(inputsDir)).toEqual(['ref-clip.mp4']);
+  });
+
+  it.runIf(tools.ffmpegAvailable && Boolean(tools.vision?.python))(
+    '[Batch 4] executes real erase_captions.py with >140KB boxes payload via temp-file transport',
+    async () => {
+      const workDir = mkdtempSync(join(tmpdir(), 'wb-b4-real-'));
+      dirs.push(workDir);
+      const inputsDir = join(workDir, 'inputs');
+      mkdirSync(inputsDir, { recursive: true });
+      const srcMp4 = join(inputsDir, 'ref-clip.mp4');
+      execFileSync(tools.ffmpegBin, [
+        '-y', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'color=c=darkgreen:s=320x180:r=25:d=1',
+        '-vf', 'drawbox=x=40:y=140:w=240:h=24:color=white:t=fill',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+        srcMp4,
+      ]);
+
+      const manyBoxes = Array.from({ length: 2000 }, (_, i) => ({
+        id: `b-${i}`,
+        role: 'caption',
+        startFrame: i === 0 ? 0 : 1000 + i,
+        endFrame: i === 0 ? 25 : 1001 + i,
+        rect: [0.12, 0.77, 0.76, 0.15] as [number, number, number, number],
+        text: 'bar',
+        erase: true,
+      }));
+      expect(Buffer.byteLength(JSON.stringify(manyBoxes), 'utf8')).toBeGreaterThan(140_000);
+
+      const out = await runHardCaptionErase({
+        inputClipAbs: srcMp4,
+        workDir,
+        boxes: manyBoxes,
+        preferLama: false,
+        tools,
+        runner: defaultChildRunner,
+        options: { cwd: workDir },
+      });
+      expect(out.ok).toBe(true);
+      expect(out.report.engine).toBe('opencv_inpaint');
+      expect(out.report.erasedCount).toBe(2000);
+      expect(existsSync(out.outputPath!)).toBe(true);
+      expect(readdirSync(inputsDir).sort()).toEqual(['ref-clip-clean.key', 'ref-clip-clean.mp4', 'ref-clip.mp4']);
+
+      const sampleMean = (file: string) => {
+        const buf = execFileSync(tools.ffmpegBin, [
+          '-v', 'error', '-i', file, '-frames:v', '1',
+          '-vf', 'crop=200:12:60:146', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-',
+        ]);
+        let sum = 0;
+        for (const v of buf) sum += v;
+        return sum / Math.max(1, buf.length);
+      };
+      expect(sampleMean(srcMp4)).toBeGreaterThan(200);
+      expect(sampleMean(out.outputPath!)).toBeLessThan(sampleMean(srcMp4) - 80);
+    },
+    25_000,
+  );
+
+  it('[Batch 4] cleans up raw temp, python staging mp4, payload file, and mux temp on abort or error', async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'wb-b4-abort-'));
+    dirs.push(workDir);
+    const inputsDir = join(workDir, 'inputs');
+    mkdirSync(inputsDir, { recursive: true });
+    const srcMp4 = join(inputsDir, 'ref-clip.mp4');
+    writeFileSync(srcMp4, 'video-bytes');
+    const stubTools = { ...tools, vision: { python: process.execPath, model: 'stub' } };
+    const boxes = [{ id: 'b1', role: 'caption', startFrame: 0, endFrame: 10, rect: [0.1, 0.8, 0.5, 0.1] as [number, number, number, number], text: 'hi', erase: true }];
+
+    // 1. Abort mid-Python after raw output and erase_captions.py .tmp.mp4 exist.
+    const acPy = new AbortController();
+    await expect(
+      runHardCaptionErase({
+        inputClipAbs: srcMp4,
+        workDir,
+        boxes,
+        tools: stubTools,
+        runner: async (_cmd, args) => {
+          const payload = JSON.parse(readFileSync(args[args.length - 1]!, 'utf8')) as { output: string };
+          writeFileSync(payload.output, 'partial-raw');
+          writeFileSync(payload.output.replace(/\.tmp$/, '.tmp.mp4'), 'partial-py-tmp');
+          acPy.abort(new Error('aborted during python'));
+          throw new Error('aborted during python');
+        },
+        options: { cwd: workDir, signal: acPy.signal },
+      }),
+    ).rejects.toThrow('aborted during python');
+    expect(readdirSync(inputsDir)).toEqual(['ref-clip.mp4']);
+
+    // 2. Abort mid-ffmpeg mux after Python succeeded and tmpOut exists.
+    const acMux = new AbortController();
+    await expect(
+      runHardCaptionErase({
+        inputClipAbs: srcMp4,
+        workDir,
+        boxes,
+        tools: stubTools,
+        runner: async (_cmd, args) => {
+          if (args.includes('-c')) {
+            const payload = JSON.parse(readFileSync(args[args.length - 1]!, 'utf8')) as { output: string };
+            writeFileSync(payload.output, 'raw-bytes');
+            return { code: 0, stdout: JSON.stringify({ ok: true, engine: 'opencv_inpaint', keyframesUsed: 0, elapsedSec: 0.1 }), stderr: '' };
+          }
+          if (args.includes('libx264')) {
+            const tmpOut = args[args.length - 1]!;
+            expect(tmpOut.endsWith('.tmp')).toBe(true);
+            writeFileSync(tmpOut, 'partial-mux');
+            acMux.abort(new Error('aborted during mux'));
+            throw new Error('aborted during mux');
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+        options: { cwd: workDir, signal: acMux.signal },
+      }),
+    ).rejects.toThrow('aborted during mux');
+    expect(readdirSync(inputsDir)).toEqual(['ref-clip.mp4']);
+
+    // 3. Python non-zero exit after leaving raw + .tmp.mp4 behind still cleans everything.
+    const failRes = await runHardCaptionErase({
+      inputClipAbs: srcMp4,
+      workDir,
+      boxes,
+      tools: stubTools,
+      runner: async (_cmd, args) => {
+        const payload = JSON.parse(readFileSync(args[args.length - 1]!, 'utf8')) as { output: string };
+        writeFileSync(payload.output, 'partial-raw');
+        writeFileSync(payload.output.replace(/\.tmp$/, '.tmp.mp4'), 'partial-py-tmp');
+        return { code: 1, stdout: JSON.stringify({ ok: false, error: 'boom' }), stderr: '' };
+      },
+      options: { cwd: workDir },
+    });
+    expect(failRes.ok).toBe(false);
+    expect(readdirSync(inputsDir)).toEqual(['ref-clip.mp4']);
+
+    // 4. appendEndCardCtaTail cleans up cta-*.tmp files on abort mid-concat.
+    const outDir = join(workDir, 'project/out');
+    mkdirSync(outDir, { recursive: true });
+    const mainMp4 = join(outDir, 'main.mp4');
+    const finalMp4 = join(outDir, 'final.mp4');
+    writeFileSync(mainMp4, 'main-bytes');
+    const acCta = new AbortController();
+    await expect(
+      appendEndCardCtaTail({
+        mainMp4Abs: mainMp4,
+        finalMp4Abs: finalMp4,
+        workDir,
+        width: 640,
+        height: 360,
+        fps: 25,
+        cta: { enabled: true, title: 'T', subtitle: 'S', durationSec: 2 },
+        tools: stubTools,
+        runner: async (_cmd, args) => {
+          if (args.some((a) => a.includes('render_cta_card.py'))) {
+            const payload = JSON.parse(args[2]!) as { output: string };
+            expect(payload.output.endsWith('.tmp')).toBe(true);
+            writeFileSync(payload.output, 'png-bytes');
+            return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+          }
+          if (args.includes('-loop')) {
+            const tail = args[args.length - 1]!;
+            expect(tail.endsWith('.tmp')).toBe(true);
+            writeFileSync(tail, 'tail-bytes');
+            return { code: 0, stdout: '', stderr: '' };
+          }
+          if (args.includes('-filter_complex')) {
+            const tmpFinal = args[args.length - 1]!;
+            expect(tmpFinal.endsWith('.tmp')).toBe(true);
+            writeFileSync(tmpFinal, 'partial-final');
+            acCta.abort(new Error('aborted during cta'));
+            throw new Error('aborted during cta');
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+        options: { cwd: workDir, signal: acCta.signal },
+      }),
+    ).rejects.toThrow('aborted during cta');
+    expect(readdirSync(outDir)).toEqual(['main.mp4']);
   });
 });

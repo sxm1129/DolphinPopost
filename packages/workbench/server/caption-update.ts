@@ -50,12 +50,12 @@ export async function refreshCaptionInput(job: JobRecord, recipe: ReplicationRec
     const nextCleanHash = erased?.outputPath ? sha256File(erased.outputPath) : null;
     const clipChanged = nextCleanHash !== prevCleanHash;
     if (erased?.outputPath) {
-      renameSync(join(stage, 'inputs/ref-clip-clean.key'), join(inputs, 'ref-clip-clean.key'));
-      if (ref) renameSync(erased.outputPath + '.model.mp4', clean + '.model.mp4');
       renameSync(erased.outputPath, clean);
+      if (ref) renameSync(erased.outputPath + '.model.mp4', clean + '.model.mp4');
+      renameSync(join(stage, 'inputs/ref-clip-clean.key'), join(inputs, 'ref-clip-clean.key'));
     } else {
       if (ref && selected) renameSync(selected + '.model.mp4', original + '.model.mp4');
-      for (const path of [clean, clean + '.model.mp4', join(inputs, 'ref-clip-clean.key')]) rmSync(path, { force: true });
+      for (const path of [join(inputs, 'ref-clip-clean.key'), clean + '.model.mp4', clean]) rmSync(path, { force: true });
     }
     const nextPlan = {
       ...plan,
@@ -66,7 +66,8 @@ export async function refreshCaptionInput(job: JobRecord, recipe: ReplicationRec
       }),
     };
     const nextResult: JobResult = { ...job.result, captionEraseApplied: erased?.report };
-    if (clipChanged || (plan.editInputKey && nextPlan.editInputKey !== plan.editInputKey)) {
+    const invalidated = clipChanged || Boolean(plan.editInputKey && nextPlan.editInputKey !== plan.editInputKey);
+    if (invalidated) {
       delete nextResult.outputMp4Url;
       delete nextResult.reviewSheetUrl;
       delete nextResult.layerArtifacts;
@@ -84,6 +85,7 @@ export async function refreshCaptionInput(job: JobRecord, recipe: ReplicationRec
     return {
       plan: nextPlan,
       result: nextResult,
+      invalidated,
     };
   } finally {
     rmSync(stage, { recursive: true, force: true });

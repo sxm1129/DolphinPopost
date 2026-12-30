@@ -553,3 +553,100 @@ it('[Opt residuals] Step1Inputs shows overseas_dub-specific upload heading', asy
   expect(container.textContent).toContain('1. 上传原视频 & 选择翻译换声区间');
   expect(container.textContent).not.toContain('1. 上传爆款参考视频 & 选择复刻区间');
 });
+
+it('[P1-29] Step1Inputs blocks leave synchronously while savingRecipe is in flight on blur and unlocks in finally', async () => {
+  const { createRecipeForPreset } = await import('../../../shared/recipe.ts');
+  const recipe = createRecipeForPreset('overseas_dub');
+  recipe.captionErase.endCardCta = { enabled: true, title: '原标题', subtitle: '原副标', durationSec: 2 };
+  const job = makeJob({
+    anchorStrategy: 'faithful_bg',
+    voiceMode: 'clone_narration',
+    recipe,
+  });
+
+  let resolvePatch!: (res: Response) => void;
+  let rejectPatch!: (err: unknown) => void;
+  let attempt = 0;
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((_url: string, init?: RequestInit) => {
+      attempt += 1;
+      const body = JSON.parse(String(init?.body ?? '{}')) as { recipe?: typeof recipe };
+      return new Promise<Response>((resolve, reject) => {
+        resolvePatch = () =>
+          resolve(
+            Response.json({
+              job: {
+                ...job,
+                recipe: body.recipe ?? recipe,
+                updatedAt: `2026-12-30T00:0${attempt}:00.000Z`,
+              },
+            }),
+          );
+        rejectPatch = reject;
+      });
+    }),
+  );
+
+  let beforeLeave: (() => Promise<boolean | 'busy'>) | null = null;
+  const onError = vi.fn();
+  act(() =>
+    root.render(
+      createElement(
+        ConfirmDialogProvider,
+        null,
+        createElement(Step1Inputs, {
+          job,
+          config: FALLBACK_CONFIG,
+          models: EMPTY_MODELS,
+          onJobUpdated: vi.fn(),
+          onError,
+          registerBeforeLeave: (fn) => {
+            beforeLeave = fn;
+          },
+        }),
+      ),
+    ),
+  );
+
+  const titleInput = container.querySelector<HTMLInputElement>('input[name="endCardCtaTitle"]')!;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+
+  // 1. Trigger onBlur recipe save -> immediately block leave before any re-render
+  act(() => {
+    setter.call(titleInput, '新标题');
+    titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  let leaveResult: boolean | 'busy' | undefined;
+  await act(async () => {
+    titleInput.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    leaveResult = await beforeLeave!();
+  });
+  expect(leaveResult).toBe('busy');
+  expect(onError).toHaveBeenCalledWith('正在保存替换方案或字幕设置，请稍后再离开当前步骤');
+
+  // 2. Resolving PATCH unlocks leave cleanly in finally
+  await act(async () => {
+    resolvePatch(Response.json({}));
+    await new Promise((r) => setTimeout(r, 0));
+    leaveResult = await beforeLeave!();
+  });
+  expect(leaveResult).toBe(true);
+
+  // 3. Failed PATCH also unlocks leave cleanly in finally
+  act(() => {
+    setter.call(titleInput, '失败标题');
+    titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => {
+    titleInput.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    leaveResult = await beforeLeave!();
+  });
+  expect(leaveResult).toBe('busy');
+  await act(async () => {
+    rejectPatch(new Error('网络错误'));
+    await new Promise((r) => setTimeout(r, 0));
+    leaveResult = await beforeLeave!();
+  });
+  expect(leaveResult).toBe(true);
+});
