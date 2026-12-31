@@ -1,11 +1,11 @@
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { chromium, type Browser, type Page } from 'playwright-core';
+import { type Browser, type Page } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { findChromium } from '../../src/render/browser';
 import { createDiskRuntime } from '../../src/testing/disk';
 import { startPreview, type PreviewServer } from '../../src/video/preview/index';
-import { serverProcesses } from './make-fixtures';
+import { launchPreviewBrowser, serverProcesses } from './make-fixtures';
 
 const rt=await createDiskRuntime({processes:serverProcesses});
 const chrome=findChromium(process.env)??undefined;
@@ -24,7 +24,7 @@ describe.skipIf(!chrome)('Studio editing from the canvas and timeline (Chrome)',
       tracks:[{id:'title',type:'text',text:'Edit this',box:[.1,.2,.55,.13],during:{segment:'one'},style:{size:.09,weight:700,letterSpacing:-.045}},
         {id:'picture',type:'image',material:'red',box:[.72,.15,.2,.4],during:{segment:'one'}},
         {id:'line',type:'shape',shape:'rect',color:'#123456',box:[.1,.8,.7,.01],during:{segment:'one',from:15},enter:{preset:'wipe',frames:78}}]}));
-    preview=await startPreview(rt,{projectDir:rt.dir,edit:true});browser=await chromium.launch({executablePath:chrome,headless:true});
+    preview=await startPreview(rt,{projectDir:rt.dir,edit:true});browser=await launchPreviewBrowser();
     page=await browser.newPage({viewport:{width:1280,height:720},locale:'en-US'});page.on('pageerror',e=>errors.push(e.message));
     page.on('response',async response=>{if(response.status()>=400&&/\/api\/(edit|source|undo)/.test(response.url()))refusals.push(await response.text());});
     await page.goto(preview.url);await page.locator('body[data-ready="1"]').waitFor();

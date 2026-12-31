@@ -6,7 +6,7 @@
  * preview and draft export fetch the ones that are missing, so a project whose effects are named by id alone renders
  * on any machine.
  */
-import { sha256 } from '../../core/util';
+import { canonicalPath, sha256 } from '../../core/util';
 import type { Runtime } from '../../runtime';
 import { EFFECT_RECEIPT, effectRecorded, writeEffectRecord } from '../music/provenance';
 import { isOutside } from '../project/check';
@@ -15,38 +15,9 @@ import type { Material, Problem, Project } from '../types';
 import { effectPath, nearIds, readSfxCatalogue, soundById, type SfxCatalogue, type SfxSound } from './catalogue';
 import { cachedSound, SfxUnavailable } from './cache';
 
-const isEnoent = (e: unknown): boolean => (e as { code?: unknown })?.code === 'ENOENT';
-
 const isStrictlyInside = (rt: Runtime, root: string, target: string): boolean => {
   const rel = rt.path.relative(root, target);
   return rel !== '' && !rt.path.isAbsolute(rel) && !isOutside(rel);
-};
-
-/**
- * Resolves a path through symlinks, walking up to the deepest existing ancestor when trailing segments do not exist
- * yet. Returns undefined when an existing directory entry cannot be resolved (dangling symlink, loop, or error).
- */
-const canonicalPath = async (rt: Runtime, target: string): Promise<string | undefined> => {
-  const realpath = rt.fs.realpath?.bind(rt.fs);
-  if (!realpath) return target;
-  const missing: string[] = [];
-  let cur = target;
-  for (;;) {
-    try {
-      const real = await realpath(cur);
-      return missing.length ? rt.path.join(real, ...missing) : real;
-    } catch (e) {
-      if (!isEnoent(e)) return undefined;
-      const parent = rt.path.dirname(cur);
-      if (parent === cur) return undefined;
-      const name = rt.path.basename(cur);
-      // A dangling symlink fails realpath with ENOENT while still appearing in its parent directory.
-      const entries = await rt.fs.readdir(parent).catch((re: unknown) => (isEnoent(re) ? undefined : null));
-      if (entries === null || (entries !== undefined && entries.includes(name))) return undefined;
-      missing.unshift(name);
-      cur = parent;
-    }
-  }
 };
 
 type SafeTarget = { ok: true; full: string } | { ok: false; message: string; fix: string };
@@ -72,11 +43,11 @@ const safeEffectTarget = async (rt: Runtime, dir: string, file: string, owner: s
     if (!realRoot) {
       return { ok: false, message: 'The project directory "' + dir + '" could not be resolved safely.', fix: 'Ensure the project directory exists and has no broken symbolic links.' };
     }
-    const realFull = await canonicalPath(rt, full);
+    const realFull = await canonicalPath(rt, full, realRoot);
     if (!realFull || !isStrictlyInside(rt, realRoot, realFull)) {
       return { ok: false, message: 'The file "' + file + '" ' + owner + ' resolves outside the project directory or through a broken link.', fix: 'Remove the symbolic link so the file stays inside the project directory.' };
     }
-    const realReceipt = await canonicalPath(rt, full + EFFECT_RECEIPT);
+    const realReceipt = await canonicalPath(rt, full + EFFECT_RECEIPT, realRoot);
     if (!realReceipt || !isStrictlyInside(rt, realRoot, realReceipt)) {
       return { ok: false, message: 'The record file "' + file + EFFECT_RECEIPT + '" ' + owner + ' resolves outside the project directory or through a broken link.', fix: 'Remove the symbolic link so the record file stays inside the project directory.' };
     }

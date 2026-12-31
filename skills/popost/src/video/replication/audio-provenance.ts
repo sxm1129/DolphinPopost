@@ -1,7 +1,7 @@
 /** Strict-only sound origins: authorized reference music or actual registered-voice speech. */
 import { z } from 'zod';
 import type { Runtime } from '../../runtime';
-import { sha256, sha256File } from '../../core/util';
+import { canonicalPath, sha256, sha256File } from '../../core/util';
 import { runFfmpegOk } from '../media/ffmpeg';
 import { audioSeconds } from '../voice/index';
 import { checkStemCleanup, matchesSourceMix } from './stem-levels';
@@ -36,38 +36,10 @@ const authorizationHash = (c: ReplicationContract): string => sha256(JSON.string
 const issue = (message: string): Problem => error('replication.audio.provenance', message,
   'Keep the actual source, approval and audio hashes, or regenerate speech through its registered voice. Do not relabel extracted sound as a user upload.');
 const json = async (rt: Runtime, file: string): Promise<unknown> => JSON.parse(await rt.fs.readText(file));
-const isEnoent = (e: unknown): boolean => (e as { code?: unknown })?.code === 'ENOENT';
 
 const isStrictlyInside = (rt: Runtime, root: string, target: string): boolean => {
   const rel = rt.path.relative(root, target);
   return rel !== '' && !rt.path.isAbsolute(rel) && !isOutside(rel);
-};
-
-/**
- * Resolves a path through symlinks, walking up to the deepest existing ancestor when trailing segments do not exist
- * yet. Returns undefined when an existing directory entry cannot be resolved (dangling symlink, loop, or error).
- */
-const canonicalPath = async (rt: Runtime, target: string): Promise<string | undefined> => {
-  const realpath = rt.fs.realpath?.bind(rt.fs);
-  if (!realpath) return target;
-  const missing: string[] = [];
-  let cur = target;
-  for (;;) {
-    try {
-      const real = await realpath(cur);
-      return missing.length ? rt.path.join(real, ...missing) : real;
-    } catch (e) {
-      if (!isEnoent(e)) return undefined;
-      const parent = rt.path.dirname(cur);
-      if (parent === cur) return undefined;
-      const name = rt.path.basename(cur);
-      // A dangling symlink fails realpath with ENOENT while still appearing in its parent directory.
-      const entries = await rt.fs.readdir(parent).catch((re: unknown) => (isEnoent(re) ? undefined : null));
-      if (entries === null || (entries !== undefined && entries.includes(name))) return undefined;
-      missing.unshift(name);
-      cur = parent;
-    }
-  }
 };
 
 const safeProjectPath = async (rt: Runtime, dir: string, target: string, label: string): Promise<string> => {
@@ -77,7 +49,7 @@ const safeProjectPath = async (rt: Runtime, dir: string, target: string, label: 
   if (rt.fs.realpath) {
     const realRoot = await canonicalPath(rt, root);
     if (!realRoot) throw new Error(`The project directory could not be resolved safely for ${label}.`);
-    const realFull = await canonicalPath(rt, full);
+    const realFull = await canonicalPath(rt, full, realRoot);
     if (!realFull || !isStrictlyInside(rt, realRoot, realFull))
       throw new Error(`The ${label} resolves outside the project or through a broken link.`);
   }

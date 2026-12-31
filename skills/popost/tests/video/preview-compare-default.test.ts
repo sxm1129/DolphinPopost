@@ -5,9 +5,9 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
+import { type Browser, type BrowserContext, type Page } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { serverProcesses } from './make-fixtures';
+import { launchPreviewBrowser, serverProcesses } from './make-fixtures';
 import { createDiskRuntime } from '../../src/testing/disk';
 import type { Project } from '../../src/video/types';
 import { hasFfmpeg, runFfmpegOk } from '../../src/video/media/ffmpeg';
@@ -59,7 +59,7 @@ describe.skipIf(!ready)('Studio: a replication opens with its reference beside i
     await runFfmpegOk(rt, ['-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'smptebars=size=320x180:rate=30', '-t', '1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', reference]);
     replica = await startPreview(rt, { projectDir: withReference, edit: true, cloud: false, reference });
     other = await startPreview(rt, { projectDir: plain, edit: true, cloud: false });
-    browser = await chromium.launch({ executablePath: chrome, headless: true });
+    browser = await launchPreviewBrowser();
   }, 60_000);
   afterAll(async () => {
     await browser?.close();

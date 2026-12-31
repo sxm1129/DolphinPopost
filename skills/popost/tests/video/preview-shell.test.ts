@@ -1,9 +1,9 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { chromium, type Browser, type Frame, type Page } from 'playwright-core';
+import { type Browser, type Frame, type Page } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { serverProcesses } from './make-fixtures';
+import { launchPreviewBrowser, serverProcesses } from './make-fixtures';
 import { createDiskRuntime } from '../../src/testing/disk';
 import type { Project, ResolvedItem } from '../../src/video/types';
 import { buildPage } from '../../src/video/compile/index';
@@ -58,7 +58,7 @@ describe.skipIf(!chrome)('preview shell (Chrome)', () => {
     await writeFile(path.join(dir, 'video.json'), JSON.stringify(project(), null, 2));
     bar = (await buildPage(rt, dir)).resolved?.items[0];
     preview = await startPreview(rt, { projectDir: dir });
-    browser = await chromium.launch({ executablePath: chrome, headless: true });
+    browser = await launchPreviewBrowser();
     const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, locale: 'en-US' });
     page = await context.newPage();
     page.on('pageerror', (e) => errors.push(e.message));

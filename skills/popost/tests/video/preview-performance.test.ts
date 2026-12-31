@@ -1,10 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { chromium } from 'playwright-core';
 import { createDiskRuntime } from '../../src/testing/disk';
 import { findChromium } from '../../src/render/browser';
 import { startPreview } from '../../src/video/preview/index';
 import { openSession } from '../../src/video/render/session';
-import { serverProcesses } from './make-fixtures';
+import { launchPreviewBrowser, serverProcesses } from './make-fixtures';
 
 const rt = await createDiskRuntime({ processes: serverProcesses });
 const chrome = findChromium(process.env);
@@ -24,7 +23,7 @@ describe.skipIf(!chrome)('interactive Studio work stays bounded', () => {
 
   it('keeps each loaded scene index across panel changes and discovers newly loaded slots', async () => {
     const preview = await startPreview(rt, { projectDir: dir, edit: true, cloud: false });
-    const browser = await chromium.launch({ executablePath: chrome!, headless: true });
+    const browser = await launchPreviewBrowser();
     try {
       const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, locale: 'en-US' });
       const errors: string[] = [];

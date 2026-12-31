@@ -11,7 +11,7 @@
 import { createHash } from 'node:crypto';
 import type { Runtime } from '../runtime';
 import { errorText } from '../core/error-text';
-import { sha256File, writeAtomic } from '../core/util';
+import { readRangeOrSlice, sha256File, writeAtomic } from '../core/util';
 import { msg } from '../i18n';
 import { downloadResult, EXTENSIONS, sniffImageMime } from './api';
 import { isInt, isNumber, isRecord, type JsonRecord } from './base';
@@ -186,7 +186,7 @@ export class TaskStore {
       const index = img.index ?? out.length;
       const stem = filename && images.length === 1 ? base : `${base}_${index}`;
       const { dest, url } = await this.place(taskId, outDir, stem, img, index);
-      const item: JsonRecord = { index, url, localPath: dest, sha256: await sha256File(this.rt, dest), mimeType: sniffImageMime((await this.rt.fs.readFile(dest)).subarray(0, 16)) };
+      const item: JsonRecord = { index, url, localPath: dest, sha256: await sha256File(this.rt, dest), mimeType: sniffImageMime(await readRangeOrSlice(this.rt, dest, 0, 16)) };
       for (const key of ['width', 'height'] as const) if (img[key]) item[key] = img[key];
       out.push(item);
     }

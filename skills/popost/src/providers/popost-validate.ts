@@ -1,4 +1,5 @@
 /** Capability checks of a popost request, done before anything is sent (port of `validate_request` in popost.py). */
+import { readRangeOrSlice } from '../core/util';
 import { msg } from '../i18n';
 import type { Runtime } from '../runtime';
 import { sniffImageMime } from './api';
@@ -44,7 +45,7 @@ const checkLocalRef = async (rt: Runtime, path: string): Promise<number> => {
       ),
     );
   }
-  if (!sniffImageMime((await rt.fs.readFile(path)).subarray(0, 16)))
+  if (!sniffImageMime(await readRangeOrSlice(rt, path, 0, 16)))
     throw new CapabilityError(msg(`the reference image ${name} is not PNG/JPEG/WebP/GIF`, `参考图 ${name} 不是 PNG/JPEG/WebP/GIF`));
   return stat.size;
 };

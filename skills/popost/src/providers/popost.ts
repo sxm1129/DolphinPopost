@@ -22,6 +22,7 @@ import { errorText } from '../core/error-text';
 import { msg } from '../i18n';
 import type { Runtime } from '../runtime';
 import { stamp } from './time';
+import { readRangeOrSlice } from '../core/util';
 import { DEFAULT_KEY_ENV, PopostClient, sniffImageMime } from './api';
 import { BaseImageProvider, isInt, isNumber, isRecord, normalizeRefs, type CheckResult, type JsonRecord, type ModelRow, type ProviderInit, type Ref, type SubmitRequest } from './base';
 import { AmbiguousSubmitError, CapabilityError, ImageProviderError, PopostApiError } from './errors';
@@ -355,7 +356,7 @@ export class PopostProvider extends BaseImageProvider {
   private async refPreview(ref: Ref): Promise<JsonRecord> {
     if (ref.kind === 'url') return { url: ref.value };
     const stat = await this.rt.fs.stat(ref.value);
-    const mime = stat?.isFile ? sniffImageMime((await this.rt.fs.readFile(ref.value)).subarray(0, 16)) : null;
+    const mime = stat?.isFile ? sniffImageMime(await readRangeOrSlice(this.rt, ref.value, 0, 16)) : null;
     return { data: `<base64 of ${this.rt.path.basename(ref.value)}, ${stat?.isFile ? stat.size : null} bytes, sha256 ${ref.sha256 || '-'}>`, mimeType: mime };
   }
 

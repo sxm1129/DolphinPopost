@@ -6,9 +6,9 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { chromium, type Browser, type Page } from 'playwright-core';
+import { type Browser, type Page } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { serverProcesses } from './make-fixtures';
+import { launchPreviewBrowser, serverProcesses } from './make-fixtures';
 import { deviceLocation } from '../../src/device-login';
 import { createDiskRuntime } from '../../src/testing/disk';
 import type { Runtime } from '../../src/runtime';
@@ -96,7 +96,7 @@ describe.skipIf(!chrome)('Studio paid export option in a narrow window (Chrome)'
     dir = await mkdtemp(path.join(tmpdir(), 'preview-paid-'));
     await writeFile(path.join(dir, 'video.json'), JSON.stringify(project(), null, 2));
     preview = await startPreview(desktop(), { projectDir: dir, edit: true });
-    browser = await chromium.launch({ executablePath: chrome, headless: true });
+    browser = await launchPreviewBrowser();
   }, 60_000);
   afterAll(async () => { await browser?.close(); await preview?.close(); await rm(dir, { recursive: true, force: true }); });
 

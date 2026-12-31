@@ -3,7 +3,9 @@ import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { chromium, type Browser } from 'playwright-core';
 import { nodeFileSystem, nodePrograms } from '../../src/node-runtime';
+import { chromiumCandidates } from '../../src/render/browser';
 import { createTestRuntime } from '../../src/testing/memory';
 import type { LocalProcesses } from '../../src/runtime';
 import type { Project } from '../../src/video/types';
@@ -17,6 +19,28 @@ export const serverProcesses: LocalProcesses = {
   createServer,
   spawnDetached: () => Promise.reject(new Error('the video tests start no detached process')),
   selfCommand: [],
+};
+
+/**
+ * Launches headless Chromium for preview tests, trying each candidate from `chromiumCandidates(process.env)` so a
+ * transient macOS Chrome code_sign_clone dyld abort falls back to another installed browser instead of flaking.
+ */
+export const launchPreviewBrowser = async (options: { args?: string[] } = {}): Promise<Browser> => {
+  const candidates = chromiumCandidates(process.env);
+  if (!candidates.length) throw new Error('No Chromium executable found.');
+  const failures: string[] = [];
+  for (const executablePath of candidates) {
+    try {
+      return await chromium.launch({
+        executablePath,
+        headless: true,
+        ...(options.args?.length ? { args: options.args } : {}),
+      });
+    } catch (e) {
+      failures.push(`${executablePath}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  throw new Error(`All Chromium candidates failed to launch:\n${failures.join('\n')}`);
 };
 
 /** A valid project: four segments (a cut, a 9-frame slide, a 12-frame fade), text, shape, image, audio. */

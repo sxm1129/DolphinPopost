@@ -11,7 +11,7 @@
  * into a sound that has not arrived, the frames wait for it.
  */
 import { afterAll, describe, expect, it } from 'vitest';
-import { chromium, type Page } from 'playwright-core';
+import { type Page } from 'playwright-core';
 import { createDiskRuntime } from '../../src/testing/disk';
 import { findChromium } from '../../src/render/browser';
 import { hasFfmpeg, runFfmpegOk } from '../../src/video/media/ffmpeg';
@@ -24,7 +24,7 @@ import { pieceOf } from '../../src/video/preview/shell/studio/audio-buffers';
 import { wavOf } from '../../src/video/sound/pcm';
 import { resolve } from '../../src/video/timeline/resolve';
 import type { FootageFacts, Project, Resolved } from '../../src/video/types';
-import { serverProcesses } from './make-fixtures';
+import { launchPreviewBrowser, serverProcesses } from './make-fixtures';
 
 const rt = await createDiskRuntime({ processes: serverProcesses });
 afterAll(() => rt.cleanup());
@@ -305,7 +305,7 @@ describe('play, the speeds and the wait for sound', () => {
 describe.skipIf(!chrome || !ffmpeg)('the Studio loads media near the playhead', () => {
   it('loads sounds and waveforms only where they are needed, and starts every sound once on its frame', async () => {
     const server = await startPreview(rt, { projectDir: await soundsDir(), edit: true, cloud: false });
-    const browser = await chromium.launch({ executablePath: chrome!, headless: true, args: ['--autoplay-policy=no-user-gesture-required'] });
+    const browser = await launchPreviewBrowser({ args: ['--autoplay-policy=no-user-gesture-required'] });
     try {
       const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, locale: 'en-US' });
       const errors: string[] = [], requests: { url: string; type: string; range?: string }[] = [];
@@ -392,7 +392,7 @@ describe.skipIf(!chrome || !ffmpeg)('the Studio loads media near the playhead', 
 
   it('waits on play for a sound that has not arrived and starts it on the frame; at 2x the frames run twice as fast and elements play the sound', async () => {
     const server = await startPreview(rt, { projectDir: await soundsDir(), edit: true, cloud: false });
-    const browser = await chromium.launch({ executablePath: chrome!, headless: true, args: ['--autoplay-policy=no-user-gesture-required'] });
+    const browser = await launchPreviewBrowser({ args: ['--autoplay-policy=no-user-gesture-required'] });
     try {
       const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, locale: 'en-US' });
       const errors: string[] = []; page.on('pageerror', (e) => errors.push(e.message));
@@ -471,7 +471,7 @@ describe.skipIf(!chrome || !ffmpeg)('the Studio loads media near the playhead', 
       return { start: part.start, base64: Buffer.from(part.bytes).toString('base64') };
     }));
     const sets = [await partsOf(index!, read), await partsOf(wavParts!, readWav)];
-    const browser = await chromium.launch({ executablePath: chrome!, headless: true });
+    const browser = await launchPreviewBrowser();
     try {
       const page = await browser.newPage();
       for (const parts of sets) {
@@ -497,7 +497,7 @@ describe.skipIf(!chrome || !ffmpeg)('the Studio loads media near the playhead', 
 
   it('without /api/peaks (a host that does not forward it) decodes small sound files in the page, in view only, and never a clip', async () => {
     const server = await startPreview(rt, { projectDir: await soundsDir(700), edit: true, cloud: false });
-    const browser = await chromium.launch({ executablePath: chrome!, headless: true });
+    const browser = await launchPreviewBrowser();
     try {
       const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, locale: 'en-US' });
       const errors: string[] = [], fetched: string[] = [];
@@ -534,7 +534,7 @@ describe.skipIf(!chrome || !ffmpeg)('the Studio loads media near the playhead', 
       materials: Array.from({ length: 8 }, (_, k) => ({ id: 'pic-' + k, kind: 'image', file: 'assets/pic-' + k + '.png' })),
       segments: Array.from({ length: 8 }, (_, k) => ({ id: 's' + k, frames: 30, base: { material: 'pic-' + k } })), tracks: [] }));
     const server = await startPreview(rt, { projectDir: dir, edit: true, cloud: false });
-    const browser = await chromium.launch({ executablePath: chrome!, headless: true });
+    const browser = await launchPreviewBrowser();
     try {
       const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
       const errors: string[] = []; page.on('pageerror', (e) => errors.push(e.message));

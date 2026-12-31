@@ -11,6 +11,7 @@ import type { Browser } from 'playwright-core';
 export interface FileStat {
   readonly isFile: boolean;
   readonly isDirectory: boolean;
+  readonly isSymbolicLink?: boolean;
   readonly size: number;
   readonly mtimeMs: number;
 }
@@ -19,7 +20,11 @@ export interface FileStat {
 export interface FileSystem {
   /** Required for filesystems with symbolic links; resolves every path component. */
   realpath?(path: string): Promise<string>;
+  /** `null` when nothing exists at the path; does not follow a final symbolic link. */
+  lstat?(path: string): Promise<FileStat | null>;
   readFile(path: string): Promise<Uint8Array>;
+  /** Reads up to `length` bytes starting at `offset` without loading the whole file. */
+  readRange?(path: string, offset: number, length: number): Promise<Uint8Array>;
   readText(path: string): Promise<string>;
   /** Independent file copy; desktop hosts can clone large media without loading it into memory. */
   copyFile?(from: string, to: string): Promise<void>;

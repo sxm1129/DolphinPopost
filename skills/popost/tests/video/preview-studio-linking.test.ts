@@ -1,11 +1,11 @@
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { chromium, type Browser, type Page } from 'playwright-core';
+import { type Browser, type Page } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { findChromium } from '../../src/render/browser';
 import { createDiskRuntime } from '../../src/testing/disk';
 import { startPreview, type PreviewServer } from '../../src/video/preview/index';
-import { serverProcesses } from './make-fixtures';
+import { launchPreviewBrowser, serverProcesses } from './make-fixtures';
 import type { CloudStatus } from '../../src/cloud/service';
 
 const rt=await createDiskRuntime({processes:serverProcesses});
@@ -20,7 +20,7 @@ describe.skipIf(!chrome)('Studio linked selection and cloud controls (Chrome)',(
  beforeAll(async()=>{
   await writeFile(path.join(rt.dir,'scene.html'),'<!doctype html><html><head><style>html,body{margin:0;width:320px;height:200px}h1{position:absolute;top:40px}</style></head><body><h1 data-slot="title">Late title</h1><p data-slot="dormant" style="display:none">Dormant phase</p><script>window.__popostScene={render:function(s){document.querySelector("h1").style.opacity=s<2?"0":"1";}};</script></body></html>');
   await writeFile(path.join(rt.dir,'video.json'),JSON.stringify({version:1,canvas:{width:320,height:200,fps:30},materials:[],segments:[{id:'scene',frames:120,base:{scene:'scene.html'}}],tracks:[{id:'late',type:'text',text:'Late overlay',box:[.1,.7,.8,.15],during:{segment:'scene',from:75,to:110}},{id:'captions',type:'caption',box:[.1,.85,.8,.1],cues:[{text:'First caption',during:{segment:'scene',from:5,to:30}},{text:'Later caption',during:{segment:'scene',from:90,to:120}}]}]}));
-  preview=await startPreview(rt,{projectDir:rt.dir,edit:true});expect((await (await fetch(preview.url+'api/state')).json() as {problems:unknown[]}).problems).toEqual([]);browser=await chromium.launch({executablePath:chrome,headless:true});page=await browser.newPage({viewport:{width:1280,height:720},locale:'en-US'});page.on('pageerror',e=>errors.push(e.message));await page.goto(preview.url);await page.waitForSelector('body[data-ready="1"]');
+  preview=await startPreview(rt,{projectDir:rt.dir,edit:true});expect((await (await fetch(preview.url+'api/state')).json() as {problems:unknown[]}).problems).toEqual([]);browser=await launchPreviewBrowser();page=await browser.newPage({viewport:{width:1280,height:720},locale:'en-US'});page.on('pageerror',e=>errors.push(e.message));await page.goto(preview.url);await page.waitForSelector('body[data-ready="1"]');
  });
  afterAll(async()=>{await browser?.close();await preview?.close();});
  it('collapses an empty inspector and reveals late elements across preview, timeline and properties',async()=>{

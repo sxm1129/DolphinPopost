@@ -14,3 +14,6 @@ export type { DeckEngine, DeckPage, DeckSession, DeckSize, DeckSplit, DeckSplitP
 
 export { searchTemplateIndex } from './workflow/community-search';
 export type { SearchableTemplate, TemplateSearchQuery } from './workflow/community-search';
+export { unmark, highlightColour, markSpans } from './video/retarget/marks';
+export type { MarkedLine } from './video/retarget/marks';
+export { usageOf, countScripts } from './video/template/capacity';

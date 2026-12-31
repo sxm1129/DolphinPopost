@@ -1,9 +1,8 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import { chromium } from 'playwright-core';
 import { createDiskRuntime } from '../../src/testing/disk';
 import { findChromium } from '../../src/render/browser';
 import { startPreview } from '../../src/video/preview/index';
-import { serverProcesses } from './make-fixtures';
+import { launchPreviewBrowser, serverProcesses } from './make-fixtures';
 
 const rt = await createDiskRuntime({ processes: serverProcesses });
 const chrome = findChromium(process.env);
@@ -20,7 +19,7 @@ describe.skipIf(!chrome)('on-demand preview scenes', () => {
       { id: 'b', frames: 30, base: { scene: 'second.html', slots: { label: 'Second' } }, in: { transition: 'fade', frames: 10 } },
     ] }));
     const preview = await startPreview(rt, { projectDir: dir, edit: true });
-    const browser = await chromium.launch({ executablePath: chrome!, headless: true });
+    const browser = await launchPreviewBrowser();
     try {
       const page = await browser.newPage(), requests: string[] = [];
       await page.route('**/api/thumbnail?*', (route) => route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg"/>' }));

@@ -7,7 +7,7 @@
 import { unzipSync, zipSync, type ZipOptions, type Zippable } from 'fflate';
 import { Project, MANIFEST_NAME } from '../core/project';
 import { pyUnquote } from '../core/pyjson';
-import { isFile, isInside, relPosix, sha256, walkFiles } from '../core/util';
+import { canonicalPath, isFile, isInside, relPosix, sha256, walkFiles } from '../core/util';
 import { msg } from '../i18n';
 import type { Runtime } from '../runtime';
 import { ValueError } from './errors';
@@ -69,8 +69,6 @@ const resolveRealInside = async (
   }
 };
 
-const isEnoent = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
-
 /** True when `target` (and every component below `root`) resolves inside `root` without dangling symlinks or loops. */
 const isRealTargetInside = async (rt: Runtime, root: string, target: string): Promise<boolean> => {
   const absRoot = rt.path.resolve(root);
@@ -83,22 +81,8 @@ const isRealTargetInside = async (rt: Runtime, root: string, target: string): Pr
   } catch {
     return false;
   }
-  let probe = absTarget;
-  for (;;) {
-    try {
-      const realProbe = await rt.fs.realpath(probe);
-      return isInside(rt, realRoot, realProbe);
-    } catch (error) {
-      if (!isEnoent(error)) return false;
-      const parent = rt.path.dirname(probe);
-      if (parent === probe) return false;
-      const name = rt.path.basename(probe);
-      // A dangling symlink fails realpath with ENOENT while still appearing in its parent directory.
-      const entries = await rt.fs.readdir(parent).catch((re: unknown) => (isEnoent(re) ? undefined : null));
-      if (entries === null || (entries !== undefined && entries.includes(name))) return false;
-      probe = parent;
-    }
-  }
+  const realTarget = await canonicalPath(rt, absTarget, realRoot);
+  return realTarget !== undefined && isInside(rt, realRoot, realTarget);
 };
 
 /** Local files a page or stylesheet pulls in; anything external, missing or outside the project is an error. */

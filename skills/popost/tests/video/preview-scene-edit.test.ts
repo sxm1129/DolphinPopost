@@ -1,12 +1,11 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { chromium } from 'playwright-core';
 import { afterAll, describe, expect, it } from 'vitest';
 import { findChromium } from '../../src/render/browser';
 import { createDiskRuntime } from '../../src/testing/disk';
 import { startPreview } from '../../src/video/preview/index';
-import { serverProcesses } from './make-fixtures';
+import { launchPreviewBrowser, serverProcesses } from './make-fixtures';
 
 const rt = await createDiskRuntime({ processes: serverProcesses });
 const chrome = findChromium(process.env) ?? undefined;
@@ -18,7 +17,7 @@ describe.skipIf(!chrome)('editable scene content in Studio (Chrome)', () => {
     await writeFile(path.join(dir, 'scene.html'), '<!doctype html><html><head><style>html,body{margin:0;width:320px;height:200px;overflow:hidden}</style></head><body><h1 data-slot="title">Original</h1></body></html>');
     await writeFile(path.join(dir, 'video.json'), JSON.stringify({ version: 1, canvas: { width: 320, height: 200, fps: 30 }, materials: [], segments: [{ id: 'scene', frames: 30, base: { scene: 'scene.html', slots: { title: 'Before' } } }], tracks: [] }));
     const preview = await startPreview(rt, { projectDir: dir, edit: true });
-    const browser = await chromium.launch({ executablePath: chrome, headless: true });
+    const browser = await launchPreviewBrowser();
     try {
       const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, locale: 'en-US' });
       await page.goto(preview.url);

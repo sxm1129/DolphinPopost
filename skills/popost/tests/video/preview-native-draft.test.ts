@@ -1,12 +1,11 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import { chromium } from 'playwright-core';
 import { createDiskRuntime } from '../../src/testing/disk';
 import type { Runtime } from '../../src/runtime';
 import { findChromium } from '../../src/render/browser';
 import { startPreview } from '../../src/video/preview/index';
 import { hasFfmpeg, probe, runFfmpegOk } from '../../src/video/media/ffmpeg';
 import type { NativeDraftResult } from '../../src/video/draft/native';
-import { serverProcesses } from './make-fixtures';
+import { launchPreviewBrowser, serverProcesses } from './make-fixtures';
 
 const rt = await createDiskRuntime({ processes: serverProcesses });
 afterAll(() => rt.cleanup());
@@ -30,7 +29,7 @@ describe.skipIf(!chrome || !ffmpeg)('native draft export in the browser', () => 
       return { code: 0, stdout: new TextEncoder().encode(stdout), stderr: '' };
     } } };
     const preview = await startPreview(nativeRt, { projectDir: dir, edit: true });
-    const browser = await chromium.launch({ executablePath: chrome!, headless: true });
+    const browser = await launchPreviewBrowser();
     try {
       const page = await browser.newPage({ locale: 'en-US' }), downloads: string[] = [], errors: string[] = [];
       page.on('download', item => downloads.push(item.suggestedFilename())); page.on('pageerror', error => errors.push(error.message));

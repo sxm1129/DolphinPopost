@@ -21,7 +21,38 @@ const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === '
 
 export const nodeFileSystem: FileSystem = {
   realpath: (p) => fsp.realpath(p),
+  lstat: async (p) => {
+    try {
+      const s = await fsp.lstat(p);
+      return { isFile: s.isFile(), isDirectory: s.isDirectory(), isSymbolicLink: s.isSymbolicLink(), size: s.size, mtimeMs: s.mtimeMs };
+    } catch (error) {
+      if (missing(error)) return null;
+      throw error;
+    }
+  },
   readFile: async (p) => new Uint8Array(await fsp.readFile(p)),
+  readRange: async (p, offset, length) => {
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new RangeError(`readRange offset must be a non-negative integer, got ${offset}`);
+    if (!Number.isSafeInteger(length) || length < 0) throw new RangeError(`readRange length must be a non-negative integer, got ${length}`);
+    const handle = await fsp.open(p, 'r');
+    try {
+      const st = await handle.stat();
+      if (st.isDirectory()) throw Object.assign(new Error(`EISDIR: illegal operation on a directory, read '${p}'`), { code: 'EISDIR' });
+      if (length === 0) return new Uint8Array(0);
+      const toRead = st.isFile() ? Math.min(length, Math.max(0, st.size - offset)) : length;
+      if (toRead === 0) return new Uint8Array(0);
+      const out = new Uint8Array(toRead);
+      let totalRead = 0;
+      while (totalRead < toRead) {
+        const { bytesRead } = await handle.read(out, totalRead, toRead - totalRead, offset + totalRead);
+        if (bytesRead === 0) break;
+        totalRead += bytesRead;
+      }
+      return totalRead === toRead ? out : out.subarray(0, totalRead);
+    } finally {
+      await handle.close();
+    }
+  },
   readText: (p) => fsp.readFile(p, 'utf8'),
   copyFile: async (from, to) => {
     await fsp.mkdir(path.dirname(to), { recursive: true });

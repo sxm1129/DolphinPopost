@@ -1,10 +1,9 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import { chromium } from 'playwright-core';
 import { createDiskRuntime } from '../../src/testing/disk';
 import { findChromium } from '../../src/render/browser';
 import { startPreview } from '../../src/video/preview/index';
 import { hasFfmpeg, runFfmpegOk } from '../../src/video/media/ffmpeg';
-import { serverProcesses } from './make-fixtures';
+import { launchPreviewBrowser, serverProcesses } from './make-fixtures';
 
 const rt=await createDiskRuntime({processes:serverProcesses});afterAll(()=>rt.cleanup());
 const chrome=findChromium(process.env), ffmpeg=await hasFfmpeg(rt);
@@ -14,7 +13,7 @@ describe.skipIf(!chrome||!ffmpeg)('native preview transport',()=>{
   await runFfmpegOk(rt,['-y','-loglevel','error','-f','lavfi','-i','testsrc2=size=180x320:rate=30:duration=3','-f','lavfi','-i','sine=frequency=440:duration=3','-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac',rt.path.join(dir,'clip sample.mp4')]);
   await rt.fs.writeFile(rt.path.join(dir,'video.json'),JSON.stringify({version:1,canvas:{width:180,height:320,fps:30},materials:[{id:'clip',kind:'video',file:'clip sample.mp4'}],segments:[{id:'a',frames:30,base:{material:'clip'}},{id:'b',frames:30,base:{material:'clip',in:30}},{id:'c',frames:30,base:{material:'clip',in:60}}],tracks:[]}));
   const server=await startPreview(rt,{projectDir:dir,edit:true});
-  const browser=await chromium.launch({executablePath:chrome!,headless:true});
+  const browser=await launchPreviewBrowser();
   try{
    const page=await browser.newPage(), pictures:string[]=[];
    page.on('request',req=>{if(/\.cache\/.*\.png/.test(req.url()))pictures.push(req.url());});
@@ -50,7 +49,7 @@ describe.skipIf(!chrome||!ffmpeg)('native preview transport',()=>{
   await runFfmpegOk(rt,['-y','-loglevel','error','-f','lavfi','-i','testsrc2=size=180x320:rate=30:duration=1','-c:v','mpeg4','-pix_fmt','yuv420p',rt.path.join(dir,'clip.mp4')]);
   await rt.fs.writeFile(rt.path.join(dir,'video.json'),JSON.stringify({version:1,canvas:{width:180,height:320,fps:30},materials:[{id:'clip',kind:'video',file:'clip.mp4'}],segments:[{id:'a',frames:30,base:{material:'clip'}}],tracks:[]}));
   const server=await startPreview(rt,{projectDir:dir,edit:true,cloud:false});
-  const browser=await chromium.launch({executablePath:chrome!,headless:true});
+  const browser=await launchPreviewBrowser();
   try{
    const page=await browser.newPage();await page.route('**/api/thumbnail?*',r=>r.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg"/>'}));
    await page.goto(server.url);await page.waitForSelector('body[data-ready="1"][data-applied="0"]');
