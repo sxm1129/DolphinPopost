@@ -199,6 +199,15 @@ describe('PR-C3 hook-variants: 1 master × N 0-3s hook A/B derivation', () => {
     };
 
     const parentReady = db.getJob(parent.id)!;
+    mkdirSync(join(parentWorkDir, 'template'), { recursive: true });
+    mkdirSync(join(parentWorkDir, 'ref'), { recursive: true });
+    writeFileSync(join(parentWorkDir, 'inputs/ref-clip.key'), 'clip-key-123');
+    writeFileSync(join(parentWorkDir, 'template/.speech-kind'), 'clip-key-123:on-camera');
+    writeFileSync(join(parentWorkDir, 'template/slots.json'), JSON.stringify({ slots: [] }));
+    writeFileSync(join(parentWorkDir, 'ref/text.json'), JSON.stringify({ lines: [] }));
+    const outsideSecret = join(root, 'outside-secret.txt');
+    writeFileSync(outsideSecret, 'nope');
+    symlinkSync(outsideSecret, join(parentWorkDir, 'ref/escape.txt'));
     await executeHybridWindows({
       job: parentReady,
       plan: parentReady.plan!,
@@ -250,6 +259,12 @@ describe('PR-C3 hook-variants: 1 master × N 0-3s hook A/B derivation', () => {
       expect(existsSync(join(v.job.workDir, 'project/assets/hybrid/out-win-2.mp4.maas-job.json'))).toBe(false);
       expect(existsSync(join(v.job.workDir, 'project/assets/hybrid/out-win-1.mp4'))).toBe(false);
       expect(existsSync(join(v.job.workDir, 'project/assets/hybrid/out-win-2.mp4'))).toBe(true);
+      // Template & ref artifacts needed by runProduceStage must be copied (without symlinks)
+      expect(readFileSync(join(v.job.workDir, 'inputs/ref-clip.key'), 'utf8')).toBe('clip-key-123');
+      expect(readFileSync(join(v.job.workDir, 'template/.speech-kind'), 'utf8')).toBe('clip-key-123:on-camera');
+      expect(existsSync(join(v.job.workDir, 'template/slots.json'))).toBe(true);
+      expect(existsSync(join(v.job.workDir, 'ref/text.json'))).toBe(true);
+      expect(existsSync(join(v.job.workDir, 'ref/escape.txt'))).toBe(false);
     }
 
     // Running executeHybridWindows on Hook Variant A dispatches ONLY win-1 (0-3s hook);

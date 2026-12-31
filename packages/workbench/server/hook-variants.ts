@@ -4,6 +4,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -321,11 +322,39 @@ function deriveSingleCachedHybridVariant(params: {
       }
     }
 
-    // Copy template/template.json for resolveHybridTemplateFps consistency
-    const parentTpl = resolveRegularFileInside(parentJob.workDir, 'template/template.json');
-    if (parentTpl) {
-      copyRegularFileVerified(parentTpl, join(workDir, 'template/template.json'));
+    // Copy template/template.json plus ref-clip.key, .speech-kind, slots.json, and ref/ regular files
+    // so runProduceStage does not falsely trigger speech-kind confirm ref on missing artifacts.
+    for (const rel of ['inputs/ref-clip.key', 'template/template.json', 'template/.speech-kind', 'template/slots.json']) {
+      const srcAbs = resolveRegularFileInside(parentJob.workDir, rel);
+      if (srcAbs) {
+        copyRegularFileVerified(srcAbs, join(workDir, rel));
+      }
     }
+    const copyRegularTree = (relDir: string): void => {
+      const srcDir = join(parentJob.workDir, relDir);
+      if (!existsSync(srcDir)) return;
+      let st;
+      try {
+        st = lstatSync(srcDir);
+      } catch {
+        return;
+      }
+      if (st.isSymbolicLink() || !st.isDirectory()) return;
+      const entries = readdirSync(srcDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const childRel = `${relDir}/${entry.name}`;
+        if (entry.isDirectory()) {
+          copyRegularTree(childRel);
+        } else if (entry.isFile()) {
+          const srcFile = resolveRegularFileInside(parentJob.workDir, childRel);
+          if (srcFile) {
+            copyRegularFileVerified(srcFile, join(workDir, childRel));
+          }
+        }
+      }
+    };
+    copyRegularTree('ref');
 
     // Remap asset IDs inside childRecipe (including optional BGM and CTA image refs)
     for (const layer of childRecipe.layers) {

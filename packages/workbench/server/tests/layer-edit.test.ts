@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -242,3 +242,55 @@ it.runIf(ffmpegAvailable)('falls back to PATH ffprobe in verifyClock when siblin
     rmSync(cwd, { recursive: true, force: true });
   }
 }, 15000);
+
+it.runIf(ffmpegAvailable)('does not let an object layer with unexpected audio shadow audioInputAbs in muxLayers', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'layers-dub-audio-'));
+  try {
+    const manifest = fixture(cwd);
+    // Add an unexpected loud tone (880Hz) onto the object layer ('red', label=3)
+    const noisyRed = join(cwd, 'red-noisy.mp4');
+    execFileSync(ffmpeg, [
+      '-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=384x216:r=8:d=0.5',
+      '-f', 'lavfi', '-i', 'sine=frequency=880:duration=0.5',
+      '-shortest', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', noisyRed,
+    ]);
+    // Provide an explicit dub audio file (silence/low tone 220Hz -> very distinct mean volume if we use -30dB)
+    const dubWav = join(cwd, 'dub-win.wav');
+    execFileSync(ffmpeg, [
+      '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=220:duration=0.5',
+      '-af', 'volume=0.05', '-ar', '48000', '-ac', '2', dubWav,
+    ]);
+    const out = join(cwd, 'merged-dub.mp4');
+    await muxLayers({
+      ...manifest,
+      out,
+      cwd,
+      ffmpeg,
+      runner: defaultChildRunner,
+      options: { cwd },
+      keepEditedAudio: true,
+      audioInputAbs: dubWav,
+      layers: [
+        { ...manifest.layers[0]!, preferEditedAudio: false },
+        { ...manifest.layers[1]!, edited: noisyRed, preferEditedAudio: false },
+      ],
+    });
+    const probe = spawnSync(
+      'ffprobe',
+      ['-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'json', out],
+      { encoding: 'utf8' },
+    );
+    expect((JSON.parse(probe.stdout) as { streams: Array<{ codec_type: string }> }).streams.some((s) => s.codec_type === 'audio')).toBe(true);
+    const volCheck = spawnSync(
+      ffmpeg,
+      ['-hide_banner', '-i', out, '-af', 'volumedetect', '-f', 'null', '-'],
+      { encoding: 'utf8' },
+    );
+    const meanMatch = /mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB/.exec(`${volCheck.stderr}\n${volCheck.stdout}`);
+    expect(meanMatch).not.toBeNull();
+    // dubWav (volume=0.05) is ~ -29 dB, whereas noisyRed (amplitude 1.0 sine) is ~ -3 dB.
+    expect(Number(meanMatch![1])).toBeLessThan(-18);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 20000);

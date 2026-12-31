@@ -513,7 +513,7 @@ const compare = command(
 const draftNext = (clips: readonly string[]): string => 'This render is a draft (--draft): ' + clips.join(', ') + ' had no measured speech, so it is not delivered whatever its scores; run popost video speech-check on the project, render again without --draft and compare that render. ';
 
 const draft = command(
-  'a first project built from the measurement of a video, no model',
+  'a first project built from the measurement of a video, no model; also: draft targets | draft export (Jianying Pro / CapCut native drafts)',
   {
     positionals: [VIDEO],
     options: [

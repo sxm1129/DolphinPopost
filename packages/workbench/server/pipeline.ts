@@ -1775,6 +1775,7 @@ export class ReplicationPipeline {
       if (editing !== !!job.plan.editInputKey) throw new Error('生成方式已变化，请重新拆解。');
       if (editing && !stillConfirmed) throw new Error('请先确认发送原片和目标图及本次生成费用。');
       if (stillConfirmed && !stillConfirmed(job, resolved)) {
+        this.db.releaseJobReservedBudget(jobId);
         this.setStage(jobId, 'awaiting_confirm', 'anchor', signal);
         this.log(jobId, 'warn', 'video_gen', '排队期间供应商、账户或报价发生变化，未提交生成。请核对设置并重新确认。');
         return;
@@ -2214,8 +2215,12 @@ export class ReplicationPipeline {
           .catch(() => undefined);
         assertNotAborted(signal);
         const latest = this.db.getJob(jobId);
-        if (!latest) return;
+        if (!latest) {
+          this.db.releaseJobReservedBudget(jobId);
+          return;
+        }
         if (!stillConfirmed?.(latest, this.configStore.getResolved())) {
+          this.db.releaseJobReservedBudget(jobId);
           this.setStage(jobId, 'awaiting_confirm', 'plan', signal);
           this.log(jobId, 'warn', 'video_gen', '核对模型期间配置发生变化，请重新确认费用。');
           return;
@@ -2401,8 +2406,12 @@ export class ReplicationPipeline {
             .catch(() => undefined);
           assertNotAborted(signal);
           const latest = this.db.getJob(jobId);
-          if (!latest) return;
+          if (!latest) {
+            this.db.releaseJobReservedBudget(jobId);
+            return;
+          }
           if (!stillConfirmed?.(latest, this.configStore.getResolved())) {
+            this.db.releaseJobReservedBudget(jobId);
             this.setStage(jobId, 'awaiting_confirm', 'plan', signal);
             this.log(jobId, 'warn', 'video_gen', '核对模型期间配置发生变化，请重新确认费用。');
             return;

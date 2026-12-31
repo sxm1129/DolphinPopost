@@ -38,7 +38,7 @@ import { runSubcommand, type Subcommand } from '../workflow/subcommands';
 
 const PROG = 'popost video';
 const COMMANDS: Commands = { ...mediaCommands, ...motionGuideCommands, ...cleanCommands, ...makeCommands, ...readCommands, ...loopCommands, ...generateCommands, ...sourceCommands, ...clipCommands, ...speechCommands, ...takeCommands, 'speech-check': speechCheck };
-const GROUPS: Readonly<Record<string, Commands>> = { ...makeGroups, ...readGroups, ...loopGroups, elements: elementsCommands, routes: routesCommands, ground: groundCommands, cast: castCommands, product: productCommands, sitting: sittingCommands, inputs: inputsCommands, voice: voiceProfileCommands, music: musicCommands, upscale: upscaleCommands, sfx: sfxCommands, transcriber: transcriberCommands, 'speech-kind': speechKindCommands, replication: replicationCommands, draft: draftCommands };
+const GROUPS: Readonly<Record<string, Commands>> = { ...makeGroups, ...readGroups, ...loopGroups, elements: elementsCommands, routes: routesCommands, ground: groundCommands, cast: castCommands, product: productCommands, sitting: sittingCommands, inputs: inputsCommands, voice: voiceProfileCommands, music: musicCommands, upscale: upscaleCommands, sfx: sfxCommands, transcriber: transcriberCommands, 'speech-kind': speechKindCommands, replication: replicationCommands };
 
 /** The groups appear in the command list (help, usage errors) as commands that take a command of their own. */
 const groupEntry = (commands: Commands): Subcommand => ({
@@ -52,6 +52,8 @@ export const main: CommandMain = (argv, rt) => {
   if (group) return runSubcommand(PROG + ' ' + name, group, rest, rt);
   // `measure <video>` measures a whole video; `measure curve <video>` one moving thing of it.
   if (name === 'measure' && rest[0] !== undefined && rest[0] in measureGroup) return runSubcommand(PROG + ' measure', measureGroup, rest, rt);
+  // `draft <video>` builds a first project from a measurement; `draft targets|export` writes Jianying/CapCut drafts.
+  if (name === 'draft' && rest[0] !== undefined && rest[0] in draftCommands) return runSubcommand(PROG + ' draft', draftCommands, rest, rt);
   const table = { ...COMMANDS, ...Object.fromEntries(Object.entries(GROUPS).map(([n, c]) => [n, groupEntry(c)])) };
   return runSubcommand(PROG, table, argv, rt);
 };

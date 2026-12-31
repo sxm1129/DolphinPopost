@@ -111,6 +111,9 @@ describe('popost video draft CLI', () => {
     expect(help.code).toBe(0);
     expect(help.stdout).toContain('targets');
     expect(help.stdout).toContain('export');
+    const missingLegacy = await runCli(rt, ['draft', 'missing.mp4', '--out', '/tmp/draft-out']);
+    expect(missingLegacy.code).toBe(2);
+    expect(missingLegacy.stdout).not.toContain('targets');
   });
 
   it('lists installed targets and isolates per-target detection errors', async () => {

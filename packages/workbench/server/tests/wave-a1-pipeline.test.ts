@@ -180,4 +180,75 @@ describe('Wave A1 pipeline regressions', () => {
     expect(editingWithBeats.limitations).toContain(editingWithBeats.zeroMsg);
     expect(editingWithBeats.fillEvent?.level).toBe('warn');
   });
+
+  it('releases pre-reserved budget rows when stillConfirmed returns false in runProduceStage', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-p1-release-'));
+    dirs.push(dir);
+    const workDir = join(dir, 'jobs/job-rel');
+    mkdirSync(join(workDir, 'inputs'), { recursive: true });
+    writeFileSync(join(workDir, 'inputs/ref_video.mp4'), 'FAKE_SRC');
+    writeFileSync(join(workDir, 'inputs/ref-clip.mp4'), 'FAKE_CLIP');
+    writeFileSync(join(workDir, 'inputs/person_image.png'), 'FAKE_PNG');
+    const configStore = new ConfigStore({
+      workbenchHome: dir,
+      env: { HOME: dir, MAAS_BASE_URL: 'https://maas.example', MAAS_API_KEY: 'sk-test-rel', POPOST_FFMPEG: 'ffmpeg' },
+    });
+    const db = new WorkbenchDb(':memory:');
+    const hub = new JobEventHub();
+    db.createJob({
+      id: 'job-rel',
+      title: 'budget release',
+      topic: '换人',
+      voiceMode: 'native_host',
+      autoRun: false,
+      trimStartSec: 0,
+      trimEndSec: 6,
+      anchorStrategy: 'source_edit',
+      editTarget: 'person',
+      refAudioText: '',
+      models: { llm: 'demo-llm', image: 'demo-img', video: 'demo-vid', videoResolution: '720P', tts: '' },
+      workDir,
+    });
+    db.upsertAsset({ id: 'v1', jobId: 'job-rel', role: 'ref_video', filename: 'ref.mp4', relPath: 'inputs/ref_video.mp4', mime: 'video/mp4', sizeBytes: 8 });
+    db.upsertAsset({ id: 'c1', jobId: 'job-rel', role: 'ref_clip', filename: 'ref-clip.mp4', relPath: 'inputs/ref-clip.mp4', mime: 'video/mp4', sizeBytes: 9 });
+    db.upsertAsset({ id: 'p1', jobId: 'job-rel', role: 'person_image', filename: 'p.png', relPath: 'inputs/person_image.png', mime: 'image/png', sizeBytes: 8 });
+    const current = db.getJob('job-rel')!;
+    db.updateJob('job-rel', {
+      status: 'queued',
+      stage: 'video_gen',
+      plan: {
+        referenceDurationSec: 6,
+        shotCount: 1,
+        hasSplitScreen: false,
+        anchorPrompt: 'prompt',
+        beats: [],
+        editInputKey: editInputKey(current),
+        shots: [{ id: 'source-edit', kind: 'host_talk', seconds: 6, aspect: '9:16', prompt: 'replace' }],
+      },
+    });
+    db.reserveBudgetBatch(
+      [{ jobId: 'job-rel', unitId: 'video:host', amount: 5, currency: 'USD', billableUnits: 1 }],
+      { maxDailyAmountByCurrency: { USD: 5 }, maxBillableUnitsPerJob: 1, maxDailyBillableUnits: 1 },
+    );
+    const pipe = new ReplicationPipeline({
+      db,
+      configStore,
+      hub,
+      runner: async () => ({ code: 0, stdout: '{}', stderr: '' }),
+    });
+    try {
+      await pipe.runProduceStage('job-rel', new AbortController().signal, [], () => false);
+      expect(db.getJob('job-rel')?.status).toBe('awaiting_confirm');
+      const summary = db.getBudgetSummary(
+        { maxDailyAmountByCurrency: { USD: 5 }, maxBillableUnitsPerJob: 1, maxDailyBillableUnits: 1 },
+        { jobId: 'job-rel' },
+      );
+      expect(summary.dailyByCurrency.find((c) => c.currency === 'USD')?.used ?? 0).toBe(0);
+      expect(summary.dailyBillableUnitsUsed).toBe(0);
+      expect(summary.jobBillableUnitsUsed).toBe(0);
+      expect(summary.orphanedCount).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
 });

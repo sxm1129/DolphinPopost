@@ -323,7 +323,7 @@ export async function muxLayers(req: Request) {
         cwd: dir, input, edited, out: file, width, height, fps, frames, runner,
         options: { ...options, cwd: dir }, tools, ffmpeg, track: layer.track,
         portraitEdit: layer.portraitEdit,
-        keepEditedAudio: req.keepEditedAudio,
+        keepEditedAudio: Boolean(req.keepEditedAudio && layer.preferEditedAudio),
         audioInputAbs: req.audioInputAbs,
         allowZeroAdapted: Boolean(req.prevalidatedWindow),
         ...(useSoftMatte
@@ -457,10 +457,12 @@ export async function muxLayers(req: Request) {
     let mergeAudioCodecArgs = ['-c:a', 'copy'];
     if (req.keepEditedAudio) {
       let chosenPlaneIdx = -1;
-      const candidateOrder = [
-        ...orderedPlanes.map((p, i) => ({ p, i })).filter(({ p }) => p.preferEditedAudio),
-        ...orderedPlanes.map((p, i) => ({ p, i })).filter(({ p }) => !p.preferEditedAudio),
-      ];
+      const candidateOrder = explicitAudioAbs
+        ? orderedPlanes.map((p, i) => ({ p, i })).filter(({ p }) => p.preferEditedAudio)
+        : [
+            ...orderedPlanes.map((p, i) => ({ p, i })).filter(({ p }) => p.preferEditedAudio),
+            ...orderedPlanes.map((p, i) => ({ p, i })).filter(({ p }) => !p.preferEditedAudio),
+          ];
       for (const { p, i } of candidateOrder) {
         const probe = await probeMediaSummary(p.file, ffmpeg, runner, options);
         if (probe.ok && probe.hasAudio) {

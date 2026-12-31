@@ -261,7 +261,7 @@ export async function compositeHybridWindow(params: {
         frames: windowFrames,
         track: only.track,
         portraitEdit: canPortrait,
-        keepEditedAudio,
+        keepEditedAudio: Boolean(keepEditedAudio && only.preferEditedAudio),
         audioInputAbs,
         allowZeroAdapted: true,
         tools,
