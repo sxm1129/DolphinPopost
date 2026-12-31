@@ -1,5 +1,5 @@
 /**
- * The paid export options of the Studio (4K), in a window as narrow as an agent's side panel: not connected -> connect
+ * The paid export options of the Studio (2K and 4K), in a window as narrow as an agent's side panel: not connected -> connect
  * the account -> free plan -> the pricing page in the system browser -> paid, and 4K selects itself without a reload.
  * The platform and the system browser are fakes: what the service was asked to open is recorded.
  */
@@ -113,8 +113,9 @@ describe.skipIf(!chrome)('Studio paid export option in a narrow window (Chrome)'
     const dialog = page.locator('#studio-export');
     const option = (name: string): ReturnType<Page['locator']> => dialog.locator('.studio-segments button', { hasText: name });
     await dialog.locator('select[aria-label="Frame rate"]').selectOption('24');
+    await expect.poll(() => option('2K').locator('.export-lock').count()).toBe(1);
     await expect.poll(() => option('4K').locator('.export-lock').count()).toBe(1);
-    expect(await dialog.locator('.export-lock').count()).toBe(1); // 4K is the one paid option of the dialog
+    expect(await dialog.locator('.export-lock').count()).toBe(2); // 2K and 4K are the paid options of the dialog
 
     await option('4K').click();
     await expect.poll(() => dialog.locator('.studio-paid-info').textContent()).toContain('Connect your popost.ai account to use paid options.');
@@ -127,7 +128,7 @@ describe.skipIf(!chrome)('Studio paid export option in a narrow window (Chrome)'
     expect(await dialog.locator('.studio-paid-info').textContent()).toContain('Approve the connection in your browser.');
 
     site.outcome = 'approved';
-    await expect.poll(() => dialog.locator('.studio-paid-info').textContent(), { timeout: 20_000 }).toContain('4K is a paid feature.');
+    await expect.poll(() => dialog.locator('.studio-paid-info').textContent(), { timeout: 20_000 }).toContain('2K and 4K are paid features.');
     expect(await option('1080p').getAttribute('aria-pressed')).toBe('true');
 
     await dialog.getByRole('button', { name: 'See plans' }).click();

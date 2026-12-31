@@ -10,7 +10,7 @@ import type { NativeDraftResult } from '../../../draft/native';
 import type { DraftApplication } from '../../../draft/targets';
 
 /** The resolutions the dialog offers; the ones above 1080p are paid (the render route refuses them on a free plan). */
-const RESOLUTIONS: readonly (readonly [string, string])[] = [['480','480p'],['720','720p'],['1080','1080p'],['2160','4K']];
+const RESOLUTIONS: readonly (readonly [string, string])[] = [['480','480p'],['720','720p'],['1080','1080p'],['1440','2K'],['2160','4K']];
 const PAID_RESOLUTIONS: ReadonlySet<string> = new Set(['1440','2160']);
 
 export const openExport = (store: Store, edit: EditActions): void => {
@@ -39,7 +39,7 @@ export const openExport = (store: Store, edit: EditActions): void => {
   return h('div',{class:'studio-field'},[h('span',{text:label}),element]);
  };
  const drawBody=():void=>{
-  tabs.replaceChildren(...[['video',copy(store,'video')],['draft',text('剪映','Draft')]].map(([id,label])=>{
+  tabs.replaceChildren(...[['video',copy(store,'video')],['draft',text('剪映 / CapCut','Draft')]].map(([id,label])=>{
    const b=button(label!,()=>{tab=id!;result.replaceChildren();drawBody();draw();},tab===id?'selected':'');b.setAttribute('role','tab');b.setAttribute('aria-selected',String(tab===id));return b;
   }));
   if(tab==='draft'){

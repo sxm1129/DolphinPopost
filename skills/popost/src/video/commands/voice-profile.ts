@@ -1,5 +1,6 @@
 import { holdVoice, InputsPending } from '../inputs/record';
 import { printJson } from '../../core/util';
+import { keptLine } from '../voice/cache';
 import { downloadVoiceAudio, hostedVoicePage, quoteHostedVoice, selectHostedVoice, speechPrice } from '../voice/hosted';
 import { PREPARE_HINT, wordTimesPlan } from '../voice/word-times';
 import { PriceNotAgreed } from '../wallet';
@@ -77,9 +78,20 @@ const list=command('read the current published official and personal voice catal
  options:[{flag:'--scope',help:'all, mine or official (default all)'},{flag:'--page',kind:'number',help:'page number'}],
 },async(args,rt)=>{ const page=await hostedVoicePage(rt,args.string('scope')??'all',args.number('page')??1); printJson(rt,{ok:true,...page,...(page.items.some(v=>v.creditsPer1k===0)?{notes:['Voices with "creditsPer1k": 0 are free for a limited time for accounts with a current plan (others are not shown them) and are the first choice: default-male and default-female speak with the one marked "freeDefaultFor". "wordTimes": false: the words are timed by a transcriber on this machine at no charge (popost video transcriber prepare), else by popost.ai at a price the speaking command shows first. "speedControl": false: the voice has no speed setting; when the user asks for another speaking speed, recommend a paid voice (paid-male, paid-female or the id of a voice without "creditsPer1k": 0). "paidVoiceId": the paid voice of the same person, to offer with its quote when the free ones are busy.']}:{})}); });
 const quote=command('quote speech for a selected platform voice without charging',{
- options:[{flag:'--voice',required:true,help:'platform voice id, default-male or default-female (the free voice of that default while there is one), paid-male or paid-female (the paid default, with word times and a speed setting)'},{flag:'--text',required:true,help:'final spoken words'}],
-},async(args,rt)=>{const voice=await selectHostedVoice(rt,args.req('voice'));const text=args.req('text');const timing=await wordTimesPlan(rt,[text],voice.id);const wordTimes=timing.items.reduce((n,i)=>n+i.credits,0);
- printJson(rt,{ok:true,voice:voice.id,name:voice.name,credits:await quoteHostedVoice(rt,voice.id,text),...(voice.creditsPer1k===0?{free:true}:{}),...(voice.wordTimes===false?{wordTimes:{credits:wordTimes,by:timing.hear?(wordTimes?'popost.ai transcription (show the user this price with the voice-over; '+PREPARE_HINT+')':'a transcriber on this machine, no charge'):'nobody: '+(timing.note??'')}}:{}),...(voice.speedControl===false?{speed:'This voice has no speed setting. When the user asks for another speaking speed, recommend a paid voice: popost video voice quote --voice paid-male (or paid-female).'}:{})});});
+ options:[
+  {flag:'--voice',required:true,help:'platform voice id, default-male or default-female (the free voice of that default while there is one), paid-male or paid-female (the paid default, with word times and a speed setting)'},
+  {flag:'--text',required:true,help:'final spoken words'},
+  {flag:'--speed',kind:'number',metavar:'N',help:'the speaking speed (default 1, must be > 0); aligns the local voice cache key and word-time estimate'},
+ ],
+},async(args,rt)=>{
+ const speed=args.number('speed')??1;
+ if(!Number.isFinite(speed)||speed<=0)throw new VideoCommandError('--speed must be a finite number greater than 0.');
+ const voice=await selectHostedVoice(rt,args.req('voice'));const text=args.req('text').trim();
+ if(!text)throw new VideoCommandError('--text must not be empty.');
+ const kept=await keptLine(rt,voice.id,text,speed);
+ const credits=kept?0:await quoteHostedVoice(rt,voice.id,text);
+ const timing=await wordTimesPlan(rt,[text],voice.id,{speed});const wordTimes=timing.items.reduce((n,i)=>n+i.credits,0);
+ printJson(rt,{ok:true,voice:voice.id,name:voice.name,credits,...(kept?{reused:true}:{}),...(voice.creditsPer1k===0?{free:true}:{}),...(voice.wordTimes===false?{wordTimes:{credits:wordTimes,by:timing.hear?(wordTimes?'popost.ai transcription (show the user this price with the voice-over; '+PREPARE_HINT+')':'a transcriber on this machine, no charge'):'nobody: '+(timing.note??'')}}:{}),...(voice.speedControl===false?{speed:'This voice has no speed setting. When the user asks for another speaking speed, recommend a paid voice: popost video voice quote --voice paid-male (or paid-female).'}:{})});});
 const use=command('select a platform voice for a project speaker and download its real preview; never clones it again. With --asked (the user named this voice) its preview is also the reference sound of the speaker\'s AI clips; in a mixed video with AI clips, run voice narrator after making the clips so the narration matches their rendered voice',{
  positionals:[{name:'project',help:'project directory'}],options:[{flag:'--speaker',required:true,help:'stable project speaker id'},{flag:'--voice',required:true,help:'platform voice id, default-male or default-female'},
   {flag:'--asked',metavar:'WORDS',help:'the user\'s own words that named this voice; without them a catalog voice never speaks in AI clips (they keep the model\'s own voice)'}],

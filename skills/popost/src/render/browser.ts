@@ -13,11 +13,13 @@ export class BrowserUnavailableError extends Error {
   override name = 'BrowserUnavailableError';
 }
 
-const playwrightCaches = (): string[] => {
+const playwrightCaches = (env: Readonly<Record<string, string | undefined>>): string[] => {
+  const localAppData = env.LOCALAPPDATA?.trim();
   const roots = [
     path.join(homedir(), '.cache', 'ms-playwright'),
     path.join(homedir(), 'Library', 'Caches', 'ms-playwright'),
     path.join(homedir(), 'AppData', 'Local', 'ms-playwright'),
+    ...(localAppData ? [path.join(localAppData, 'ms-playwright')] : []),
   ];
   const tails = [
     ['chrome-linux', 'chrome'],
@@ -30,9 +32,15 @@ const playwrightCaches = (): string[] => {
     ['chrome-win64', 'chrome.exe'],
   ];
   const out: string[] = [];
-  for (const root of roots) {
+  for (const root of new Set(roots)) {
     if (!existsSync(root)) continue;
-    for (const dir of readdirSync(root).filter((d) => /^chromium/.test(d)).sort().reverse())
+    let dirs: string[];
+    try {
+      dirs = readdirSync(root).filter((d) => /^chromium/.test(d)).sort().reverse();
+    } catch {
+      continue;
+    }
+    for (const dir of dirs)
       for (const tail of tails) out.push(path.join(root, dir, ...tail));
   }
   return out;
@@ -57,7 +65,7 @@ const SYSTEM_BROWSERS = [
 /** Existing browser candidates, preserving an explicit executable selection. */
 export const chromiumCandidates = (env: Readonly<Record<string, string | undefined>>): string[] => {
   const explicit = env.POPOST_CHROME?.trim() || env.PLAYWRIGHT_CHROMIUM?.trim();
-  return [...new Set(explicit ? [explicit] : [...SYSTEM_BROWSERS, ...playwrightCaches()])].filter(p => existsSync(p));
+  return [...new Set(explicit ? [explicit] : [...SYSTEM_BROWSERS, ...playwrightCaches(env)])].filter(p => existsSync(p));
 };
 
 /** The first discovered executable; launch also verifies it and can try another installed browser. */

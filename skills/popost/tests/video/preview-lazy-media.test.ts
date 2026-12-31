@@ -543,11 +543,14 @@ describe.skipIf(!chrome || !ffmpeg)('the Studio loads media near the playhead', 
       await page.addInitScript(`(() => {
         if (window === window.top) {
           window.__order = [];
+          window.addEventListener('message', (e) => {
+            if (e.data && typeof e.data.__lazyDecode === 'string') window.__order.push(e.data.__lazyDecode);
+          });
           new MutationObserver(() => { if (document.body?.dataset.ready === '1' && !window.__order.includes('ready')) window.__order.push('ready'); }).observe(document, { subtree: true, attributes: true, attributeFilter: ['data-ready'] });
           return;
         }
         const decode = HTMLImageElement.prototype.decode;
-        HTMLImageElement.prototype.decode = function () { window.top.__order.push((this.getAttribute('src') ?? '').split('/').pop()); return decode.call(this); };
+        HTMLImageElement.prototype.decode = function () { window.top.postMessage({ __lazyDecode: (this.getAttribute('src') ?? '').split('/').pop() }, '*'); return decode.call(this); };
       })();`);
       await page.goto(server.url);
       await page.waitForSelector('body[data-ready="1"][data-applied="0"]');

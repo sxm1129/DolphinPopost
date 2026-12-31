@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createTestRuntime, runCli } from '../../src/testing/memory';
+import { keepLine } from '../../src/video/voice/cache';
 import { selectHostedVoice } from '../../src/video/voice/hosted';
 import { estimatedSpeechSeconds, wordTimesPlan } from '../../src/video/voice/word-times';
 
@@ -9,6 +10,7 @@ const twin = { ...male, id: '11111111-2222-4333-8444-555555555555', name: 'Defau
 
 const setup = (o: { voices?: unknown[]; balance?: number; env?: Record<string, string> } = {}) => {
   const quoted: number[] = [];
+  let voiceQuoteCalls = 0;
   const rt = createTestRuntime({
     env: { POPOST_API_KEY: 'test-platform-credential', POPOST_BASE_URL: 'https://platform.example.test/api/open/v1', ...o.env },
     fetchHandler: async (request) => {
@@ -16,12 +18,12 @@ const setup = (o: { voices?: unknown[]; balance?: number; env?: Record<string, s
       const ok = (data: unknown) => Response.json({ success: true, data, error: null });
       if (url.pathname.endsWith('/voices')) return ok({ items: o.voices ?? [male, female, twin], total: 3 });
       if (url.pathname.endsWith('/transcriptions/quote')) { const { seconds } = (await request.json()) as { seconds: number }; quoted.push(seconds); return ok({ credits: Math.max(1, Math.ceil(seconds * 0.022)) }); }
-      if (url.pathname.endsWith('/voices/quote')) { const { voiceId } = (await request.json()) as { voiceId: string }; return ok({ credits: voiceId === twin.id ? 0 : 3 }); }
+      if (url.pathname.endsWith('/voices/quote')) { voiceQuoteCalls += 1; const { voiceId } = (await request.json()) as { voiceId: string }; return ok({ credits: voiceId === twin.id ? 0 : 3 }); }
       if (url.pathname.endsWith('/me')) return ok({ credits: { balance: o.balance ?? 100 } });
       throw new Error('Unexpected test request ' + url.pathname);
     },
   });
-  return { rt, quoted };
+  return { rt, quoted, voiceQuoteCalls: () => voiceQuoteCalls };
 };
 
 describe('the free voice of a default comes first, for every account', () => {
@@ -107,5 +109,32 @@ describe('word times of a voice that gives none', () => {
     const paid = rt.json() as Record<string, unknown>;
     expect(paid).toMatchObject({ ok: true, voice: male.id, credits: 3 });
     expect(paid.free ?? paid.wordTimes ?? paid.speed).toBeUndefined();
+  });
+
+  it('voice quote aligns --speed with the keptLine cache key and word-time estimate', async () => {
+    const { rt, quoted, voiceQuoteCalls } = setup({ balance: 50 });
+    await keepLine(rt, male.id, 'Cached line', 1.25, { audio: new Uint8Array([1, 2, 3, 4]), operationKey: 'op-cached' });
+
+    expect((await runCli(rt, ['video', 'voice', 'quote', '--voice', 'paid-male', '--text', 'Cached line', '--speed', '1.25'])).code).toBe(0);
+    expect(rt.json()).toMatchObject({ ok: true, voice: male.id, credits: 0, reused: true });
+    expect(voiceQuoteCalls()).toBe(0);
+
+    expect((await runCli(rt, ['video', 'voice', 'quote', '--voice', 'paid-male', '--text', '  Cached line  ', '--speed', '1.25'])).code).toBe(0);
+    expect(rt.json()).toMatchObject({ ok: true, voice: male.id, credits: 0, reused: true });
+    expect(voiceQuoteCalls()).toBe(0);
+
+    expect((await runCli(rt, ['video', 'voice', 'quote', '--voice', 'paid-male', '--text', 'Cached line', '--speed', '1'])).code).toBe(0);
+    expect(rt.json()).toMatchObject({ ok: true, voice: male.id, credits: 3 });
+    expect((rt.json() as Record<string, unknown>).reused).toBeUndefined();
+    expect(voiceQuoteCalls()).toBe(1);
+
+    expect((await runCli(rt, ['video', 'voice', 'quote', '--voice', 'default-male', '--text', lines[0]!, '--speed', '0.5'])).code).toBe(0);
+    const slowSeconds = estimatedSpeechSeconds([lines[0]!], 0.5);
+    expect(slowSeconds).toBeGreaterThan(estimatedSpeechSeconds([lines[0]!], 1));
+    expect(quoted).toEqual([slowSeconds]);
+
+    expect((await runCli(rt, ['video', 'voice', 'quote', '--voice', 'paid-male', '--text', '   '])).code).toBe(2);
+    expect((await runCli(rt, ['video', 'voice', 'quote', '--voice', 'paid-male', '--text', 'Hi', '--speed', '0'])).code).toBe(2);
+    expect((await runCli(rt, ['video', 'voice', 'quote', '--voice', 'paid-male', '--text', 'Hi', '--speed', '-1'])).code).toBe(2);
   });
 });

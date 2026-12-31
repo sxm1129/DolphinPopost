@@ -1,7 +1,7 @@
 # 视频引擎：开发规范
 
-写给所有要改视频引擎的人和 Agent：引擎在 `skills/popost/src/video/`（下文写作 `src/`），测试在 `skills/popost/tests/video/`（下文写作 `tests/`）。英文版：`DEVELOPMENT.md`（内容相同）。
-进度记录、评测工具和台账由维护者放在本仓库之外。
+写给所有要改视频引擎的人和 Agent：引擎在 `skills/popost/src/video/`（下文写作 `src/`），测试在 `skills/popost/tests/video/`（下文写作 `tests/`）。英文版：`DEVELOPMENT.md`（部分条目如分支、Node 双矩阵、环境变量及云端同步 / PaidGate 待同步，以本文件与实时代码为准）。
+进度记录、真实数据集和台账由维护者放在本仓库之外；评测代码位于 `skills/popost/src/video/eval/`。
 
 ## 1. 这个包是什么
 
@@ -11,9 +11,9 @@
 |---|---|---|
 | 制作 | `video.json` -> 检查过的工程 -> 解析后的时间轴 -> 一个能显示任意一帧的 HTML 页面 -> MP4 | `src/project` `src/timeline` `src/presets` `src/page` `src/compile` `src/render` |
 | 读取 | 任意视频文件 -> 一份测量结果（切点、转场、运镜、动效事件、颜色）-> 和另一份测量结果比出分数 | `src/media` `src/measure` `src/score` |
-| 循环 | 带真值的随机工程、不用模型的草稿、评测运行及其台账 | `src/synth` `src/draft` `src/eval` `eval/` |
+| 循环 | 带真值的随机工程、不用模型的草稿、评测运行及其台账 | `src/synth` `src/draft` `src/eval` |
 
-它需要 ffmpeg 和 Chromium（读 `video.json` 还用到 zod）。它属于 popost Skill：命令是 `popost video …`（`src/commands/`），Agent 按 `skills/popost/references/video.md` 使用它。它在 `feat/video` 分支上开发，还没有进入已发布的 `popost` 版本。
+它需要 ffmpeg 和 Chromium（读 `video.json` 还用到 zod）。它属于 popost Skill：命令是 `popost video …`（`src/commands/`），Agent 按 `skills/popost/references/video.md` 使用它。当前已合入 `refact_main` 分支（包基线 `4.6.35`），还没有进入已发布的 `popost` 版本。
 
 ## 2. 约定
 
@@ -51,7 +51,7 @@
   至少为 1。规则在 `src/cpu-budget.ts`；`src/node-runtime.ts` 读一次这些文件，把预算报告为
   `LocalPrograms.parallelism`；引擎代码通过 `cpuBudgetOf(rt)`（`src/video/host.ts`）取用。Node 的
   `availableParallelism()` 只算亲和性；Node 24（libuv 1.52）也会套用 cgroup v2 配额，但向下取整（1.5 个处理器得 1）；
-  Node 20 和 22 这里没有验证。所以运行时自己读这两样。`popost video doctor` 输出 `cpus: { budget, from }`。
+  Node 双矩阵：根仓库 `package.json` 要求 **Node `>=22.13.0`**（`@popost/workbench` 需要 `node:sqlite` 与 `--experimental-strip-types`），独立发版包 `skills/popost/package.json` 保持兼容 **Node `^20.19.0 || >=22.12.0`**（CI 的 `skill-node20` 任务在 Node `20.19` 上验证核心子集）。因 Node 20/22 下的 cgroup 配额读取与取整行为仍需自行保障，运行时统一使用 `src/cpu-budget.ts`。`popost video doctor` 输出 `cpus: { budget, from }`。
 - **由它决定的**：每个 ffmpeg 的 `-threads`（每个输入和输出）和 `-filter_threads` / `-filter_complex_threads`，都由
   `media/ffmpeg.ts` 的 `withThreads` 给出，ffmpeg 只从这一处启动。渲染时每四个处理器开一个 Chrome 页面（八个以下
   只开一个），最多四个，每个页面的 `--num-raster-threads` 也取自预算（1 到 4，Chrome 的范围；`src/render/browser.ts` 的
@@ -125,7 +125,9 @@ npx vite-node skills/popost/src/cli.ts video --help  # 从源码运行 popost vi
 机器和别的工作共用时，重任务一次只跑一个，并降低优先级，例如
 `flock <锁文件> nice -n 10 npm run test:skill`。
 
-连接 popost.ai 账户（`popost auth login`）后，配音和转写默认在平台上完成，音乐计划里有生成的背景音乐时也在平台上生成（`popost video music`，`src/video/music/`），像图片一样按积分计费：付费命令先报价，没有 `--confirm --max-credits N`（这条视频唯一预算的剩余额度）就以退出码 3 停下、不扣费，完成后输出 `chargedCredits`；不在已同意清单里的生成视频片段要 `--approve-unplanned <key>`（`production/approved-clips.json`）。片段、图片和音乐都可以不等结果发出（`--no-wait`；`materials` 总是这样发）：命令以退出码 4 返回 `pending`，之后再运行同一条命令取回文件，不会重复扣费（`src/video/generate/cloud.ts`、`cloud-image.ts`；图片走生图任务接口，`src/providers/popost-async.ts`）。在工程里发出的每个 Open API 请求都带上工程的任务（`x-popost-task`、`x-popost-task-title`、`x-popost-agent-session`；`src/providers/task.ts`），`popost usage --dir P` 读出平台记在它名下的费用（`--title TEXT` 先给任务起名）。环境变量，全部可选：`POPOST_FFMPEG`、`POPOST_CHROME`；`POPOST_OCR_CMD`、`POPOST_ASR_CMD`、`POPOST_TTS_CMD`、`POPOST_TTS_MODEL`（本机读取器和自己的合成器，见 `tools/`；设置后，转写器和合成器优先于账户）；`POPOST_LLM_URL`、`POPOST_LLM_MODEL`、`POPOST_LLM_KEY`、`POPOST_LLM_JSON`（模型环节用的模型，见 `src/plan/model.ts`；密钥不写进任何文件、日志或测试）；`POPOST_RENDER_PAGES`；`POPOST_VIDEO_DATA`、`POPOST_VIDEO_WORK`。
+连接 popost.ai 账户（`popost auth login`）后，配音和转写默认在平台上完成，音乐计划里有生成的背景音乐时也在平台上生成（`popost video music`，`src/video/music/`），像图片一样按积分计费：付费命令先报价，没有 `--confirm --max-credits N`（这条视频唯一预算的剩余额度）就以退出码 3 停下、不扣费，完成后输出 `chargedCredits`；不在已同意清单里的生成视频片段要 `--approve-unplanned <key>`（`production/approved-clips.json`）。片段、图片和音乐都可以不等结果发出（`--no-wait`；`materials` 总是这样发）：命令以退出码 4 返回 `pending`，之后再运行同一条命令取回文件，不会重复扣费（`src/video/generate/cloud.ts`、`cloud-image.ts`；图片走生图任务接口，`src/providers/popost-async.ts`）。在工程里发出的每个 Open API 请求都带上工程的任务（`x-popost-task`、`x-popost-task-title`、`x-popost-agent-session`；`src/providers/task.ts`），`popost usage --dir P` 读出平台记在它名下的费用（`--title TEXT` 先给任务起名）。环境变量，全部可选：`POPOST_FFMPEG`、`POPOST_CHROME`、`PLAYWRIGHT_CHROMIUM`、`POPOST_HOME`（覆盖 `~/.popost` 凭证与本机缓存目录）；`POPOST_OCR_CMD`、`POPOST_ASR_CMD`、`POPOST_TTS_CMD`、`POPOST_TTS_MODEL`（本机读取器和自己的合成器，见 `tools/`；设置后，转写器和合成器优先于账户）；`POPOST_LLM_URL`、`POPOST_LLM_KEY`、`POPOST_LLM_MODEL`、`POPOST_LLM_JSON`（模型环节用的模型，见 `src/plan/model.ts`；密钥不写进任何文件、日志或测试）；`POPOST_RENDER_PAGES`、`POPOST_VIDEO_CACHE`（设 `off` 关闭缓存）、`POPOST_VIDEO_CACHE_MAX_MB`；`POPOST_VIDEO_DATA`、`POPOST_VIDEO_WORK`、`POPOST_VIDEO_LEDGER`。使用本地单机工作台 `@popost/workbench` 时，还会涉及 `POPOST_AUDIO_PYTHON`、`POPOST_AUDIO_SEP_CMD`、`POPOST_VISION_PYTHON`、`POPOST_VISION_MODEL`（见 `packages/workbench/README.md`）。
+
+账号级云端同步与付费导出门禁（2026-12-02 起）：连接 popost.ai 账号后，Skill 与 Studio 读取公开接口 `GET /me` 的 `cloudSync.enabled`（旧服务端无该字段时视为开启；每个服务最多 30 秒读一次）。关闭时同步模式为 `paused`，`POST /projects/sync` 会返回 `CLOUD_SYNC_OFF`（409）；传 `--cloud off` 可关闭整套云端同步与 `/me` 请求。本地付费导出项（图文画布 1× 以上 / SVG / PSD / PDF 与视频 Studio 的 `2K` / `4K`）只读 `GET /me` 的 `plan.premiumExport`（旧服务端无该字段时，档位不是 `free` 即包含），本机状态在 `skills/popost/src/cloud/entitlement.ts`（`GET /api/export-options`、`POST /api/open-pricing`），前端共用状态机 `PaidGate` 在 `skills/popost/src/cloud/paid-gate.ts`。
 
 语音和声音跟着参考视频走，没人要求的东西一律拒绝（报错并给出修正办法）：
 
@@ -240,7 +242,7 @@ npx vite-node skills/popost/src/cli.ts video --help  # 从源码运行 popost vi
 
 ## 7. Git
 
-- 分支 `feat/video-skill`。小步提交，每步都要通过类型检查、eslint 和视频部分的测试；每到一个里程碑就推送，方便别人接着做。
+- 分支 `refact_main`（包基线 `4.6.35`）。小步提交，每步都要通过类型检查、eslint 和视频部分的测试；CI 同时检查 `.node-version`（Node `>=22.13.0`）与 `skill-node20`（Node `20.19`）双矩阵及 `SOURCE-MANIFEST.sha256`。
 - 提交说明沿用仓库的写法：`feat(video): …`、`fix(video): …`、`test(video): …`、`docs(video): …`，用英文，写明改了什么、为什么改。
 - 到里程碑时，在提交说明里写明：哪些能用以及对应的数字、哪些不能用、下一步做什么。
 - 提交前，`git diff --cached --numstat | awk '$1 == "-"'` 必须没有输出（没有二进制文件）。

@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Dependencies come from the official npm registry
         run: |
           test ! -e .npmrc || { echo "Do not commit .npmrc; configure a mirror in your own ~/.npmrc"; exit 1; }
@@ -29,7 +29,7 @@ jobs:
             for (const [name, p] of bad) console.log(`${name}: ${p.resolved}`);
             if (bad.length) { console.log("package-lock.json must resolve from https://registry.npmjs.org/"); process.exit(1); }
           '
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version-file: .node-version
           cache: npm
@@ -51,8 +51,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version-file: .node-version
           cache: npm
@@ -71,8 +71,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20.19'
           cache: npm
@@ -83,4 +83,28 @@ jobs:
           npm run check:video -w popost
           npm run build:skill
           node skills/popost/dist/cli.js --help
-          (cd skills/popost && npx --no-install vitest run --config vitest.config.ts tests/video/describe-text-kept.test.ts tests/video/read-commands.test.ts tests/video/generate-failure.test.ts tests/video/openai-compatible-tools.test.ts tests/video/voice-own-cache.test.ts tests/editor-cloud.test.ts tests/editor-entitlement.test.ts)
+          # Pure Node 20.19 suite: excludes tests that require Google Chrome / Playwright rendering,
+          # CJK system fonts, or root workspace Node >=22.13 features (`node:sqlite` / `--experimental-strip-types`).
+          # Tests using ffmpeg auto-skip when ffmpeg is unavailable on the runner.
+          (cd skills/popost && npx --no-install vitest run --config vitest.config.ts \
+            tests/account.test.ts \
+            tests/auth.test.ts \
+            tests/cloud-deliver.test.ts \
+            tests/cloud-push.test.ts \
+            tests/cpu-budget.test.ts \
+            tests/device-login.test.ts \
+            tests/editor-cloud.test.ts \
+            tests/editor-entitlement.test.ts \
+            tests/paid-gate.test.ts \
+            tests/render-browser-fallback.test.ts \
+            tests/security-boundaries.test.ts \
+            tests/video/describe-text-kept.test.ts \
+            tests/video/fit-tempo.test.ts \
+            tests/video/free-voice-first.test.ts \
+            tests/video/generate-failure.test.ts \
+            tests/video/hosted-voice.test.ts \
+            tests/video/make-bundle.test.ts \
+            tests/video/openai-compatible-tools.test.ts \
+            tests/video/read-commands.test.ts \
+            tests/video/studio.test.ts \
+            tests/video/voice-own-cache.test.ts)
