@@ -913,3 +913,109 @@ it('[Batch 6d] Step2ReviewPlan disables native_host when narration is required w
   expect(optionalNativeRadio.disabled).toBe(false);
   expect(optionalNativeRadio.getAttribute('aria-describedby')).toBeNull();
 });
+
+it('[P0] SettingsDrawer shows Chrome, audioSep, and LaMa health badges and fallback hints', () => {
+  const findBadge = (label: string) =>
+    Array.from(container.querySelectorAll('.wb-badge')).find((el) => el.textContent?.includes(label));
+
+  // All ready: ok badges, no corresponding fallback hints
+  act(() => root.render(createElement(SettingsDrawer, {
+    config: {
+      ...FALLBACK_CONFIG,
+      tools: { ...FALLBACK_CONFIG.tools, chrome: true, audioSep: true, lama: true },
+    },
+    models: EMPTY_MODELS,
+    onClose: vi.fn(),
+    onSaved: vi.fn(),
+  })));
+  expect(findBadge('Chrome 就绪')?.className).toContain('wb-badge-ok');
+  expect(findBadge('本地音频分离 就绪')?.className).toContain('wb-badge-ok');
+  expect(findBadge('本地 LaMa 就绪')?.className).toContain('wb-badge-ok');
+  expect(container.textContent).not.toContain('POPOST_CHROME');
+  expect(container.textContent).not.toContain('POPOST_AUDIO_PYTHON');
+  expect(container.textContent).not.toContain('INPAINT_TELEA');
+
+  // Missing Chrome + unconfigured audioSep / LaMa: err for Chrome, warn + fallback hints for optional tools
+  act(() => root.render(createElement(SettingsDrawer, {
+    config: {
+      ...FALLBACK_CONFIG,
+      tools: { ...FALLBACK_CONFIG.tools, chrome: false, audioSep: false, lama: false },
+    },
+    models: EMPTY_MODELS,
+    onClose: vi.fn(),
+    onSaved: vi.fn(),
+  })));
+  expect(findBadge('Chrome 缺失')?.className).toContain('wb-badge-err');
+  expect(findBadge('本地音频分离 未配置')?.className).toContain('wb-badge-warn');
+  expect(findBadge('本地 LaMa 未配置')?.className).toContain('wb-badge-warn');
+  expect(container.textContent).toContain('缺少 Chrome / Chromium：渲染与 Studio 需要 Chrome/Chromium（请安装 Chrome 或设置 POPOST_CHROME）');
+  expect(container.textContent).toContain('本地音频分离（Demucs）未配置：出海换声将自动降级为 FFmpeg 侧链闪避（可设置 POPOST_AUDIO_PYTHON 或 POPOST_AUDIO_SEP_CMD）');
+  expect(container.textContent).toContain('本地 LaMa 权重未配置：擦字幕将自动降级为 OpenCV INPAINT_TELEA（需要 ~/.cache/popost/lama_fp32.onnx）');
+
+  // Undefined (older backend / unset field): warn (not red error) and no POPOST_CHROME error hint
+  act(() => root.render(createElement(SettingsDrawer, {
+    config: {
+      ...FALLBACK_CONFIG,
+      tools: { ...FALLBACK_CONFIG.tools, chrome: undefined, audioSep: undefined, lama: undefined },
+    },
+    models: EMPTY_MODELS,
+    onClose: vi.fn(),
+    onSaved: vi.fn(),
+  })));
+  const chromeUnknown = findBadge('Chrome 未检测');
+  expect(chromeUnknown?.className).toContain('wb-badge-warn');
+  expect(chromeUnknown?.className).not.toContain('wb-badge-err');
+  expect(findBadge('本地音频分离 未配置')?.className).toContain('wb-badge-warn');
+  expect(findBadge('本地 LaMa 未配置')?.className).toContain('wb-badge-warn');
+  expect(container.textContent).not.toContain('POPOST_CHROME');
+  expect(container.textContent).toContain('POPOST_AUDIO_PYTHON');
+  expect(container.textContent).toContain('lama_fp32.onnx');
+});
+
+it('[P0] Step1Inputs avoids duplicate section 3 numbering and updates 4-60s hint for recipe source_edit', async () => {
+  const { createRecipeForPreset } = await import('../../../shared/recipe.ts');
+  const getHeadings = () =>
+    Array.from(container.querySelectorAll('.wb-card-title > span:first-child, .wb-advanced-title'))
+      .map((el) => el.textContent?.trim() ?? '');
+
+  // sourceEdit + overseas_dub (audio card shown): exactly one 3. and one 4., and 4–60s copy
+  const dubRecipe = createRecipeForPreset('overseas_dub');
+  act(() => root.render(createElement(ConfirmDialogProvider, null, createElement(Step1Inputs, {
+    job: makeJob({ id: 'job-p0-dub', anchorStrategy: 'source_edit', recipe: dubRecipe }),
+    config: FALLBACK_CONFIG,
+    models: EMPTY_MODELS,
+    onJobUpdated: vi.fn(),
+    onError: vi.fn(),
+  }))));
+  const dubHeadings = getHeadings();
+  expect(dubHeadings.filter((h) => h.startsWith('3.'))).toHaveLength(1);
+  expect(dubHeadings.filter((h) => h.startsWith('4.'))).toHaveLength(1);
+  expect(dubHeadings).toContain('3. 参考声音上传 & 实时克隆试听');
+  expect(dubHeadings).toContain('4. 视频模型与分辨率（可选覆盖）');
+  expect(container.textContent).toContain('支持 4–60 秒原视频编辑（超过 15 秒在步骤②自动分段），保留原声与背景，本地预分析免费');
+
+  // sourceEdit + keep_original (audio card hidden): exactly one 3. and no 4.
+  const keepRecipe = { ...dubRecipe, audioMix: { ...dubRecipe.audioMix, mode: 'keep_original' as const } };
+  act(() => root.render(createElement(ConfirmDialogProvider, null, createElement(Step1Inputs, {
+    job: makeJob({ id: 'job-p0-keep', anchorStrategy: 'source_edit', recipe: keepRecipe }),
+    config: FALLBACK_CONFIG,
+    models: EMPTY_MODELS,
+    onJobUpdated: vi.fn(),
+    onError: vi.fn(),
+  }))));
+  const keepHeadings = getHeadings();
+  expect(keepHeadings.filter((h) => h.startsWith('3.'))).toHaveLength(1);
+  expect(keepHeadings.filter((h) => h.startsWith('4.'))).toHaveLength(0);
+  expect(keepHeadings).toContain('3. 视频模型与分辨率（可选覆盖）');
+  expect(keepHeadings).not.toContain('3. 参考声音上传 & 实时克隆试听');
+
+  // sourceEdit without recipe keeps 4–15s copy
+  act(() => root.render(createElement(ConfirmDialogProvider, null, createElement(Step1Inputs, {
+    job: makeJob({ id: 'job-p0-legacy', anchorStrategy: 'source_edit', recipe: null }),
+    config: FALLBACK_CONFIG,
+    models: EMPTY_MODELS,
+    onJobUpdated: vi.fn(),
+    onError: vi.fn(),
+  }))));
+  expect(container.textContent).toContain('支持 4–15 秒原视频整段直编，保留原声与背景，本地预分析免费');
+});

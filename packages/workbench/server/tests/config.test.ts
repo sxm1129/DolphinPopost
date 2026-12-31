@@ -20,6 +20,7 @@ import {
   clearDetectToolsCache,
   ConfigStore,
   ConfigValidationError,
+  detectChrome,
   detectTools,
   ensureSpaceSafeCommand,
   formatWindowsCmdWrapper,
@@ -332,6 +333,83 @@ describe('ConfigStore', () => {
     expect(second).toEqual(first);
     const fresh = detectTools(dir, env, { bypassCache: true });
     expect(fresh).toEqual(first);
+  });
+
+  it('probes Chrome/Chromium via POPOST_CHROME, PLAYWRIGHT_CHROMIUM, isolated ms-playwright caches, and isolates toolsCache', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-chrome-'));
+    dirs.push(dir);
+    const fakeChrome = join(dir, 'chrome-bin');
+    const fakePlaywright = join(dir, 'pw-chrome-bin');
+    const missingChrome = join(dir, 'does-not-exist-chrome');
+    writeFileSync(fakeChrome, '');
+    writeFileSync(fakePlaywright, '');
+
+    // 1) Explicit POPOST_CHROME valid path -> true in both detectTools and ConfigStore.getPublic()
+    const validEnv = { HOME: dir, POPOST_FFMPEG: 'nonexistent-ffmpeg', POPOST_CHROME: fakeChrome };
+    expect(detectTools(dir, validEnv).chromeAvailable).toBe(true);
+    const storeValid = new ConfigStore({ workbenchHome: join(dir, 'cfg-valid'), repoRoot: dir, env: validEnv });
+    expect(storeValid.getPublic().tools.chrome).toBe(true);
+
+    // 2) Switching POPOST_CHROME to a missing path must NOT reuse cached true or fall back to PLAYWRIGHT_CHROMIUM / system Chrome
+    const invalidEnv = {
+      HOME: dir,
+      POPOST_FFMPEG: 'nonexistent-ffmpeg',
+      POPOST_CHROME: missingChrome,
+      PLAYWRIGHT_CHROMIUM: fakePlaywright,
+    };
+    expect(detectTools(dir, invalidEnv).chromeAvailable).toBe(false);
+    const storeInvalid = new ConfigStore({ workbenchHome: join(dir, 'cfg-invalid'), repoRoot: dir, env: invalidEnv });
+    expect(storeInvalid.getPublic().tools.chrome).toBe(false);
+
+    // 3) PLAYWRIGHT_CHROMIUM takes effect when POPOST_CHROME is unset
+    const pwValidEnv = { HOME: dir, POPOST_FFMPEG: 'nonexistent-ffmpeg', PLAYWRIGHT_CHROMIUM: fakePlaywright };
+    const pwMissingEnv = { HOME: dir, POPOST_FFMPEG: 'nonexistent-ffmpeg', PLAYWRIGHT_CHROMIUM: missingChrome };
+    expect(detectTools(dir, pwValidEnv).chromeAvailable).toBe(true);
+    expect(detectTools(dir, pwMissingEnv).chromeAvailable).toBe(false);
+
+    // 4) Isolated HOME / LOCALAPPDATA ms-playwright cache discovery (no system browsers)
+    const emptyHome = join(dir, 'empty-home');
+    mkdirSync(emptyHome, { recursive: true });
+    expect(detectChrome({}, emptyHome, [])).toBe(false);
+
+    const nonChromiumHome = join(dir, 'non-chromium-home');
+    mkdirSync(join(nonChromiumHome, '.cache/ms-playwright/firefox-100/firefox'), { recursive: true });
+    writeFileSync(join(nonChromiumHome, '.cache/ms-playwright/firefox-100/firefox/firefox'), '');
+    expect(detectChrome({}, nonChromiumHome, [])).toBe(false);
+
+    const linuxCacheHome = join(dir, 'linux-home');
+    const linuxBin = join(linuxCacheHome, '.cache/ms-playwright/chromium-1200/chrome-linux/chrome');
+    mkdirSync(dirname(linuxBin), { recursive: true });
+    writeFileSync(linuxBin, '');
+    expect(detectChrome({}, linuxCacheHome, [])).toBe(true);
+
+    const macCacheHome = join(dir, 'mac-home');
+    const macBin = join(macCacheHome, 'Library/Caches/ms-playwright/chromium-1200/chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium');
+    mkdirSync(dirname(macBin), { recursive: true });
+    writeFileSync(macBin, '');
+    expect(detectChrome({}, macCacheHome, [])).toBe(true);
+
+    const localAppData = join(dir, 'local-app-data');
+    const winBin = join(localAppData, 'ms-playwright/chromium-1200/chrome-win64/chrome.exe');
+    mkdirSync(dirname(winBin), { recursive: true });
+    writeFileSync(winBin, '');
+    expect(detectChrome({ LOCALAPPDATA: localAppData }, emptyHome, [])).toBe(true);
+
+    // 5) LOCALAPPDATA participates in toolsCache cacheKey (switching LOCALAPPDATA must not reuse stale entry)
+    const cacheHome = join(dir, 'cache-key-home');
+    mkdirSync(cacheHome, { recursive: true });
+    const envLocalA = { HOME: cacheHome, LOCALAPPDATA: join(dir, 'la-a'), POPOST_FFMPEG: 'nonexistent-ffmpeg' };
+    const envLocalB = { HOME: cacheHome, LOCALAPPDATA: join(dir, 'la-b'), POPOST_FFMPEG: 'nonexistent-ffmpeg' };
+    expect(detectTools(dir, envLocalA).audioPython).toBeNull();
+    const audioVenvPy = join(
+      cacheHome,
+      '.local/share/popost-audio',
+      process.platform === 'win32' ? 'venv/Scripts/python.exe' : 'venv/bin/python',
+    );
+    mkdirSync(dirname(audioVenvPy), { recursive: true });
+    writeFileSync(audioVenvPy, '');
+    expect(detectTools(dir, envLocalA).audioPython).toBeNull();
+    expect(detectTools(dir, envLocalB).audioPython).toBe(audioVenvPy);
   });
 
   it('clears stored API key on 2-step baseUrl clear-then-switch (A -> "" -> B) to prevent key leak', () => {

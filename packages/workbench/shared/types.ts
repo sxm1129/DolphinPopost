@@ -566,6 +566,7 @@ export interface WorkbenchPublicConfig {
   tools: {
     cliBuilt: boolean;
     ffmpeg: boolean;
+    chrome?: boolean;
     asr: boolean;
     ocr: boolean;
     vision?: boolean;

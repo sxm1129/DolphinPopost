@@ -1012,6 +1012,7 @@ export function Step1Inputs({
     !activeRecipe.layers.some((l) => !isPersonLayerKind(l.kind));
   const hasExplicitRecipeLayers = Boolean(job.recipe && job.recipe.layers.length > 0);
   const hasMultiRecipeLayers = Boolean(job.recipe && job.recipe.layers.length > 1);
+  const showAudioCard = !sourceEdit || activeRecipe.audioMix.mode !== 'keep_original';
   const portrait = canPortrait && Boolean(refVideo) ? portraitChoice(models, effectiveVideo,
     draft.models.videoResolution, Math.ceil(clipSec), job.plan?.aspect) : null;
   const videoMeta = models.meta?.[effectiveVideo];
@@ -1321,7 +1322,9 @@ export function Step1Inputs({
             {job.refVideoDurationSec
               ? `视频总长 ${job.refVideoDurationSec.toFixed(1)} 秒，单段 ≤ ${maxClipSec} 秒，成片上限 ${maxTotalSec} 秒`
               : sourceEdit
-                ? '支持 4–15 秒原视频整段直编，保留原声与背景，本地预分析免费'
+                ? job.recipe
+                  ? '支持 4–60 秒原视频编辑（超过 15 秒在步骤②自动分段），保留原声与背景，本地预分析免费'
+                  : '支持 4–15 秒原视频整段直编，保留原声与背景，本地预分析免费'
                 : '支持本地拆解与字幕/口播识别，全在本地免费完成，确认方案与费用后再生成'}
           </span>
         </button>
@@ -1807,7 +1810,7 @@ export function Step1Inputs({
         )}
       </div>
 
-      {(!sourceEdit || activeRecipe.audioMix.mode !== 'keep_original') && <div className="wb-card">
+      {showAudioCard && <div className="wb-card">
         <div className="wb-card-title">
           <span>3. 参考声音上传 &amp; 实时克隆试听</span>
           {refAudio && <span className="wb-badge wb-badge-ok">已上传 · {refAudio.filename}</span>}
@@ -1970,7 +1973,11 @@ export function Step1Inputs({
           >
             <summary className="wb-advanced-summary">
               <span className="wb-advanced-title">
-                {sourceEdit ? '3. 视频模型与分辨率（可选覆盖）' : '4. 单任务模型与分辨率（可选覆盖）'}
+                {sourceEdit
+                  ? showAudioCard
+                    ? '4. 视频模型与分辨率（可选覆盖）'
+                    : '3. 视频模型与分辨率（可选覆盖）'
+                  : '4. 单任务模型与分辨率（可选覆盖）'}
               </span>
               <span className={`wb-badge ${resolutionMismatch || !effectiveVideo ? 'wb-badge-warn' : 'wb-badge-muted'}`}>
                 {summaryLabel}

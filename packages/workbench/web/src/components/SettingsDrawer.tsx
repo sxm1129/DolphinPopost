@@ -697,11 +697,20 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   const toolHints: string[] = [];
   if (!config.tools.cliBuilt) toolHints.push('Popost CLI 未构建：请在仓库根目录执行 npm run build:skill');
   if (!config.tools.ffmpeg) toolHints.push('缺少 FFmpeg：请先安装 FFmpeg 并确保在 PATH 中可用（如 brew install ffmpeg）');
+  if (config.tools.chrome === false) {
+    toolHints.push('缺少 Chrome / Chromium：渲染与 Studio 需要 Chrome/Chromium（请安装 Chrome 或设置 POPOST_CHROME）');
+  }
   if (!config.tools.genAdapter || !config.tools.ttsAdapter) {
     toolHints.push('适配器脚本缺失：请检查 skills/popost/tools/video/ 下的 gen/tts 适配器');
   }
   if (!config.tools.asr || !config.tools.ocr) {
     toolHints.push('本地 ASR/OCR 为可选项：配置 faster-whisper 与 RapidOCR 后可获得更完整的字幕与口播质检');
+  }
+  if (!config.tools.audioSep) {
+    toolHints.push('本地音频分离（Demucs）未配置：出海换声将自动降级为 FFmpeg 侧链闪避（可设置 POPOST_AUDIO_PYTHON 或 POPOST_AUDIO_SEP_CMD）');
+  }
+  if (!config.tools.lama) {
+    toolHints.push('本地 LaMa 权重未配置：擦字幕将自动降级为 OpenCV INPAINT_TELEA（需要 ~/.cache/popost/lama_fp32.onnx）');
   }
 
   return (
@@ -954,6 +963,9 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
                 <span className={`wb-badge ${config.tools.ffmpeg ? 'wb-badge-ok' : 'wb-badge-err'}`}>
                   FFmpeg {config.tools.ffmpeg ? '就绪' : '缺失'}
                 </span>
+                <span className={`wb-badge ${config.tools.chrome === true ? 'wb-badge-ok' : config.tools.chrome === false ? 'wb-badge-err' : 'wb-badge-warn'}`}>
+                  Chrome {config.tools.chrome === true ? '就绪' : config.tools.chrome === false ? '缺失' : '未检测'}
+                </span>
                 <span className={`wb-badge ${config.tools.genAdapter ? 'wb-badge-ok' : 'wb-badge-err'}`}>
                   生图/视频适配器 {config.tools.genAdapter ? '就绪' : '缺失'}
                 </span>
@@ -968,6 +980,12 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
                 </span>
                 <span className={`wb-badge ${config.tools.vision ? 'wb-badge-ok' : 'wb-badge-warn'}`}>
                   本地视觉分析 {config.tools.vision ? '就绪' : '未配置'}
+                </span>
+                <span className={`wb-badge ${config.tools.audioSep ? 'wb-badge-ok' : 'wb-badge-warn'}`}>
+                  本地音频分离 {config.tools.audioSep ? '就绪' : '未配置'}
+                </span>
+                <span className={`wb-badge ${config.tools.lama ? 'wb-badge-ok' : 'wb-badge-warn'}`}>
+                  本地 LaMa {config.tools.lama ? '就绪' : '未配置'}
                 </span>
               </div>
               <details

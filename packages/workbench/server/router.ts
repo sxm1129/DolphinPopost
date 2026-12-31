@@ -49,7 +49,7 @@ import type { UpdateJobPatch, WorkbenchDb } from './db.ts';
 import type { JobEventHub } from './event-hub.ts';
 import { countTtsChars, estimateProductionCost, listGroupedModels, redactSecret } from './maas-client.ts';
 import { refreshCaptionInput } from './caption-update.ts';
-import { resolveEditTargetAssets, validEditDuration, validHybridEditDuration } from './source-edit.ts';
+import { effectiveSourceClipRel, resolveEditTargetAssets, validEditDuration, validHybridEditDuration } from './source-edit.ts';
 import { buildHybridBillableUnits, buildHybridWindowPlan, isHybridWindowJob, resolveHybridShotSpans } from '../shared/hybrid-plan.ts';
 import { buildHybridEstimateOptions } from './hybrid-window-orchestrator.ts';
 import { deriveRecipeFromLegacyJob, hasStructuralRecipeChange, isPersonLayerKind, isSourceDub, requiresNarration, type ReplicationRecipe } from '../shared/recipe.ts';
@@ -3144,6 +3144,16 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             ) {
               throw new HttpError(400, isHybridWindowJob(currentJob, plan) ? '重做分段列表包含无效或重复分段 ID。' : '重做图层列表包含无效或重复图层。');
             }
+            const isSingleWindowJointMultiLayer =
+              !isHybridWindowJob(currentJob, plan) &&
+              Boolean(
+                currentJob.recipe &&
+                  currentJob.recipe.layers.length > 1 &&
+                  plan.layerStrategyResolved === 'joint_single_call',
+              );
+            if (isSingleWindowJointMultiLayer && redoLayers.length > 0) {
+              throw new HttpError(400, '联合单次生成模式不支持按单层重做（redoLayerIds），请重新提交整段编辑或改用独立分层模式。');
+            }
             const resolved = deps.configStore.getResolved();
             const confirmedQuote = productionQuoteKey(currentJob, resolved);
             const stillConfirmed = (latest: JobRecord, config: ResolvedWorkbenchConfig) =>
@@ -3260,7 +3270,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               sendJson(res, 400, { error: '该任务尚未生成 video.json，请先完成渲染后再打开 Studio' });
               return;
             }
-            const refClip = resolveInside(currentJob.workDir, 'inputs/ref-clip.mp4');
+            const refClip = resolveInside(currentJob.workDir, effectiveSourceClipRel(currentJob));
             const session = await deps.studioPool.open({
               jobId,
               cliPath: resolved.tools.cliPath,

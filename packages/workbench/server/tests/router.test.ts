@@ -3159,4 +3159,230 @@ describe('Workbench HTTP Router security & API invariants', () => {
     const okJson = (await okRes.json()) as { job: { recipe?: { conflictPolicy?: string } } };
     expect(okJson.job.recipe?.conflictPolicy).toBe('source_wins');
   });
+
+  it('[P0] passes effectiveSourceClipRel (clean vs original) to studioPool.open', async () => {
+    const { createRecipeForPreset } = await import('../../shared/recipe.ts');
+    const h = await startHarness();
+    const openSpy = vi.spyOn(h.studioPool, 'open').mockImplementation(async (opts) => ({
+      jobId: opts.jobId,
+      url: 'http://127.0.0.1:41234',
+      port: 41234,
+    }));
+
+    const recipe = createRecipeForPreset('portrait_swap');
+    recipe.captionErase.enabled = true;
+    const { job } = (await (
+      await fetch(`${h.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Studio clean ref', anchorStrategy: 'source_edit', recipe }),
+      })
+    ).json()) as { job: { id: string; workDir: string } };
+    mkdirSync(join(job.workDir, 'project'), { recursive: true });
+    mkdirSync(join(job.workDir, 'inputs'), { recursive: true });
+    writeFileSync(join(job.workDir, 'project/video.json'), '{}');
+    writeFileSync(join(job.workDir, 'inputs/ref-clip.mp4'), 'orig');
+    writeFileSync(join(job.workDir, 'inputs/ref-clip-clean.mp4'), 'clean');
+
+    const resClean = await fetch(`${h.baseUrl}/api/jobs/${job.id}/studio`, { method: 'POST' });
+    expect(resClean.status).toBe(200);
+    expect(openSpy.mock.calls[0]?.[0].referencePath).toBe(join(job.workDir, 'inputs/ref-clip-clean.mp4'));
+
+    // Empty clean clip falls back to inputs/ref-clip.mp4
+    writeFileSync(join(job.workDir, 'inputs/ref-clip-clean.mp4'), '');
+    const resFallbackEmpty = await fetch(`${h.baseUrl}/api/jobs/${job.id}/studio`, { method: 'POST' });
+    expect(resFallbackEmpty.status).toBe(200);
+    expect(openSpy.mock.calls[1]?.[0].referencePath).toBe(join(job.workDir, 'inputs/ref-clip.mp4'));
+
+    // Disabled captionErase uses inputs/ref-clip.mp4 even when clean clip is non-empty
+    writeFileSync(join(job.workDir, 'inputs/ref-clip-clean.mp4'), 'clean');
+    const disabledRecipe = structuredClone(recipe);
+    disabledRecipe.captionErase.enabled = false;
+    h.db.updateJob(job.id, { recipe: disabledRecipe });
+    const resDisabled = await fetch(`${h.baseUrl}/api/jobs/${job.id}/studio`, { method: 'POST' });
+    expect(resDisabled.status).toBe(200);
+    expect(openSpy.mock.calls[2]?.[0].referencePath).toBe(join(job.workDir, 'inputs/ref-clip.mp4'));
+    openSpy.mockRestore();
+  });
+
+  it('[P0] rejects redoLayerIds on single-window joint_single_call in edit-preflight and produce without mutating job or queue, while preserving layered_mux and hybrid-window redo', async () => {
+    const { createRecipeForPreset } = await import('../../shared/recipe.ts');
+    const { sourceEditPlan } = await import('../source-edit.ts');
+    const h = await startHarness({
+      withReadyTools: true,
+      env: {
+        MAAS_BASE_URL: 'https://maas.example',
+        MAAS_API_KEY: 'sk-test-joint-redo',
+        MAAS_VIDEO_MODEL: 'demo-video',
+      },
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith('/models')) {
+          return Response.json({
+            data: [
+              {
+                id: 'demo-video',
+                input_modalities: ['text', 'image', 'video'],
+                output_modality: 'video',
+                available: true,
+                supports_video_edit: true,
+                supports_real_person_assets: true,
+                min_duration_sec: 4,
+                max_duration_sec: 15,
+                supported_resolutions: ['480P', '720P', '1080P'],
+              },
+            ],
+          });
+        }
+        if (u.endsWith('/integration-profile')) {
+          return Response.json({
+            data: { model_name: 'demo-video', profile_revision: 'v1', scenarios: [], parameters: {}, media_limits: {} },
+          });
+        }
+        if (u.endsWith('/generations/preflight')) {
+          return Response.json({
+            data: {
+              model_name: 'demo-video',
+              profile_revision: 'v1',
+              quote_id: 'q-test',
+              currency: 'CNY',
+              estimated_cost_amount: '1',
+              reserve_amount: '2',
+              expires_at: new Date(Date.now() + 60_000).toISOString(),
+            },
+          });
+        }
+        return Response.json({ data: {} });
+      },
+    });
+    const setupMultiLayer = async (title: string, strategy: 'joint_single_call' | 'layered_mux', durationSec: number) => {
+      const recipe = createRecipeForPreset('portrait_and_product');
+      const { job } = (await (
+        await fetch(`${h.baseUrl}/api/jobs`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            title,
+            anchorStrategy: 'source_edit',
+            editTarget: 'person',
+            voiceMode: 'native_host',
+            recipe,
+          }),
+        })
+      ).json()) as { job: { id: string; workDir: string } };
+      mkdirSync(join(job.workDir, 'inputs'), { recursive: true });
+      writeFileSync(join(job.workDir, 'inputs/ref-clip.mp4'), 'clip-bytes');
+      writeFileSync(join(job.workDir, 'inputs/person.png'), 'person-bytes');
+      writeFileSync(join(job.workDir, 'inputs/product.png'), 'product-bytes');
+      const refClipAssetId = `${job.id}-ref-clip`;
+      const personAssetId = `${job.id}-person-img`;
+      const productAssetId = `${job.id}-product-img`;
+      h.db.upsertAsset({
+        id: refClipAssetId,
+        jobId: job.id,
+        role: 'ref_clip',
+        filename: 'ref-clip.mp4',
+        relPath: 'inputs/ref-clip.mp4',
+        mime: 'video/mp4',
+        sizeBytes: 10,
+      });
+      h.db.upsertAsset({
+        id: personAssetId,
+        jobId: job.id,
+        role: 'person_image',
+        filename: 'person.png',
+        relPath: 'inputs/person.png',
+        mime: 'image/png',
+        sizeBytes: 12,
+      });
+      h.db.upsertAsset({
+        id: productAssetId,
+        jobId: job.id,
+        role: 'layer_ref_image',
+        filename: 'product.png',
+        relPath: 'inputs/product.png',
+        mime: 'image/png',
+        sizeBytes: 13,
+      });
+      recipe.layers[0]!.refAssetIds = [personAssetId];
+      recipe.layers[1]!.refAssetIds = [productAssetId];
+      const editing = h.db.updateJob(job.id, {
+        recipe,
+        trimStartSec: 0,
+        trimEndSec: durationSec,
+        models: { ...h.db.getJob(job.id)!.models, video: 'demo-video' },
+      })!;
+      const plan = sourceEditPlan(editing, durationSec, 2, 576, 1024, '9:16');
+      plan.layerStrategyResolved = strategy;
+      if (strategy === 'layered_mux') {
+        plan.layerPrompts = {
+          [recipe.layers[0]!.id]: 'replace person',
+          [recipe.layers[1]!.id]: 'replace product',
+        };
+      }
+      if (durationSec > 15) {
+        plan.editShotSpans = [
+          { shotIndex: 0, fromSec: 0, toSec: 10 },
+          { shotIndex: 1, fromSec: 10, toSec: durationSec },
+        ];
+      }
+      const saved = h.db.updateJob(job.id, {
+        plan,
+        status: 'awaiting_confirm',
+        stage: 'plan',
+      })!;
+      const payload = {
+        confirmSourceEdit: true,
+        confirmClips: true,
+        planVersion: plan.planVersion,
+        confirmedPlan: plan,
+        confirmedQuote: productionQuoteKey(saved, h.configStore.getResolved()),
+      };
+      return { job: saved, recipe, payload };
+    };
+
+    const enqueueSpy = vi.spyOn(h.queue, 'enqueue');
+
+    // (a) Single-window joint_single_call MUST reject redoLayerIds on both edit-preflight and produce with HTTP 400
+    const singleJoint = await setupMultiLayer('Single joint', 'joint_single_call', 6);
+    const layerId = singleJoint.recipe.layers[0]!.id;
+    for (const ep of ['edit-preflight', 'produce'] as const) {
+      const res = await fetch(`${h.baseUrl}/api/jobs/${singleJoint.job.id}/${ep}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ...singleJoint.payload, redoLayerIds: [layerId] }),
+      });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toContain('联合单次生成模式不支持按单层重做');
+    }
+    expect(enqueueSpy).not.toHaveBeenCalled();
+    expect(h.db.getJob(singleJoint.job.id)?.status).toBe('awaiting_confirm');
+    expect(h.db.getJob(singleJoint.job.id)?.stage).toBe('plan');
+    expect(h.queue.isBusy(singleJoint.job.id)).toBe(false);
+
+    // (b) Single-window layered_mux per-layer redo is NOT blocked by the guard
+    const singleLayered = await setupMultiLayer('Single layered', 'layered_mux', 6);
+    const layeredRes = await fetch(`${h.baseUrl}/api/jobs/${singleLayered.job.id}/edit-preflight`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...singleLayered.payload, redoLayerIds: [singleLayered.recipe.layers[0]!.id] }),
+    });
+    const layeredBody = await layeredRes.text();
+    expect(layeredRes.status, layeredBody).toBe(409);
+    expect(layeredBody).not.toContain('联合单次生成模式不支持按单层重做');
+    expect(layeredBody).toContain('缺少跟踪轨迹');
+
+    // (c) Hybrid-window joint_single_call billable unit redo ('win-1') is NOT blocked by the guard
+    const hybridJoint = await setupMultiLayer('Hybrid joint', 'joint_single_call', 20);
+    const hybridRes = await fetch(`${h.baseUrl}/api/jobs/${hybridJoint.job.id}/edit-preflight`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...hybridJoint.payload, redoLayerIds: ['win-1'] }),
+    });
+    const hybridBody = await hybridRes.text();
+    expect(hybridRes.status, hybridBody).toBe(409);
+    expect(hybridBody).not.toContain('联合单次生成模式不支持按单层重做');
+    expect(hybridBody).toContain('切分编辑窗口失败');
+    enqueueSpy.mockRestore();
+  });
 });

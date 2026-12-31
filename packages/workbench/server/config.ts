@@ -8,6 +8,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -54,6 +55,7 @@ export interface ResolvedToolPaths {
   lamaModelPath?: string | null;
   ffmpegBin: string;
   ffmpegAvailable: boolean;
+  chromeAvailable?: boolean;
 }
 
 export interface ResolvedWorkbenchConfig {
@@ -628,6 +630,73 @@ function findVenvPython(home: string, toolDir: string, platform: NodeJS.Platform
   return null;
 }
 
+const PLAYWRIGHT_CHROME_TAILS = [
+  ['chrome-linux', 'chrome'],
+  ['chrome-linux64', 'chrome'],
+  ['chrome-headless-shell-linux64', 'chrome-headless-shell'],
+  ['chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'],
+  ['chrome-mac-arm64', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'],
+  ['chrome-headless-shell-mac-arm64', 'chrome-headless-shell'],
+  ['chrome-win', 'chrome.exe'],
+  ['chrome-win64', 'chrome.exe'],
+] as const;
+
+const SYSTEM_BROWSERS = [
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+  '/usr/local/bin/chromium',
+  '/snap/bin/chromium',
+  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+] as const;
+
+/**
+ * Lightweight zero-dependency Chromium availability probe aligned with skills/popost/src/render/browser.ts.
+ * When POPOST_CHROME or PLAYWRIGHT_CHROMIUM is explicitly set, only that path is checked (no system fallback).
+ */
+export function detectChrome(
+  env: NodeJS.ProcessEnv,
+  home: string,
+  systemBrowsers: readonly string[] = SYSTEM_BROWSERS,
+): boolean {
+  const explicit = env.POPOST_CHROME || env.PLAYWRIGHT_CHROMIUM;
+  if (explicit) {
+    return existsSync(explicit);
+  }
+  for (const candidate of systemBrowsers) {
+    if (existsSync(candidate)) return true;
+  }
+  const localAppData = asTrimmedString(env.LOCALAPPDATA);
+  const roots = [
+    join(home, '.cache', 'ms-playwright'),
+    join(home, 'Library', 'Caches', 'ms-playwright'),
+    join(home, 'AppData', 'Local', 'ms-playwright'),
+    ...(localAppData ? [join(localAppData, 'ms-playwright')] : []),
+  ];
+  for (const root of new Set(roots)) {
+    if (!existsSync(root)) continue;
+    let entries: string[];
+    try {
+      entries = readdirSync(root).filter((d) => /^chromium/.test(d)).sort().reverse();
+    } catch {
+      continue;
+    }
+    for (const dir of entries) {
+      for (const tail of PLAYWRIGHT_CHROME_TAILS) {
+        if (existsSync(join(root, dir, ...tail))) return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function detectTools(
   repoRoot: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -636,6 +705,7 @@ export function detectTools(
   const cacheKey = JSON.stringify([
     repoRoot,
     env.HOME ?? '',
+    env.LOCALAPPDATA ?? '',
     env.POPOST_ASR_CMD ?? '',
     env.POPOST_OCR_CMD ?? '',
     env.POPOST_VISION_PYTHON ?? '',
@@ -646,6 +716,8 @@ export function detectTools(
     env.HF_HOME ?? '',
     env.HF_HUB_CACHE ?? '',
     env.POPOST_FFMPEG ?? '',
+    env.POPOST_CHROME ?? '',
+    env.PLAYWRIGHT_CHROMIUM ?? '',
     env.PATH ?? '',
   ]);
   const now = Date.now();
@@ -686,6 +758,7 @@ export function detectTools(
   const python = asTrimmedString(env.POPOST_VISION_PYTHON) || findVenvPython(home, 'popost-vision') ||
     ((model || cached) && existsSync(conda) ? conda : null);
   const ffmpegAvailable = detectCommand(ffmpegBin, ['-version']);
+  const chromeAvailable = detectChrome(env, home);
 
   const audioPythonRaw = asTrimmedString(env.POPOST_AUDIO_PYTHON) || findVenvPython(home, 'popost-audio');
   const audioPython = audioPythonRaw && /[\\/]/.test(audioPythonRaw) ? localPath(audioPythonRaw) : (audioPythonRaw || null);
@@ -715,6 +788,7 @@ export function detectTools(
     lamaModelPath,
     ffmpegBin,
     ffmpegAvailable,
+    chromeAvailable,
   };
 
   if (toolsCache.size >= TOOLS_CACHE_MAX_ENTRIES) {
@@ -884,6 +958,7 @@ export class ConfigStore {
       tools: {
         cliBuilt: existsSync(resolved.tools.cliPath),
         ffmpeg: resolved.tools.ffmpegAvailable,
+        chrome: Boolean(resolved.tools.chromeAvailable),
         asr: Boolean(resolved.tools.asrCmd),
         ocr: Boolean(resolved.tools.ocrCmd),
         vision: Boolean(resolved.tools.vision),
