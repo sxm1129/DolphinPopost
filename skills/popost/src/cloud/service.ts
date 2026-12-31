@@ -502,7 +502,7 @@ export class CloudService {
     }
     const client = this.clientFor(mode, mode === 'off' ? this.rt : runtime);
     if (!client) {
-      if (isCurrentProject()) {
+      if (isCurrentProject() && this.phase !== 'waiting') {
         this.phase = 'failed';
         this.error = loginRequired();
       }
@@ -612,16 +612,35 @@ export class CloudService {
     this.sync();
     const runEpoch = this.epoch;
     const runRoot = this.root;
+    let runScope = this.switchScope;
+    let runCredEpoch = this.credentialEpoch;
     try {
       await this.refreshSwitch();
+      runScope = this.switchScope;
+      runCredEpoch = this.credentialEpoch;
       if (this.epoch !== runEpoch || this.rootOf() !== runRoot) return;
-      if (this.mode() !== 'keyed' || this.phase === 'conflict') return;
+      if (this.mode() !== 'keyed' || this.phase === 'conflict' || runScope === undefined) return;
       const status = await this.status();
-      if (this.epoch !== runEpoch || this.rootOf() !== runRoot) return;
-      if (!status.dirty) return;
-      await this.runPush(false, { epoch: runEpoch, root: runRoot });
+      if (
+        this.epoch !== runEpoch ||
+        this.rootOf() !== runRoot ||
+        this.credentialEpoch !== runCredEpoch ||
+        this.switchScope !== runScope ||
+        status.mode !== 'keyed' ||
+        !status.dirty
+      ) {
+        return;
+      }
+      await this.runPush(false, { epoch: runEpoch, root: runRoot, scope: runScope, credEpoch: runCredEpoch });
     } catch (error) {
-      if (this.epoch !== runEpoch || this.rootOf() !== runRoot) return;
+      if (
+        this.epoch !== runEpoch ||
+        this.rootOf() !== runRoot ||
+        this.credentialEpoch !== runCredEpoch ||
+        this.switchScope !== runScope
+      ) {
+        return;
+      }
       this.phase = 'failed';
       this.error = failureOf(error);
     }

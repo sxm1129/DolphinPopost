@@ -746,4 +746,226 @@ describe('account scoping and project switch races', () => {
     expect(resS2).toMatchObject({ ok: true, mode: 'keyed', state: 'saved', dirty: false, deckId: 'deck-1' });
     h3.service.dispose();
   });
+
+  it('guards autoPush across disconnect+waiting and A -> B account switch during status(), while keeping normal autoPush working', async () => {
+    const keyA = 'pat_auto_a_' + '1'.repeat(32);
+    const keyB = 'pat_auto_b_' + '2'.repeat(32);
+
+    // (a) Disconnect to anonymous + start device login ('waiting') during autoPush()'s await this.status().
+    {
+      let active = { key: keyA, scope: 'cred-a' };
+      let enteredRecord = false;
+      let releaseRecord!: () => void;
+      const recordGate = new Promise<void>((resolve) => (releaseRecord = resolve));
+      let recordFinished = false;
+      let pushCalls = 0;
+
+      const scene = await cloudScene({
+        env: { POPOST_API_KEY: keyA },
+        fetchHandler: (stub) => async (request) => {
+          const route = new URL(request.url).pathname;
+          if (route === '/api/device/start') {
+            return Response.json({ success: true, data: { userCode: USER_CODE, deviceCode: DEVICE_CODE, expiresIn: 600, interval: 1 } });
+          }
+          if (route === '/api/device/poll') {
+            return Response.json({ success: true, data: { status: 'pending' } });
+          }
+          return stub.fetch(request);
+        },
+      });
+      scene.stub.me = { user: { id: 'user-a' }, cloudSync: { enabled: true } };
+      const sleeps: (() => void)[] = [];
+      const rt = {
+        ...scene.rt,
+        homeDir: '/home/u',
+        deviceName: 'test-machine',
+        sleep: () => new Promise<void>((resolve) => void sleeps.push(resolve)),
+        refreshAccount: () => ({ env: { ...scene.rt.env, POPOST_API_KEY: active.key }, credentialScope: active.scope }),
+      };
+      const service = new CloudService(rt, () => scene.project.root, {
+        project: {
+          info: async () => ({ projectId: 'p1', title: 'P1', pages: 1 }),
+          record: async () => {
+            if (!enteredRecord) {
+              enteredRecord = true;
+              await recordGate;
+              recordFinished = true;
+            }
+            return null;
+          },
+          revision: async () => 'rev-1',
+          push: async () => {
+            pushCalls += 1;
+          },
+        },
+      });
+
+      service.autoStart();
+      await settled(() => enteredRecord, 'autoPush entering status()');
+
+      // Disconnect to anonymous and start device login while autoPush() is paused inside status().
+      active = { key: '', scope: 'none' };
+      const started = await service.start('en');
+      expect(started).toMatchObject({ connected: false, userCode: USER_CODE });
+
+      releaseRecord();
+      await settled(() => recordFinished, 'autoPush status() record read finishing');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(pushCalls).toBe(0);
+      expect(scene.stub.calls('POST', '/projects/sync')).toHaveLength(0);
+      const after = await service.status();
+      expect(after).toMatchObject({ ok: true, mode: 'anonymous', state: 'waiting', dirty: true });
+      expect(after).not.toHaveProperty('error');
+      service.dispose();
+    }
+
+    // (a2) Same disconnect+waiting race when status() itself already observes anonymous before record() resolves,
+    // or when record() throws after disconnect+waiting.
+    {
+      let active = { key: keyA, scope: 'cred-a' };
+      let enteredRecord = false;
+      let releaseRecord!: () => void;
+      const recordGate = new Promise<void>((resolve) => (releaseRecord = resolve));
+      let recordFinished = false;
+      let pushCalls = 0;
+
+      const scene = await cloudScene({
+        env: { POPOST_API_KEY: keyA },
+        fetchHandler: (stub) => async (request) => {
+          const route = new URL(request.url).pathname;
+          if (route === '/api/device/start') {
+            return Response.json({ success: true, data: { userCode: USER_CODE, deviceCode: DEVICE_CODE, expiresIn: 600, interval: 1 } });
+          }
+          return stub.fetch(request);
+        },
+      });
+      scene.stub.me = { user: { id: 'user-a' }, cloudSync: { enabled: true } };
+      const sleeps: (() => void)[] = [];
+      const rt = {
+        ...scene.rt,
+        homeDir: '/home/u',
+        deviceName: 'test-machine',
+        sleep: () => new Promise<void>((resolve) => void sleeps.push(resolve)),
+        refreshAccount: () => ({ env: { ...scene.rt.env, POPOST_API_KEY: active.key }, credentialScope: active.scope }),
+      };
+      const service = new CloudService(rt, () => scene.project.root, {
+        project: {
+          info: async () => ({ projectId: 'p1', title: 'P1', pages: 1 }),
+          record: async () => {
+            if (!enteredRecord) {
+              enteredRecord = true;
+              await recordGate;
+              recordFinished = true;
+              throw new Error('stale status failure after disconnect');
+            }
+            return null;
+          },
+          revision: async () => 'rev-1',
+          push: async () => {
+            pushCalls += 1;
+          },
+        },
+      });
+
+      service.autoStart();
+      await settled(() => enteredRecord, 'autoPush entering status() before throw');
+
+      active = { key: '', scope: 'none' };
+      await service.start('en');
+      // Refresh credential state to anonymous (as a concurrent status() poll would) before record() rejects.
+      expect(await service.status()).toMatchObject({ mode: 'anonymous', state: 'waiting' });
+
+      releaseRecord();
+      await settled(() => recordFinished, 'autoPush status() record read rejecting');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(pushCalls).toBe(0);
+      const after = await service.status();
+      expect(after).toMatchObject({ ok: true, mode: 'anonymous', state: 'waiting', dirty: true });
+      expect(after).not.toHaveProperty('error');
+      service.dispose();
+    }
+
+    // (b) Switch A -> B during autoPush()'s await this.status(): must not push under Account B using A's stale dirty.
+    {
+      let active = { key: keyA, scope: 'cred-a' };
+      let enteredRecord = false;
+      let releaseRecord!: () => void;
+      const recordGate = new Promise<void>((resolve) => (releaseRecord = resolve));
+      let recordFinished = false;
+      const pushAuths: string[] = [];
+
+      const scene = await cloudScene({
+        env: { POPOST_API_KEY: keyA },
+        fetchHandler: (stub) => async (request) => {
+          if (new URL(request.url).pathname.endsWith('/projects/sync')) {
+            pushAuths.push(request.headers.get('authorization') ?? '');
+          }
+          return stub.fetch(request);
+        },
+      });
+      scene.stub.me = { user: { id: 'user-a' }, cloudSync: { enabled: true } };
+      const rt = {
+        ...scene.rt,
+        refreshAccount: () => ({ env: { ...scene.rt.env, POPOST_API_KEY: active.key }, credentialScope: active.scope }),
+      };
+      const service = new CloudService(rt, () => scene.project.root, {
+        project: {
+          info: async () => ({ projectId: 'p1', title: 'P1', pages: 1 }),
+          record: async () => {
+            if (!enteredRecord) {
+              enteredRecord = true;
+              await recordGate;
+              recordFinished = true;
+            }
+            return null;
+          },
+          revision: async () => 'rev-1',
+          push: async (client) => {
+            pushAuths.push(client.hasKey() ? `keyed:${active.scope}` : 'none');
+          },
+        },
+      });
+
+      service.autoStart();
+      await settled(() => enteredRecord, 'autoPush entering status() before A->B switch');
+
+      // Switch to Account B while autoPush() is paused inside status().
+      active = { key: keyB, scope: 'cred-b' };
+      scene.stub.me = { user: { id: 'user-b' }, cloudSync: { enabled: true } };
+
+      releaseRecord();
+      await settled(() => recordFinished, 'autoPush status() finishing after A->B switch');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(pushAuths).toEqual([]);
+      const after = await service.status();
+      expect(after).toMatchObject({ ok: true, mode: 'keyed', state: 'idle', dirty: true });
+      expect(after).not.toHaveProperty('error');
+      service.dispose();
+    }
+
+    // (c) Normal single-account autoPush() still pushes cleanly.
+    {
+      const syncAuths: string[] = [];
+      const scene = await cloudScene({
+        env: { POPOST_API_KEY: keyA },
+        fetchHandler: (stub) => async (request) => {
+          if (new URL(request.url).pathname.endsWith('/projects/sync')) {
+            syncAuths.push(request.headers.get('authorization') ?? '');
+          }
+          return stub.fetch(request);
+        },
+      });
+      scene.stub.me = { user: { id: 'user-a' }, cloudSync: { enabled: true } };
+      const service = new CloudService(scene.rt, () => scene.project.root, { session: scene.session });
+
+      service.autoStart();
+      await settled(async () => (await service.status()).state === 'saved', 'single-account autoPush saved');
+      expect(syncAuths).toEqual([`Bearer ${keyA}`]);
+      expect(await service.status()).toMatchObject({ ok: true, mode: 'keyed', state: 'saved', dirty: false, deckId: 'deck-1' });
+      service.dispose();
+    }
+  });
 });

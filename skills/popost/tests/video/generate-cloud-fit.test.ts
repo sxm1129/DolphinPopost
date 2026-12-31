@@ -8,6 +8,7 @@ import { sniffImage } from '../../src/core/image';
 import { sha256 } from '../../src/core/util';
 import { PopostClient } from '../../src/providers/api';
 import { defaultTaskDir } from '../../src/providers/paths';
+import { clipStanding } from '../../src/video/generate/approved';
 import { cloudSettings, agreeToPrice, GenerateError, makeClip, requestKey, type CloudSettings } from '../../src/video/generate/cloud';
 import { DEFAULT_PICTURE_LIMITS, fitKey, fitPlan } from '../../src/video/generate/picture-fit';
 import type { TestRuntime } from '../../src/testing/memory';
@@ -421,6 +422,119 @@ describe('credit validation on quotes and tasks', () => {
     const badDone = await makeClip(badScene.rt, new PopostClient(badScene.rt), cloudSettings(badScene.rt, { yes: false }), { prompt: badPrompt, seconds: 5 }, '/proj/clips/shot.mp4');
     expect(badDone).toMatchObject({ task: 'vt_badby', credits: 25, chargedCredits: 25 });
     expect((await readApproved(badScene.rt, badApproved)).clips).toEqual([]);
+  });
+
+  it('[Batch11b] persists paidGate with paidUnrecorded to lock plan slots, recover outside-project gates, and ignore malformed paidGate', async () => {
+    const setupApproved = async (rt: TestRuntime, withPlan: boolean) => {
+      await rt.fs.mkdir('/proj/production');
+      await rt.fs.mkdir('/proj/clips');
+      await rt.fs.writeFile('/proj/production/approved-clips.json', JSON.stringify({
+        plan: withPlan ? [{ file: 'clips/shot.mp4', request: 'req-plan' }] : [],
+        clips: [],
+      }));
+      return '/proj/production/approved-clips.json';
+    };
+    const readApproved = async (rt: TestRuntime, file: string) => JSON.parse(await rt.fs.readText(file)) as {
+      plan: Array<{ file: string; request: string; key?: string }>;
+      clips: Array<{ key: string; file?: string; credits: number; by: string }>;
+    };
+    const video = { url: ORIGIN + '/files/clip.mp4', bytes: CLIP.length };
+    const keyOf = (prompt: string) => requestKey('video', {
+      model: null, resolution: null, prompt, seconds: 5, aspect: null, images: [], videos: [], audios: [],
+    });
+
+    // (A) standing='plan' + credits: -1 -> retry WITHOUT POPOST_GEN_REQUEST locks record.plan[0].key and blocks another key sharing file + requestHash.
+    const planPrompt = 'plan lock gate';
+    const planKey = keyOf(planPrompt);
+    const planScene = await scene({ POPOST_GEN_MAX_CREDITS: '60', POPOST_GEN_PROJECT: '/proj', POPOST_GEN_FILE: 'clips/shot.mp4', POPOST_GEN_REQUEST: 'req-plan' });
+    const planApproved = await setupApproved(planScene.rt, true);
+    planScene.stub.set('POST', '/videos/generations', () => {
+      planScene.api.tasks.set('vt_lock', { id: 'vt_lock', status: 'succeeded', credits: 25, video } as never);
+      return ok({ id: 'vt_lock', status: 'queued', credits: -1 });
+    });
+    planScene.stub.set('GET', '/videos/generations', () => ok({ id: 'vt_lock', status: 'succeeded', credits: 25, video }));
+    await expect(makeClip(planScene.rt, new PopostClient(planScene.rt), cloudSettings(planScene.rt, { yes: false, noWait: true }), { prompt: planPrompt, seconds: 5 }, '/proj/clips/shot.mp4')).rejects.toThrow(/invalid credit charge/);
+    const planDir = planScene.rt.path.join(defaultTaskDir(planScene.rt), 'videos');
+    const planRecFile = planScene.rt.path.join(planDir, (await planScene.rt.fs.readdir(planDir))[0]!);
+    expect(JSON.parse(await planScene.rt.fs.readText(planRecFile))).toMatchObject({
+      taskId: 'vt_lock',
+      paidUnrecorded: true,
+      paidBy: 'plan',
+      paidGate: { project: '/proj', file: 'clips/shot.mp4', planned: 'req-plan' },
+    });
+
+    const { POPOST_GEN_REQUEST: _req, POPOST_GEN_FILE: _file, POPOST_GEN_PROJECT: _proj, POPOST_GEN_MAX_CREDITS: _max, ...bareEnv } = planScene.rt.env;
+    const bareRt: TestRuntime = { ...planScene.rt, env: bareEnv };
+    const planRetry = await makeClip(bareRt, new PopostClient(bareRt), cloudSettings(bareRt, { yes: false }), { prompt: planPrompt, seconds: 5 }, '/proj/clips/shot.mp4');
+    expect(planRetry).toMatchObject({ task: 'vt_lock', credits: 25, chargedCredits: 25 });
+    const planSaved = JSON.parse(await planScene.rt.fs.readText(planRecFile)) as Json;
+    expect(planSaved.paid).toBe(25);
+    expect(planSaved.paidUnrecorded).toBeUndefined();
+    expect(planSaved.paidBy).toBeUndefined();
+    expect(planSaved.paidGate).toBeUndefined();
+    const afterPlan = await readApproved(planScene.rt, planApproved);
+    expect(afterPlan.plan[0]?.key).toBe(planKey);
+    expect(afterPlan.clips).toEqual([expect.objectContaining({ key: planKey, file: 'clips/shot.mp4', credits: 25, by: 'plan' })]);
+    const otherKey = keyOf('different prompt same slot');
+    expect(await clipStanding(planScene.rt, { project: '/proj', file: 'clips/shot.mp4', planned: 'req-plan', approve: [] }, otherKey)).toBe('unplanned');
+    expect(await clipStanding(planScene.rt, { project: '/proj', file: 'clips/shot.mp4', planned: 'req-plan', approve: [] }, planKey)).toBe('agreed');
+
+    // (B) --project /proj with out outside /proj + credits: -1 -> retry WITHOUT POPOST_GEN_PROJECT records via sent.paidGate, clears flags, 3rd run doesn't double-record.
+    const outPrompt = 'outside project gate';
+    const outKey = keyOf(outPrompt);
+    const outScene = await scene({ POPOST_GEN_MAX_CREDITS: '60' });
+    const outApproved = await setupApproved(outScene.rt, false);
+    outScene.stub.set('POST', '/videos/generations', () => {
+      outScene.api.tasks.set('vt_out', { id: 'vt_out', status: 'succeeded', credits: 28, video } as never);
+      return ok({ id: 'vt_out', status: 'queued', credits: -1 });
+    });
+    outScene.stub.set('GET', '/videos/generations', () => ok({ id: 'vt_out', status: 'succeeded', credits: 28, video }));
+    await expect(makeClip(outScene.rt, new PopostClient(outScene.rt), cloudSettings(outScene.rt, { yes: false, noWait: true, project: '/proj', approve: [outKey] }), { prompt: outPrompt, seconds: 5 }, '/work/outside.mp4')).rejects.toThrow(/invalid credit charge/);
+    const outDir = outScene.rt.path.join(defaultTaskDir(outScene.rt), 'videos');
+    const outRecFile = outScene.rt.path.join(outDir, (await outScene.rt.fs.readdir(outDir))[0]!);
+    expect(JSON.parse(await outScene.rt.fs.readText(outRecFile))).toMatchObject({
+      taskId: 'vt_out',
+      paidUnrecorded: true,
+      paidBy: 'user',
+      paidGate: { project: '/proj' },
+    });
+
+    const outRetry = await makeClip(outScene.rt, new PopostClient(outScene.rt), cloudSettings(outScene.rt, { yes: false }), { prompt: outPrompt, seconds: 5 }, '/work/outside.mp4');
+    expect(outRetry).toMatchObject({ task: 'vt_out', credits: 28, chargedCredits: 28 });
+    const outSaved = JSON.parse(await outScene.rt.fs.readText(outRecFile)) as Json;
+    expect(outSaved.paid).toBe(28);
+    expect(outSaved.paidUnrecorded).toBeUndefined();
+    expect(outSaved.paidBy).toBeUndefined();
+    expect(outSaved.paidGate).toBeUndefined();
+    expect((await readApproved(outScene.rt, outApproved)).clips).toEqual([expect.objectContaining({ key: outKey, credits: 28, by: 'user' })]);
+
+    const outThird = await makeClip(outScene.rt, new PopostClient(outScene.rt), cloudSettings(outScene.rt, { yes: false }), { prompt: outPrompt, seconds: 5 }, '/work/outside.mp4');
+    expect(outThird).toMatchObject({ task: 'vt_out', chargedCredits: 0 });
+    expect((await readApproved(outScene.rt, outApproved)).clips).toHaveLength(1);
+
+    // (C) Malformed paidGate on disk is ignored cleanly by readRecord, and unresolved paidBy without effectiveGate keeps flags intact.
+    const malformedValues: unknown[] = ['bad', {}, { project: '' }, { project: 123 }, { project: '/proj', file: 42 }, { project: '/proj', planned: false }];
+    for (const [idx, malformed] of malformedValues.entries()) {
+      const badScene = await scene({ POPOST_GEN_MAX_CREDITS: '60' });
+      const badApproved = await setupApproved(badScene.rt, false);
+      const badPrompt = 'malformed gate ' + idx;
+      const badKey = keyOf(badPrompt);
+      badScene.stub.set('POST', '/videos/generations', () => ok({ id: 'vt_mg_' + idx, status: 'queued', credits: -1 }));
+      badScene.stub.set('GET', '/videos/generations', () => ok({ id: 'vt_mg_' + idx, status: 'succeeded', credits: 25, video }));
+      await expect(makeClip(badScene.rt, new PopostClient(badScene.rt), cloudSettings(badScene.rt, { yes: false, noWait: true, project: '/proj', approve: [badKey] }), { prompt: badPrompt, seconds: 5 }, '/work/outside-' + idx + '.mp4')).rejects.toThrow(/invalid credit charge/);
+      const badDir = badScene.rt.path.join(defaultTaskDir(badScene.rt), 'videos');
+      const badRecFile = badScene.rt.path.join(badDir, (await badScene.rt.fs.readdir(badDir))[0]!);
+      const badRecord = JSON.parse(await badScene.rt.fs.readText(badRecFile)) as Json;
+      badRecord.paidGate = malformed;
+      await badScene.rt.fs.writeFile(badRecFile, JSON.stringify(badRecord));
+
+      const badDone = await makeClip(badScene.rt, new PopostClient(badScene.rt), cloudSettings(badScene.rt, { yes: false }), { prompt: badPrompt, seconds: 5 }, '/work/outside-' + idx + '.mp4');
+      expect(badDone).toMatchObject({ task: 'vt_mg_' + idx, credits: 25, chargedCredits: 25 });
+      expect((await readApproved(badScene.rt, badApproved)).clips).toEqual([]);
+      const kept = JSON.parse(await badScene.rt.fs.readText(badRecFile)) as Json;
+      expect(kept).toMatchObject({ paid: 25, paidUnrecorded: true, paidBy: 'user' });
+      expect(kept.paidGate).toBeUndefined();
+    }
   });
 });
 

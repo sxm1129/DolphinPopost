@@ -38,25 +38,32 @@ export const httpUrl = (value: string | undefined): string | undefined => {
 };
 
 const sanitizeRegistryLabel = (raw: string): string => {
-  const text = stripQuotes(raw).trim();
+  const text = stripQuotes(raw.replace(/[\u0000-\u001f\u007f]/g, '')).trim();
+  const redactRaw = () =>
+    (/:\/\/.*@/.test(text) ? text.replace(/:\/\/.*@/, '://[REDACTED]@') : text.replace(/^.*@/, '[REDACTED]@'))
+      .replace(/[?#].*$/, '')
+      .slice(0, 200);
   try {
     const parsed = new URL(text);
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text)) {
+      const hadUserInfo = parsed.username !== '' || parsed.password !== '';
+      const rawSearch = parsed.search;
+      const rawHash = parsed.hash;
       parsed.username = '';
       parsed.password = '';
       parsed.search = '';
       parsed.hash = '';
+      if (
+        (parsed.pathname.includes('@') && (hadUserInfo || parsed.port !== '')) ||
+        (parsed.port !== '' && (rawSearch.includes('@') || rawHash.includes('@')))
+      ) {
+        return redactRaw();
+      }
       return parsed.href.replace(/\/+$/, '').slice(0, 200);
     }
-    return text
-      .replace(/^[^?#]*@/, '[REDACTED]@')
-      .replace(/[?#].*$/, '')
-      .slice(0, 200);
+    return redactRaw();
   } catch {
-    const redacted = /:\/\/[^?#]*@/.test(text)
-      ? text.replace(/:\/\/[^?#]*@/, '://[REDACTED]@')
-      : text.replace(/^[^?#]*@/, '[REDACTED]@');
-    return redacted.replace(/[?#].*$/, '').slice(0, 200);
+    return redactRaw();
   }
 };
 

@@ -86,11 +86,33 @@ describe.skipIf(!ready)('the ground of a clip', () => {
   it('enforces gain bounds on flat clips even when channel distance is within REACH', async () => {
     await draw('flat-mid.mp4', 'color=c=0x5a5a5a', '0x909090');
     await draw('flat-dark.mp4', 'color=c=0x3c3c3c', '0x909090');
-    for (const [file, to] of [['flat-mid.mp4', '#2d2d2d'], ['flat-dark.mp4', '#646464']] as const) {
+    await draw('flat-black.mp4', 'color=c=0x000000');
+    await draw('flat-grey.mp4', 'color=c=0x323232');
+    for (const [file, to] of [['flat-mid.mp4', '#2d2d2d'], ['flat-dark.mp4', '#646464'], ['flat-black.mp4', '#280000'], ['flat-grey.mp4', '#003232']] as const) {
       const r = await runCli(rt, ['video', 'ground', 'clip', file, '--to', to, '--out', 'no-flat.mp4']);
       expect(r.code, file + ': ' + r.stdout + r.stderr).toBe(2);
       expect(r.stdout + r.stderr).toContain('too far');
       await expect(stat(at('no-flat.mp4'))).rejects.toThrow();
+    }
+  });
+
+  it('accepts zero-channel flat and near-zero soft-shaded grounds without failing gain bounds', async () => {
+    await draw('flat-zero-black.mp4', 'color=c=0x000000');
+    await draw('flat-zero-ch.mp4', 'color=c=0x0080ff');
+    await draw('flat-zero-red.mp4', 'color=c=0xff0000');
+    await draw('soft-zero-ch.mp4', 'gradients=c0=0x0386f5:c1=0x037ee8:x0=0:y0=0:x1=319:y1=567:nb_colors=2:seed=1');
+    for (const [file, to, out, rgb, expectEven] of [
+      ['flat-zero-black.mp4', '#000000', 'flat-zero-black.page.mp4', [0, 0, 0], false],
+      ['flat-zero-ch.mp4', '#0082ff', 'flat-zero-ch.page.mp4', [0, 130, 255], false],
+      ['flat-zero-red.mp4', '#fa0200', 'flat-zero-red.page.mp4', [250, 2, 0], false],
+      ['soft-zero-ch.mp4', '#0082ff', 'soft-zero-ch.page.mp4', [0, 130, 255], true],
+    ] as const) {
+      const r = await runCli(rt, ['video', 'ground', 'clip', file, '--to', to, '--out', out]);
+      expect(r.code, file + ': ' + r.stdout + r.stderr).toBe(0);
+      if (expectEven) expect((rt.json() as { evened?: number }).evened).toBeDefined();
+      near(await pixel(out, 0.1, 0.1), [...rgb], 5);
+      near(await pixel(out, 0.1, 0.9), [...rgb], 5);
+      near(await pixel(out, 0.8, 0.52), [201, 143, 116], 16);
     }
   });
 

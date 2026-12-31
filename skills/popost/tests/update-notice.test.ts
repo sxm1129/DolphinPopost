@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { printJson } from '../src/core/util';
 import { createTestRuntime } from '../src/testing/memory';
-import { DEFAULT_REGISTRY, fetchLatestRelease, fetchPublished, refreshCheck, registryUrl } from '../src/update/check';
+import { DEFAULT_REGISTRY, fetchLatestRelease, fetchPublished, invalidRegistryError, refreshCheck, registryUrl } from '../src/update/check';
 import { installKind } from '../src/update/install-kind';
 import { offer } from '../src/update/semver';
 import { updatePaths } from '../src/update/state';
@@ -107,6 +107,13 @@ describe('the check', () => {
       ['htps:user:secret@host', '[REDACTED]@host', ['user:', 'secret']],
       ['user:pass\\foo@host', '[REDACTED]@host', ['user:', 'pass', 'foo']],
       ['not-a-url?token=qsec#frag', 'not-a-url', ['qsec', 'token=', 'frag']],
+      ['http://user:123/pass@evil.com', 'http://[REDACTED]@evil.com', ['user:', '123', 'pass']],
+      ['http://user:123\\pass@evil.com', 'http://[REDACTED]@evil.com', ['user:', '123', 'pass']],
+      ['http://user:p@ss/word@host', 'http://[REDACTED]@host', ['user:', 'p@ss', 'word']],
+      ['https://user:p/a?s@evil.com/p', 'https://[REDACTED]@evil.com/p', ['user:', 'p/a', 's@']],
+      ['https://user:s3cr3t?q=1@evil.com/', 'https://[REDACTED]@evil.com/', ['user:', 's3cr3t', 'q=1']],
+      ['https://user:s3cr3t#frag@evil.com/', 'https://[REDACTED]@evil.com/', ['user:', 's3cr3t', 'frag']],
+      ['\u0001https://user:pass?q=1@evil.com', 'https://[REDACTED]@evil.com', ['\u0001', 'user:', 'pass', 'q=1']],
     ] as const) {
       try {
         await registryUrl(machine({ env: { npm_config_registry: raw } }).rt);
@@ -116,6 +123,16 @@ describe('the check', () => {
         expect(text).toContain(kept);
         for (const secret of secrets) expect(text).not.toContain(secret);
       }
+    }
+    for (const [raw, kept, secrets] of [
+      ['https://user:1234?q=1@evil.com/', 'https://[REDACTED]@evil.com/', ['user:', '1234', 'q=1']],
+      ['https://user:1234#frag@evil.com/', 'https://[REDACTED]@evil.com/', ['user:', '1234', 'frag']],
+      ['https://registry.npmjs.org/@scope/pkg', '"https://registry.npmjs.org/@scope/pkg"', ['[REDACTED]']],
+      ['https://registry.npmjs.org/', '"https://registry.npmjs.org"', ['[REDACTED]']],
+    ] as const) {
+      const text = invalidRegistryError(raw).message;
+      expect(text).toContain(kept);
+      for (const secret of secrets) expect(text).not.toContain(secret);
     }
     const badFile = machine({ files: { [`${HOME}/.npmrc`]: 'registry = http://insecure.example/npm/\n' } });
     await expect(registryUrl(badFile.rt)).rejects.toThrow(/\.npmrc registry.*http:\/\/insecure\.example\/npm/);

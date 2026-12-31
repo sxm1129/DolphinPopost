@@ -26,6 +26,9 @@ const EVENED = 7;
 /** Per-channel gain bounds when shifting a clip's ground toward the page's colour. */
 const GAIN = { min: 0.7, max: 1.35 } as const;
 const clampGain = (v: number): number => Math.min(GAIN.max, Math.max(GAIN.min, v));
+/** Per-channel gain; treat channels within 2 levels of zero as compression noise so zero-channel grounds pass. */
+const channelGain = (from: number, to: number, measured = from): number =>
+  (Math.max(measured, to) <= 2 ? 1 : to / Math.max(1, from));
 const brightness = (c: Rgb): number => c[0] + c[1] + c[2];
 const matchBrightness = (c: Rgb, to: Rgb): Rgb =>
   c.map((v) => Math.max(1, (v * brightness(to)) / Math.max(1, brightness(c)))) as unknown as Rgb;
@@ -96,7 +99,7 @@ const evening = async (rt: Runtime, clip: string, seen: Rgb, to: Rgb, fps: numbe
   const gains = new Uint8Array(e.levels.length * d.width * d.height);
   e.levels.forEach((l, f) => l.forEach((v, i) => { gains[f * d.width * d.height + i] = Math.min(255, Math.round(ONE / v)); }));
   await rt.fs.writeFile(tmp, gains);
-  return { inputs: ['-f', 'rawvideo', '-pix_fmt', 'gray', '-s', d.width + 'x' + d.height, '-r', String(fps), '-i', tmp], left: Number(e.left.toFixed(1)), subject: e.subject, tint: to.map((v, i) => v / (own[i] as number)) as unknown as Rgb };
+  return { inputs: ['-f', 'rawvideo', '-pix_fmt', 'gray', '-s', d.width + 'x' + d.height, '-r', String(fps), '-i', tmp], left: Number(e.left.toFixed(1)), subject: e.subject, tint: to.map((v, i) => channelGain(own[i] as number, v, seen[i] as number)) as unknown as Rgb };
 };
 
 export interface FlatGround { measured: string; spread: number; /** Levels of soft shading left after it was evened out; only where there was some. */ evened?: number; ground: string; subject: number }
@@ -116,7 +119,7 @@ export const flattenGround = async (rt: Runtime, o: { clip: string; out: string;
     if (spread > FLAT && !even) throw new RangeError('The ground of this clip is not flat: around its edge it varies by ' + spread + ' levels of 255 (hard light, a horizon or a shadow), so it cannot be set to one colour. Make the clip again from a picture of the empty page: popost video ground picture, named as "firstFrame" in the request.');
     const brightnessRatio = brightness(o.to) / Math.max(1, brightness(color));
     const own = matchBrightness(color, o.to);
-    const rawGain = even ? even.tint : color.map((v, i) => (o.to[i] as number) / Math.max(1, v));
+    const rawGain = even ? even.tint : color.map((v, i) => channelGain(v, o.to[i] as number));
     const tintOutOfRange = rawGain.some((v) => v < GAIN.min || v > GAIN.max);
     const tooFar = tintOutOfRange || (distance(color, o.to) > REACH
       && (!even || brightnessRatio > GAIN.max || brightnessRatio < GAIN.min || distance(own, o.to) > REACH));
