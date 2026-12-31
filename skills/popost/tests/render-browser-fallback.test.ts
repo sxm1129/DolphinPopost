@@ -4,7 +4,7 @@ const mocks = vi.hoisted(() => ({ launch: vi.fn(), launchServer: vi.fn(), connec
 vi.mock('node:fs', async importOriginal => ({ ...await importOriginal<typeof import('node:fs')>(), existsSync: (p: string) => mocks.paths.has(p), readdirSync: () => ['chromium-9999'] }));
 vi.mock('node:os', async importOriginal => ({ ...await importOriginal<typeof import('node:os')>(), homedir: () => '/test-home' }));
 vi.mock('playwright-core', () => ({ chromium: { launch: mocks.launch, launchServer: mocks.launchServer, connect: mocks.connect } }));
-import { closeOwnedBrowser, launchChromium } from '../src/render/browser';
+import { chromiumCandidates, closeOwnedBrowser, launchChromium } from '../src/render/browser';
 const system = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const root = '/test-home/.cache/ms-playwright';
 const cached = root + '/chromium-9999/chrome-headless-shell-linux64/chrome-headless-shell';
@@ -37,6 +37,14 @@ describe('installed renderer recovery', () => {
     mocks.launchServer.mockRejectedValue(new Error('EPERM'));
     await expect(launchChromium({ POPOST_CHROME: system })).rejects.toThrow('launch/runtime restriction');
     expect(mocks.launchServer).toHaveBeenCalledTimes(1);
+  });
+  it('ignores whitespace-only POPOST_CHROME / PLAYWRIGHT_CHROMIUM and trims padded explicit paths', () => {
+    const pw = '/custom/pw-chromium';
+    mocks.paths.add(pw);
+    expect(chromiumCandidates({ POPOST_CHROME: '   ', PLAYWRIGHT_CHROMIUM: pw })).toEqual([pw]);
+    expect(chromiumCandidates({ POPOST_CHROME: '   ', PLAYWRIGHT_CHROMIUM: '/missing-pw' })).toEqual([]);
+    expect(chromiumCandidates({ POPOST_CHROME: ' \t ', PLAYWRIGHT_CHROMIUM: '   ' })).toEqual([system, cached]);
+    expect(chromiumCandidates({ POPOST_CHROME: `  ${pw}  ` })).toEqual([pw]);
   });
   it('kills an owned frame browser when connecting fails before trying the next installed candidate', async () => {
     const first = { wsEndpoint: () => 'ws://first', kill: vi.fn().mockResolvedValue(undefined) };

@@ -361,11 +361,15 @@ describe('ConfigStore', () => {
     const storeInvalid = new ConfigStore({ workbenchHome: join(dir, 'cfg-invalid'), repoRoot: dir, env: invalidEnv });
     expect(storeInvalid.getPublic().tools.chrome).toBe(false);
 
-    // 3) PLAYWRIGHT_CHROMIUM takes effect when POPOST_CHROME is unset
+    // 3) PLAYWRIGHT_CHROMIUM takes effect when POPOST_CHROME is unset or whitespace-only
     const pwValidEnv = { HOME: dir, POPOST_FFMPEG: 'nonexistent-ffmpeg', PLAYWRIGHT_CHROMIUM: fakePlaywright };
     const pwMissingEnv = { HOME: dir, POPOST_FFMPEG: 'nonexistent-ffmpeg', PLAYWRIGHT_CHROMIUM: missingChrome };
     expect(detectTools(dir, pwValidEnv).chromeAvailable).toBe(true);
     expect(detectTools(dir, pwMissingEnv).chromeAvailable).toBe(false);
+    expect(detectChrome({ POPOST_CHROME: '   ', PLAYWRIGHT_CHROMIUM: fakePlaywright }, dir, [])).toBe(true);
+    expect(detectChrome({ POPOST_CHROME: '   ', PLAYWRIGHT_CHROMIUM: missingChrome }, dir, [fakeChrome])).toBe(false);
+    expect(detectChrome({ POPOST_CHROME: ' \t ', PLAYWRIGHT_CHROMIUM: '   ' }, dir, [fakeChrome])).toBe(true);
+    expect(detectChrome({ POPOST_CHROME: `  ${fakeChrome}  ` }, dir, [])).toBe(true);
 
     // 4) Isolated HOME / LOCALAPPDATA ms-playwright cache discovery (no system browsers)
     const emptyHome = join(dir, 'empty-home');

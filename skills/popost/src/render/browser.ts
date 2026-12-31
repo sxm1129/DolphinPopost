@@ -56,7 +56,7 @@ const SYSTEM_BROWSERS = [
 
 /** Existing browser candidates, preserving an explicit executable selection. */
 export const chromiumCandidates = (env: Readonly<Record<string, string | undefined>>): string[] => {
-  const explicit = env.POPOST_CHROME || env.PLAYWRIGHT_CHROMIUM;
+  const explicit = env.POPOST_CHROME?.trim() || env.PLAYWRIGHT_CHROMIUM?.trim();
   return [...new Set(explicit ? [explicit] : [...SYSTEM_BROWSERS, ...playwrightCaches()])].filter(p => existsSync(p));
 };
 

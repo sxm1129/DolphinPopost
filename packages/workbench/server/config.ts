@@ -666,7 +666,7 @@ export function detectChrome(
   home: string,
   systemBrowsers: readonly string[] = SYSTEM_BROWSERS,
 ): boolean {
-  const explicit = env.POPOST_CHROME || env.PLAYWRIGHT_CHROMIUM;
+  const explicit = asTrimmedString(env.POPOST_CHROME) || asTrimmedString(env.PLAYWRIGHT_CHROMIUM);
   if (explicit) {
     return existsSync(explicit);
   }
