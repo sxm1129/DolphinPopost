@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { copyFile, link, lstat, mkdtemp, open, readFile, rm, type FileHandle } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MASK_HEIGHT as H, MASK_WIDTH as W } from '../shared/subject-mask.ts';
 import type { ConflictPolicy } from '../shared/recipe.ts';
@@ -28,17 +29,33 @@ type Request = Omit<Parameters<typeof muxEdit>[0], 'edited' | 'track' | 'onLayer
   softMatte?: boolean;
 };
 
-async function verifyClock(req: Request, path: string) {
+export async function verifyClock(
+  req: Pick<Request, 'frames' | 'width' | 'height' | 'fps' | 'ffmpeg' | 'runner' | 'options'>,
+  path: string,
+) {
   // Average fps cannot identify a duplicated frame or a dropped presentation instant.
   const { frames, width, height, fps, ffmpeg, runner, options } = req;
-  const probe = join(dirname(ffmpeg), process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe');
+  const probeName = process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe';
+  let probe = probeName;
+  if (/[\\/]/.test(ffmpeg)) {
+    const siblingDir = !isAbsolute(ffmpeg) && options.cwd
+      ? resolve(options.cwd, dirname(ffmpeg))
+      : dirname(ffmpeg);
+    const siblingProbe = join(siblingDir, probeName);
+    if (statSync(siblingProbe, { throwIfNoEntry: false })?.isFile()) {
+      probe = siblingProbe;
+    }
+  }
   const result = await runner(probe, ['-v','error','-select_streams','v:0','-show_frames','-show_entries',
     'frame=width,height,best_effort_timestamp_time','-of','json',path], options);
   options.signal?.throwIfAborted();
   const parsed = result.code === 0 ? parseLastJsonObject(result.stdout) : undefined;
   const rows = parsed && typeof parsed === 'object' ? (parsed as { frames?: unknown }).frames : undefined;
-  if (!Array.isArray(rows) || rows.length !== frames || !rows.every((f, i) =>
-    f.width === width && f.height === height && Math.abs(Number(f.best_effort_timestamp_time) - i/fps) <= .001))
+  if (!Array.isArray(rows) || rows.length !== frames || !rows.every((f, i) => {
+    const rawTs = f && typeof f === 'object' ? (f as { best_effort_timestamp_time?: unknown }).best_effort_timestamp_time : undefined;
+    const validTs = typeof rawTs === 'number' || (typeof rawTs === 'string' && rawTs.trim() !== '');
+    return f && typeof f === 'object' && f.width === width && f.height === height && validTs && Math.abs(Number(rawTs) - i/fps) <= .001;
+  }))
     throw new Error('视频尺寸、帧数或时间轴与原片不符，请使用同一段固定帧率的裁切原片。');
 }
 

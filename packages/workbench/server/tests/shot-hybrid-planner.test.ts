@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { detectTools } from '../config.ts';
 import { defaultChildRunner } from '../pipeline.ts';
+import { verifyClock } from '../layer-edit.ts';
 import {
   applyCrossWindowConsistencyPrompt,
   assembleHybridTimeline,
@@ -128,11 +129,52 @@ describe('S09/S10 shot-hybrid-planner: WindowGroup clustering, <4s context paddi
         outAbs: winPadded,
         fromSec: 0.5,
         toSec: 4.5,
+        fps: 25,
         ffmpegBin: tools.ffmpegBin,
         runner: defaultChildRunner,
         options: { cwd: dir },
       });
       expect(clipped.ok).toBe(true);
+
+      const badFps = await clipWindowRange({
+        srcClipAbs: src,
+        outAbs: join(dir, 'bad-fps.mp4'),
+        fromSec: 0.5,
+        toSec: 1.5,
+        fps: 0,
+        ffmpegBin: tools.ffmpegBin,
+        runner: defaultChildRunner,
+        options: { cwd: dir },
+      });
+      expect(badFps.ok).toBe(false);
+
+      // CFR slice must satisfy layer-edit verifyClock (<= 0.001s per-frame PTS drift).
+      const cfrSlice = join(dir, 'cfr-slice-24.mp4');
+      const sliced = await clipWindowRange({
+        srcClipAbs: src,
+        outAbs: cfrSlice,
+        fromSec: 0.37,
+        toSec: 1.37,
+        fps: 24,
+        ffmpegBin: tools.ffmpegBin,
+        runner: defaultChildRunner,
+        options: { cwd: dir },
+      });
+      expect(sliced.ok).toBe(true);
+      await expect(
+        verifyClock(
+          {
+            frames: 24,
+            width: 320,
+            height: 180,
+            fps: 24,
+            ffmpeg: tools.ffmpegBin,
+            runner: defaultChildRunner,
+            options: { cwd: dir },
+          },
+          cfrSlice,
+        ),
+      ).resolves.toBeUndefined();
 
       const trimmed = await trimWindowBackToContent({
         editedAbs: winPadded,

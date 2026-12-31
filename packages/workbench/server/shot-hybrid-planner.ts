@@ -9,6 +9,7 @@ import {
 } from '../shared/hybrid-plan.ts';
 import type { ShotPolicy } from '../shared/recipe.ts';
 import type { ChildRunOptions, ChildRunner } from './pipeline.ts';
+import { safeFpsFromProbe } from './pipeline-media-probe.ts';
 
 export { buildHybridWindowPlan, type HybridWindowGroup, type HybridWindowPlan, type ShotSpanInput };
 
@@ -72,13 +73,17 @@ export async function clipWindowRange(params: {
   outAbs: string;
   fromSec: number;
   toSec: number;
+  fps: number;
   ffmpegBin: string;
   runner: ChildRunner;
   options: ChildRunOptions;
 }): Promise<{ ok: boolean; error?: string }> {
-  const { srcClipAbs, outAbs, fromSec, toSec, ffmpegBin, runner, options } = params;
+  const { srcClipAbs, outAbs, fromSec, toSec, fps, ffmpegBin, runner, options } = params;
   const duration = Math.max(0.04, toSec - fromSec);
   if (!existsSync(srcClipAbs)) return { ok: false, error: '原片文件缺失' };
+  if (!Number.isFinite(fps) || fps < 1 || fps > 120) {
+    return { ok: false, error: '无效的帧率参数 (fps)' };
+  }
   mkdirSync(dirname(outAbs), { recursive: true });
   const tmpOut = `${outAbs}.${randomUUID().slice(0, 8)}.tmp.mp4`;
   try {
@@ -94,6 +99,8 @@ export async function clipWindowRange(params: {
         fmtSec(duration),
         '-i',
         srcClipAbs,
+        '-vf',
+        `fps=${fps},setpts=PTS-STARTPTS`,
         '-map',
         '0:v:0',
         '-map',
@@ -151,7 +158,7 @@ export async function trimWindowBackToContent(params: {
   if (!existsSync(editedAbs)) return { ok: false, error: '待裁剪窗口文件缺失' };
   const safeW = roundEven(width);
   const safeH = roundEven(height);
-  const safeFps = Math.max(12, Math.min(60, Number.isFinite(fps) && fps > 0 ? fps : 25));
+  const safeFps = safeFpsFromProbe(fps);
   const safeDur = Math.max(0.04, durationSec);
   const useExternalAudio = Boolean(!muteAudio && audioFromAbs && existsSync(audioFromAbs));
   const audioProbeTarget = muteAudio ? null : (useExternalAudio ? audioFromAbs! : editedAbs);
@@ -246,7 +253,7 @@ export async function assembleHybridTimeline(params: {
   if (segments.length === 0) return { ok: false, error: '没有可拼接的分镜片段' };
   const safeW = roundEven(width);
   const safeH = roundEven(height);
-  const safeFps = Math.max(12, Math.min(60, Number.isFinite(fps) && fps > 0 ? fps : 25));
+  const safeFps = safeFpsFromProbe(fps);
 
   const tmpOut = `${outAbs}.${randomUUID().slice(0, 8)}.tmp.mp4`;
   try {

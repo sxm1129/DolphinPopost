@@ -76,6 +76,10 @@ export function visualStamp(job: JobRecord) {
           job.editTarget ?? 'auto',
           editIntent(job),
           ...(targetAssets.length > 1 ? [targetAssets.map((a) => [a.id, stamp(a.relPath)])] : []),
+          ...(job.recipe?.layers.length
+            ? [job.recipe.layers.map((l) => [l.id, l.kind, l.refAssetIds])]
+            : []),
+          ...(job.plan?.layerTracks ? [job.plan.layerTracks] : []),
         ]
       : []),
     ...(job.plan?.portraitEdit ? ['portrait-v1'] : []),

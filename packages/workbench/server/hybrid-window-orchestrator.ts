@@ -35,6 +35,7 @@ import {
 import { sha256File } from './file-hash.ts';
 import { normalizeMaasBaseUrl } from './maas-client.ts';
 import type { ChildRunner } from './pipeline.ts';
+import { safeFpsFromProbe } from './pipeline-media-probe.ts';
 import { prepareLayerReferenceImages } from './product-edit.ts';
 import {
   applyCrossWindowConsistencyPrompt,
@@ -346,12 +347,24 @@ function classifyUnitCache(params: {
   return { cacheState: 'generate', stagingPath, ...(staleNotice ? { staleNotice } : {}) };
 }
 
+export function resolveHybridTemplateFps(workDir: string): number {
+  try {
+    const raw = JSON.parse(readFileSync(join(workDir, 'template/template.json'), 'utf8')) as {
+      canvas?: { fps?: number };
+    };
+    return safeFpsFromProbe(raw?.canvas?.fps);
+  } catch {
+    return safeFpsFromProbe(undefined);
+  }
+}
+
 async function ensureWindowClip(params: {
   refClipAbs: string;
   refClipSha256: string;
   outAbs: string;
   fromSec: number;
   toSec: number;
+  fps: number;
   ffmpegBin: string;
   runner: ChildRunner;
   options: Parameters<typeof clipWindowRange>[0]['options'];
@@ -361,7 +374,8 @@ async function ensureWindowClip(params: {
     refClipSha256: params.refClipSha256,
     fromSec: params.fromSec,
     toSec: params.toSec,
-    spec: 'hybrid-win-v1',
+    fps: params.fps,
+    spec: 'hybrid-win-v2',
   });
   if (
     existsSync(params.outAbs) &&
@@ -376,6 +390,7 @@ async function ensureWindowClip(params: {
     outAbs: params.outAbs,
     fromSec: params.fromSec,
     toSec: params.toSec,
+    fps: params.fps,
     ffmpegBin: params.ffmpegBin,
     runner: params.runner,
     options: params.options,
@@ -405,11 +420,13 @@ export async function buildHybridExecutionPlan(params: {
   config: ResolvedWorkbenchConfig;
   maxGatewayImages?: number | null;
   redoUnitIds?: readonly string[];
+  fps?: number;
   ffmpegBin: string;
   runner: ChildRunner;
   options: Parameters<typeof clipWindowRange>[0]['options'];
 }): Promise<HybridExecutionPlan> {
   const { job, plan, config, ffmpegBin, runner, options } = params;
+  const clipFps = safeFpsFromProbe(params.fps ?? resolveHybridTemplateFps(job.workDir));
   const maxGatewayImages = params.maxGatewayImages ?? null;
   const redoIds = new Set(params.redoUnitIds ?? []);
   const { hybridPlan, refClipAbs, brollPathByShot } = validateHybridPlanConstraints(job, plan);
@@ -456,6 +473,7 @@ export async function buildHybridExecutionPlan(params: {
       outAbs: join(hybridDir, `src-${group.id}.mp4`),
       fromSec: group.editFromSec,
       toSec: group.editToSec,
+      fps: clipFps,
       ffmpegBin,
       runner,
       options,
@@ -613,12 +631,14 @@ export async function executeHybridWindows(params: {
   artifacts: NonNullable<JobResult['layerArtifacts']>;
 }> {
   const { job, plan, config, approval, redoUnitIds, outAbs, width, height, fps, ffmpegBin, runner, genEnv, ffmpegEnv, signal, checkJobAlive, onRenderStart, onLog } = params;
+  const clipFps = safeFpsFromProbe(fps);
   const execPlan = await buildHybridExecutionPlan({
     job,
     plan,
     config,
     maxGatewayImages: approval?.maxGatewayImages,
     redoUnitIds,
+    fps: clipFps,
     ffmpegBin,
     runner,
     options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: config.apiKey },
@@ -764,6 +784,7 @@ export async function executeHybridWindows(params: {
           outAbs: keepPath,
           fromSec: entry.fromSec,
           toSec: entry.toSec,
+          fps: clipFps,
           ffmpegBin,
           runner,
           options: ffmpegOpts,
@@ -794,7 +815,7 @@ export async function executeHybridWindows(params: {
           durationSec: entry.durationSec,
           width,
           height,
-          fps,
+          fps: clipFps,
           ...(job.voiceMode === 'native_host'
             ? { audioFromAbs: execPlan.refClipAbs, audioFromSec: entry.fromSec }
             : { muteAudio: true }),
@@ -812,7 +833,7 @@ export async function executeHybridWindows(params: {
       outAbs,
       width,
       height,
-      fps,
+      fps: clipFps,
       ffmpegBin,
       runner,
       options: ffmpegOpts,

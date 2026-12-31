@@ -4,6 +4,7 @@ import { isActiveSecondaryShot } from './storyboard.ts';
 import { editIntent } from './edit-intent.ts';
 import { checkEdit, checkInstance } from './edit-review.ts';
 import { validTrack } from './instance-track.ts';
+import { evaluateProductLayersOcr, type MeasureVisualOptions } from './product-ocr.ts';
 import { CUT_ROUNDING_SEC, readEvidence, subjectAnchor, visibleParts, type Evidence, type VisionReader } from './vision.ts';
 
 type Shot = FidelityComparison['shots'][number];
@@ -63,9 +64,10 @@ export function visualVerdict(row: Evidence, anchored: boolean, sourceEdit = fal
   const failures: string[] = [], review: string[] = [], hints: string[] = [];
   const target = sourceEdit && anchored ? row.editTarget : undefined;
   let faceReason: string | undefined;
+  const productReasons: string[] = [];
   const scoped = !!target && (target === 'unknown' || protect || row.occluded || !!row.regions || !!row.instance);
   if (target === 'unknown') review.push('替换指令不明确，请指定仅替换人物或物品');
-  else if (target && row.instance) faceReason = checkInstance(row.instance, failures, review);
+  else if (target && row.instance) faceReason = checkInstance(row.instance, failures, review, productReasons);
   else if (target && row.occluded) review.push('人物遮挡过多，可对比的物品区域不足 15%，请核对替换和保留效果');
   else if (target && row.regions) checkEdit(target, row.regions, failures, review, hints);
   else if (scoped) review.push('无法分别定位人物和物品，请检查遮挡和本地模型 ~/.cache/popost/object_detection_yolox_2022nov.onnx');
@@ -134,12 +136,14 @@ export function visualVerdict(row: Evidence, anchored: boolean, sourceEdit = fal
   }
   const status = failures.length ? 'needs_iteration' : review.length ? 'needs_review' : 'accepted';
   const reasons = [...failures, ...review];
-  return { status, reason: reasons.join('，'), hints, joint, faceReason,
-    sampleReason: reasons.filter(message => message !== faceReason).join('，') } as const;
+  const productSet = new Set(productReasons);
+  return { status, reason: reasons.join('，'), hints, joint, faceReason, productReasons,
+    nonProductReason: reasons.filter(message => !productSet.has(message)).join('，'),
+    sampleReason: reasons.filter(message => message !== faceReason && !productSet.has(message)).join('，') } as const;
 }
 
 export async function measureVisual(job: JobRecord, comparison: FidelityComparison,
-  reader: VisionReader | null, signal: AbortSignal) {
+  reader: VisionReader | null, signal: AbortSignal, options?: MeasureVisualOptions) {
   const windows = comparison.shots.map(s => intervals(s, job.plan));
   const pairs = windows.flat();
   const anchor = subjectAnchor(job);
@@ -153,10 +157,18 @@ export async function measureVisual(job: JobRecord, comparison: FidelityComparis
   const rows = reader && pairs.length && (!editing || anchor) ? await readEvidence(reader, requests, signal,
     pairs.some(p => p.host) ? anchor?.relPath : undefined) : undefined;
   const bound = !rows?.some(row => row?.scopedScene) || validTrack(job.plan?.editTrack, job);
+  const productOverrides = editing && !!anchor && rows
+    ? await evaluateProductLayersOcr(job, pairs, rows, signal, options)
+    : undefined;
   let next = 0;
   const evidence = windows.map(group => group.map(span => {
-    const row = rows?.[next++];
-    if (!row) return;
+    const idx = next++;
+    const rawRow = rows?.[idx];
+    if (!rawRow) return;
+    const product = productOverrides?.get(idx);
+    const row = product && rawRow.instance
+      ? { ...rawRow, instance: { ...rawRow.instance, product } }
+      : rawRow;
     if (row.scopedScene && !bound) row.scopedScene = null;
     const verdict = visualVerdict(row, !!anchor && span.host, editing, edit?.protect);
     return { row, verdict };
@@ -221,22 +233,29 @@ export function inspectVisual(job: JobRecord, report: QualityReport, findings: F
       if (shot.status === 'accepted' || (status === 'needs_iteration' && shot.status === 'needs_review')) {
         Object.assign(shot, { status, atSec: face?.atSec ?? atSec, outputAtSec: face?.outputAtSec ?? outputAtSec });
       }
-      const sampleReason = face ? verdict.sampleReason : reason;
-      if (!sampleReason) continue;
-      const scope = editing ? `第${shot.shot}镜（${span.reference.from}–${span.reference.to} 秒）` : '';
-      const repairs = span.clipId && hints.length ? { [span.clipId]: scope + '本次修正：' + hints.join('。') + '。' } : undefined;
-      const isProductFinding = Boolean(
-        (row.instance?.product?.available && /商品包装/.test(sampleReason)) ||
-        (row.instance?.product && /商品比例/.test(sampleReason)),
-      );
-      report.issues.push({
-        ...range,
-        reason: sampleReason,
-        atSec,
-        outputAtSec,
-        repairs,
-        provenance: isProductFinding ? 'product' : 'sample',
-      });
+      const separateProduct = !span.mixed && verdict.productReasons.length > 0;
+      const sampleReason = face ? verdict.sampleReason : separateProduct ? verdict.nonProductReason : reason;
+      if (sampleReason) {
+        const scope = editing ? `第${shot.shot}镜（${span.reference.from}–${span.reference.to} 秒）` : '';
+        const repairs = span.clipId && hints.length ? { [span.clipId]: scope + '本次修正：' + hints.join('。') + '。' } : undefined;
+        report.issues.push({
+          ...range,
+          reason: sampleReason,
+          atSec,
+          outputAtSec,
+          repairs,
+          provenance: 'sample',
+        });
+      }
+      if (separateProduct) {
+        report.issues.push({
+          ...range,
+          reason: verdict.productReasons.join('，'),
+          atSec,
+          outputAtSec,
+          provenance: 'product',
+        });
+      }
     }
     if (!checks.length || checks.length !== group.length) {
       missing++;

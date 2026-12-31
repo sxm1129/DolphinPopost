@@ -11,6 +11,7 @@ import {
   buildHybridExecutionPlan,
   buildHybridUnitPreviewShape,
   buildHybridUnitWireBody,
+  resolveHybridTemplateFps,
   validateHybridPlanConstraints,
 } from './hybrid-window-orchestrator.ts';
 import { listGroupedModels, normalizeMaasBaseUrl, readResponseTextLimited } from './maas-client.ts';
@@ -391,6 +392,7 @@ export class EditTickets {
         config,
         maxGatewayImages,
         redoUnitIds: redoLayers,
+        fps: resolveHybridTemplateFps(job.workDir),
         ffmpegBin: config.tools.ffmpegBin,
         runner,
         options: { cwd: job.workDir, env: stripApiSecrets(process.env, { includePopostHome: true }), signal, redact: config.apiKey },

@@ -1,13 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { expect, it } from 'vitest';
 import type { EditTrack, JobRecord } from '../../shared/types.ts';
 import { detectTools } from '../config.ts';
 import { sha256File } from '../file-hash.ts';
 import { selectedBox } from '../instance-track.ts';
-import { muxLayers } from '../layer-edit.ts';
+import { muxLayers, verifyClock } from '../layer-edit.ts';
 import { defaultChildRunner } from '../pipeline.ts';
 
 const {ffmpegBin:ffmpeg, ffmpegAvailable} = detectTools(join(import.meta.dirname, '../../../..'));
@@ -166,6 +166,78 @@ it.runIf(ffmpegAvailable)('resolves overlap using z_order foreground priority wi
       }
       expect(bytes[start + 370]).toBeLessThan(5);
     }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 15000);
+
+function resolveBinaryFromPath(name: string): string {
+  const exts = process.platform === 'win32'
+    ? (process.env.PATHEXT?.split(';').filter(Boolean) ?? ['.EXE', '.CMD', '.BAT'])
+    : [''];
+  for (const dir of (process.env.PATH ?? '').split(delimiter).filter(Boolean)) {
+    for (const ext of exts) {
+      const candidate = join(dir, name.toLowerCase().endsWith(ext.toLowerCase()) ? name : `${name}${ext}`);
+      if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
+    }
+  }
+  throw new Error(`Unable to locate ${name} on PATH`);
+}
+
+it.runIf(ffmpegAvailable)('falls back to PATH ffprobe in verifyClock when sibling ffprobe beside POPOST_FFMPEG does not exist', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'verify-clock-fallback-'));
+  try {
+    const manifest = fixture(cwd);
+    const resolvedFfmpeg = /[\\/]/.test(ffmpeg) ? ffmpeg : resolveBinaryFromPath(ffmpeg);
+    const isolatedBin = join(cwd, 'solo-bin');
+    mkdirSync(isolatedBin, { recursive: true });
+    const soloFfmpeg = join(isolatedBin, process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
+    try {
+      symlinkSync(resolvedFfmpeg, soloFfmpeg);
+    } catch (err) {
+      if (process.platform === 'win32' && (err as NodeJS.ErrnoException)?.code === 'EPERM') {
+        copyFileSync(resolvedFfmpeg, soloFfmpeg);
+      } else {
+        throw err;
+      }
+    }
+    expect(existsSync(join(isolatedBin, process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe'))).toBe(false);
+
+    await expect(
+      verifyClock(
+        {
+          frames: manifest.frames,
+          width: manifest.width,
+          height: manifest.height,
+          fps: manifest.fps,
+          ffmpeg: soloFfmpeg,
+          runner: defaultChildRunner,
+          options: { cwd },
+        },
+        manifest.input,
+      ),
+    ).resolves.toBeUndefined();
+
+    // Relative ffmpeg path with options.cwd != process.cwd() must NOT match a wrong cwd sibling,
+    // and empty/null timestamps at frame 0 must be rejected.
+    await expect(
+      verifyClock(
+        {
+          frames: 1,
+          width: 320,
+          height: 180,
+          fps: 24,
+          ffmpeg: 'bin/ffmpeg',
+          runner: async () => ({
+            code: 0,
+            stdout: JSON.stringify({ frames: [{ width: 320, height: 180, best_effort_timestamp_time: '' }] }),
+            stderr: '',
+          }),
+          options: { cwd },
+        },
+        manifest.input,
+      ),
+    ).rejects.toThrow(/时间轴/);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

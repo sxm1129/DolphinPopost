@@ -150,7 +150,13 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
   const comparison = await run<Comparison>('compare', remeasure ? sourceClipRel : 'ref/measure.json', outputRel);
   const compared = comparison.ok && comparison.body && complete(comparison.body, basis.shotCount) ? comparison.body : null;
   if (compared) {
-    const visual = await measureVisual(job, compared, input.vision, signal);
+    const visual = await measureVisual(job, compared, input.vision, signal, {
+      ocrCmd: env.POPOST_OCR_CMD?.trim() || undefined,
+      ffmpegBin: env.POPOST_FFMPEG?.trim() || 'ffmpeg',
+      runner: input.runner,
+      env,
+      artifactRel: outputRel,
+    });
     inspectComparison(compared, quality, { failures, review, missing }, plan, input.templateFps, visual.verified);
     inspectVisual(job, quality, { failures, review, missing }, visual);
     if (coverage?.risks?.length) inspectPortraitPeaks(coverage.risks, compared, quality, review);

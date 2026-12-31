@@ -74,7 +74,12 @@ export function validInstance(value: unknown): value is InstanceEvidence {
     [r.collateral,r.outside].every(n => n === null || unit(n)) && (r.enclosed == null || unit(r.enclosed));
 }
 
-export function checkInstance(r: InstanceEvidence, failures: string[], review: string[]) {
+export function checkInstance(
+  r: InstanceEvidence,
+  failures: string[],
+  review: string[],
+  productReasons?: string[],
+) {
   if (r.identity?.stretched || r.sceneStretched)
     review.push('主体比例变化时目标纹理多帧保持固定，请检查贴图拉伸或动作失真');
   if (r.identity?.status === 'mismatch') failures.push('多次采样的替换纹理与目标图明显不符，请检查目标身份');
@@ -93,6 +98,7 @@ export function checkInstance(r: InstanceEvidence, failures: string[], review: s
   else if ((r.collateral ?? 0) > .08 || (r.outside ?? 0) > .025) review.push('请核对框选边缘和其他主体的变化');
   if (r.tracked < r.total || r.interrupted) review.push('框选目标跟踪或替换中断，请检查遮挡和切镜位置');
   if (!r.targetFound || r.samples < 3) review.push('目标图或框内可见区域证据不足，请核对目标');
+  let faceReason: string | undefined;
   if (r.portrait) {
     // A portrait edit preserves clothing. A whole-body embedding alone cannot
     // demonstrate (or rule out) the facial replacement in this mode.
@@ -104,30 +110,35 @@ export function checkInstance(r: InstanceEvidence, failures: string[], review: s
       list.push(message);
       return message;
     };
-    if (!p.available) return face(review, '缺少可用的单人头像或本地人脸模型，请核对人物身份');
-    if (p.comparable < 3) return face(review, '背身、侧脸或遮挡导致可比人脸不足 3 帧，请复核人物身份');
+    if (!p.available) faceReason = face(review, '缺少可用的单人头像或本地人脸模型，请核对人物身份');
+    else if (p.comparable < 3) faceReason = face(review, '背身、侧脸或遮挡导致可比人脸不足 3 帧，请复核人物身份');
     else if (p.conflicts >= Math.ceil(.7 * p.comparable) && !p.matched)
-      return face(failures, '多帧人脸与目标图明显不符或相对原片没有改善');
+      faceReason = face(failures, '多帧人脸与目标图明显不符或相对原片没有改善');
     else if (p.comparable < r.tracked * .5 || p.matched < p.comparable * .7 ||
         p.conflicts || p.after < .38 || p.after - p.before < .08 ||
         r.identity?.conflicts || r.identity?.aliased || gain < -.04 || r.after < .55)
-      return face(review, '可比人脸覆盖不足或匹配不稳定，请核对转头和遮挡前后的人物身份');
+      faceReason = face(review, '可比人脸覆盖不足或匹配不稳定，请核对转头和遮挡前后的人物身份');
   } else if (r.targetFound && r.samples >= 3) {
     if (r.changed <= .02 || gain <= .01 || r.after < .55) failures.push('框选区域未验证到指定替换');
     else if (r.after < .65 || gain < .04 || r.improved < .6) review.push('框选区域的目标匹配提升不稳定');
   }
-  if (!r.portrait && r.product) {
+  if (r.product) {
+    const pushProduct = (msg: string) => {
+      review.push(msg);
+      productReasons?.push(msg);
+    };
     if (r.product.available) {
       if (r.product.matchedRatio < 0.5) {
-        review.push(`商品包装关键文字识别保留率偏低（${Math.round(r.product.matchedRatio * 100)}%），请复核包装字迹与 Logo 清晰度`);
+        pushProduct(`商品包装关键文字识别保留率偏低（${Math.round(r.product.matchedRatio * 100)}%），请复核包装字迹与 Logo 清晰度`);
       } else if (r.product.missingKeywords.length > 0) {
-        review.push(`商品包装部分文字未清晰检出（${r.product.missingKeywords.slice(0, 3).join('、')}），请人工核对`);
+        pushProduct(`商品包装部分文字未清晰检出（${r.product.missingKeywords.slice(0, 3).join('、')}），请人工核对`);
       }
     }
     if ((r.product.aspectDrift ?? 0) > 0.22) {
-      review.push('商品比例相对参考图存在明显拉伸，请核对透视与边缘');
+      pushProduct('商品比例相对参考图存在明显拉伸，请核对透视与边缘');
     }
   }
+  return faceReason;
 }
 
 function comparable(row: RegionMatch): row is Required<RegionMatch> {
