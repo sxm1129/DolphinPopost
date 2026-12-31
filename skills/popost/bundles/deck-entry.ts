@@ -33,18 +33,18 @@ const parse = (html: string): Document => new DOMParser().parseFromString(html, 
 
 /**
  * Elements and attributes refused by `validateDeck` / `editor/sanitize.ts`; pages are exported without them.
- * External `http(s):` / `//` URLs in `src`, `href`, `poster`, and CSS `url(...)` are intentionally preserved here so
- * `compileProject` can reject them with its external-resource error instead of silently dropping them.
+ * External `http(s):` / `//` / `\\` / `/\` / `\/` URLs in `src`, `href`, `poster`, and CSS `url(...)` are intentionally preserved
+ * here so `compileProject` can reject them with its external-resource error instead of silently dropping them.
  */
 const FORBIDDEN = 'script,iframe,object,embed,applet,base,form,meta[http-equiv]';
 const ACTIVE_ATTRS = new Set(['srcdoc', 'formaction', 'action']);
-const URL_ATTRS = new Set(['href', 'src', 'xlink:href', 'poster']);
+const URL_ATTRS = new Set(['href', 'src', 'xlink:href', 'poster', 'background']);
 const EXTERNAL_CHECK_SKIP = new Set(['href', 'src', 'poster']);
 const UNSAFE_PROTOCOL = /^(javascript|vbscript|data):/i;
 const SAFE_DATA_IMAGE = /^data:image\/(?:png|jpeg|jpg|gif|webp);/i;
 const SAFE_CSS_DATA_URL =
   /^data:(?:image\/(?:png|jpeg|jpg|gif|webp)|font\/(?:woff2?|ttf|otf|eot)|application\/(?:font-woff2?|x-font-(?:ttf|otf|woff)|vnd\.ms-fontobject));/i;
-const EXTERNAL_URL = /^(https?:)?\/\//i;
+const EXTERNAL_URL = /^(?:https?:|[\\/]{2})/i;
 
 const decodeHtmlEntities = (raw: string): string =>
   raw.replace(/&#x([0-9a-f]+);?|&#(\d+);?|&(colon|tab|newline|amp);/gi, (match, hex: string | undefined, dec: string | undefined, named: string | undefined) => {
@@ -75,6 +75,11 @@ const isUnsafeCssUrl = (raw: string): boolean => {
   return UNSAFE_PROTOCOL.test(norm) && !SAFE_CSS_DATA_URL.test(norm);
 };
 
+const isExternalCssUrl = (raw: string): boolean => {
+  const norm = normalizeUrl(raw);
+  return norm ? EXTERNAL_URL.test(norm) : false;
+};
+
 const isCssWs = (ch: string): boolean => ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f';
 const isCssIdentChar = (ch: string): boolean => {
   const code = ch.charCodeAt(0);
@@ -101,41 +106,56 @@ const decodeCssEscapes = (input: string): string =>
     },
   );
 
-const stripCssComments = (css: string): string => {
-  let out = '';
+const stripCommentsMapped = (css: string, replaceCommentWithSpace: boolean): { text: string; map: number[] } => {
+  let text = '';
+  const map: number[] = [];
   let quote = '';
   for (let i = 0; i < css.length; i++) {
     const ch = css[i];
     if (ch === '\\' && i + 1 < css.length) {
       if (css[i + 1] === '\r' && css[i + 2] === '\n') {
-        out += '\\\r\n';
+        text += '\\\r\n';
+        map.push(i, i + 1, i + 2);
         i += 2;
       } else {
-        out += ch + css[i + 1];
+        text += ch + css[i + 1];
+        map.push(i, i + 1);
         i++;
       }
       continue;
     }
     if (quote) {
       if (ch === quote || ch === '\n' || ch === '\r' || ch === '\f') quote = '';
-      out += ch;
+      text += ch;
+      map.push(i);
       continue;
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
-      out += ch;
+      text += ch;
+      map.push(i);
       continue;
     }
     if (ch === '/' && css[i + 1] === '*') {
       const end = css.indexOf('*/', i + 2);
       if (end === -1) break;
+      if (replaceCommentWithSpace) {
+        text += ' ';
+        map.push(i);
+      }
       i = end + 1;
       continue;
     }
-    out += ch;
+    text += ch;
+    map.push(i);
   }
-  return out;
+  return { text, map };
 };
+
+const stripCssComments = (css: string): string => stripCommentsMapped(css, true).text;
+
+const spanHasComment = (map: number[], start: number, end: number): boolean =>
+  end > start && map[end - 1]! - map[start]! !== end - start - 1;
 
 const readCssString = (css: string, start: number): { raw: string; end: number } => {
   const quote = css[start];
@@ -420,8 +440,150 @@ const cleanSrcset = (raw: string): string => {
   return kept.join(', ');
 };
 
-const cleanCss = (input: string): string => {
-  const css = stripCssComments(input);
+const cleanPing = (raw: string): string =>
+  raw
+    .split(/[\t\n\f\r ]+/)
+    .filter((part) => part && !/[\u0000-\u001f\u007f]/.test(part) && !isUnsafeUrl(part, true))
+    .join(' ');
+
+const imageSetHasExternal = (css: string, openParen: number, nestingDepth = 0): boolean => {
+  if (nestingDepth >= MAX_CSS_FUNC_DEPTH) return false;
+  const end = findMatchingParen(css, openParen);
+  const closeIdx = end > openParen + 1 && css[end - 1] === ')' ? end - 1 : end;
+  const inner = css.slice(openParen + 1, closeIdx);
+  let i = 0;
+  while (i < inner.length) {
+    const ch = inner[i];
+    if (ch === '"' || ch === "'") {
+      const str = readCssString(inner, i);
+      if (isExternalCssUrl(decodeCssEscapes(str.raw))) return true;
+      i = str.end;
+      continue;
+    }
+    if (ch === '\\' && (i + 1 >= inner.length || inner[i + 1] === '\n' || inner[i + 1] === '\r' || inner[i + 1] === '\f')) {
+      i++;
+      continue;
+    }
+    if (ch === '\\' || isCssIdentChar(ch)) {
+      const ident = readCssIdent(inner, i);
+      const lower = ident.value.toLowerCase();
+      if (inner[ident.end] === '(') {
+        if (lower === 'url') {
+          const call = parseUrlCall(inner, ident.end);
+          if (isExternalCssUrl(decodeCssEscapes(call.rawInner))) return true;
+          i = call.end;
+          continue;
+        }
+        if (lower === 'image-set' || lower === '-webkit-image-set') {
+          if (imageSetHasExternal(inner, ident.end, nestingDepth + 1)) return true;
+          i = findMatchingParen(inner, ident.end);
+          continue;
+        }
+      }
+      i = ident.end;
+      continue;
+    }
+    i++;
+  }
+  return false;
+};
+
+const collectZeroGapEdits = (input: string): Array<{ start: number; end: number; replacement: string }> => {
+  const { text, map } = stripCommentsMapped(input, false);
+  const edits: Array<{ start: number; end: number; replacement: string }> = [];
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      i = readCssString(text, i).end;
+      continue;
+    }
+    if (ch === '@') {
+      const ident = readCssIdent(text, i + 1);
+      if (ident.value.toLowerCase() === 'import' && spanHasComment(map, i, ident.end)) {
+        const end = findDeclEnd(text, ident.end, true);
+        edits.push({ start: map[i]!, end: map[end - 1]! + 1, replacement: '' });
+        i = end;
+        continue;
+      }
+      i = ident.end;
+      continue;
+    }
+    if (ch === '\\' && (i + 1 >= text.length || text[i + 1] === '\n' || text[i + 1] === '\r' || text[i + 1] === '\f')) {
+      i++;
+      continue;
+    }
+    if (ch === '\\' || isCssIdentChar(ch)) {
+      const ident = readCssIdent(text, i);
+      const lower = ident.value.toLowerCase();
+      if (text[ident.end] === '(') {
+        if (lower === 'url') {
+          const call = parseUrlCall(text, ident.end);
+          if (spanHasComment(map, i, ident.end + 1)) {
+            const decoded = decodeCssEscapes(call.rawInner);
+            const origStart = map[i]!;
+            const origEnd = map[call.end - 1]! + 1;
+            if (isUnsafeCssUrl(decoded)) {
+              edits.push({ start: origStart, end: origEnd, replacement: '' });
+            } else if (isExternalCssUrl(decoded)) {
+              edits.push({ start: origStart, end: origEnd, replacement: input.slice(origStart, origEnd) });
+            }
+          }
+          i = call.end;
+          continue;
+        }
+        if (lower === 'image-set' || lower === '-webkit-image-set') {
+          if (spanHasComment(map, i, ident.end + 1)) {
+            const cleaned = cleanImageSet(lower, ident.value, text, i, ident.end);
+            const origStart = map[i]!;
+            const origEnd = map[cleaned.end - 1]! + 1;
+            if (!cleaned.text) {
+              edits.push({ start: origStart, end: origEnd, replacement: '' });
+            } else if (cleaned.text !== text.slice(i, cleaned.end)) {
+              edits.push({
+                start: origStart,
+                end: origEnd,
+                replacement: imageSetHasExternal(cleaned.text, lower.length) ? cleaned.text : '',
+              });
+            } else if (imageSetHasExternal(text, ident.end)) {
+              edits.push({ start: origStart, end: origEnd, replacement: input.slice(origStart, origEnd) });
+            }
+            i = cleaned.end;
+            continue;
+          }
+          i = ident.end + 1;
+          continue;
+        }
+        if (lower === 'expression') {
+          if (spanHasComment(map, i, ident.end + 1)) {
+            const end = findMatchingParen(text, ident.end);
+            edits.push({ start: map[i]!, end: map[end - 1]! + 1, replacement: '' });
+            i = end;
+            continue;
+          }
+          i = findMatchingParen(text, ident.end);
+          continue;
+        }
+      }
+      if (lower === 'javascript' || lower === 'vbscript') {
+        let j = ident.end;
+        while (j < text.length && isCssWs(text[j])) j++;
+        if (text[j] === ':' && spanHasComment(map, i, j + 1)) {
+          const end = findDeclEnd(text, j + 1, false);
+          edits.push({ start: map[i]!, end: map[end - 1]! + 1, replacement: '' });
+          i = end;
+          continue;
+        }
+      }
+      i = ident.end;
+      continue;
+    }
+    i++;
+  }
+  return edits;
+};
+
+const cleanCssTokens = (css: string): string => {
   let out = '';
   let i = 0;
   while (i < css.length) {
@@ -486,6 +648,25 @@ const cleanCss = (input: string): string => {
   return out;
 };
 
+const cleanCss = (input: string): string => {
+  if (!input.includes('/*')) return cleanCssTokens(input);
+  const edits = collectZeroGapEdits(input);
+  if (!edits.length) return cleanCssTokens(stripCssComments(input));
+  let out = '';
+  let cursor = 0;
+  for (const edit of edits) {
+    if (edit.start > cursor) {
+      out += cleanCssTokens(stripCssComments(input.slice(cursor, edit.start)));
+    }
+    out += edit.replacement;
+    cursor = edit.end;
+  }
+  if (cursor < input.length) {
+    out += cleanCssTokens(stripCssComments(input.slice(cursor)));
+  }
+  return out;
+};
+
 const sanitizeRoot = (root: ParentNode): void => {
   root.querySelectorAll(FORBIDDEN).forEach((node) => node.remove());
   for (const element of root.querySelectorAll('*')) {
@@ -506,8 +687,12 @@ const sanitizeRoot = (root: ParentNode): void => {
         const value = element.getAttribute(name) ?? '';
         if (lower.startsWith('on') || ACTIVE_ATTRS.has(lower)) {
           element.removeAttribute(name);
-        } else if (lower === 'srcset') {
+        } else if (lower === 'srcset' || lower === 'imagesrcset') {
           const cleaned = cleanSrcset(value);
+          if (cleaned) element.setAttribute(name, cleaned);
+          else element.removeAttribute(name);
+        } else if (lower === 'ping') {
+          const cleaned = cleanPing(value);
           if (cleaned) element.setAttribute(name, cleaned);
           else element.removeAttribute(name);
         } else if (lower === 'style') {

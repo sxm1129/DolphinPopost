@@ -27,7 +27,7 @@ const UNSAFE_PROTOCOL = /^(javascript|vbscript|data):/i;
 const SAFE_DATA_IMAGE = /^data:image\/(?:png|jpeg|jpg|gif|webp);/i;
 const SAFE_CSS_DATA_URL =
   /^data:(?:image\/(?:png|jpeg|jpg|gif|webp)|font\/(?:woff2?|ttf|otf|eot)|application\/(?:font-woff2?|x-font-(?:ttf|otf|woff)|vnd\.ms-fontobject));/i;
-const EXTERNAL_URL = /^(https?:)?\/\//i;
+const EXTERNAL_URL = /^(?:https?:|[\\/]{2})/i;
 const ACTIVE_ATTRS = new Set(['srcdoc', 'formaction', 'action']);
 const URL_ATTRS = new Set(['src', 'href', 'xlink:href', 'poster', 'background']);
 
@@ -512,6 +512,7 @@ const sanitizeWithBase = (html: string, options: SanitizeOptions, injectBase: st
   let skipping = 0;
   let trustedScript = false;
   let style: string[] | null = null;
+  let styleDepth = 0;
   let baseInserted = false;
 
   const inForeign = (): boolean => {
@@ -532,21 +533,24 @@ const sanitizeWithBase = (html: string, options: SanitizeOptions, injectBase: st
     if (skipping) return;
     if (name === 'base' || (name === 'meta' && 'http-equiv' in attribs)) return;
     if (name === 'style') {
-      style = [];
-      out.push(`<style${styleAttributes(attribs)}>`);
+      if (styleDepth === 0) {
+        style = [];
+        out.push(`<style${styleAttributes(attribs)}>`);
+      }
+      styleDepth++;
       return;
     }
-    if (!style) {
-      const lower = name.toLowerCase();
-      const top = foreignStack[foreignStack.length - 1];
-      if (lower === 'svg' || lower === 'math') foreignStack.push({ tag: lower, kind: lower });
-      else if (top?.kind === 'svg' && SVG_HTML_INTEGRATION.has(lower)) foreignStack.push({ tag: lower, kind: 'html' });
-      else if (top?.kind === 'math' && isMathHtmlIntegration(lower, attribs)) foreignStack.push({ tag: lower, kind: 'html' });
-    }
-    out.push(`<${name}${attributes(attribs)}${VOID.has(name) ? '/>' : '>'}`);
-    if (injectBase && !baseInserted && name === 'head') {
-      baseInserted = true;
-      out.push(injectBase);
+    const lower = name.toLowerCase();
+    const top = foreignStack[foreignStack.length - 1];
+    if (lower === 'svg' || lower === 'math') foreignStack.push({ tag: lower, kind: lower });
+    else if (top?.kind === 'svg' && SVG_HTML_INTEGRATION.has(lower)) foreignStack.push({ tag: lower, kind: 'html' });
+    else if (top?.kind === 'math' && isMathHtmlIntegration(lower, attribs)) foreignStack.push({ tag: lower, kind: 'html' });
+    if (styleDepth === 0) {
+      out.push(`<${name}${attributes(attribs)}${VOID.has(name) ? '/>' : '>'}`);
+      if (injectBase && !baseInserted && name === 'head') {
+        baseInserted = true;
+        out.push(injectBase);
+      }
     }
   };
 
@@ -557,22 +561,24 @@ const sanitizeWithBase = (html: string, options: SanitizeOptions, injectBase: st
     } else if (BLOCKED.has(name)) skipping = Math.max(0, skipping - 1);
     else if (skipping || VOID.has(name)) return;
     else if (name === 'style') {
-      const cleaned = cleanCss((style ?? []).join(''));
-      out.push(inForeign() ? escapeText(cleaned) : cleaned.replace(/<\/(?=style(?=[\s/>]|$))/gi, '<\\/'), '</style>');
-      style = null;
-    } else {
-      if (!style) {
-        const lower = name.toLowerCase();
-        if (foreignStack.length > 0 && foreignStack[foreignStack.length - 1]!.tag === lower) foreignStack.pop();
+      if (styleDepth === 0) return;
+      styleDepth--;
+      if (styleDepth === 0) {
+        const cleaned = cleanCss((style ?? []).join(''));
+        out.push(inForeign() ? escapeText(cleaned) : cleaned.replace(/<\/(?=style(?=[\s/>]|$))/gi, '<\\/'), '</style>');
+        style = null;
       }
-      out.push(`</${name}>`);
+    } else {
+      const lower = name.toLowerCase();
+      if (foreignStack.length > 0 && foreignStack[foreignStack.length - 1]!.tag === lower) foreignStack.pop();
+      if (styleDepth === 0) out.push(`</${name}>`);
     }
   };
 
   const text = (data: string) => {
     if (skipping) return;
     if (trustedScript) out.push(data);
-    else if (style) style.push(data);
+    else if (styleDepth > 0) style!.push(data);
     else out.push(escapeText(data));
   };
 

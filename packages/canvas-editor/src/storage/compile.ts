@@ -441,6 +441,8 @@ function scopeSelector(selector: string, style: CSSStyleDeclaration, rootNode: E
   return `${targets}{${style.cssText}}`;
 }
 
+const neutralizeStyleClose = (css: string): string => css.replace(/<\/(?=style(?=[\s/>]|$))/gi, '<\\/');
+
 /**
  * Transform page CSS: `@font-face` rules are hoisted (document-wide) and emitted first, everything else is
  * wrapped in one native `@scope { ... }` block whose scope root is the page root. Needs `CSSStyleSheet`.
@@ -472,7 +474,7 @@ export function scopedCSS(css: string, rootNode: Element): string {
       .join('\n');
   }
   const scoped = rules(sheet.cssRules);
-  return fontFaces.join('\n') + '\n@scope {\n' + scoped + '\n}';
+  return neutralizeStyleClose(fontFaces.join('\n') + '\n@scope {\n' + scoped + '\n}');
 }
 
 /* ------------------------------------------------------------------------------------------ */
@@ -494,7 +496,7 @@ function loadStylesheet(url: URL, cache: StylesheetCache, env: CompileEnv): Prom
 async function collectCSS(nodes: Iterable<Element>, base: string, externalMessage: string, cache: StylesheetCache, env: CompileEnv): Promise<string> {
   let css = '';
   for (const node of nodes) {
-    if (node.tagName === 'STYLE') {
+    if (node.tagName.toUpperCase() === 'STYLE') {
       css += cssURLs(node.textContent ?? '', base, env.origin) + '\n';
     } else {
       const url = new URL(node.getAttribute('href') ?? '', base);
@@ -525,10 +527,55 @@ async function scopeConverted(doc: Document, root: Element, base: string, cache:
   if (css.trim()) root.append(newStyle(doc, 'popostHeadStyle', scopedCSS(css, root)));
 }
 
+function splitSrcset(raw: string): string[] {
+  const out: string[] = [];
+  let i = 0;
+  while (i < raw.length) {
+    while (i < raw.length && /[\s,]/.test(raw[i]!)) i++;
+    if (i >= raw.length) break;
+    const start = i;
+    let seenDataComma = false;
+    let urlEnd = start;
+    while (urlEnd < raw.length && !/\s/.test(raw[urlEnd]!)) {
+      if (raw[urlEnd] === ',') {
+        if (/^data:/i.test(raw.slice(start, urlEnd)) && !seenDataComma) {
+          seenDataComma = true;
+          urlEnd++;
+          continue;
+        }
+        break;
+      }
+      urlEnd++;
+    }
+    if (seenDataComma && (urlEnd === raw.length || /\s/.test(raw[urlEnd]!)) && raw[urlEnd - 1] === ',') {
+      i = urlEnd;
+      continue;
+    }
+    let end = urlEnd;
+    while (end < raw.length && raw[end] !== ',') end++;
+    out.push(raw.slice(start, end).trim());
+    i = end + 1;
+  }
+  return out;
+}
+
+function rewriteSrcset(raw: string, base: string, origin: string): string {
+  const out: string[] = [];
+  for (const part of splitSrcset(raw)) {
+    const match = part.match(/^(\S+)([\s\S]*)$/);
+    if (!match) continue;
+    out.push(relative(match[1]!, base, origin) + match[2]!);
+  }
+  return out.join(', ');
+}
+
 function rewriteResourceUrls(root: Element, base: string, origin: string): void {
   for (const node of [root, ...root.querySelectorAll('*')]) {
     for (const attr of ['src', 'href', 'poster']) {
       if (node.hasAttribute(attr)) node.setAttribute(attr, relative(node.getAttribute(attr) ?? '', base, origin));
+    }
+    for (const attr of ['srcset', 'imagesrcset']) {
+      if (node.hasAttribute(attr)) node.setAttribute(attr, rewriteSrcset(node.getAttribute(attr) ?? '', base, origin));
     }
     if (node.hasAttribute('style')) node.setAttribute('style', cssURLs(node.getAttribute('style') ?? '', base, origin));
   }

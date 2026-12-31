@@ -184,6 +184,81 @@ describe('sanitizeHtml', () => {
     );
     expect(urlAttrs).not.toMatch(/evil\.test|javascript:|data:text\/html/i);
   });
+
+  it('[Batch 11a] rejects backslash/schemeless external URLs and preserves foreignStack + CSS cleaning across nested <style> tags', () => {
+    // P1-3: backslash/mixed-slash protocol-relative and authority-less http:/https: URLs across all URL contexts.
+    const backslashAttrs = sanitizeHtml(
+      '<img src="\\\\evil.test/a.png">' +
+        '<a href="/\\evil.test/b">b</a>' +
+        '<a href="\\/evil.test/c">c</a>' +
+        '<svg><use xlink:href="https:\\evil.test/d.svg"></use></svg>' +
+        '<video poster="https:evil.test/e.jpg"></video>' +
+        '<table background="\\\\evil.test/bg.png"><tr><td background="https:evil.test/bg2.png">ok</td></tr></table>' +
+        '<a href="/ok" ping="\\\\evil.test/p1 /\\evil.test/p2 \\/evil.test/p3 https:\\evil.test/p4 https:evil.test/p5 ../local/p">p</a>' +
+        '<img srcset="\\\\evil.test/1.png 1x, /\\evil.test/2.png 2x, \\/evil.test/3.png 3x, https:\\evil.test/4.png 4x, https:evil.test/5.png 5x, ../assets/ok.png 6x">' +
+        '<link rel="preload" as="image" imagesrcset="\\\\evil.test/1.png 1x, /\\evil.test/2.png 2x, \\/evil.test/3.png 3x, https:\\evil.test/4.png 4x, https:evil.test/5.png 5x, data:image/png;base64,AA 6x">' +
+        '<div style="background:url(&quot;\\\\\\\\evil.test/u1.png&quot;);color:red">s</div>',
+    );
+    expect(backslashAttrs).not.toMatch(/evil\.test/i);
+    expect(backslashAttrs).toBe(
+      '<img/>' +
+        '<a>b</a>' +
+        '<a>c</a>' +
+        '<svg><use></use></svg>' +
+        '<video></video>' +
+        '<table><tr><td>ok</td></tr></table>' +
+        '<a href="/ok" ping="../local/p">p</a>' +
+        '<img srcset="../assets/ok.png 6x"/>' +
+        '<link rel="preload" as="image" imagesrcset="data:image/png;base64,AA 6x"/>' +
+        '<div style="background:;color:red">s</div>',
+    );
+    expect(cleanCss('.a{background:url("\\\\\\\\evil.test/a.png")}')).toBe('.a{background:}');
+    expect(cleanCss('.a{background:url("/\\\\evil.test/a.png")}')).toBe('.a{background:}');
+    expect(cleanCss('.a{background:url("\\\\/evil.test/a.png")}')).toBe('.a{background:}');
+    expect(cleanCss('.a{background:url("https:\\\\evil.test/a.png")}')).toBe('.a{background:}');
+    expect(cleanCss('.a{background:url("https:evil.test/a.png")}')).toBe('.a{background:}');
+    expect(cleanCss('.a{background:url("http:evil.test/a.png")}')).toBe('.a{background:}');
+    expect(cleanCss('.a{background:image-set("\\\\\\\\evil.test/a.png" 1x, "https:evil.test/b.png" 2x, "../ok.png" 3x)}')).toBe(
+      '.a{background:image-set("../ok.png" 3x)}',
+    );
+    // Single-slash relative URLs remain allowed.
+    expect(cleanCss('.a{background:url("/local/a.png")}')).toBe('.a{background:url("/local/a.png")}');
+
+    // P1-4: nested <svg>/<math> inside <style> must not pop outer foreign context and expose raw CDATA markup.
+    const svgNested = sanitizeHtml('<svg><style><svg><style></style></svg></style><style><![CDATA[<img src=x onerror=alert(1)>]]></style></svg>');
+    expect(svgNested).toBe('<svg><style></style><style>&lt;img src=x onerror=alert(1)&gt;</style></svg>');
+    expect(svgNested).not.toMatch(/<(?:img|script)\b/i);
+    const svgNestedScript = sanitizeHtml('<svg><style><svg><style></style></svg></style><style><![CDATA[<script>alert(1)</script>]]></style></svg>');
+    expect(svgNestedScript).toBe('<svg><style></style><style>&lt;script&gt;alert(1)&lt;/script&gt;</style></svg>');
+    expect(svgNestedScript).not.toMatch(/<(?:img|script)\b/i);
+
+    const mathNested = sanitizeHtml('<math><style><math><style></style></math></style><style><![CDATA[<img src=x onerror=alert(1)>]]></style></math>');
+    expect(mathNested).toBe('<math><style></style><style>&lt;img src=x onerror=alert(1)&gt;</style></math>');
+    expect(mathNested).not.toMatch(/<(?:img|script)\b/i);
+    const mathNestedScript = sanitizeHtml('<math><style><math><style></style></math></style><style><![CDATA[<script>alert(1)</script>]]></style></math>');
+    expect(mathNestedScript).toBe('<math><style></style><style>&lt;script&gt;alert(1)&lt;/script&gt;</style></math>');
+    expect(mathNestedScript).not.toMatch(/<(?:img|script)\b/i);
+
+    // <foreignObject><style> stays an HTML integration point (rawtext, not XML-escaped).
+    expect(sanitizeHtml('<svg><foreignObject><style>@media (width < 600px){.a{color:red}}</style></foreignObject></svg>')).toBe(
+      '<svg><foreignObject><style>@media (width < 600px){.a{color:red}}</style></foreignObject></svg>',
+    );
+
+    // Nested <head> inside <style> does not receive preview <base>.
+    expect(previewHtml('<svg><style><head></head></style></svg>', null).body).toBe(
+      '<base href="/pages/"><svg><style></style></svg>',
+    );
+
+    // P1-5: nested/self-closing <style> must not reset the style buffer or bypass cleanCss() for trailing CSS.
+    expect(sanitizeHtml('<svg><style><style/>@import "https://evil.test/x.css";</style></svg>')).toBe('<svg><style></style></svg>');
+    expect(sanitizeHtml('<svg><style><style>a{}</style>x{background:url(https://evil.test/x)}</style></svg>')).toBe(
+      '<svg><style>a{}x{background:}</style></svg>',
+    );
+    expect(
+      sanitizeHtml('<svg><style id="outer"><style id="inner">a{}</style>x{width:expression(1);background:javascript:alert(1);color:red}</style></svg>'),
+    ).toBe('<svg><style id="outer">a{}x{width:;background:;color:red}</style></svg>');
+    expect(sanitizeHtml('<p>a</p></style><p>b</p>')).toBe('<p>a</p><p>b</p>');
+  });
 });
 
 describe('previewHtml', () => {

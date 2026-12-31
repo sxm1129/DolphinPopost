@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { compileProject, cssURLs, relative, scopedCSS, selectorList, splitProject } from './compile';
 import type { CompileEnv, ManifestPage } from './compile';
 
@@ -131,6 +131,40 @@ describe('scopedCSS', () => {
     expect(out).toContain('.a{');
     expect(out.indexOf('@font-face')).toBeLessThan(out.indexOf('@scope'));
   });
+
+  it('[Batch 11a P1-1] neutralizes CSSOM-decoded </style sequences in scoped rules and @font-face', () => {
+    const root = document.createElement('div');
+    const literalOut = scopedCSS(
+      '@font-face{font-family:"</STYLE ><script>";src:url(x.woff2)} ' +
+        '.a{content:"</style><script>alert(1)</script>"} ' +
+        '.b{content:"</style><img src=x onerror=alert(1)>"} ' +
+        '.c{content:"</styles>"}',
+      root,
+    );
+    expect(literalOut).toContain('<\\/style');
+    expect(literalOut).toContain('<\\/STYLE ');
+    expect(literalOut).not.toMatch(/<\/style[\s/>]*<(?:script|img)/i);
+    expect(literalOut).not.toContain('</style>');
+    expect(literalOut).toContain('</styles>');
+
+    // Simulate real browser CSSOM decoding \3c / \3e inside CSSStyleSheet.replaceSync (happy-dom keeps them escaped).
+    const origReplaceSync = CSSStyleSheet.prototype.replaceSync;
+    const decodeSpy = vi.spyOn(CSSStyleSheet.prototype, 'replaceSync').mockImplementation(function (this: CSSStyleSheet, text: string) {
+      return origReplaceSync.call(this, text.replace(/\\3c/gi, '<').replace(/\\3e/gi, '>'));
+    });
+    try {
+      const scriptPayload = '.a{content:"\\3c/style\\3e<script>alert(1)\\3c/script\\3e"}';
+      const imgPayload = '.b{content:"\\3c/style\\3e<img src=x onerror=alert(1)>"}';
+      const fontPayload = '@font-face{font-family:"\\3c/STYLE \\3e<script>";src:url(x.woff2)}';
+      const out = scopedCSS(`${fontPayload} ${scriptPayload} ${imgPayload}`, root);
+      expect(out).toContain('<\\/style');
+      expect(out).toContain('<\\/STYLE ');
+      expect(out).not.toMatch(/<\/style[\s/>]*<(?:script|img)/i);
+      expect(out).not.toContain('</style>');
+    } finally {
+      decodeSpy.mockRestore();
+    }
+  });
 });
 
 describe('compileProject', () => {
@@ -179,6 +213,123 @@ describe('compileProject', () => {
     const out = await compileProject({ pages: [mk('a'), mk('b')] }, env);
     expect(out.indexOf('data-popost-page="a"')).toBeLessThan(out.indexOf('data-popost-page="b"'));
     expect(out).toContain('</div>\n<div');
+  });
+
+  it('[Batch 11a P1-1] neutralizes CSSOM-decoded </style breakouts in unconverted and converted pages', async () => {
+    const breakoutEnv: CompileEnv = {
+      origin: ORIGIN,
+      fetchStylesheet: async () => '.a{content:"</style><script>alert(1)</script>"} .b{content:"</style><img src=x onerror=alert(1)>"}',
+    };
+    const linkedUnconverted = '<!doctype html><html><head><link rel="stylesheet" href="../css/breakout.css"></head><body><div class="post"><p class="a">x</p></div></body></html>';
+    const linkedUnconvertedOut = await compileProject({ pages: [page({ html: linkedUnconverted })] }, breakoutEnv);
+    expect(linkedUnconvertedOut).toContain('<\\/style');
+    expect(linkedUnconvertedOut.toLowerCase()).not.toContain('</style><script');
+    expect(linkedUnconvertedOut.toLowerCase()).not.toContain('</style><img');
+
+    const linkedConverted =
+      '<!doctype html><html><head><link rel="stylesheet" href="../css/breakout.css"></head><body style="margin:0">' +
+      '<div class="slide" data-popost-page="p1" style="width:1080px;height:1350px"><p class="a">x</p></div></body></html>';
+    const linkedConvertedOut = await compileProject({ pages: [page({ html: linkedConverted })] }, breakoutEnv);
+    expect(linkedConvertedOut).toContain('<\\/style');
+    expect(linkedConvertedOut.toLowerCase()).not.toContain('</style><script');
+    expect(linkedConvertedOut.toLowerCase()).not.toContain('</style><img');
+
+    const origReplaceSync = CSSStyleSheet.prototype.replaceSync;
+    const decodeSpy = vi.spyOn(CSSStyleSheet.prototype, 'replaceSync').mockImplementation(function (this: CSSStyleSheet, text: string) {
+      return origReplaceSync.call(this, text.replace(/\\3c/gi, '<').replace(/\\3e/gi, '>'));
+    });
+    try {
+      const payload = '.a{content:"\\3c/style\\3e<script>alert(1)\\3c/script\\3e"} .b{content:"\\3c/style\\3e<img src=x onerror=alert(1)>"}';
+      const unconverted = `<!doctype html><html><head><style>${payload}</style></head><body><div class="post"><p class="a">x</p></div></body></html>`;
+      const unconvertedOut = await compileProject({ pages: [page({ html: unconverted })] }, env);
+      expect(unconvertedOut).toContain('<\\/style');
+      expect(unconvertedOut.toLowerCase()).not.toContain('</style><script');
+      expect(unconvertedOut.toLowerCase()).not.toContain('</style><img');
+
+      const converted =
+        `<!doctype html><html><head><style>${payload}</style></head><body style="margin:0">` +
+        '<div class="slide" data-popost-page="p1" style="width:1080px;height:1350px"><p class="a">x</p></div></body></html>';
+      const convertedOut = await compileProject({ pages: [page({ html: converted })] }, env);
+      expect(convertedOut).toContain('<\\/style');
+      expect(convertedOut.toLowerCase()).not.toContain('</style><script');
+      expect(convertedOut.toLowerCase()).not.toContain('</style><img');
+    } finally {
+      decodeSpy.mockRestore();
+    }
+  });
+
+  it('[Batch 11a P1-3] rewrites safe srcset/imagesrcset candidates and rejects external or ambiguous URLs', async () => {
+    const extErr = '本地工程不能依赖站外资源，请先导入图片和字体。';
+    const base = ORIGIN + '/pages/p1.html';
+    const badUrls = ['/\\evil.test/x.png', '\\\\evil.test/x.png', 'https:\\evil.test/x.png', 'https:evil.test/x'];
+
+    for (const bad of badUrls) {
+      expect(() => relative(bad, base, ORIGIN)).toThrow(extErr);
+      for (const attr of ['srcset', 'imagesrcset']) {
+        const single = `<html><head></head><body><div class="post"><img ${attr}="${bad} 1x"></div></body></html>`;
+        await expect(compileProject({ pages: [page({ html: single })] }, env)).rejects.toThrow(extErr);
+
+        const second = `<html><head></head><body><div class="post"><img ${attr}="data:image/png;base64,AA 1x, ${bad} 2x"></div></body></html>`;
+        await expect(compileProject({ pages: [page({ html: second })] }, env)).rejects.toThrow(extErr);
+
+        const afterEmptyData = `<html><head></head><body><div class="post"><img ${attr}="data:, ${bad} 2x"></div></body></html>`;
+        await expect(compileProject({ pages: [page({ html: afterEmptyData })] }, env)).rejects.toThrow(extErr);
+      }
+    }
+
+    const safeHtml =
+      '<html><head></head><body><div class="post">' +
+      '<img srcset="img/a.png 1x, img/b.png 2x">' +
+      '<img srcset="data:image/png;base64,AA 1x, ../assets/c.png 2x">' +
+      '<link rel="preload" as="image" imagesrcset="img/a.png 1x, data:image/png;base64,BB 2x, ../assets/d.png 3x">' +
+      '</div></body></html>';
+    const out = await compileProject({ pages: [page({ html: safeHtml })] }, env);
+    const root = new DOMParser().parseFromString(out, 'text/html').querySelector('.slide') as HTMLElement;
+    const imgs = root.querySelectorAll('img');
+    expect(imgs[0]?.getAttribute('srcset')).toBe('../pages/img/a.png 1x, ../pages/img/b.png 2x');
+    expect(imgs[1]?.getAttribute('srcset')).toBe('data:image/png;base64,AA 1x, ../assets/c.png 2x');
+    expect(root.querySelector('link')?.getAttribute('imagesrcset')).toBe('../pages/img/a.png 1x, data:image/png;base64,BB 2x, ../assets/d.png 3x');
+  });
+
+  it('[Batch 11a P2-2] collects SVG lowercase <style> without fetching the page HTML and rewrites/rejects its URLs', async () => {
+    const fetchStylesheet = vi.fn(env.fetchStylesheet);
+    const spyEnv: CompileEnv = { origin: ORIGIN, fetchStylesheet };
+    const origParse = DOMParser.prototype.parseFromString;
+
+    // happy-dom drops <style> inside <svg> during HTML parsing; inject a real SVG-namespaced <style> (tagName === "style").
+    const withSvgStyle = async (cssText: string): Promise<string> => {
+      const parseSpy = vi.spyOn(DOMParser.prototype, 'parseFromString').mockImplementation(function (this: DOMParser, str: string, type: DOMParserSupportedType) {
+        const doc = origParse.call(this, str, type);
+        const svg = doc.querySelector('svg');
+        if (svg && !svg.querySelector('style')) {
+          const styleEl = doc.createElementNS('http://www.w3.org/2000/svg', 'style');
+          expect(styleEl.tagName).toBe('style');
+          styleEl.textContent = cssText;
+          svg.prepend(styleEl);
+        }
+        return doc;
+      });
+      try {
+        const html = '<html><head></head><body><div class="post"><svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg></div></body></html>';
+        return await compileProject({ pages: [page({ html })] }, spyEnv);
+      } finally {
+        parseSpy.mockRestore();
+      }
+    };
+
+    const out = await withSvgStyle('rect{fill:red} .bg{background:url(../assets/p.png)}');
+    expect(fetchStylesheet).not.toHaveBeenCalled();
+
+    const root = new DOMParser().parseFromString(out, 'text/html').querySelector('.slide') as HTMLElement;
+    expect(root.querySelector('svg style')).toBeNull();
+    expect(root.querySelector('svg rect')).not.toBeNull();
+    const scopedStyle = root.querySelector('style[data-popost-style]')?.textContent ?? '';
+    expect(scopedStyle).toContain('@scope {');
+    expect(scopedStyle).toMatch(/rect\s*\{\s*fill:\s*red;?\s*\}/);
+    expect(scopedStyle).toContain('url("../assets/p.png")');
+
+    await expect(withSvgStyle('rect{fill:url(https://evil.test/x.png)}')).rejects.toThrow('本地工程不能依赖站外资源，请先导入图片和字体。');
+    expect(fetchStylesheet).not.toHaveBeenCalled();
   });
 });
 
