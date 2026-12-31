@@ -2,63 +2,48 @@ import { nearestAspectRatio } from '../shared/director-models.ts';
 import { editFingerprint, editGeneratorReqHash, inspectEditSidecar, type EditApproval } from './edit-contract.ts';
 import { directPortrait } from './director.ts';
 import { rememberEdit } from './edit-history.ts';
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
-  closeSync,
-  constants as fsConstants,
   copyFileSync,
   existsSync,
-  fstatSync,
   lstatSync,
   mkdirSync,
-  openSync,
-  readdirSync,
   readFileSync,
-  readSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, join } from 'node:path';
 import type {
   AnchorStrategy,
-  JobModels,
   JobPlan,
   JobRecord,
   JobResult,
   JobStage,
   PlannedShot,
-  ScriptBeat,
 } from '../shared/types.ts';
 import { sourceEditLayers } from '../shared/types.ts';
 import { isHybridWindowJob } from '../shared/hybrid-plan.ts';
 import { buildHybridEstimateOptions, executeHybridWindows } from './hybrid-window-orchestrator.ts';
 import {
-  assertSafeWinWrapperArgs,
   atomicWriteFsync,
-  ensureSpaceSafeCommand,
   type ConfigStore,
   type ResolvedWorkbenchConfig,
 } from './config.ts';
 import type { WorkbenchDb } from './db.ts';
 import type { JobEventHub } from './event-hub.ts';
 import {
-  captionUsageOf,
   countTtsChars,
   detectScriptLanguage,
   estimateProductionCost,
   listGroupedModels,
   normalizeLanguageTag,
-  redactSecret,
   rewriteScriptWithLlm,
   unmarkCaptionText,
-  WIDE_CHAR_RE,
 } from './maas-client.ts';
-
 import { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
-import { addSingleShotCues, checkReferenceTiming, mapReferenceShots, type ShotTemplate } from './reference-shots.ts';
+import { addSingleShotCues, mapReferenceShots } from './reference-shots.ts';
 import { selectSourceFrame, type WindowMeasure } from './shot-window.ts';
 import { appendWave2CtaPostQc, detectShotSpeakingOnCamera, mixWave2AudioPostRender, prepareWave2AnalyzeAssets, processReviewedDelivery } from './wave2-stage-hooks.ts';
 import { artifactHash, assessQuality, CUT_ANALYSIS_PREFIX } from './quality.ts';
@@ -67,7 +52,7 @@ import { checkEditInputs, effectiveSourceClipRel, reusablePortrait, sourceEditPl
 import { prepareReference } from './edit-reference.ts';
 import { assessPortraitModel, defaultVideoModel, pickSupportedVideoResolution } from '../shared/portrait-model.ts';
 import { trackSelection } from './instance-track.ts';
-import { hasEditablePixels, muxEdit } from './instance-guard.ts';
+import { muxEdit } from './instance-guard.ts';
 import { muxLayers } from './layer-edit.ts';
 import {
   buildLayerExecutionSpecs,
@@ -78,7 +63,6 @@ import {
 import { prepareLayerReferenceImages } from './product-edit.ts';
 import { isPersonLayerKind, isSourceDub, requiresNarration } from '../shared/recipe.ts';
 import { expireVisual, layoutStamp, localVision, stageSubjects, visualStamp } from './vision.ts';
-export { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
 import { composeMasterClip, normalizeClip, type HostClipInput, type SecondaryClipInput } from './composer.ts';
 import {
   buildPlanShots,
@@ -93,15 +77,78 @@ import {
   resolveShotMode,
   runWithConcurrency,
   validateStoryboardConstraints,
-  type SecondaryWindowSpec,
 } from './storyboard.ts';
+import {
+  assertNotAborted,
+  createCancelledError,
+  defaultChildRunner,
+  killActivePipelineProcessesSync,
+  redact,
+  type ChildRunOptions,
+  type ChildRunner,
+  type ChildRunResult,
+} from './pipeline-proc.ts';
+import {
+  parseTimelineMd,
+  readOptionalJson,
+  readStructuredAnalysis,
+  readTranscriptLanguage,
+  type RawMeasureJson,
+  type RawSlotsJson,
+  type RawTemplateJson,
+  type StructuredAnalysis,
+} from './pipeline-analysis-reader.ts';
+import {
+  detectImageFormat,
+  parseAnchorKeyFile,
+  probeMediaDuration,
+  probeMediaInfo,
+  readSafeMarkerFile,
+  safeFpsFromProbe,
+  sourceEditFps,
+  type AnchorKeyMeta,
+  type ProbedMediaInfo,
+  type SafeMarkerReadResult,
+} from './pipeline-media-probe.ts';
+import {
+  buildToolEnv,
+  cleanupNonActiveSpeechSidecars,
+  cleanupStaleSpeechSidecars,
+  cleanupVoiceArtifactsForNativeHost,
+  findProducedNarrationFile,
+  findReviewSheetRelPath,
+  resolveEffectiveModels,
+  sha256Json,
+  validateTemplateForPlan,
+} from './pipeline-env.ts';
 
+export { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
+export { nearestAspectRatio };
 export {
   MAX_BROLL_CLIPS,
   MAX_HOST_SEGMENTS,
   MAX_SINGLE_CLIP_SEC,
   MAX_TOTAL_DURATION_SEC,
 };
+export {
+  defaultChildRunner,
+  killActivePipelineProcessesSync,
+  type ChildRunOptions,
+  type ChildRunResult,
+  type ChildRunner,
+};
+export { parseTimelineMd, readStructuredAnalysis, type StructuredAnalysis };
+export {
+  parseAnchorKeyFile,
+  probeMediaDuration,
+  probeMediaInfo,
+  readSafeMarkerFile,
+  sourceEditFps,
+  type AnchorKeyMeta,
+  type ProbedMediaInfo,
+  type SafeMarkerReadResult,
+};
+export { buildToolEnv };
 
 export const QUALITY_DELIVERY_BLOCK = '成片质检未通过，不能作为交付成片。';
 
@@ -117,1287 +164,9 @@ export function applyQualityDeliveryGate(result: JobResult): JobResult {
 }
 
 const MAX_SHOT_COUNT = 100;
-const MAX_STDOUT_CHARS = 2 * 1024 * 1024;
-const STDERR_SOFT_LINE_LIMIT = 65_536;
-const WIN_WRAPPER_ENV_KEYS = ['POPOST_GEN_CMD', 'POPOST_TTS_CMD', 'POPOST_ASR_CMD', 'POPOST_OCR_CMD'] as const;
-
-export interface ChildRunOptions {
-  stdinText?: string;
-  cwd?: string;
-  env?: NodeJS.ProcessEnv;
-  signal?: AbortSignal;
-  redact?: string;
-  onStderrLine?: (line: string) => void;
-}
-
-export interface ChildRunResult {
-  code: number;
-  stdout: string;
-  stderr: string;
-}
-
-export type ChildRunner = (cmd: string, args: readonly string[], opts?: ChildRunOptions) => Promise<ChildRunResult>;
-
-const redact = (text: string, secret?: string): string => redactSecret(text, secret);
-
-function readTranscriptLanguage(workDir: string): string | undefined {
-  const transcript = readOptionalJson<{ language?: unknown }>(join(workDir, 'ref/transcript.json'));
-  return typeof transcript?.language === 'string' ? transcript.language : undefined;
-}
-
-function safeFpsFromProbe(fps: number | null | undefined): number {
-  if (typeof fps !== 'number' || !Number.isFinite(fps) || fps < 1 || fps > 120) return 30;
-  const rounded = Math.round(fps);
-  return Math.abs(fps - rounded) < 0.01 ? rounded : Number(fps.toFixed(3));
-}
-
-const STANDARD_EDIT_FPS = [24, 25, 30, 50, 60] as const;
-
-/** Mirror Popost template save's projectFps clock so source_edit trim, track, and template share one integer rate. */
-export function sourceEditFps(fps: number | null | undefined): number {
-  const probed = safeFpsFromProbe(fps);
-  const rate = probed > 40 ? probed / 2 : probed;
-  const near = STANDARD_EDIT_FPS.find(
-    (s) => Math.abs(rate - s) <= s * 0.08 && STANDARD_EDIT_FPS.every((o) => Math.abs(rate - s) <= Math.abs(rate - o)),
-  );
-  return near ?? Math.max(1, Math.round(rate));
-}
-
-function cleanupVoiceArtifactsForNativeHost(workDir: string): number {
-  let removed = 0;
-  const voiceAsked = join(workDir, 'project/voice-asked.json');
-  if (existsSync(voiceAsked)) {
-    rmSync(voiceAsked, { force: true });
-    removed += 1;
-  }
-  const assetsDir = join(workDir, 'project/assets');
-  if (existsSync(assetsDir)) {
-    for (const entry of readdirSync(assetsDir)) {
-      if (/^voice(?:[._-].*)?$/i.test(entry)) {
-        rmSync(join(assetsDir, entry), { recursive: true, force: true });
-        removed += 1;
-      }
-    }
-  }
-  return removed;
-}
-
-function createCancelledError(): Error {
-  const err = new Error('Task cancelled by user');
-  err.name = 'AbortError';
-  return err;
-}
-
-function assertNotAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) {
-    throw createCancelledError();
-  }
-}
-
-interface ActivePipelineProcess {
-  proc: ChildProcess;
-  useGroup: boolean;
-}
-
-const activePipelineProcesses = new Set<ActivePipelineProcess>();
-
-export function killActivePipelineProcessesSync(): number {
-  let killed = 0;
-  for (const entry of [...activePipelineProcesses]) {
-    activePipelineProcesses.delete(entry);
-    const { proc, useGroup } = entry;
-    const pid = proc.pid;
-    if (!pid) continue;
-    if (process.platform === 'win32') {
-      try {
-        execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
-          stdio: 'ignore',
-          windowsHide: true,
-          timeout: 2000,
-        });
-        killed += 1;
-        continue;
-      } catch {
-        // fallback to direct kill
-      }
-      try {
-        proc.kill('SIGKILL');
-        killed += 1;
-      } catch {
-        // already exited
-      }
-    } else {
-      let groupKilled = false;
-      if (useGroup) {
-        try {
-          process.kill(-pid, 'SIGKILL');
-          groupKilled = true;
-          killed += 1;
-        } catch {
-          // group may already be gone; fall back to direct kill
-        }
-      }
-      if (!groupKilled && proc.exitCode === null && proc.signalCode === null) {
-        try {
-          proc.kill('SIGKILL');
-          killed += 1;
-        } catch {
-          // already exited
-        }
-      }
-    }
-  }
-  return killed;
-}
-
-export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
-  new Promise((resolve, reject) => {
-    if (opts.signal?.aborted) {
-      reject(createCancelledError());
-      return;
-    }
-
-    if (opts.env) {
-      const hasWinCmdWrapper = WIN_WRAPPER_ENV_KEYS.some((key) => {
-        const val = opts.env?.[key];
-        return typeof val === 'string' && val.startsWith('cmd.exe /d /c ');
-      });
-      if (hasWinCmdWrapper) {
-        try {
-          assertSafeWinWrapperArgs([...args, ...(opts.cwd ? [opts.cwd] : [])]);
-        } catch (err) {
-          reject(err instanceof Error ? err : new Error(String(err)));
-          return;
-        }
-      }
-    }
-
-    const useGroup = process.platform !== 'win32';
-    const options = {
-      cwd: opts.cwd,
-      env: opts.env,
-      detached: useGroup,
-    };
-    const proc = opts.stdinText === undefined
-      ? spawn(cmd, [...args], { ...options, stdio: ['ignore', 'pipe', 'pipe'] })
-      : spawn(cmd, [...args], { ...options, stdio: 'pipe' });
-    if (proc.stdin) {
-      // A child that exits early can close the pipe during cancellation.
-      proc.stdin.on('error', err => {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== 'EPIPE' && code !== 'ECONNRESET' && code !== 'EOF') reject(err);
-      });
-      proc.stdin.end(opts.stdinText);
-    }
-    const activeEntry: ActivePipelineProcess = { proc, useGroup };
-    activePipelineProcesses.add(activeEntry);
-    const unregisterActive = () => {
-      activePipelineProcesses.delete(activeEntry);
-    };
-    if (!useGroup && process.platform !== 'win32') {
-      proc.once('exit', unregisterActive);
-    }
-
-    let stdout = '';
-    let stderr = '';
-    let stderrPending = '';
-    let killTimer: ReturnType<typeof setTimeout> | null = null;
-    const secret = opts.redact;
-    const holdTail = Math.max(
-      256,
-      secret
-        ? Math.max(
-            secret.length,
-            encodeURIComponent(secret).length,
-            Buffer.byteLength(secret, 'utf8') * 3,
-            JSON.stringify(secret).length,
-          ) + 32
-        : 0,
-    );
-
-    const emitSafeStderr = (rawText: string, emitLines: boolean) => {
-      if (!rawText) return;
-      const safe = redact(rawText, opts.redact);
-      stderr = (stderr + safe).slice(-8000);
-      if (emitLines && opts.onStderrLine) {
-        for (const line of safe.split(/\r?\n/)) {
-          const trimmed = line.trim();
-          if (trimmed) opts.onStderrLine(trimmed);
-        }
-      }
-    };
-
-    const killTree = (sig: NodeJS.Signals) => {
-      try {
-        if (process.platform === 'win32' && proc.pid) {
-          const killer = spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
-            stdio: 'ignore',
-            windowsHide: true,
-          });
-          killer.on('error', () => {
-            try {
-              proc.kill('SIGKILL');
-            } catch {
-              // already exited
-            }
-          });
-          killer.unref();
-          return;
-        }
-        if (useGroup && proc.pid) {
-          process.kill(-proc.pid, sig);
-        } else {
-          proc.kill(sig);
-        }
-      } catch {
-        // already exited
-      }
-    };
-
-    const onAbort = () => {
-      if (process.platform === 'win32') {
-        // Never kill only the Win32 leader with SIGTERM first — it would orphan child trees before taskkill /T /F runs.
-        killTree('SIGKILL');
-        killTimer = setTimeout(() => {
-          try {
-            proc.kill('SIGKILL');
-          } catch {
-            // already exited
-          }
-        }, 3_000);
-        killTimer.unref();
-        return;
-      }
-      killTree('SIGTERM');
-      killTimer = setTimeout(() => killTree('SIGKILL'), 3_000);
-      killTimer.unref();
-    };
-    opts.signal?.addEventListener('abort', onAbort, { once: true });
-
-    const clearAbort = () => {
-      opts.signal?.removeEventListener('abort', onAbort);
-      if (killTimer) {
-        clearTimeout(killTimer);
-        killTimer = null;
-      }
-    };
-
-    proc.stdout.setEncoding('utf8');
-    proc.stdout.on('data', (chunk: string) => {
-      stdout += chunk;
-      if (stdout.length > MAX_STDOUT_CHARS * 2) {
-        stdout = redact(stdout, opts.redact).slice(-MAX_STDOUT_CHARS);
-      }
-    });
-
-    proc.stderr.setEncoding('utf8');
-    proc.stderr.on('data', (chunk: string) => {
-      stderrPending += chunk;
-      const lastNl = stderrPending.lastIndexOf('\n');
-      if (lastNl >= 0) {
-        const completeBlock = stderrPending.slice(0, lastNl + 1);
-        stderrPending = stderrPending.slice(lastNl + 1);
-        emitSafeStderr(completeBlock, true);
-      } else if (stderrPending.length > Math.max(holdTail * 4, STDERR_SOFT_LINE_LIMIT)) {
-        // Bound memory on pathological newline-free streams while keeping holdTail across flush boundaries.
-        const safe = redact(stderrPending, opts.redact);
-        const keep = Math.min(holdTail, safe.length);
-        stderr = (stderr + safe.slice(0, safe.length - keep)).slice(-8000);
-        stderrPending = safe.slice(safe.length - keep);
-      }
-    });
-
-    proc.on('error', (err) => {
-      unregisterActive();
-      clearAbort();
-      reject(new Error(redact(err.message, opts.redact)));
-    });
-
-    const isGroupAlive = (pid: number): boolean => {
-      try {
-        process.kill(-pid, 0);
-        return true;
-      } catch (err) {
-        return (err as NodeJS.ErrnoException)?.code === 'EPERM';
-      }
-    };
-
-    const ensureAbortedGroupReaped = async () => {
-      if (!useGroup || !proc.pid) return;
-      const pid = proc.pid;
-      const deadline = Date.now() + 3_000;
-      while (Date.now() < deadline && isGroupAlive(pid)) {
-        await new Promise((r) => {
-          const t = setTimeout(r, 50);
-          t.unref();
-        });
-      }
-      if (isGroupAlive(pid)) {
-        killTree('SIGKILL');
-      }
-    };
-
-    proc.on('close', (code) => {
-      unregisterActive();
-      clearAbort();
-      if (stderrPending) {
-        const rest = stderrPending;
-        stderrPending = '';
-        emitSafeStderr(rest, true);
-      }
-      const exitCode = code ?? 1;
-      const finalStdout = redact(stdout, opts.redact).slice(-MAX_STDOUT_CHARS);
-      const finalize = () => {
-        // Preserve exit code 0 even if abort fired right as the child exited so callers persist request fingerprints.
-        if (exitCode === 0) {
-          resolve({ code: 0, stdout: finalStdout, stderr });
-          return;
-        }
-        if (opts.signal?.aborted) {
-          reject(createCancelledError());
-          return;
-        }
-        resolve({ code: exitCode, stdout: finalStdout, stderr });
-      };
-      if (opts.signal?.aborted && useGroup && proc.pid && isGroupAlive(proc.pid)) {
-        void ensureAbortedGroupReaped().finally(finalize);
-        return;
-      }
-      finalize();
-    });
-  });
-
-export { nearestAspectRatio };
 
 function evenDim(n: number): number {
   return Math.max(2, Math.round(n / 2) * 2);
-}
-
-function parseTimelineShots(md: string): Array<{ num: number; start: number; end: number }> {
-  const shots: Array<{ num: number; start: number; end: number }> = [];
-  const shotRe = /^#(\d+)\s+(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)/gm;
-  let m: RegExpExecArray | null;
-  while ((m = shotRe.exec(md)) !== null) {
-    shots.push({ num: Number(m[1]), start: Number(m[2]), end: Number(m[3]) });
-  }
-  return shots;
-}
-
-/**
- * Parses Popost ref/timeline.md beat lines.
- * Note: skills/popost/src/video/describe/index.ts:90 replaces `"` with `'` and does NOT escape backslashes,
- * so backslashes inside quoted beat text must be preserved verbatim.
- */
-export function parseTimelineMd(md: string): {
-  beats: ScriptBeat[];
-  shotCount: number;
-  hasSplitScreen: boolean;
-  splitStartSec?: number;
-  splitEndSec?: number;
-} {
-  const beats: ScriptBeat[] = [];
-  const beatRe = /^(\d+)\s+(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)\s+((?:(?:spoken only|on camera)\s+)*)"(.*)"(?:\s+\(unsure\))?\s*$/gm;
-  let m: RegExpExecArray | null;
-  while ((m = beatRe.exec(md)) !== null) {
-    const flags = m[4] ?? '';
-    const text = m[5] ?? '';
-    const shown = !flags.includes('spoken only');
-    const speech = flags.includes('on camera') ? 'on-camera' : undefined;
-    beats.push({
-      index: Number(m[1]),
-      startSec: Number(m[2]),
-      endSec: Number(m[3]),
-      originalText: text,
-      newText: text,
-      shown,
-      ...(speech ? { speech } : {}),
-    });
-  }
-
-  const shots = parseTimelineShots(md);
-  return {
-    beats,
-    shotCount: Math.max(shots.length, 1),
-    hasSplitScreen: false,
-  };
-}
-
-interface RawCapacity {
-  cjk?: number;
-  latin?: number;
-  lines?: number;
-}
-
-interface RawSlotLine {
-  beat?: [number, number];
-  seconds?: number;
-  max?: RawCapacity;
-  maxChars?: number;
-  example?: { text?: string; chars?: number };
-}
-
-interface RawSlotsJson {
-  shots?: Array<{ frames?: number; seconds?: number; footage?: { frames?: number } }>;
-  captions?: {
-    capacity?: RawCapacity;
-    lines?: RawSlotLine[];
-  };
-}
-
-interface RawTemplateBeat {
-  index?: number;
-  start?: number;
-  end?: number;
-  startSec?: number;
-  endSec?: number;
-  text?: string;
-  originalText?: string;
-  maxChars?: number;
-  shown?: boolean;
-  speech?: string;
-}
-
-interface RawTemplateJson extends ShotTemplate {
-  canvas?: { width?: number; height?: number; fps?: number };
-  captions?:
-    | RawTemplateBeat[]
-    | {
-        script?: 'cjk' | 'latin';
-        beats?: RawTemplateBeat[];
-      };
-  inset?: unknown;
-}
-
-interface RawMeasureJson {
-  source?: {
-    width?: number;
-    height?: number;
-    fps?: number;
-    frames?: number;
-    duration?: number;
-  };
-  shots?: Array<{ index?: number; start?: number; end?: number }>;
-}
-
-export interface StructuredAnalysis {
-  shotRanges?: { startSec: number; endSec: number }[];
-  beats: ScriptBeat[];
-  shotCount: number;
-  fps: number;
-  extraWindows?: SecondaryWindowSpec[];
-  canvasWidth?: number;
-  canvasHeight?: number;
-  durationSec?: number;
-  hasSplitScreen: boolean;
-  splitStartSec?: number;
-  splitEndSec?: number;
-  insetBox?: [number, number, number, number];
-  captionCapacity?: RawCapacity;
-}
-
-function isMostlyLatin(text: string, fallbackScript?: 'cjk' | 'latin'): boolean {
-  const chars = Array.from(text.trim()).filter((c) => !/\s/.test(c));
-  if (chars.length === 0) return fallbackScript === 'latin';
-  const wide = chars.filter((c) => WIDE_CHAR_RE.test(c)).length;
-  return wide === 0 || wide < chars.length - wide;
-}
-
-function resolveMaxCharsFromCap(
-  cap: RawCapacity | undefined,
-  sampleText: string,
-  fallbackScript?: 'cjk' | 'latin',
-): number | undefined {
-  if (!cap) return undefined;
-  const preferLatin = isMostlyLatin(sampleText, fallbackScript);
-  const chosen = preferLatin ? cap.latin ?? cap.cjk : cap.cjk ?? cap.latin;
-  return typeof chosen === 'number' && Number.isFinite(chosen) && chosen > 0 ? Math.floor(chosen) : undefined;
-}
-
-function readOptionalJson<T>(filePath: string): T | null {
-  if (!existsSync(filePath)) return null;
-  try {
-    return JSON.parse(readFileSync(filePath, 'utf8')) as T;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Detects explicit split-screen / B-roll inset metadata.
- * Note: Popost's real describe/inset.ts only emits `kind: 'bars' | 'frame'` (letterbox bars or static decorative frames),
- * which are intentionally rejected here. Split-screen B-roll is enabled only when explicit split metadata exists.
- */
-function detectInsetRegion(raw: unknown): {
-  hasInset: boolean;
-  startSec?: number;
-  endSec?: number;
-  box?: [number, number, number, number];
-  extraWindows?: SecondaryWindowSpec[];
-} {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { hasInset: false };
-  }
-  const obj = raw as Record<string, unknown>;
-  if (
-    obj.hasInset === false ||
-    obj.enabled === false ||
-    obj.kind === 'none' ||
-    obj.kind === 'bars' ||
-    obj.kind === 'frame'
-  ) {
-    return { hasInset: false };
-  }
-
-  let hasRegion = false;
-  let box: [number, number, number, number] | undefined;
-  const extraWindows: SecondaryWindowSpec[] = [];
-  const parseWindowList = (list: unknown[]) => {
-    for (const entry of list) {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-      const rec = entry as Record<string, unknown>;
-      const s =
-        typeof rec.startSec === 'number' && Number.isFinite(rec.startSec)
-          ? rec.startSec
-          : Array.isArray(rec.span) && typeof rec.span[0] === 'number' && Number.isFinite(rec.span[0])
-            ? rec.span[0]
-            : undefined;
-      const e =
-        typeof rec.endSec === 'number' && Number.isFinite(rec.endSec)
-          ? rec.endSec
-          : Array.isArray(rec.span) && typeof rec.span[1] === 'number' && Number.isFinite(rec.span[1])
-            ? rec.span[1]
-            : undefined;
-      if (s === undefined || e === undefined || e <= s) continue;
-      const rawMode = rec.mode;
-      const mode: SecondaryWindowSpec['mode'] =
-        rawMode === 'overlay' || rawMode === 'cutaway' || rawMode === 'split_screen'
-          ? rawMode
-          : 'split_screen';
-      extraWindows.push({
-        startSec: Math.max(0, s),
-        endSec: e,
-        mode,
-        ...(typeof rec.prompt === 'string' && rec.prompt.trim() ? { prompt: rec.prompt.trim() } : {}),
-      });
-    }
-  };
-  if (
-    Array.isArray(obj.box) &&
-    obj.box.length === 4 &&
-    obj.box.every((v) => typeof v === 'number' && Number.isFinite(v)) &&
-    (obj.box[2] as number) > 0 &&
-    (obj.box[3] as number) > 0
-  ) {
-    hasRegion = true;
-    box = [obj.box[0] as number, obj.box[1] as number, obj.box[2] as number, obj.box[3] as number];
-  } else if (Array.isArray(obj.regions) && obj.regions.length > 0) {
-    hasRegion = true;
-    parseWindowList(obj.regions);
-  } else if (Array.isArray(obj.insets) && obj.insets.length > 0) {
-    hasRegion = true;
-    parseWindowList(obj.insets);
-  } else if (obj.hasInset === true) {
-    hasRegion = true;
-  }
-
-  if (!hasRegion) return { hasInset: false };
-
-  const startSec =
-    typeof obj.startSec === 'number' && Number.isFinite(obj.startSec)
-      ? obj.startSec
-      : Array.isArray(obj.span) && typeof obj.span[0] === 'number' && Number.isFinite(obj.span[0])
-        ? obj.span[0]
-        : extraWindows[0]?.startSec;
-  const endSec =
-    typeof obj.endSec === 'number' && Number.isFinite(obj.endSec)
-      ? obj.endSec
-      : Array.isArray(obj.span) && typeof obj.span[1] === 'number' && Number.isFinite(obj.span[1])
-        ? obj.span[1]
-        : extraWindows[0]?.endSec;
-
-  return {
-    hasInset: true,
-    ...(box ? { box } : {}),
-    ...(extraWindows.length > 0 ? { extraWindows } : {}),
-    ...(startSec !== undefined && endSec !== undefined && endSec > startSec ? { startSec, endSec } : {}),
-  };
-}
-
-export function readStructuredAnalysis(workDir: string): StructuredAnalysis {
-  const template = readOptionalJson<RawTemplateJson>(join(workDir, 'template/template.json'));
-  const slots = readOptionalJson<RawSlotsJson>(join(workDir, 'template/slots.json'));
-  const measure = readOptionalJson<RawMeasureJson>(join(workDir, 'ref/measure.json'));
-  const insetRaw = readOptionalJson<unknown>(join(workDir, 'ref/inset.json')) ?? template?.inset ?? null;
-
-  const timelinePath = join(workDir, 'ref/timeline.md');
-  const timelineMd = existsSync(timelinePath) ? readFileSync(timelinePath, 'utf8') : '';
-  const timelineParsed = timelineMd ? parseTimelineMd(timelineMd) : { beats: [], shotCount: 1, hasSplitScreen: false };
-  const timelineShots = timelineMd ? parseTimelineShots(timelineMd) : [];
-  const timelineBeatByIndex = new Map<number, ScriptBeat>(timelineParsed.beats.map((b) => [b.index, b]));
-
-  const rawFps = template?.canvas?.fps ?? measure?.source?.fps;
-  const fps = typeof rawFps === 'number' && Number.isFinite(rawFps) && rawFps > 0 ? rawFps : 30;
-
-  const rawWidth = template?.canvas?.width ?? measure?.source?.width;
-  const rawHeight = template?.canvas?.height ?? measure?.source?.height;
-  const canvasWidth =
-    typeof rawWidth === 'number' && Number.isFinite(rawWidth) && rawWidth > 0 ? Math.round(rawWidth) : undefined;
-  const canvasHeight =
-    typeof rawHeight === 'number' && Number.isFinite(rawHeight) && rawHeight > 0 ? Math.round(rawHeight) : undefined;
-
-  const durationSec =
-    typeof measure?.source?.duration === 'number' &&
-    Number.isFinite(measure.source.duration) &&
-    measure.source.duration > 0
-      ? Number(measure.source.duration.toFixed(2))
-      : typeof template?.frames === 'number' && Number.isFinite(template.frames) && template.frames > 0
-        ? Number((template.frames / fps).toFixed(2))
-        : undefined;
-
-  // Build shot ranges in seconds for shotCount and inset split window fallback
-  const shotRanges: Array<{ startSec: number; endSec: number }> = [];
-  if (Array.isArray(template?.shots) && template.shots.length > 0) {
-    let cursorFrames = 0;
-    for (const s of template.shots) {
-      const f = typeof s?.frames === 'number' && Number.isFinite(s.frames) && s.frames > 0 ? s.frames : 1;
-      shotRanges.push({
-        startSec: Number((cursorFrames / fps).toFixed(6)),
-        endSec: Number(((cursorFrames + f) / fps).toFixed(6)),
-      });
-      cursorFrames += f;
-    }
-  } else if (Array.isArray(measure?.shots) && measure.shots.length > 0) {
-    const mFps =
-      typeof measure.source?.fps === 'number' && Number.isFinite(measure.source.fps) && measure.source.fps > 0
-        ? measure.source.fps
-        : fps;
-    for (const s of measure.shots) {
-      if (typeof s?.start === 'number' && typeof s?.end === 'number') {
-        shotRanges.push({
-          startSec: Number((s.start / mFps).toFixed(6)),
-          endSec: Number((s.end / mFps).toFixed(6)),
-        });
-      }
-    }
-  } else if (timelineShots.length > 0) {
-    for (const s of timelineShots) {
-      shotRanges.push({ startSec: s.start, endSec: s.end });
-    }
-  }
-
-  const templateShotCount = Array.isArray(template?.shots) && template.shots.length > 0 ? template.shots.length : 0;
-  const fallbackShotCount = Math.max(
-    Array.isArray(slots?.shots) ? slots.shots.length : 0,
-    Array.isArray(measure?.shots) ? measure.shots.length : 0,
-    timelineParsed.shotCount,
-    1,
-  );
-  const shotCount = templateShotCount > 0 ? templateShotCount : fallbackShotCount;
-
-  const defaultCap = slots?.captions?.capacity;
-  const slotLines = Array.isArray(slots?.captions?.lines) ? slots.captions.lines : [];
-  const templateScript =
-    template?.captions && !Array.isArray(template.captions) ? template.captions.script : undefined;
-  const templateBeats: RawTemplateBeat[] = Array.isArray(template?.captions)
-    ? template.captions
-    : Array.isArray(template?.captions?.beats)
-      ? template.captions.beats
-      : [];
-
-  let beats: ScriptBeat[] = [];
-  if (templateBeats.length > 0) {
-    beats = templateBeats.map((b, i) => {
-      const idx = typeof b.index === 'number' && Number.isInteger(b.index) ? b.index : i;
-      const slotLine = slotLines[i];
-      const tlBeat = timelineBeatByIndex.get(idx);
-
-      const startSec =
-        typeof b.startSec === 'number' && Number.isFinite(b.startSec)
-          ? b.startSec
-          : typeof b.start === 'number' && Number.isFinite(b.start)
-            ? Number((b.start / fps).toFixed(2))
-            : Array.isArray(slotLine?.beat) && typeof slotLine.beat[0] === 'number'
-              ? Number((slotLine.beat[0] / fps).toFixed(2))
-              : tlBeat?.startSec ?? 0;
-
-      const endSec =
-        typeof b.endSec === 'number' && Number.isFinite(b.endSec)
-          ? b.endSec
-          : typeof b.end === 'number' && Number.isFinite(b.end)
-            ? Number((b.end / fps).toFixed(2))
-            : Array.isArray(slotLine?.beat) && typeof slotLine.beat[1] === 'number'
-              ? Number((slotLine.beat[1] / fps).toFixed(2))
-              : tlBeat?.endSec ?? startSec;
-
-      const text =
-        (typeof b.text === 'string' && b.text.trim()) ||
-        (typeof b.originalText === 'string' && b.originalText.trim()) ||
-        (typeof slotLine?.example?.text === 'string' && slotLine.example.text.trim()) ||
-        tlBeat?.originalText ||
-        '';
-
-      const cap = slotLine?.max ?? defaultCap;
-      const maxCjk = typeof cap?.cjk === 'number' && Number.isFinite(cap.cjk) && cap.cjk > 0 ? Math.floor(cap.cjk) : undefined;
-      const maxLatin =
-        typeof cap?.latin === 'number' && Number.isFinite(cap.latin) && cap.latin > 0 ? Math.floor(cap.latin) : undefined;
-      const maxChars =
-        (typeof slotLine?.maxChars === 'number' && slotLine.maxChars > 0 ? Math.floor(slotLine.maxChars) : undefined) ??
-        (typeof b.maxChars === 'number' && b.maxChars > 0 ? Math.floor(b.maxChars) : undefined) ??
-        resolveMaxCharsFromCap(cap, text, templateScript);
-
-      const shown =
-        typeof b.shown === 'boolean' ? b.shown : typeof tlBeat?.shown === 'boolean' ? tlBeat.shown : undefined;
-      const speech =
-        typeof b.speech === 'string' && b.speech.trim()
-          ? b.speech.trim()
-          : typeof tlBeat?.speech === 'string' && tlBeat.speech.trim()
-            ? tlBeat.speech.trim()
-            : undefined;
-
-      return {
-        index: idx,
-        startSec,
-        endSec,
-        originalText: text,
-        newText: text,
-        ...(shown !== undefined ? { shown } : {}),
-        ...(speech !== undefined ? { speech } : {}),
-        ...(maxChars !== undefined ? { maxChars } : {}),
-        ...(maxCjk !== undefined ? { maxCjk } : {}),
-        ...(maxLatin !== undefined ? { maxLatin } : {}),
-      };
-    });
-  } else if (slotLines.length > 0) {
-    beats = slotLines.map((slotLine, i) => {
-      const tlBeat = timelineBeatByIndex.get(i);
-      const startSec =
-        Array.isArray(slotLine.beat) && typeof slotLine.beat[0] === 'number'
-          ? Number((slotLine.beat[0] / fps).toFixed(2))
-          : tlBeat?.startSec ?? 0;
-      const endSec =
-        Array.isArray(slotLine.beat) && typeof slotLine.beat[1] === 'number'
-          ? Number((slotLine.beat[1] / fps).toFixed(2))
-          : tlBeat?.endSec ?? startSec;
-      const text =
-        (typeof slotLine.example?.text === 'string' && slotLine.example.text.trim()) || tlBeat?.originalText || '';
-      const cap = slotLine.max ?? defaultCap;
-      const maxCjk = typeof cap?.cjk === 'number' && Number.isFinite(cap.cjk) && cap.cjk > 0 ? Math.floor(cap.cjk) : undefined;
-      const maxLatin =
-        typeof cap?.latin === 'number' && Number.isFinite(cap.latin) && cap.latin > 0 ? Math.floor(cap.latin) : undefined;
-      const maxChars =
-        (typeof slotLine.maxChars === 'number' && slotLine.maxChars > 0 ? Math.floor(slotLine.maxChars) : undefined) ??
-        resolveMaxCharsFromCap(cap, text, templateScript);
-
-      return {
-        index: i,
-        startSec,
-        endSec,
-        originalText: text,
-        newText: text,
-        ...(typeof tlBeat?.shown === 'boolean' ? { shown: tlBeat.shown } : {}),
-        ...(typeof tlBeat?.speech === 'string' && tlBeat.speech.trim() ? { speech: tlBeat.speech.trim() } : {}),
-        ...(maxChars !== undefined ? { maxChars } : {}),
-        ...(maxCjk !== undefined ? { maxCjk } : {}),
-        ...(maxLatin !== undefined ? { maxLatin } : {}),
-      };
-    });
-  } else {
-    beats = timelineParsed.beats.map((b, i) => {
-      const cap = slotLines[i]?.max ?? defaultCap;
-      const maxCjk = typeof cap?.cjk === 'number' && Number.isFinite(cap.cjk) && cap.cjk > 0 ? Math.floor(cap.cjk) : undefined;
-      const maxLatin =
-        typeof cap?.latin === 'number' && Number.isFinite(cap.latin) && cap.latin > 0 ? Math.floor(cap.latin) : undefined;
-      const maxChars = resolveMaxCharsFromCap(cap, b.originalText, templateScript);
-      return {
-        ...b,
-        ...(maxChars !== undefined ? { maxChars } : {}),
-        ...(maxCjk !== undefined ? { maxCjk } : {}),
-        ...(maxLatin !== undefined ? { maxLatin } : {}),
-      };
-    });
-  }
-
-  const inset = detectInsetRegion(insetRaw);
-  const secondShot = shotRanges[1] && { startSec: Number(shotRanges[1].startSec.toFixed(2)),
-    endSec: Number(shotRanges[1].endSec.toFixed(2)) };
-  const fallbackEnd = durationSec ? Math.min(durationSec, Math.max(2.5, Number((durationSec * 0.7).toFixed(2)))) : 5.2;
-  const fallbackStart = durationSec ? Math.min(1.5, Number((durationSec * 0.2).toFixed(2))) : 1.5;
-
-  return {
-    beats,
-    shotCount,
-    shotRanges,
-    fps,
-    ...(canvasWidth !== undefined ? { canvasWidth } : {}),
-    ...(canvasHeight !== undefined ? { canvasHeight } : {}),
-    ...(durationSec !== undefined ? { durationSec } : {}),
-    hasSplitScreen: inset.hasInset,
-    ...(inset.hasInset
-      ? {
-          splitStartSec: inset.startSec ?? secondShot?.startSec ?? fallbackStart,
-          splitEndSec: inset.endSec ?? secondShot?.endSec ?? fallbackEnd,
-          ...(inset.box ? { insetBox: inset.box } : {}),
-          ...(inset.extraWindows && inset.extraWindows.length > 0 ? { extraWindows: inset.extraWindows } : {}),
-        }
-      : {}),
-    ...(defaultCap ? { captionCapacity: defaultCap } : {}),
-  };
-}
-
-export interface ProbedMediaInfo {
-  durationSec: number | null;
-  width: number | null;
-  height: number | null;
-  fps: number | null;
-  tbr?: number | null;
-  isVfr?: boolean;
-  hasAudio?: boolean;
-}
-
-export async function probeMediaInfo(
-  filePath: string,
-  runner: ChildRunner = defaultChildRunner,
-  ffmpegBin = 'ffmpeg',
-  secret?: string,
-  signal?: AbortSignal,
-): Promise<ProbedMediaInfo> {
-  const probeTimeout = AbortSignal.timeout(30_000);
-  const probeSignal = signal ? AbortSignal.any([signal, probeTimeout]) : probeTimeout;
-  const res = await runner(ffmpegBin, ['-i', filePath], {
-    env: stripApiSecrets(process.env, { includePopostHome: true }),
-    signal: probeSignal,
-    ...(secret ? { redact: secret } : {}),
-  }).catch(() => null);
-  if (!res) return { durationSec: null, width: null, height: null, fps: null, tbr: null, isVfr: false, hasAudio: false };
-
-  const durMatch = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(res.stderr);
-  const durationSec = durMatch
-    ? Number((Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3])).toFixed(2))
-    : null;
-
-  const videoLines = res.stderr.match(/Stream\s+#\d+:\d+[^\n]*Video:[^\n]+/g) ?? [];
-  const videoLine = videoLines.find((line) => !/\(attached pic\)/i.test(line)) ?? videoLines[0] ?? '';
-  const dimMatch = /\b(\d{2,5})x(\d{2,5})\b/.exec(videoLine);
-  const width = dimMatch ? Number(dimMatch[1]) : null;
-  const height = dimMatch ? Number(dimMatch[2]) : null;
-  const fpsMatch = /(\d+(?:\.\d+)?)\s*fps\b/.exec(videoLine);
-  const fps = fpsMatch ? Number(fpsMatch[1]) : null;
-  const tbrMatch = /(\d+(?:\.\d+)?)\s*tbr\b/.exec(videoLine);
-  const tbr = tbrMatch ? Number(tbrMatch[1]) : null;
-  const isVfr = fps !== null && tbr !== null && Math.abs(fps - tbr) > 0.05;
-  const hasAudio = /Stream\s+#\d+:\d+[^\n]*Audio:/m.test(res.stderr);
-
-  return { durationSec, width, height, fps, tbr, isVfr, hasAudio };
-}
-
-export async function probeMediaDuration(
-  filePath: string,
-  runner: ChildRunner = defaultChildRunner,
-  ffmpegBin = 'ffmpeg',
-  secret?: string,
-  signal?: AbortSignal,
-): Promise<number | null> {
-  const info = await probeMediaInfo(filePath, runner, ffmpegBin, secret, signal);
-  return info.durationSec;
-}
-
-export type SafeMarkerReadResult =
-  | { exists: false }
-  | { exists: true; error: true }
-  | { exists: true; error: false; content: string };
-
-export function readSafeMarkerFile(filePath: string, maxBytes = 64 * 1024): SafeMarkerReadResult {
-  let preStat: ReturnType<typeof lstatSync>;
-  try {
-    preStat = lstatSync(filePath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return { exists: false };
-    }
-    return { exists: true, error: true };
-  }
-  if (!preStat.isFile() || preStat.isSymbolicLink() || preStat.size > maxBytes) {
-    return { exists: true, error: true };
-  }
-  let fd: number | null = null;
-  try {
-    fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.size > maxBytes) {
-      return { exists: true, error: true };
-    }
-    return { exists: true, error: false, content: readFileSync(fd, 'utf8') };
-  } catch {
-    return { exists: true, error: true };
-  } finally {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore close error
-      }
-    }
-  }
-}
-
-export interface AnchorKeyMeta {
-  key: string;
-  strategy?: AnchorStrategy;
-  aspect?: string;
-  personSha256?: string;
-  imageModel?: string;
-}
-
-export function parseAnchorKeyFile(raw: string): AnchorKeyMeta | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-      const obj = parsed as Record<string, unknown>;
-      if (typeof obj.key !== 'string' || !obj.key.trim()) return null;
-      const meta: AnchorKeyMeta = { key: obj.key.trim() };
-      if (obj.strategy === 'faithful_bg' || obj.strategy === 'creative' || obj.strategy === 'raw_original') {
-        meta.strategy = obj.strategy;
-      }
-      if (typeof obj.aspect === 'string' && obj.aspect.trim()) {
-        meta.aspect = obj.aspect.trim();
-      }
-      if (typeof obj.personSha256 === 'string' && obj.personSha256.trim()) {
-        meta.personSha256 = obj.personSha256.trim();
-      }
-      if (typeof obj.imageModel === 'string' && obj.imageModel.trim()) {
-        meta.imageModel = obj.imageModel.trim();
-      }
-      return meta;
-    } catch {
-      return null;
-    }
-  }
-  return { key: trimmed };
-}
-
-function sha256Json(value: unknown): string {
-  return createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
-}
-
-function resolveEffectiveModels(job: JobRecord, defaults: JobModels): JobModels {
-  return {
-    llm: job.models.llm || defaults.llm,
-    image: job.models.image || defaults.image,
-    video: job.models.video || defaults.video,
-    videoResolution: job.models.videoResolution || defaults.videoResolution,
-    tts: job.models.tts || defaults.tts,
-  };
-}
-
-export function buildToolEnv(
-  resolved: ResolvedWorkbenchConfig,
-  models: JobModels,
-  refAudioPath?: string | null,
-  refAudioText?: string,
-  workDir?: string,
-): NodeJS.ProcessEnv {
-  const popostHome = workDir ? join(workDir, '.popost-home') : join(resolved.workbenchHome, '.popost-home');
-  mkdirSync(popostHome, { recursive: true });
-
-  const env: NodeJS.ProcessEnv = {
-    ...stripApiSecrets(process.env),
-    POPOST_API_KEY: '',
-    POPOST_HOME: popostHome,
-    POPOST_VIDEO_CACHE: 'off',
-    MAAS_BASE_URL: resolved.baseUrl,
-    MAAS_API_KEY: resolved.apiKey,
-    MAAS_IMAGE_MODEL: models.image,
-    MAAS_VIDEO_MODEL: models.video,
-    MAAS_VIDEO_RESOLUTION: models.videoResolution,
-    MAAS_TTS_MODEL: models.tts,
-    POPOST_LLM_URL: resolved.baseUrl ? `${resolved.baseUrl}/v1` : '',
-    POPOST_LLM_MODEL: models.llm,
-    POPOST_LLM_KEY: resolved.apiKey,
-    POPOST_GEN_CMD: ensureSpaceSafeCommand([process.execPath, resolved.tools.genAdapterPath]),
-    POPOST_GEN_FRAMES: 'true',
-    POPOST_TTS_CMD: ensureSpaceSafeCommand([process.execPath, resolved.tools.ttsAdapterPath]),
-  };
-  if (resolved.tools.ffmpegBin) env.POPOST_FFMPEG = resolved.tools.ffmpegBin;
-  else delete env.POPOST_FFMPEG;
-  if (resolved.tools.asrCmd) env.POPOST_ASR_CMD = resolved.tools.asrCmd;
-  else delete env.POPOST_ASR_CMD;
-  if (resolved.tools.ocrCmd) env.POPOST_OCR_CMD = resolved.tools.ocrCmd;
-  else delete env.POPOST_OCR_CMD;
-  if (refAudioPath) env.MAAS_TTS_REF_AUDIO = refAudioPath;
-  else delete env.MAAS_TTS_REF_AUDIO;
-  if (refAudioText?.trim()) env.MAAS_TTS_REF_TEXT = refAudioText.trim();
-  else delete env.MAAS_TTS_REF_TEXT;
-  return env;
-}
-
-const STALE_SPEECH_SUFFIXES = ['.speech.json', '.speech.wav', '.speech-observed.json'] as const;
-
-function cleanupStaleSpeechSidecars(dir: string): number {
-  if (!existsSync(dir)) return 0;
-  let removed = 0;
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const abs = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      removed += cleanupStaleSpeechSidecars(abs);
-    } else if (STALE_SPEECH_SUFFIXES.some((suffix) => entry.name.endsWith(suffix))) {
-      rmSync(abs, { force: true });
-      removed += 1;
-    }
-  }
-  return removed;
-}
-
-function cleanupNonActiveSpeechSidecars(dir: string, activeClipAbs: string): number {
-  if (!existsSync(dir)) return 0;
-  const resolvedActive = resolve(activeClipAbs);
-  const keep = new Set(STALE_SPEECH_SUFFIXES.map((suffix) => `${resolvedActive}${suffix}`));
-  let removed = 0;
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const abs = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      removed += cleanupNonActiveSpeechSidecars(abs, activeClipAbs);
-    } else if (STALE_SPEECH_SUFFIXES.some((suffix) => entry.name.endsWith(suffix)) && !keep.has(resolve(abs))) {
-      rmSync(abs, { force: true });
-      removed += 1;
-    }
-  }
-  return removed;
-}
-
-function mimeForAudioFile(filename: string): string {
-  const lower = filename.toLowerCase();
-  if (lower.endsWith('.m4a')) return 'audio/mp4';
-  if (lower.endsWith('.mp3')) return 'audio/mpeg';
-  if (lower.endsWith('.wav')) return 'audio/wav';
-  return 'application/octet-stream';
-}
-
-function findProducedNarrationFile(workDir: string): { relPath: string; filename: string; mime: string } | null {
-  const assetsDir = join(workDir, 'project/assets');
-  for (const candidate of ['voice.m4a', 'voice.wav', 'voice.mp3']) {
-    const abs = join(assetsDir, candidate);
-    if (existsSync(abs) && statSync(abs).isFile() && statSync(abs).size > 0) {
-      return { relPath: `project/assets/${candidate}`, filename: candidate, mime: mimeForAudioFile(candidate) };
-    }
-  }
-  if (existsSync(assetsDir)) {
-    const found = readdirSync(assetsDir)
-      .sort()
-      .find((f) => /\.(m4a|wav|mp3)$/i.test(f) && !f.endsWith('.speech.wav'));
-    if (found) {
-      const abs = join(assetsDir, found);
-      if (statSync(abs).isFile() && statSync(abs).size > 0) {
-        return { relPath: `project/assets/${found}`, filename: found, mime: mimeForAudioFile(found) };
-      }
-    }
-  }
-  const voiceSubDir = join(assetsDir, 'voice');
-  if (existsSync(voiceSubDir)) {
-    const found = readdirSync(voiceSubDir)
-      .sort()
-      .find((f) => /\.(m4a|wav|mp3)$/i.test(f));
-    if (found) {
-      const abs = join(voiceSubDir, found);
-      if (statSync(abs).isFile() && statSync(abs).size > 0) {
-        return { relPath: `project/assets/voice/${found}`, filename: found, mime: mimeForAudioFile(found) };
-      }
-    }
-  }
-  return null;
-}
-
-function findReviewSheetRelPath(workDir: string, reviewDirRel: string, lookStdout: string): string | undefined {
-  const preferredRel = `${reviewDirRel}/shot-01.jpg`;
-  const preferredAbs = join(workDir, preferredRel);
-  if (existsSync(preferredAbs) && statSync(preferredAbs).isFile() && statSync(preferredAbs).size > 0) {
-    return preferredRel;
-  }
-
-  // Check JSON output from `popost video look` if available (real output emits { sheets: [{ file }], pictures: [{ file }] })
-  const absWorkDir = resolve(workDir);
-  const parsed = parseLastJsonObject<{ sheets?: unknown; pictures?: unknown }>(lookStdout);
-  if (parsed) {
-    const candidates = [
-      ...(Array.isArray(parsed.sheets) ? parsed.sheets : []),
-      ...(Array.isArray(parsed.pictures) ? parsed.pictures : []),
-    ];
-    for (const item of candidates) {
-      const rawPath =
-        typeof item === 'string'
-          ? item
-          : item && typeof item === 'object' && typeof (item as { file?: unknown }).file === 'string'
-            ? (item as { file: string }).file
-            : '';
-      if (!rawPath.trim()) continue;
-      const abs = isAbsolute(rawPath) ? resolve(rawPath) : resolve(absWorkDir, rawPath);
-      if (existsSync(abs) && statSync(abs).isFile() && statSync(abs).size > 0) {
-        const rel = relative(absWorkDir, abs).replace(/\\/g, '/');
-        if (rel && !rel.startsWith('..') && !isAbsolute(rel)) return rel;
-      }
-    }
-  }
-
-  const reviewDirAbs = join(workDir, reviewDirRel);
-  if (existsSync(reviewDirAbs)) {
-    const fallbackFile = readdirSync(reviewDirAbs)
-      .sort()
-      .find((f) => /\.(jpg|jpeg|png|webp)$/i.test(f));
-    if (fallbackFile) {
-      const abs = join(reviewDirAbs, fallbackFile);
-      if (statSync(abs).isFile() && statSync(abs).size > 0) {
-        return `${reviewDirRel}/${fallbackFile}`;
-      }
-    }
-  }
-  return undefined;
-}
-
-function validateTemplateForPlan(plan: JobPlan, workDir: string): RawTemplateJson | null {
-  const template = readOptionalJson<RawTemplateJson>(join(workDir, 'template/template.json'));
-  checkReferenceTiming(plan, template);
-  if (plan.editTrack) {
-    const fps = safeFpsFromProbe(template?.canvas?.fps);
-    const totalFrames = template?.frames ?? Math.round(plan.referenceDurationSec * fps);
-    if (
-      typeof plan.editTrack.fps === 'number' &&
-      Number.isFinite(plan.editTrack.fps) &&
-      plan.editTrack.fps > 0 &&
-      typeof template?.canvas?.fps === 'number' &&
-      Number.isFinite(template.canvas.fps) &&
-      template.canvas.fps > 0 &&
-      plan.editTrack.fps > template.canvas.fps + 1e-3
-    ) {
-      throw new Error(
-        `原片轨迹帧率 (${plan.editTrack.fps} fps) 高于模板帧率 (${template.canvas.fps} fps)，已中止付费生成。请返回第 1 步重新拆解。`,
-      );
-    }
-    const mappedFrames = new Set<number>();
-    for (const pt of plan.editTrack.points) {
-      const idx = Math.round(pt.t * fps);
-      if (idx < 0 || idx >= totalFrames || mappedFrames.has(idx)) {
-        throw new Error(
-          `原片轨迹采样点与模板帧率 (${fps} fps) 存在帧索引冲突或越界，已中止付费生成。请返回第 1 步重新拆解。`,
-        );
-      }
-      mappedFrames.add(idx);
-    }
-    if (!hasEditablePixels(plan.editTrack, fps, totalFrames)) {
-      throw new Error('成片没有可编辑区域，目标可能被其他主体完全遮挡。请重新框选。');
-    }
-  }
-  if (Array.isArray(template?.shots) && plan.shotCount !== template.shots.length) {
-    throw new Error(
-      `计划分镜数量 (${plan.shotCount}) 与模板分镜数量 (${template.shots.length}) 不一致，已中止付费生成。请重新拆解并确认计划。`,
-    );
-  }
-  const beats = plan.beats;
-  // Template fill treats an absent caption band as zero slots. Legacy plans may have no template metadata.
-  const templateBeats = Array.isArray(template?.captions) ? template.captions : template?.captions?.beats;
-  const capacity = Array.isArray(templateBeats) ? templateBeats.length : Array.isArray(template?.shots) ? 0 : null;
-  if (capacity !== null && beats.length > capacity) {
-    throw new Error(
-      `字幕条数 (${beats.length}) 超过模板节拍上限 (${capacity})，已中止付费生成。请精简或重新拆解后再重试。`,
-    );
-  }
-
-  const slots = readOptionalJson<RawSlotsJson>(join(workDir, 'template/slots.json'));
-  const defaultCap = slots?.captions?.capacity;
-  const slotLines = Array.isArray(slots?.captions?.lines) ? slots.captions.lines : [];
-
-  const violations: string[] = [];
-  for (let i = 0; i < beats.length; i++) {
-    const beat = beats[i]!;
-    const rawText = beat.newText.trim();
-    if (!rawText) continue;
-    const visibleText = unmarkCaptionText(rawText);
-    const charCount = Array.from(visibleText).length;
-
-    const slotLine = slotLines[i];
-    const cap = slotLine?.max ?? defaultCap;
-    const hasDualCap =
-      cap !== undefined &&
-      typeof cap.cjk === 'number' &&
-      Number.isFinite(cap.cjk) &&
-      cap.cjk > 0 &&
-      typeof cap.latin === 'number' &&
-      Number.isFinite(cap.latin) &&
-      cap.latin > 0;
-
-    if (hasDualCap) {
-      const usage = captionUsageOf(visibleText, { cjk: cap.cjk!, latin: cap.latin! });
-      if (usage > 1 + 1e-9) {
-        const pct = Math.round(usage * 100);
-        violations.push(
-          `第 ${beat.index + 1} 条 (beat ${beat.index}) 占用容量 ${pct}%（中文上限 ${Math.floor(cap.cjk!)} / 拉丁上限 ${Math.floor(cap.latin!)}）`,
-        );
-      }
-      continue;
-    }
-
-    const limit =
-      (typeof slotLine?.maxChars === 'number' && Number.isFinite(slotLine.maxChars) && slotLine.maxChars > 0
-        ? Math.floor(slotLine.maxChars)
-        : undefined) ??
-      resolveMaxCharsFromCap(cap, visibleText) ??
-      (typeof beat.maxChars === 'number' && Number.isFinite(beat.maxChars) && beat.maxChars > 0
-        ? Math.floor(beat.maxChars)
-        : undefined);
-
-    if (limit !== undefined && charCount > limit) {
-      violations.push(`第 ${beat.index + 1} 条 (beat ${beat.index}) 当前 ${charCount} 字，超过上限 ${limit} 字`);
-    }
-  }
-
-  if (violations.length > 0) {
-    throw new Error(`字幕文案超出模板容量上限，已中止付费生成：${violations.join('；')}。请先精简文案后再重试。`);
-  }
-  return template;
-}
-
-function detectImageFormat(filePath: string): 'png' | 'jpeg' | 'webp' | 'unknown' {
-  let fd: number | null = null;
-  try {
-    fd = openSync(filePath, 'r');
-    const buf = Buffer.alloc(12);
-    const n = readSync(fd, buf, 0, 12, 0);
-    if (
-      n >= 8 &&
-      buf[0] === 0x89 &&
-      buf[1] === 0x50 &&
-      buf[2] === 0x4e &&
-      buf[3] === 0x47 &&
-      buf[4] === 0x0d &&
-      buf[5] === 0x0a &&
-      buf[6] === 0x1a &&
-      buf[7] === 0x0a
-    ) {
-      return 'png';
-    }
-    if (n >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-      return 'jpeg';
-    }
-    if (
-      n >= 12 &&
-      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-      buf.subarray(8, 12).toString('ascii') === 'WEBP'
-    ) {
-      return 'webp';
-    }
-    return 'unknown';
-  } catch {
-    return 'unknown';
-  } finally {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore close errors
-      }
-    }
-  }
 }
 
 export class ReplicationPipeline {
