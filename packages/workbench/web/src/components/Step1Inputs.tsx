@@ -2,12 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { isPersonLayerKind } from '../../../shared/recipe.ts';
 import {
   type AnchorStrategy,
-  type EditBox,
   EDIT_LABEL,
-  selectionContext,
   EDIT_RULE,
   EDIT_TARGETS,
-  type EditTarget,
   type GroupedModels,
   type JobRecord,
   MAX_REF_AUDIO_TEXT_LEN,
@@ -17,20 +14,15 @@ import {
   type WorkbenchPublicConfig,
 } from '../../../shared/types.ts';
 import { defaultVideoModel, pickSupportedVideoResolution, resolveVideoModel } from '../../../shared/portrait-model.ts';
-import { api, isAbortError, type PlanWithMeta, withCacheBuster } from '../api.ts';
+import { type PlanWithMeta, withCacheBuster } from '../api.ts';
 import { useConfirmDialog } from './ConfirmDialog.tsx';
 import {
-  computeUploadPreflight,
-  EDIT_RESET_WARNING,
-  getAnchorStrategyBoundaryConfirmMessage,
-  getReanalyzeWarning,
   getTrimInvalidationWarning,
-  hasJobAnchorAsset,
   hasJobDeliverables,
   useJobDraft,
 } from '../hooks/useJobDraft.ts';
 import { PortraitModel, portraitChoice } from './PortraitModel.tsx';
-import { DirectorStart, type Direction } from './DirectorStart.tsx';
+import { DirectorStart } from './DirectorStart.tsx';
 import { ModelPicker } from './SettingsDrawer.tsx';
 import { EditSelection } from './EditSelection.tsx';
 import { ScenarioLauncher } from './ScenarioLauncher.tsx';
@@ -39,6 +31,20 @@ import { MultiTargetSelection } from './MultiTargetSelection.tsx';
 import { AudioMixCard } from './AudioMixCard.tsx';
 import { CaptionEraseControl } from './CaptionEraseControl.tsx';
 import { useRecipeActions } from '../hooks/useRecipeActions.ts';
+import {
+  AUDIO_ACCEPT,
+  buildAssetReplaceConfirmMessage,
+  computeStep1TrimBounds,
+  getAssetReplaceConfirmMessage,
+  getStep1ActionBusyMessage,
+  getStep1PreflightErrors,
+  isStep1JobLocked,
+} from './step1-helpers.ts';
+import { useStep1Uploads } from './useStep1Uploads.ts';
+import { useStep1Actions } from './useStep1Actions.ts';
+import { Step1SourceCard } from './Step1SourceCard.tsx';
+
+export { buildAssetReplaceConfirmMessage, getAssetReplaceConfirmMessage };
 
 interface Props {
   directorDefault?: boolean;
@@ -49,88 +55,6 @@ interface Props {
   onError: (msg: string) => void;
   registerBeforeLeave?: (fn: (() => Promise<boolean | 'busy'>) | null) => void;
   registerDiscardChanges?: (fn: (() => void) | null) => void;
-}
-
-const VIDEO_ACCEPT =
-  '.mp4,.mov,.webm,.mkv,.m4v,video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-m4v';
-const AUDIO_ACCEPT =
-  '.wav,.mp3,.m4a,.ogg,.flac,.aac,audio/wav,audio/mpeg,audio/mp4,audio/ogg,audio/flac,audio/aac';
-const DEFAULT_PREVIEW_TEXT = '你好，这是一段声音克隆效果试听文本，用于确认音色和语速是否自然。';
-
-export function getAssetReplaceConfirmMessage(
-  job: JobRecord,
-  role: 'ref_video' | 'person_image' | 'ref_audio',
-): string | null {
-  const refVideo = job.assets?.find((a) => a.role === 'ref_video');
-  const personImage = job.assets?.find((a) => a.role === 'person_image');
-  const refAudio = job.assets?.find((a) => a.role === 'ref_audio');
-  const hasAnchor = Boolean(job.assets?.some((a) => a.role === 'anchor_image'));
-  const hasVoiceTrack = Boolean(job.assets?.some((a) => a.role === 'voice_track'));
-  const hasDeliverables = hasJobDeliverables(job);
-  const hasExistingPlanOrResult = Boolean(
-    job.plan || job.status === 'completed' || job.result?.outputMp4Url || hasDeliverables,
-  );
-  const hasAudioDeriv = Boolean(
-    job.assets?.some((a) => a.role === 'cloned_preview' || a.role === 'voice_track') ||
-      job.result?.previewWavUrl ||
-      job.result?.clonedWavUrl,
-  );
-
-  if (job.anchorStrategy === 'source_edit' && role !== 'ref_audio' && hasExistingPlanOrResult) {
-    return (role === 'ref_video' ? '替换原视频' : '更换目标图') + EDIT_RESET_WARNING + '确定继续吗？';
-  }
-  if (role === 'ref_video' && refVideo && hasExistingPlanOrResult) {
-    if (hasDeliverables) {
-      return '替换参考视频将清空当前的拆解结果、脚本方案、预估费用、定妆照，并永久删除 final.mp4、project/.studio/exports 与 project/out.mp4（含整个 project/ 工程目录与 Studio 精修导出），任务状态将回退至草稿，需重新执行拆解。确定继续替换吗？';
-    }
-    return '替换参考视频将清空当前的拆解结果、脚本方案、预估费用、定妆照及已有成片，任务状态将回退至草稿，需重新执行拆解。确定继续替换吗？';
-  }
-  if (role === 'person_image' && (hasDeliverables || (personImage && (hasExistingPlanOrResult || hasAnchor)))) {
-    const action = personImage ? '替换' : '添加';
-    if (hasDeliverables) {
-      const resetHint =
-        job.status === 'completed'
-          ? job.plan
-            ? '，任务状态将回退至步骤②待确认定妆照'
-            : '，任务状态将回退至草稿'
-          : '';
-      const anchorClause = personImage || hasAnchor ? '清除已生成的旧定妆照，并' : '';
-      return `${action}人物参考图将${anchorClause}永久删除 final.mp4、project/.studio/exports 与 project/out.mp4（含 Studio 精修导出）${resetHint}；若要继续生成视频，需在步骤②重新生成定妆照或切换为「原图直出」。确定继续${action}吗？`;
-    }
-    return '替换人物参考图将清除已生成的旧定妆照；若要继续生成视频，需在步骤②重新生成定妆照或切换为「原图直出」。确定继续替换吗？';
-  }
-  if (role === 'ref_audio' && (hasDeliverables || hasVoiceTrack || (refAudio && (hasExistingPlanOrResult || hasAudioDeriv)))) {
-    const action = refAudio ? '替换' : '添加';
-    if (hasDeliverables || hasVoiceTrack) {
-      const resetHint =
-        job.status === 'completed'
-          ? job.plan
-            ? '，任务状态将回退至步骤②待确认方案'
-            : '，任务状态将回退至草稿'
-          : '';
-      const audioClause = refAudio || hasAudioDeriv ? '清除旧的克隆试听音频与克隆音轨，并' : '';
-      return `${action}参考干声将${audioClause}永久删除 final.mp4、project/.studio/exports 与 project/out.mp4（含 Studio 精修导出）${resetHint}；建议重新试听后再生成成片。确定继续${action}吗？`;
-    }
-    return '替换参考干声将清除旧的克隆试听音频或克隆音轨，建议重新试听后再生成成片。确定继续替换吗？';
-  }
-  return null;
-}
-
-export function buildAssetReplaceConfirmMessage(
-  job: JobRecord,
-  role: 'ref_video' | 'person_image' | 'ref_audio',
-  trimDirty: boolean,
-): string | null {
-  const baseReplaceWarning = getAssetReplaceConfirmMessage(job, role);
-  if (!baseReplaceWarning || !trimDirty) return baseReplaceWarning;
-  const hasDeliverables = hasJobDeliverables(job);
-  if (role === 'ref_video') {
-    return `${baseReplaceWarning}\n\n当前未提交的裁切修改将被新视频的默认区间覆盖。`;
-  }
-  if (hasDeliverables) {
-    return `${baseReplaceWarning}\n\n当前未提交的裁切修改不会随本次上传保存。`;
-  }
-  return baseReplaceWarning;
 }
 
 export function Step1Inputs({
@@ -144,14 +68,12 @@ export function Step1Inputs({
   registerDiscardChanges,
 }: Props) {
   const [simple, setSimple] = useState(directorDefault);
-  const videoRef = useRef<HTMLInputElement>(null);
   const personRef = useRef<HTMLInputElement>(null);
   const audioRef = useRef<HTMLInputElement>(null);
   const previewSeqRef = useRef(0);
   const jobRef = useRef(job);
   const jobIdRef = useRef(job.id);
   const refAudioIdRef = useRef<string | null>(null);
-  const uploadAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   const onJobUpdatedRef = useRef(onJobUpdated);
   const onErrorRef = useRef(onError);
@@ -165,11 +87,10 @@ export function Step1Inputs({
   const startingRef = useRef(false);
   const switchingModeRef = useRef(false);
   const confirmingAnalyzeRef = useRef(false);
-  const analyzeSeqRef = useRef(0);
-  const modeSeqRef = useRef(0);
-  const strategySelectSeqRef = useRef(0);
   const trimDirtyRef = useRef(false);
   const isLockedRef = useRef(false);
+  const editErrorRef = useRef<string | null>(null);
+  const clearPreviewResultRef = useRef<() => void>(() => undefined);
   const isActionBusyRef = () =>
     Boolean(
       uploadingRef.current ||
@@ -181,34 +102,13 @@ export function Step1Inputs({
         switchingModeRef.current,
     );
   const getActionBusyMessage = () =>
-    uploadingRef.current || uploadingLayerIdRef.current || uploadingBgmRef.current
-      ? '素材正在上传中，请等待上传完成或先点击「取消上传」后再离开当前步骤'
-      : cloningRef.current
-        ? '正在生成声音克隆试听，请稍后再离开当前步骤'
-        : savingRecipeRef.current
-          ? '正在保存替换方案或字幕设置，请稍后再离开当前步骤'
-          : switchingModeRef.current
-            ? '正在切换编辑模式或保存选区，请稍后再离开当前步骤'
-            : '正在启动视频拆解任务，请稍后再离开当前步骤';
+    getStep1ActionBusyMessage({
+      uploading: Boolean(uploadingRef.current || uploadingLayerIdRef.current || uploadingBgmRef.current),
+      cloning: cloningRef.current,
+      savingRecipe: savingRecipeRef.current,
+      switchingMode: switchingModeRef.current,
+    });
   const confirmDialog = useConfirmDialog();
-
-  const [uploading, setUploading] = useState<string | null>(null);
-  const [uploadProgress, setUploadProgress] = useState<number>(0);
-  const [dragOverRole, setDragOverRole] = useState<'ref_video' | 'person_image' | 'ref_audio' | null>(null);
-  const [trimNumDrafts, setTrimNumDrafts] = useState<{ start?: string; end?: string }>({});
-  const pendingUploadRef = useRef<{
-    role: 'ref_video' | 'person_image' | 'ref_audio';
-    file: File;
-    jobId: string;
-  } | null>(null);
-  const handleUploadLatestRef = useRef<(role: 'ref_video' | 'person_image' | 'ref_audio', file: File | undefined) => Promise<void>>(async () => undefined);
-  const [cloning, setCloning] = useState(false);
-  const [starting, setStarting] = useState(false);
-  const [rewriteApproval, setRewriteApproval] = useState('');
-  const trimPlayer = useRef<HTMLVideoElement>(null);
-  const [switchingMode, setSwitchingMode] = useState(false);
-  const [previewText, setPreviewText] = useState(DEFAULT_PREVIEW_TEXT);
-  const [previewResultUrl, setPreviewResultUrl] = useState<string | null>(null);
 
   const refVideo = job.assets?.find((a) => a.role === 'ref_video');
   const personImage = job.assets?.find((a) => a.role === 'person_image');
@@ -227,7 +127,7 @@ export function Step1Inputs({
     onJobUpdatedRef.current(nextJob);
   }, []);
 
-  const isLocked = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
+  const isLocked = isStep1JobLocked(job.status);
   isLockedRef.current = isLocked;
   const sourceEdit = job.anchorStrategy === 'source_edit';
   const hasExistingPlanOrResult = Boolean(job.plan || hasJobDeliverables(job));
@@ -261,15 +161,115 @@ export function Step1Inputs({
   });
   trimDirtyRef.current = trimDirty;
 
+  const serverClonedAudioUrl = clonedPreviewAsset
+    ? withCacheBuster(clonedPreviewAsset.url, clonedPreviewAsset.createdAt)
+    : withCacheBuster(job.result?.previewWavUrl, job.updatedAt);
+
+  const {
+    uploading,
+    uploadProgress,
+    dragOverRole,
+    handleUpload,
+    flushPendingUpload,
+    clearPendingUpload,
+    abortUpload,
+    handleCancelUpload,
+    uploadDropHandlers,
+  } = useStep1Uploads({
+    simple,
+    mountedRef,
+    jobRef,
+    jobIdRef,
+    isLockedRef,
+    trimDirtyRef,
+    previewSeqRef,
+    uploadingRef,
+    uploadingLayerIdRef,
+    uploadingBgmRef,
+    savingRecipeRef,
+    cloningRef,
+    startingRef,
+    switchingModeRef,
+    onErrorRef,
+    onJobUpdatedSync: handleJobUpdatedSync,
+    onClearPreviewResult: () => clearPreviewResultRef.current(),
+    prepareForVideoReplace,
+    commitImmediate,
+    resetTrimFromJob,
+    confirmDialog,
+  });
+
+  const uploadBusy = Boolean(uploading);
+  const {
+    cloning,
+    starting,
+    switchingMode,
+    controlsDisabled,
+    setRewriteApproval,
+    rewriteModel,
+    rewriteKey,
+    useRewrite,
+    previewText,
+    setPreviewText,
+    setPreviewResultUrl,
+    effectiveClonedAudioUrl,
+    handleConfirmApplyTrim,
+    handleClonePreview,
+    switchEditMode,
+    selectEntryMode,
+    changeTarget,
+    changeBox,
+    changeAnchorStrategy,
+    handleStartAnalyze,
+  } = useStep1Actions({
+    job,
+    config,
+    models,
+    refAudioId,
+    serverClonedAudioUrl,
+    sourceEdit,
+    simple,
+    setSimple,
+    isLocked,
+    uploadBusy,
+    isDirty,
+    trimDirty,
+    savingDraft,
+    hasExistingPlanOrResult,
+    draft,
+    mountedRef,
+    jobRef,
+    jobIdRef,
+    refAudioIdRef,
+    isLockedRef,
+    trimDirtyRef,
+    previewSeqRef,
+    cloningRef,
+    startingRef,
+    switchingModeRef,
+    confirmingAnalyzeRef,
+    editErrorRef,
+    onErrorRef,
+    isActionBusyRef,
+    clearPendingUpload,
+    flushDraft,
+    commitImmediate,
+    resetTrimFromJob,
+    resetTrimFromCurrentJob,
+    onJobUpdatedSync: handleJobUpdatedSync,
+    onError,
+    confirmDialog,
+  });
+  clearPreviewResultRef.current = () => setPreviewResultUrl(null);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       previewSeqRef.current += 1;
-      uploadAbortRef.current?.abort();
-      uploadAbortRef.current = null;
+      abortUpload();
     };
-  }, []);
+  }, [abortUpload]);
 
   useEffect(() => {
     if (!registerBeforeLeave) return;
@@ -322,571 +322,9 @@ export function Step1Inputs({
     return () => registerDiscardChanges(null);
   }, [registerDiscardChanges, discardDraft]);
 
-  const serverClonedAudioUrl = clonedPreviewAsset
-    ? withCacheBuster(clonedPreviewAsset.url, clonedPreviewAsset.createdAt)
-    : withCacheBuster(job.result?.previewWavUrl, job.updatedAt);
-
-  useEffect(() => {
-    previewSeqRef.current += 1;
-    cloningRef.current = false;
-    setCloning(false);
-    setPreviewResultUrl(null);
-  }, [job.id, refAudioId]);
-
-  useEffect(() => {
-    analyzeSeqRef.current += 1;
-    modeSeqRef.current += 1;
-    strategySelectSeqRef.current += 1;
-    confirmingAnalyzeRef.current = false;
-    startingRef.current = false;
-    switchingModeRef.current = false;
-    pendingUploadRef.current = null;
-    setStarting(false);
-    setSwitchingMode(false);
-  }, [job.id]);
-
-  useEffect(() => {
-    setPreviewResultUrl(null);
-  }, [serverClonedAudioUrl]);
-
-  const effectiveClonedAudioUrl = previewResultUrl ?? serverClonedAudioUrl ?? null;
-
-  const handleUpload = async (role: 'ref_video' | 'person_image' | 'ref_audio', file: File | undefined) => {
-    if (
-      !file ||
-      isLockedRef.current ||
-      uploadingLayerIdRef.current ||
-      uploadingBgmRef.current ||
-      cloningRef.current ||
-      startingRef.current ||
-      switchingModeRef.current
-    ) {
-      return;
-    }
-    if (uploadingRef.current) {
-      if (uploadingRef.current !== role) {
-        pendingUploadRef.current = { role, file, jobId: jobIdRef.current };
-      }
-      return;
-    }
-
-    const preflight = computeUploadPreflight(role, file);
-    if (!preflight.ok) {
-      onErrorRef.current(preflight.error || '文件校验未通过');
-      return;
-    }
-    if (savingRecipeRef.current) {
-      pendingUploadRef.current = { role, file, jobId: jobIdRef.current };
-      return;
-    }
-
-    const confirmJobId = jobRef.current.id;
-    const replaceWarning = buildAssetReplaceConfirmMessage(jobRef.current, role, trimDirtyRef.current);
-    if (replaceWarning) {
-      const ok = await confirmDialog({
-        title: '替换素材确认',
-        message: replaceWarning,
-        confirmLabel: '确认替换',
-        cancelLabel: '取消',
-        danger: true,
-      });
-      if (
-        !ok ||
-        !mountedRef.current ||
-        jobIdRef.current !== confirmJobId ||
-        isLockedRef.current ||
-        uploadingLayerIdRef.current ||
-        uploadingBgmRef.current ||
-        cloningRef.current ||
-        startingRef.current ||
-        switchingModeRef.current
-      ) {
-        return;
-      }
-      if (uploadingRef.current) {
-        if (uploadingRef.current !== role) {
-          pendingUploadRef.current = { role, file, jobId: confirmJobId };
-        }
-        return;
-      }
-      if (savingRecipeRef.current) {
-        pendingUploadRef.current = { role, file, jobId: confirmJobId };
-        return;
-      }
-      const latestReplaceWarning = buildAssetReplaceConfirmMessage(jobRef.current, role, trimDirtyRef.current);
-      if (latestReplaceWarning && latestReplaceWarning !== replaceWarning) {
-        onErrorRef.current('任务状态已变更，请重新确认素材替换。');
-        return;
-      }
-    }
-
-    const jobIdAtStart = jobRef.current.id;
-    const controller = new AbortController();
-    uploadAbortRef.current = controller;
-    uploadingRef.current = role;
-    setUploading(role);
-    setUploadProgress(0);
-    onErrorRef.current('');
-
-    try {
-      const hadPlanOrDeliverables = Boolean(jobRef.current.plan || hasJobDeliverables(jobRef.current));
-      const flushed = await prepareForVideoReplace({
-        includeTrim: role !== 'ref_video' && !hadPlanOrDeliverables,
-      });
-      if (!mountedRef.current || controller.signal.aborted || jobIdRef.current !== jobIdAtStart) return;
-      if (!flushed) return;
-      if (role === 'ref_audio') {
-        previewSeqRef.current += 1;
-        setPreviewResultUrl(null);
-      }
-
-      const latestJob = jobRef.current;
-      let revision = simple ? latestJob.updatedAt : undefined;
-      if (simple && (latestJob.anchorStrategy !== 'source_edit' || latestJob.editTarget !== 'person')) {
-        const updated = await commitImmediate({
-          anchorStrategy: 'source_edit',
-          editTarget: 'person',
-          voiceMode: 'native_host',
-          selectionContext: selectionContext(latestJob),
-        });
-        if (!updated || !mountedRef.current || controller.signal.aborted || jobIdRef.current !== jobIdAtStart) return;
-        revision = updated.updatedAt;
-      }
-      const res = await api.uploadAsset(jobIdAtStart, role, file, {
-        revision,
-        onProgress: (pct) => {
-          if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
-            setUploadProgress(pct);
-          }
-        },
-        signal: controller.signal,
-      });
-      if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
-      if (res.job) {
-        if (role === 'ref_video' || (role === 'person_image' && hadPlanOrDeliverables && jobRef.current.anchorStrategy === 'source_edit')) {
-          resetTrimFromJob(res.job);
-        }
-        handleJobUpdatedSync(res.job);
-      }
-    } catch (e) {
-      if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
-      if (isAbortError(e)) {
-        onErrorRef.current('');
-      } else {
-        // Do NOT wipe unsaved local trim edits when upload fails
-        onErrorRef.current(e instanceof Error ? e.message : String(e));
-      }
-    } finally {
-      if (uploadAbortRef.current === controller) {
-        uploadAbortRef.current = null;
-      }
-      if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
-        uploadingRef.current = null;
-        setUploading(null);
-        setUploadProgress(0);
-        if (controller.signal.aborted) {
-          pendingUploadRef.current = null;
-        }
-      }
-    }
-  };
-  handleUploadLatestRef.current = handleUpload;
-
-  const flushPendingUpload = useCallback(() => {
-    if (isLockedRef.current) {
-      pendingUploadRef.current = null;
-      return;
-    }
-    if (
-      !mountedRef.current ||
-      uploadingRef.current ||
-      cloningRef.current ||
-      startingRef.current ||
-      switchingModeRef.current ||
-      savingRecipeRef.current ||
-      uploadingLayerIdRef.current ||
-      uploadingBgmRef.current
-    ) {
-      return;
-    }
-    const queued = pendingUploadRef.current;
-    if (!queued) return;
-    pendingUploadRef.current = null;
-    if (queued.jobId !== jobIdRef.current) return;
-    void handleUploadLatestRef.current(queued.role, queued.file);
-  }, []);
-
-  const handleCancelUpload = () => {
-    uploadAbortRef.current?.abort();
-  };
-
-  const handleConfirmApplyTrim = async () => {
-    if (controlsDisabled || isActionBusyRef()) return;
-    const jobIdAtStart = jobRef.current.id;
-    const warning = getTrimInvalidationWarning(jobRef.current, draft.trimStartSec, draft.trimEndSec);
-    if (warning) {
-      const ok = await confirmDialog({
-        title: '确认修改裁切区间？',
-        message: warning,
-        confirmLabel: '确认应用',
-        cancelLabel: '取消',
-        danger: true,
-      });
-      if (!ok || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || isActionBusyRef()) return;
-    }
-    await flushDraft(0, { includeTrim: true });
-  };
-
-  const handleClonePreview = async () => {
-    if (isLocked || isActionBusyRef() || !refAudioId) return;
-    const trimmedPreview = previewText.trim();
-    if (!trimmedPreview) {
-      onError('请输入自定义试听文本后再发起克隆试听。');
-      return;
-    }
-    const seq = ++previewSeqRef.current;
-    const audioIdAtStart = refAudioId;
-    const jobIdAtStart = job.id;
-    cloningRef.current = true;
-    setCloning(true);
-    onError('');
-    try {
-      const flushed = await flushDraft(0, { includeTrim: !hasExistingPlanOrResult });
-      if (!mountedRef.current || seq !== previewSeqRef.current || refAudioIdRef.current !== audioIdAtStart || jobIdRef.current !== jobIdAtStart) {
-        return;
-      }
-      if (!flushed) return;
-      const res = await api.previewVoiceClone(jobIdAtStart, {
-        previewText: trimmedPreview,
-        refAudioText: draft.refAudioText,
-        ttsModel: draft.models.tts,
-      });
-      if (!mountedRef.current || seq !== previewSeqRef.current || refAudioIdRef.current !== audioIdAtStart || jobIdRef.current !== jobIdAtStart) {
-        return;
-      }
-      setPreviewResultUrl(res.url);
-    } catch (e) {
-      if (mountedRef.current && seq === previewSeqRef.current && refAudioIdRef.current === audioIdAtStart && jobIdRef.current === jobIdAtStart) {
-        onErrorRef.current(e instanceof Error ? e.message : String(e));
-      }
-    } finally {
-      if (seq === previewSeqRef.current) {
-        cloningRef.current = false;
-      }
-      if (mountedRef.current && seq === previewSeqRef.current) {
-        setCloning(false);
-      }
-    }
-  };
-
-  const switchEditMode = async (
-    enable: boolean,
-    extra?: { editTarget?: EditTarget; preserveTrim?: boolean; recipe?: null },
-  ): Promise<boolean> => {
-    if (controlsDisabled || isActionBusyRef()) return false;
-    const current = jobRef.current;
-    const jobIdAtStart = current.id;
-    const anchorWarning = hasJobAnchorAsset(current) ? '现有定妆照也会永久删除。' : '';
-    const hasPlanOrResult = Boolean(current.plan || hasJobDeliverables(current));
-    if (hasPlanOrResult || anchorWarning) {
-      const ok = await confirmDialog({
-        title: '切换编辑模式？',
-        message: '切换原视频编辑模式' + EDIT_RESET_WARNING + anchorWarning + '确定继续吗？',
-        confirmLabel: '确认切换',
-        cancelLabel: '取消',
-        danger: true,
-      });
-      if (!ok || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || isActionBusyRef()) return false;
-    }
-    const modeSeq = ++modeSeqRef.current;
-    switchingModeRef.current = true;
-    setSwitchingMode(true);
-    try {
-      const updated = await commitImmediate(enable
-        ? {
-            anchorStrategy: 'source_edit',
-            voiceMode: 'native_host',
-            ...(extra?.editTarget ? { editTarget: extra.editTarget } : {}),
-            ...(extra?.recipe !== undefined ? { recipe: extra.recipe } : {}),
-          }
-        : {
-            anchorStrategy: 'faithful_bg',
-            ...(extra?.recipe !== undefined ? { recipe: extra.recipe } : {}),
-          });
-      if (updated && hasPlanOrResult && !extra?.preserveTrim) {
-        resetTrimFromJob(updated);
-      }
-      return Boolean(updated);
-    } finally {
-      if (modeSeqRef.current === modeSeq) {
-        switchingModeRef.current = false;
-      }
-      if (mountedRef.current && modeSeqRef.current === modeSeq) setSwitchingMode(false);
-    }
-  };
-
-  const selectEntryMode = async (mode: 'remake' | 'portrait') => {
-    if (controlsDisabled || isActionBusyRef() || savingDraft) return;
-    if (mode === 'remake') {
-      if (jobRef.current.anchorStrategy === 'source_edit' || jobRef.current.recipe) {
-        const ok = await switchEditMode(false, jobRef.current.recipe ? { recipe: null } : undefined);
-        if (ok) setSimple(false);
-        return;
-      }
-      setSimple(false);
-      return;
-    }
-    if (simple) return;
-    const current = jobRef.current;
-    const hasNonSinglePortraitRecipe = Boolean(
-      current.recipe &&
-        (current.recipe.layers.length !== 1 ||
-          current.recipe.layers[0]?.kind !== 'person_head' ||
-          Boolean(current.recipe.layers[0]?.instruction) ||
-          Boolean(current.recipe.layers[0]?.protectNote) ||
-          current.assets?.some((a) => a.role === 'layer_ref_image')),
-    );
-    const alreadyPortrait =
-      current.anchorStrategy === 'source_edit' &&
-      current.editTarget === 'person' &&
-      !hasNonSinglePortraitRecipe;
-    if (alreadyPortrait) {
-      const jobIdAtStart = current.id;
-      if (trimDirty && hasExistingPlanOrResult) {
-        const warning = getTrimInvalidationWarning(current, draft.trimStartSec, draft.trimEndSec);
-        if (warning) {
-          const ok = await confirmDialog({
-            title: '确认修改裁切区间？',
-            message: warning,
-            confirmLabel: '确认修改',
-            cancelLabel: '恢复原区间',
-            danger: true,
-          });
-          if (!mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || isActionBusyRef()) return;
-          if (!ok) {
-            resetTrimFromCurrentJob();
-            return;
-          }
-        }
-      }
-      if (isDirty || trimDirty) {
-        const flushed = await flushDraft(0, { includeTrim: true });
-        if (!flushed || !mountedRef.current) return;
-      }
-      setSimple(true);
-      return;
-    }
-    if (isDirty || (!hasExistingPlanOrResult && trimDirty)) {
-      const flushed = await flushDraft(0, { includeTrim: !hasExistingPlanOrResult });
-      if (!flushed || !mountedRef.current) return;
-    }
-    const ok = await switchEditMode(true, {
-      editTarget: 'person',
-      preserveTrim: true,
-      ...(current.recipe ? { recipe: null } : {}),
-    });
-    if (!ok || !mountedRef.current) return;
-    if (trimDirtyRef.current) {
-      const flushedTrim = await flushDraft(0, { includeTrim: true });
-      if (!flushedTrim || !mountedRef.current) return;
-    }
-    setSimple(true);
-  };
-
-  const changeTarget = async (editTarget: EditTarget) => {
-    if (controlsDisabled || isActionBusyRef() || editTarget === (jobRef.current.editTarget ?? 'auto')) return;
-    const current = jobRef.current;
-    const jobIdAtStart = current.id;
-    const hasPlanOrResult = Boolean(current.plan || hasJobDeliverables(current));
-    if (hasPlanOrResult) {
-      const ok = await confirmDialog({
-        title: '更改替换对象？',
-        message: '更改替换对象' + EDIT_RESET_WARNING + '确定继续吗？',
-        confirmLabel: '确认更改',
-        cancelLabel: '取消',
-        danger: true,
-      });
-      if (!ok || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || isActionBusyRef()) return;
-    }
-    const modeSeq = ++modeSeqRef.current;
-    switchingModeRef.current = true;
-    setSwitchingMode(true);
-    try {
-      const updated = await commitImmediate({ editTarget });
-      if (updated && hasPlanOrResult) {
-        resetTrimFromJob(updated);
-      }
-    } finally {
-      if (modeSeqRef.current === modeSeq) {
-        switchingModeRef.current = false;
-      }
-      if (mountedRef.current && modeSeqRef.current === modeSeq) setSwitchingMode(false);
-    }
-  };
-
-  const changeBox = async (editBox: EditBox | null) => {
-    if (controlsDisabled || isActionBusyRef() || savingDraft || trimDirty) return;
-    const current = jobRef.current;
-    const jobIdAtStart = current.id;
-    const expectedContext = selectionContext(current);
-    if (current.plan || hasJobDeliverables(current)) {
-      const ok = await confirmDialog({
-        title: editBox ? '保存框选？' : '清除框选？',
-        message: (editBox ? '保存框选' : '清除框选') + EDIT_RESET_WARNING + '确定继续吗？',
-        confirmLabel: editBox ? '保存框选' : '清除框选',
-        cancelLabel: '取消',
-        danger: true,
-      });
-      if (!ok || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || isActionBusyRef()) return;
-      if (selectionContext(jobRef.current) !== expectedContext) {
-        onErrorRef.current('选段或编辑状态已变更，请重新框选后再保存。');
-        return false;
-      }
-    }
-    const modeSeq = ++modeSeqRef.current;
-    switchingModeRef.current = true;
-    setSwitchingMode(true);
-    try {
-      return Boolean(await commitImmediate({ editBox, selectionContext: expectedContext }));
-    } finally {
-      if (modeSeqRef.current === modeSeq) {
-        switchingModeRef.current = false;
-      }
-      if (mountedRef.current && modeSeqRef.current === modeSeq) setSwitchingMode(false);
-    }
-  };
-
-  const rewriteModel = draft.models.llm.trim() || config?.defaults.llm || '';
-  const rewriteKey = JSON.stringify([job.id, config?.baseUrl, rewriteModel]);
-  const useRewrite = !sourceEdit && !!config?.hasApiKey && !!config.baseUrl && !!rewriteModel && rewriteApproval === rewriteKey;
-  const handleStartAnalyze = async (portraitEdit = false, direction?: Direction) => {
-    if (controlsDisabled || isActionBusyRef() || confirmingAnalyzeRef.current || editError) return;
-    const current = jobRef.current;
-    const jobIdAtStart = current.id;
-    if (direction?.vision && (
-      trimDirtyRef.current ||
-      direction.vision.start !== current.trimStartSec ||
-      direction.vision.end !== current.trimEndSec
-    )) {
-      onError('选段已变化，请先确认新选段并重新勾选付费视觉分析后再启动。');
-      return;
-    }
-    const hasPlanOrResult = Boolean(current.plan || hasJobDeliverables(current));
-    const trimWarning = trimDirtyRef.current ? getTrimInvalidationWarning(current, draft.trimStartSec, draft.trimEndSec) : null;
-    const changingTarget = portraitEdit && current.editTarget !== 'person' && hasPlanOrResult;
-    const warning = changingTarget ? '一键换人会更改替换对象，' + EDIT_RESET_WARNING + '确定继续吗？'
-      : trimWarning ?? getReanalyzeWarning(current);
-    const analyzeSeq = ++analyzeSeqRef.current;
-    if (warning) {
-      confirmingAnalyzeRef.current = true;
-      let ok = false;
-      try {
-        ok = await confirmDialog({
-          title: '确认重新分析？',
-          message: warning,
-          confirmLabel: '确认继续',
-          cancelLabel: '取消',
-          danger: true,
-        });
-      } finally {
-        if (analyzeSeqRef.current === analyzeSeq) {
-          confirmingAnalyzeRef.current = false;
-        }
-      }
-      if (!ok || analyzeSeqRef.current !== analyzeSeq || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || isActionBusyRef()) return;
-      if (direction?.vision && (
-        trimDirtyRef.current ||
-        direction.vision.start !== jobRef.current.trimStartSec ||
-        direction.vision.end !== jobRef.current.trimEndSec
-      )) {
-        onErrorRef.current('选段已变化，请先确认新选段并重新勾选付费视觉分析后再启动。');
-        return;
-      }
-    }
-    startingRef.current = true;
-    setStarting(true);
-    onError('');
-    try {
-      const flushed = await flushDraft(0, { includeTrim: true });
-      if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
-      if (!flushed) return;
-      const latestJob = jobRef.current;
-      if (direction) {
-        const saved = await commitImmediate({
-          anchorStrategy: 'source_edit',
-          voiceMode: 'native_host',
-          selectionContext: selectionContext(latestJob),
-          editTarget: 'person',
-          ...(direction.video && { models: direction.video }),
-        });
-        if (!saved || !mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
-        if (direction.vision && (direction.vision.start !== saved.trimStartSec || direction.vision.end !== saved.trimEndSec)) {
-          onError('选段已变化，请重新确认付费视觉分析后再启动。');
-          return;
-        }
-        const result = await api.startAnalyze(jobIdAtStart, undefined, true, {
-          context: selectionContext(saved),
-          confirmVision: direction.vision && { ...direction.vision, updatedAt: saved.updatedAt },
-        });
-        if (mountedRef.current && jobIdRef.current === jobIdAtStart) handleJobUpdatedSync(result.job);
-        return;
-      }
-      const recommendedVideo = defaultVideoModel(models);
-      const needsDefaultVideo =
-        !draft.models.video.trim() && !config?.defaults.video.trim() && Boolean(recommendedVideo);
-      if (needsDefaultVideo || (portraitEdit && latestJob.editTarget !== 'person')) {
-        const nextRes = recommendedVideo
-          ? pickSupportedVideoResolution(models.meta?.[recommendedVideo], draft.models.videoResolution)
-          : draft.models.videoResolution;
-        const updated = await commitImmediate({
-          ...(portraitEdit && latestJob.editTarget !== 'person' ? { editTarget: 'person' as const } : {}),
-          ...(needsDefaultVideo && recommendedVideo
-            ? {
-                models: {
-                  video: recommendedVideo,
-                  ...(nextRes !== draft.models.videoResolution ? { videoResolution: nextRes } : {}),
-                },
-              }
-            : {}),
-        });
-        if (!updated || !mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
-      }
-      const res = await api.startAnalyze(jobIdAtStart, useRewrite ? rewriteModel : undefined, portraitEdit || undefined);
-      setRewriteApproval('');
-      if (!mountedRef.current || jobIdRef.current !== jobIdAtStart) return;
-      if (res.job) handleJobUpdatedSync(res.job);
-    } catch (e) {
-      if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
-        onErrorRef.current(e instanceof Error ? e.message : String(e));
-      }
-    } finally {
-      if (analyzeSeqRef.current === analyzeSeq) {
-        startingRef.current = false;
-      }
-      if (mountedRef.current && jobIdRef.current === jobIdAtStart && analyzeSeqRef.current === analyzeSeq) {
-        setStarting(false);
-      }
-    }
-  };
-
-  const preflightErrors: string[] = [];
-  if (config) {
-    if (!config.tools.cliBuilt) {
-      preflightErrors.push('Popost CLI 未构建（请先在仓库根目录执行 npm run build:skill）');
-    }
-    if (!config.tools.ffmpeg) {
-      preflightErrors.push('未检测到 FFmpeg（请安装 FFmpeg 并加入 PATH）');
-    }
-  }
-
-  const maxDur = job.refVideoDurationSec && job.refVideoDurationSec > 0 ? job.refVideoDurationSec : 60;
-  const isShortVideo = job.refVideoDurationSec !== null && job.refVideoDurationSec > 0 && job.refVideoDurationSec < 3;
-  const minGap = maxDur >= 3 ? 3 : Math.max(0.5, Number((maxDur / 2).toFixed(1)));
-  const startMax = Math.max(0, Number((maxDur - minGap).toFixed(1)));
-  const clampedStart = Math.max(0, Math.min(draft.trimStartSec, startMax));
-  const endMin = Math.min(maxDur, Number((clampedStart + minGap).toFixed(1)));
-  const clampedEnd = Math.max(endMin, Math.min(draft.trimEndSec, maxDur));
-  const clipSec = Number(Math.max(0, clampedEnd - clampedStart).toFixed(6));
+  const preflightErrors = getStep1PreflightErrors(config);
+  const trimBounds = computeStep1TrimBounds(job, draft.trimStartSec, draft.trimEndSec);
+  const { maxDur, minGap, startMax, clampedStart, endMin, clampedEnd, clipSec } = trimBounds;
 
   const planMeta = job.plan as PlanWithMeta | null;
   const maxClipSec = planMeta?.maxClipSec ?? 15;
@@ -895,8 +333,6 @@ export function Step1Inputs({
   const exceedsMaxClip = clipSec > maxTotalSec;
   const missingCloneAudio = job.voiceMode === 'clone_narration' && !refAudio;
   const editRangeInvalid = sourceEdit && (clipSec < 4 || exceedsMaxClip);
-  const uploadBusy = Boolean(uploading);
-  const controlsDisabled = isLocked || uploadBusy || cloning || starting || switchingMode;
   const {
     activeRecipe,
     uploadingLayerId,
@@ -1001,6 +437,7 @@ export function Step1Inputs({
       : sourceEdit && !hasAnyEditRef
         ? '请上传人物或商品目标图'
         : null;
+  editErrorRef.current = editError;
   const analyzeBlocked = preflightErrors.length > 0 || !refVideo || missingCloneAudio ||
     exceedsMaxClip || controlsDisabled || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm || Boolean(editError);
   const recommendedVideo = defaultVideoModel(models);
@@ -1061,44 +498,6 @@ export function Step1Inputs({
   const audioUploadDisabled = controlsDisabled || Boolean(uploadingLayerId) || uploadingBgm;
   const personThumbSrc = personImage ? withCacheBuster(personImage.url, personImage.createdAt) : undefined;
   const refAudioSrc = refAudio ? withCacheBuster(refAudio.url, refAudio.createdAt) : undefined;
-  const uploadDropHandlers = (role: 'ref_video' | 'person_image' | 'ref_audio', disabled: boolean) => ({
-    onDragOver: (e: React.DragEvent<HTMLButtonElement>) => {
-      if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return;
-      e.preventDefault();
-      if (!disabled && dragOverRole !== role) setDragOverRole(role);
-    },
-    onDragLeave: (e: React.DragEvent<HTMLButtonElement>) => {
-      if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-      if (dragOverRole === role) setDragOverRole(null);
-    },
-    onDrop: (e: React.DragEvent<HTMLButtonElement>) => {
-      if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return;
-      e.preventDefault();
-      setDragOverRole(null);
-      if (disabled) return;
-      const file = e.dataTransfer?.files?.[0];
-      if (file) void handleUpload(role, file);
-    },
-  });
-  const setStartFromPlayer = () => {
-    const t = trimPlayer.current?.currentTime;
-    if (typeof t !== 'number' || !Number.isFinite(t)) return;
-    const start = Math.max(0, Math.min(Number(t.toFixed(1)), startMax));
-    const end = Math.min(maxDur, Math.max(Number((start + minGap).toFixed(1)), clampedEnd));
-    setTrimRange(start, end);
-  };
-  const setEndFromPlayer = () => {
-    const t = trimPlayer.current?.currentTime;
-    if (typeof t !== 'number' || !Number.isFinite(t)) return;
-    const end = Math.max(endMin, Math.min(Number(t.toFixed(1)), maxDur));
-    setTrimRange(clampedStart, end);
-  };
-  const seekTrim = (time: number) => {
-    const player = trimPlayer.current;
-    if (!player) return;
-    player.pause();
-    player.currentTime = time;
-  };
   const trimPendingConfirm = trimDirty && hasExistingPlanOrResult;
   const activeScenarioPreset = simple
     ? 'portrait_swap'
@@ -1298,325 +697,39 @@ export function Step1Inputs({
         </div>
       )}
 
-      <div className="wb-card">
-        <div className="wb-card-title">
-          <span>
-            {activeScenarioPreset === 'overseas_dub'
-              ? '1. 上传原视频 & 选择翻译换声区间'
-              : sourceEdit
-                ? '1. 上传原视频，选择编辑区间'
-                : '1. 上传爆款参考视频 & 选择复刻区间'}
-          </span>
-          <div className="wb-row">
-            {(savingDraft || isDirty) && (
-              <span className="wb-badge wb-badge-muted">
-                {savingDraft ? '保存中...' : trimPendingConfirm ? '裁切待确认' : '草稿待同步'}
-              </span>
-            )}
-            {refVideo && <span className="wb-badge wb-badge-ok">已上传 · {refVideo.filename}</span>}
-          </div>
-        </div>
-        {config && (!config.hasApiKey || !config.baseUrl) &&
-          <span className="wb-muted">可先本地拆解。生成前请在右上角配置模型与密钥。</span>}
-        <input
-          id="step1-upload-video"
-          name="refVideoFile"
-          ref={videoRef}
-          type="file"
-          accept={VIDEO_ACCEPT}
-          disabled={videoUploadDisabled}
-          style={{ display: 'none' }}
-          onChange={(e) => {
-            void handleUpload('ref_video', e.target.files?.[0]);
-            e.target.value = '';
-          }}
-        />
-        <button
-          type="button"
-          className={`wb-upload-box${videoUploadDisabled ? ' disabled' : ''}${dragOverRole === 'ref_video' ? ' wb-upload-dragover' : ''}`}
-          disabled={videoUploadDisabled}
-          {...uploadDropHandlers('ref_video', videoUploadDisabled)}
-          onClick={() => videoRef.current?.click()}
-        >
-          <strong>
-            {uploading === 'ref_video'
-              ? `正在上传参考视频 (${uploadProgress}%)...`
-              : refVideo
-                ? `点击替换：${refVideo.filename}`
-                : sourceEdit
-                  ? '点击或拖拽选择要编辑的原视频 (MP4/MOV/WebM/MKV/M4V，≤ 500 MB)'
-                  : '点击或拖拽选择本地爆款参考视频 (MP4/MOV/WebM/MKV/M4V，≤ 500 MB)'}
-          </strong>
-          <span className="wb-muted">
-            {job.refVideoDurationSec
-              ? `视频总长 ${job.refVideoDurationSec.toFixed(1)} 秒，单段 ≤ ${maxClipSec} 秒，成片上限 ${maxTotalSec} 秒`
-              : sourceEdit
-                ? job.recipe
-                  ? '支持 4–60 秒原视频编辑（超过 15 秒在步骤②自动分段），保留原声与背景，本地预分析免费'
-                  : '支持 4–15 秒原视频整段直编，保留原声与背景，本地预分析免费'
-                : '支持本地拆解与字幕/口播识别，全在本地免费完成，确认方案与费用后再生成'}
-          </span>
-        </button>
-
-        {uploading && (
-          <div className="wb-row" style={{ gap: 10 }}>
-            <div className="wb-progress-track" style={{ flex: 1 }} aria-label="上传进度">
-              <div className="wb-progress-fill" style={{ width: `${uploadProgress}%` }} />
-            </div>
-            <span className="wb-muted" style={{ fontFamily: 'var(--font-mono)', minWidth: 38, textAlign: 'right' }}>
-              {uploading === 'ref_video' && uploadProgress === 100 ? '校验视频中…' : uploadProgress + '%'}
-            </span>
-            <button type="button" className="wb-btn wb-btn-sm wb-btn-danger" onClick={handleCancelUpload}>
-              取消上传
-            </button>
-          </div>
-        )}
-
-        {refVideo && <>
-          <div className="wb-trim-player">
-            <video key={refVideo.id} ref={trimPlayer} controls playsInline preload="metadata"
-              aria-label="裁切区间预览" src={withCacheBuster(refVideo.url, refVideo.createdAt)}
-              onLoadedMetadata={e => { e.currentTarget.currentTime = clampedStart; }}
-              onPlay={e => {
-                const player = e.currentTarget;
-                if (player.currentTime < clampedStart || player.currentTime >= clampedEnd) player.currentTime = clampedStart;
-              }}
-              onTimeUpdate={e => {
-                const player = e.currentTarget;
-                if (!player.paused && player.currentTime >= clampedEnd) player.pause();
-              }} />
-            <div className="wb-row">
-              <strong>{clampedStart.toFixed(1)} – {clampedEnd.toFixed(1)} 秒</strong>
-              <span className="wb-muted">原片 {job.refVideoDurationSec?.toFixed(1) ?? '未知'} 秒</span>
-              <button type="button" className="wb-btn wb-btn-sm" onClick={() => {
-                seekTrim(clampedStart);
-                void trimPlayer.current?.play().catch(() => onError('浏览器无法播放该片段，请使用兼容的 MP4 文件。'));
-              }}>预览选段</button>
-              <button type="button" className="wb-btn wb-btn-sm" disabled={controlsDisabled} onClick={setStartFromPlayer}>
-                设为起点
-              </button>
-              <button type="button" className="wb-btn wb-btn-sm" disabled={controlsDisabled} onClick={setEndFromPlayer}>
-                设为终点
-              </button>
-              {!!job.refVideoDurationSec && maxDur <= maxTotalSec && (
-                <button type="button" className="wb-btn wb-btn-sm" disabled={controlsDisabled}
-                  onClick={() => { setTrimRange(0, maxDur); seekTrim(0); }}>选择整段</button>
-              )}
-            </div>
-          </div>
-        <div className="wb-grid-2">
-          <div className="wb-field">
-            <div className="wb-row" style={{ justifyContent: 'space-between' }}>
-              <label className="wb-label" htmlFor="step1-trim-start">
-                起始时间（秒）
-              </label>
-              <input
-                id="step1-trim-start-num"
-                name="trimStartSecNum"
-                type="number"
-                className="wb-input wb-trim-num"
-                aria-label="起始时间数值"
-                min={0}
-                max={startMax}
-                step={0.1}
-                value={trimNumDrafts.start ?? String(Number(clampedStart.toFixed(1)))}
-                disabled={controlsDisabled}
-                onFocus={() => onFieldFocus('trimStartSec')}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setTrimNumDrafts((prev) => ({ ...prev, start: raw }));
-                }}
-                onBlur={(e) => {
-                  const hadDraft = trimNumDrafts.start !== undefined;
-                  const raw = e.target.value;
-                  setTrimNumDrafts((prev) => ({ ...prev, start: undefined }));
-                  if (hadDraft && raw.trim() !== '') {
-                    const val = Number(raw);
-                    if (Number.isFinite(val)) {
-                      const start = Math.max(0, Math.min(val, startMax));
-                      const end = Math.min(maxDur, Math.max(Number((start + minGap).toFixed(1)), clampedEnd));
-                      if (Math.abs(start - clampedStart) > 0.001 || Math.abs(end - clampedEnd) > 0.001) {
-                        setTrimRange(start, end);
-                      }
-                    }
-                  }
-                  onFieldBlur('trimStartSec');
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    e.currentTarget.blur();
-                  }
-                }}
-              />
-            </div>
-            <input
-              id="step1-trim-start"
-              name="trimStartSec"
-              type="range"
-              min={0}
-              max={maxDur}
-              step={0.1}
-              value={clampedStart}
-              disabled={controlsDisabled}
-              onFocus={() => onFieldFocus('trimStartSec')}
-              onBlur={() => {
-                endTrimDrag();
-                onFieldBlur('trimStartSec');
-              }}
-              onPointerDown={beginTrimDrag}
-              onPointerUp={endTrimDrag}
-              onPointerCancel={endTrimDrag}
-              onTouchStart={beginTrimDrag}
-              onTouchEnd={endTrimDrag}
-              onTouchCancel={endTrimDrag}
-              onChange={(e) => {
-                const start = Math.max(0, Math.min(Number(e.target.value), startMax));
-                const end = Math.min(maxDur, Math.max(Number((start + minGap).toFixed(1)), clampedEnd));
-                setTrimRange(start, end);
-                seekTrim(start);
-              }}
-            />
-          </div>
-          <div className="wb-field">
-            <div className="wb-row" style={{ justifyContent: 'space-between' }}>
-              <label className="wb-label" htmlFor="step1-trim-end">
-                结束时间（秒 · 片段 {clipSec.toFixed(1)}s）
-              </label>
-              <input
-                id="step1-trim-end-num"
-                name="trimEndSecNum"
-                type="number"
-                className="wb-input wb-trim-num"
-                aria-label="结束时间数值"
-                min={endMin}
-                max={maxDur}
-                step={0.1}
-                value={trimNumDrafts.end ?? String(Number(clampedEnd.toFixed(1)))}
-                disabled={controlsDisabled}
-                onFocus={() => onFieldFocus('trimEndSec')}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setTrimNumDrafts((prev) => ({ ...prev, end: raw }));
-                }}
-                onBlur={(e) => {
-                  const hadDraft = trimNumDrafts.end !== undefined;
-                  const raw = e.target.value;
-                  setTrimNumDrafts((prev) => ({ ...prev, end: undefined }));
-                  if (hadDraft && raw.trim() !== '') {
-                    const val = Number(raw);
-                    if (Number.isFinite(val)) {
-                      const end = Math.max(endMin, Math.min(val, maxDur));
-                      if (Math.abs(end - clampedEnd) > 0.001) {
-                        setTrimRange(clampedStart, end);
-                      }
-                    }
-                  }
-                  onFieldBlur('trimEndSec');
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    e.currentTarget.blur();
-                  }
-                }}
-              />
-            </div>
-            <input
-              id="step1-trim-end"
-              name="trimEndSec"
-              type="range"
-              min={0}
-              max={maxDur}
-              step={0.1}
-              value={clampedEnd}
-              disabled={controlsDisabled}
-              onFocus={() => onFieldFocus('trimEndSec')}
-              onBlur={() => {
-                endTrimDrag();
-                onFieldBlur('trimEndSec');
-              }}
-              onPointerDown={beginTrimDrag}
-              onPointerUp={endTrimDrag}
-              onPointerCancel={endTrimDrag}
-              onTouchStart={beginTrimDrag}
-              onTouchEnd={endTrimDrag}
-              onTouchCancel={endTrimDrag}
-              onChange={(e) => {
-                const end = Math.max(endMin, Math.min(Number(e.target.value), maxDur));
-                setTrimRange(clampedStart, end);
-                seekTrim(Math.max(clampedStart, end - 0.04));
-              }}
-            />
-          </div>
-        </div>
-
-        </>}
-        {!sourceEdit && isShortVideo && (
-          <div className="wb-alert-warn" role="status">
-            当前视频时长 {job.refVideoDurationSec!.toFixed(1)}s，最小裁切长度 3.0s，后端将自动扩展。
-          </div>
-        )}
-
-        {trimPendingConfirm && (
-          <div className="wb-alert-warn wb-alert-dismissible" role="status">
-            <div style={{ flex: 1, minWidth: 220 }}>
-              <span>
-                {sourceEdit ? '修改裁切区间' + EDIT_RESET_WARNING : hasJobDeliverables(job)
-                  ? '当前任务已有成片或 Studio 导出，修改裁切区间将关闭 Studio、清空方案与预估费用，并永久删除定妆照、成片及工程文件，任务回退至草稿并需重新拆解。'
-                  : `当前任务已有拆解方案${hasJobAnchorAsset(job) ? '与定妆照' : ''}，修改裁切区间将关闭 Studio、清空方案与预估费用，并永久删除已有工程文件，任务回退至草稿并需重新拆解。`}
-              </span>
-              {!sourceEdit && (
-                <details className="wb-tech-details">
-                  <summary>技术详情</summary>
-                  <code>
-                    {hasJobDeliverables(job)
-                      ? '清理范围：final.mp4、project/.studio/exports、project/out.mp4、project/（含 ref/、template/、generated/）及 inputs/ref-clip.*'
-                      : '清理范围：project/（含定妆照、ref/、template/、generated/）及 inputs/ref-clip.*'}
-                  </code>
-                </details>
-              )}
-            </div>
-            <div className="wb-row">
-              <button
-                type="button"
-                className="wb-btn wb-btn-sm"
-                disabled={controlsDisabled}
-                onClick={resetTrimFromCurrentJob}
-              >
-                恢复原区间
-              </button>
-              <button
-                type="button"
-                className="wb-btn wb-btn-sm wb-btn-primary"
-                disabled={controlsDisabled}
-                onClick={() => void handleConfirmApplyTrim()}
-              >
-                确认应用新区间
-              </button>
-            </div>
-          </div>
-        )}
-
-        {!refVideo ? null : sourceEdit ? (
-          <div className={editRangeInvalid ? 'wb-alert-err' : 'wb-muted'} role="status">
-            已选 {clipSec.toFixed(1)}s。{editRangeInvalid ? editError : job.recipe ? '支持 4–60 秒（超过 15 秒在步骤②按切点自动分段混合编排）。独立分层时每层各发一次请求。' : '支持 4–15 秒，按整段编辑。独立分层时每层各发一次请求。'}
-          </div>
-        ) : exceedsMaxClip ? (
-          <div className="wb-alert-err" role="alert">
-            当前选取片段长达 {clipSec.toFixed(1)}s，超过成片时长上限 {maxTotalSec}s，请缩短区间。
-          </div>
-        ) : willAutoSegment ? (
-          <div className="wb-alert-warn" role="status">
-            当前选取片段 {clipSec.toFixed(1)}s，将拆为多段素材（每段 ≤ {maxClipSec}s）。生成前请在步骤②核对各段费用。
-            {job.voiceMode === 'native_host' && ' 提示：长视频建议优先使用克隆旁白模式以保持音色一致。'}
-          </div>
-        ) : (
-          <div className="wb-muted">
-            当前 {clipSec.toFixed(1)}s。识别到多个镜头时将逐镜生成，素材请求时长之和可能超过成片时长。
-          </div>
-        )}
-      </div>
+      <Step1SourceCard
+        job={job}
+        activeScenarioPreset={activeScenarioPreset}
+        sourceEdit={sourceEdit}
+        refVideo={refVideo}
+        savingDraft={savingDraft}
+        isDirty={isDirty}
+        trimPendingConfirm={trimPendingConfirm}
+        uploading={uploading}
+        uploadProgress={uploadProgress}
+        dragOverRole={dragOverRole}
+        videoUploadDisabled={videoUploadDisabled}
+        controlsDisabled={controlsDisabled}
+        trimBounds={trimBounds}
+        maxClipSec={maxClipSec}
+        maxTotalSec={maxTotalSec}
+        editRangeInvalid={editRangeInvalid}
+        editError={editError}
+        exceedsMaxClip={exceedsMaxClip}
+        willAutoSegment={willAutoSegment}
+        config={config}
+        onUpload={handleUpload}
+        onCancelUpload={handleCancelUpload}
+        uploadDropHandlers={uploadDropHandlers}
+        onFieldFocus={onFieldFocus}
+        onFieldBlur={onFieldBlur}
+        setTrimRange={setTrimRange}
+        beginTrimDrag={beginTrimDrag}
+        endTrimDrag={endTrimDrag}
+        onResetTrim={resetTrimFromCurrentJob}
+        onConfirmApplyTrim={handleConfirmApplyTrim}
+        onError={onError}
+      />
 
       {sourceEdit && (
         <>
@@ -1846,31 +959,7 @@ export function Step1Inputs({
               className="wb-select"
               value={job.anchorStrategy}
               disabled={controlsDisabled}
-              onChange={(e) => {
-                const nextStrategy = e.target.value as AnchorStrategy;
-                const jobIdAtStart = jobRef.current.id;
-                const seq = ++strategySelectSeqRef.current;
-                const warning = getAnchorStrategyBoundaryConfirmMessage(
-                  jobRef.current.anchorStrategy,
-                  nextStrategy,
-                  jobRef.current,
-                );
-                void (async () => {
-                  if (warning) {
-                    const ok = await confirmDialog({
-                      title: '切换定妆照保真策略？',
-                      message: warning,
-                      confirmLabel: '确认切换',
-                      cancelLabel: '取消',
-                      danger: true,
-                    });
-                    if (!ok || seq !== strategySelectSeqRef.current || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || isActionBusyRef() || jobRef.current.anchorStrategy === 'source_edit') return;
-                  } else if (seq !== strategySelectSeqRef.current || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || isActionBusyRef() || jobRef.current.anchorStrategy === 'source_edit') {
-                    return;
-                  }
-                  await commitImmediate({ anchorStrategy: nextStrategy });
-                })();
-              }}
+              onChange={(e) => changeAnchorStrategy(e.target.value as AnchorStrategy)}
             >
               <option value="faithful_bg">保留人物特征，更换背景</option>
               <option value="creative">创意重绘（自由适配场景光影与造型）</option>
