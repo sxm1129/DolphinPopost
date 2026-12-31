@@ -72,6 +72,17 @@ import {
 } from './compliance.ts';
 import { editConflict } from './edit-intent.ts';
 import { deriveJobFromOutput, JobRelayError } from './job-relay.ts';
+import { deriveHookVariants } from './hook-variants.ts';
+import {
+  collectPopostLinkSecrets,
+  detectPopostLinkAuth,
+  extractAndValidateSocialUrl,
+  extractPostBundleTopic,
+  normalizePopostAuthEnv,
+  resolveParsedVideoFile,
+  runPopostLinkCli,
+  scrubLinkSecrets,
+} from './popost-link.ts';
 import { selectedBox } from './instance-track.ts';
 import {
   MAX_SINGLE_CLIP_SEC,
@@ -160,6 +171,8 @@ const MAX_PREVIEW_TEXT_LEN = 1000;
 const MAX_MODEL_NAME_LEN = 200;
 const DEFAULT_JOB_TITLE = '新爆款视频复刻';
 const PROBE_TIMEOUT_MS = 30_000;
+const LINK_QUOTE_TIMEOUT_MS = 20_000;
+const LINK_PARSE_TIMEOUT_MS = 180_000;
 const DRAFT_EXPORT_TIMEOUT_MS = 10 * 60_000;
 const SAFE_JOB_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const DRAFT_REQUEST_ID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -659,24 +672,94 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
       // --- Health & Config ---
       if (method === 'GET' && pathname === '/api/health') {
         const pub = deps.configStore.getPublic();
+        const resolved = deps.configStore.getResolved();
+        const popostLink = detectPopostLinkAuth(normalizePopostAuthEnv(deps.configStore.getEnv()), resolved.tools.cliPath);
         sendJson(res, 200, {
           ok: true,
           queue: deps.queue.stats(),
-          config: { ...pub, budgetSummary: deps.db.getBudgetSummary(pub.budget) },
+          config: { ...pub, popostLink, budgetSummary: deps.db.getBudgetSummary(pub.budget) },
         });
         return;
       }
 
       if (method === 'GET' && pathname === '/api/config') {
         const pub = deps.configStore.getPublic();
-        sendJson(res, 200, { ...pub, budgetSummary: deps.db.getBudgetSummary(pub.budget) });
+        const resolved = deps.configStore.getResolved();
+        const popostLink = detectPopostLinkAuth(normalizePopostAuthEnv(deps.configStore.getEnv()), resolved.tools.cliPath);
+        sendJson(res, 200, { ...pub, popostLink, budgetSummary: deps.db.getBudgetSummary(pub.budget) });
         return;
       }
 
       if (method === 'PUT' && pathname === '/api/config') {
         const body = await readJsonBody<ConfigUpdatePatch>(req);
         const updated = deps.configStore.update(body);
-        sendJson(res, 200, { ...updated, budgetSummary: deps.db.getBudgetSummary(updated.budget) });
+        const resolved = deps.configStore.getResolved();
+        const popostLink = detectPopostLinkAuth(normalizePopostAuthEnv(deps.configStore.getEnv()), resolved.tools.cliPath);
+        sendJson(res, 200, { ...updated, popostLink, budgetSummary: deps.db.getBudgetSummary(updated.budget) });
+        return;
+      }
+
+      // --- Optional Popost Link Parse Bridge (public OpenAPI, zero secret exposure) ---
+      if (method === 'GET' && pathname === '/api/popost-link/status') {
+        const resolved = deps.configStore.getResolved();
+        sendJson(res, 200, detectPopostLinkAuth(normalizePopostAuthEnv(deps.configStore.getEnv()), resolved.tools.cliPath));
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/popost-link/quote') {
+        const resolved = deps.configStore.getResolved();
+        const linkEnv = normalizePopostAuthEnv(deps.configStore.getEnv());
+        const auth = detectPopostLinkAuth(linkEnv, resolved.tools.cliPath);
+        if (!auth.connected) {
+          sendJson(res, 409, { error: '未检测到可选的 POPOST_API_KEY 或 popost auth 登录态，请直接使用本地视频与文案兜底。' });
+          return;
+        }
+        if (!auth.cliBuilt) {
+          sendJson(res, 400, { error: 'Popost CLI 尚未构建，请先在仓库根目录运行 npm run build:skill' });
+          return;
+        }
+        const reqController = new AbortController();
+        const onClose = () => {
+          if (!res.writableEnded) reqController.abort();
+        };
+        res.once('close', onClose);
+        try {
+          const cliRun = await runPopostLinkCli({
+            cliPath: resolved.tools.cliPath,
+            args: ['link', 'quote'],
+            cwd: resolved.workbenchHome,
+            env: linkEnv,
+            ffmpegBin: resolved.tools.ffmpegBin,
+            signal: reqController.signal,
+            timeoutMs: LINK_QUOTE_TIMEOUT_MS,
+          });
+          if (reqController.signal.aborted) return;
+          if (cliRun.timedOut) throw new HttpError(504, '查询链接解析价格超时，请稍后重试。');
+          const secrets = collectPopostLinkSecrets(linkEnv, resolved.workbenchHome);
+          const parsed = parseLastJsonObject<Record<string, unknown>>(cliRun.stdout);
+          if (cliRun.code !== 0 || parsed?.ok !== true) {
+            const rawErr =
+              (typeof parsed?.error === 'string' && parsed.error.trim()) ||
+              cliRun.stderr.trim() ||
+              '查询链接解析价格失败。';
+            const cleanErr = scrubLinkSecrets(rawErr, secrets).slice(0, 400);
+            sendJson(res, cliRun.code === 2 ? 400 : 502, {
+              ok: false,
+              charged: false,
+              ...(typeof parsed?.code === 'string' ? { code: parsed.code } : {}),
+              error: cleanErr,
+            });
+            return;
+          }
+          sendJson(res, 200, {
+            ok: true,
+            charged: false,
+            ...(parsed.linkParse && typeof parsed.linkParse === 'object' ? { linkParse: parsed.linkParse } : {}),
+            ...(typeof parsed.next === 'string' ? { next: scrubLinkSecrets(parsed.next, secrets).slice(0, 300) } : {}),
+          });
+        } finally {
+          res.removeListener('close', onClose);
+        }
         return;
       }
 
@@ -2612,6 +2695,277 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                 throw new HttpError(err.status, err.message);
               }
               throw err;
+            }
+          });
+          return;
+        }
+
+        if (method === 'POST' && sub === 'derive-hooks') {
+          await withJobOp(jobId, async (op) => {
+            const body = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
+            const currentJob = requireLiveEditableJob(jobId, op);
+            const resolved = deps.configStore.getResolved();
+            if (!Array.isArray(body.variants)) {
+              throw new HttpError(400, 'Invalid variants (expected array of 1-8 hook variants)');
+            }
+            if (body.hookEndSec !== undefined && (typeof body.hookEndSec !== 'number' || !Number.isFinite(body.hookEndSec))) {
+              throw new HttpError(400, 'Invalid hookEndSec (expected finite number)');
+            }
+            if (body.hookPolicy !== undefined && body.hookPolicy !== 'local_edit' && body.hookPolicy !== 'ai_reshoot') {
+              throw new HttpError(400, 'Invalid hookPolicy (expected local_edit | ai_reshoot)');
+            }
+            if (
+              body.lockTailMode !== undefined &&
+              body.lockTailMode !== 'auto' &&
+              body.lockTailMode !== 'cached_hybrid' &&
+              body.lockTailMode !== 'keep_original'
+            ) {
+              throw new HttpError(400, 'Invalid lockTailMode (expected auto | cached_hybrid | keep_original)');
+            }
+            if (body.preset !== undefined && typeof body.preset !== 'string') {
+              throw new HttpError(400, 'Invalid preset (expected string)');
+            }
+            try {
+              const result = deriveHookVariants({
+                parentJob: currentJob,
+                db: deps.db,
+                jobsDir: resolved.jobsDir,
+                config: resolved,
+                variants: body.variants as Array<{ label?: string; hookPrompt: string; hookText?: string }>,
+                hookEndSec: body.hookEndSec as number | undefined,
+                hookPolicy: body.hookPolicy as 'local_edit' | 'ai_reshoot' | undefined,
+                lockTailMode: body.lockTailMode as 'auto' | 'cached_hybrid' | 'keep_original' | undefined,
+                preset: body.preset as string | undefined,
+                maxTitleLen: MAX_TITLE_LEN,
+              });
+              sendJson(res, 201, result);
+            } catch (err) {
+              if (err instanceof JobRelayError) {
+                throw new HttpError(err.status, err.message);
+              }
+              throw err;
+            }
+          });
+          return;
+        }
+
+        if (method === 'POST' && sub === 'import-link') {
+          await withJobOp(jobId, async (op) => {
+            const body = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
+            const currentJob = requireLiveEditableJob(jobId, op);
+            const resolved = deps.configStore.getResolved();
+            const linkEnv = normalizePopostAuthEnv(deps.configStore.getEnv());
+            const auth = detectPopostLinkAuth(linkEnv, resolved.tools.cliPath);
+            if (!auth.connected) {
+              throw new HttpError(409, '未检测到可选的 POPOST_API_KEY 或 popost auth 登录态，请拖入本地视频并粘贴参考文案。');
+            }
+            if (!auth.cliBuilt) {
+              throw new HttpError(400, 'Popost CLI 尚未构建，请先在仓库根目录运行 npm run build:skill');
+            }
+            const urlCheck = extractAndValidateSocialUrl(typeof body.url === 'string' ? body.url : '');
+            if (!urlCheck.ok) {
+              throw new HttpError(400, urlCheck.error);
+            }
+            if (body.confirm !== true) {
+              throw new HttpError(400, '解析社媒链接可能消耗 popost.ai 积分，请先查询价格并显式确认（confirm: true）。');
+            }
+            if (
+              typeof body.maxCredits !== 'number' ||
+              !Number.isSafeInteger(body.maxCredits) ||
+              body.maxCredits < 0
+            ) {
+              throw new HttpError(400, '请提供有效的非负整数积分上限（maxCredits）。');
+            }
+            const note = validateOptionalBoundedString(body.note, 'note', 500);
+            const parseOutRel = join('inputs', `link-import-${randomUUID().slice(0, 8)}`);
+            const parseOutAbs = join(currentJob.workDir, parseOutRel);
+            mkdirSync(parseOutAbs, { recursive: true });
+            try {
+              const cliArgs = [
+                'link',
+                'parse',
+                urlCheck.url,
+                '--out',
+                parseOutAbs,
+                '--confirm',
+                '--max-credits',
+                String(body.maxCredits),
+                '--timeout',
+                '120',
+                ...(note ? [`--note=${note}`] : []),
+              ];
+              const cliRun = await runPopostLinkCli({
+                cliPath: resolved.tools.cliPath,
+                args: cliArgs,
+                cwd: currentJob.workDir,
+                env: linkEnv,
+                ffmpegBin: resolved.tools.ffmpegBin,
+                signal: op.signal,
+                timeoutMs: LINK_PARSE_TIMEOUT_MS,
+              });
+              if (cliRun.aborted) throw new HttpError(409, '任务操作已取消');
+              if (cliRun.timedOut) throw new HttpError(504, '链接解析超时，请稍后重试或改用本地视频导入。');
+              const secrets = collectPopostLinkSecrets(linkEnv, currentJob.workDir);
+              const parsed = parseLastJsonObject<Record<string, unknown>>(cliRun.stdout);
+              if (cliRun.code !== 0 || parsed?.ok !== true) {
+                const code = typeof parsed?.code === 'string' ? parsed.code : undefined;
+                const rawErr =
+                  (typeof parsed?.error === 'string' && parsed.error.trim()) ||
+                  cliRun.stderr.trim() ||
+                  '链接解析失败，请改用本地拖入视频与参考文案兜底。';
+                const status = code === 'INSUFFICIENT_CREDITS' ? 402 : cliRun.code === 2 ? 400 : 502;
+                sendJson(res, status, {
+                  ok: false,
+                  ...(code ? { code } : {}),
+                  error: scrubLinkSecrets(rawErr, secrets).slice(0, 500),
+                });
+                return;
+              }
+              const post = parsed.post && typeof parsed.post === 'object' && !Array.isArray(parsed.post)
+                ? (parsed.post as Record<string, unknown>)
+                : {};
+              const task = parsed.task && typeof parsed.task === 'object' && !Array.isArray(parsed.task)
+                ? (parsed.task as Record<string, unknown>)
+                : {};
+              const platform = typeof post.platform === 'string' ? scrubLinkSecrets(post.platform, secrets).slice(0, 64) : 'unknown';
+              const title = typeof post.title === 'string' ? scrubLinkSecrets(post.title, secrets).slice(0, MAX_TITLE_LEN) : '';
+              const rawKind = typeof post.kind === 'string' ? post.kind : 'unknown';
+              const kind: 'video' | 'image' | 'unknown' =
+                rawKind === 'video' || rawKind === 'image' ? rawKind : 'unknown';
+              const suggestedTopic = extractPostBundleTopic(parseOutAbs, MAX_TOPIC_LEN) ?? (title || undefined);
+              const taskId = typeof task.id === 'string' ? task.id.slice(0, 128) : undefined;
+              const chargedCredits =
+                typeof task.chargedCredits === 'number' && Number.isFinite(task.chargedCredits)
+                  ? task.chargedCredits
+                  : null;
+              const videoFile = resolveParsedVideoFile(currentJob.workDir, parseOutAbs, parsed.video, maxUploadBytes);
+              if (!videoFile) {
+                const videoMissing =
+                  parsed.videoMissing && typeof parsed.videoMissing === 'object' && !Array.isArray(parsed.videoMissing)
+                    ? (parsed.videoMissing as Record<string, unknown>)
+                    : null;
+                const missingCode = typeof videoMissing?.code === 'string' ? videoMissing.code : '';
+                const warning = missingCode
+                  ? `已解析帖子文案，但未能取回原视频（${missingCode}）；请拖入本地视频配合参考文案继续拆解。`
+                  : '该链接未包含可导入的视频文件（仅封面或图文）；请拖入本地视频配合参考文案继续拆解。';
+                sendJson(res, 200, {
+                  ok: true,
+                  sourceUrl: urlCheck.url,
+                  platform,
+                  title,
+                  kind,
+                  hasVideo: false,
+                  durationSec: null,
+                  ...(suggestedTopic ? { suggestedTopic: scrubLinkSecrets(suggestedTopic, secrets) } : {}),
+                  warning,
+                  ...(taskId ? { taskId } : {}),
+                  ...(chargedCredits !== null ? { chargedCredits } : {}),
+                });
+                return;
+              }
+              const latestLive = requireLiveEditableJob(jobId, op);
+              const relPath = `inputs/ref_video${videoFile.ext}`;
+              const destAbs = resolveInside(latestLive.workDir, relPath);
+              if (!destAbs) throw new HttpError(500, '目标视频路径不合法。');
+              const prevAsset = deps.db.getAssetByRole(jobId, 'ref_video');
+              const tmpDestAbs = `${destAbs}.${randomUUID().slice(0, 8)}.tmp`;
+              const backupDestAbs = `${destAbs}.${randomUUID().slice(0, 8)}.bak`;
+              let swapped = false;
+              let hadExistingDest = false;
+              try {
+                copyFileSync(videoFile.absPath, tmpDestAbs);
+                const durationSec = await probeMediaDuration(
+                  tmpDestAbs,
+                  createBoundedProbeRunner(op.signal, PROBE_TIMEOUT_MS),
+                  resolved.tools.ffmpegBin,
+                );
+                if (op.signal.aborted) {
+                  throw new HttpError(409, '任务操作已取消');
+                }
+                await deps.studioPool.closeJobAndWait(jobId);
+                if (op.signal.aborted) {
+                  throw new HttpError(409, '任务操作已取消');
+                }
+                const afterClose = requireLiveEditableJob(jobId, op);
+                if (existsSync(destAbs)) {
+                  renameSync(destAbs, backupDestAbs);
+                  hadExistingDest = true;
+                }
+                renameSync(tmpDestAbs, destAbs);
+                swapped = true;
+                const asset = deps.db.upsertAsset({
+                  id: randomUUID(),
+                  jobId,
+                  role: 'ref_video',
+                  filename: `link-${platform}${videoFile.ext}`,
+                  relPath,
+                  mime: SAFE_JOB_FILE_MIME_MAP[videoFile.ext] || 'video/mp4',
+                  sizeBytes: videoFile.sizeBytes,
+                });
+                if (hadExistingDest) safeRmPath(backupDestAbs);
+                if (prevAsset && prevAsset.relPath !== relPath) {
+                  safeRmPath(resolveInside(afterClose.workDir, prevAsset.relPath));
+                }
+                for (const otherExt of ALLOWED_UPLOAD_EXTS.ref_video) {
+                  if (otherExt !== videoFile.ext) {
+                    const otherAbs = resolveInside(afterClose.workDir, `inputs/ref_video${otherExt}`);
+                    if (otherAbs && otherAbs !== destAbs) safeRmPath(otherAbs);
+                  }
+                }
+                invalidateJobArtifacts(afterClose, 'ref_video', deps.db);
+                const limit = afterClose.anchorStrategy === 'source_edit' ? MAX_SINGLE_CLIP_SEC : 10.7;
+                const end = durationSec === null ? 10.7 : Math.max(0.1, Math.floor(Math.min(durationSec, limit) * 10) / 10);
+                const topicPatch =
+                  !afterClose.topic.trim() && suggestedTopic
+                    ? { topic: scrubLinkSecrets(suggestedTopic, secrets).slice(0, MAX_TOPIC_LEN) }
+                    : {};
+                deps.db.updateJob(jobId, {
+                  refVideoDurationSec: durationSec,
+                  trimStartSec: 0,
+                  trimEndSec: end,
+                  ...topicPatch,
+                });
+                const updated = deps.db.getJob(jobId);
+                if (!updated || deletingJobs.has(jobId)) {
+                  sendJson(res, 404, { error: 'Job not found' });
+                  return;
+                }
+                const enriched = enrichJobWithStudioState(updated, deps.db, () => deps.configStore.getResolved().defaults.image);
+                deps.hub.emit(jobId, 'job', enriched);
+                sendJson(res, 200, {
+                  ok: true,
+                  sourceUrl: urlCheck.url,
+                  platform,
+                  title,
+                  kind,
+                  hasVideo: true,
+                  durationSec,
+                  asset,
+                  job: enriched,
+                  ...(suggestedTopic ? { suggestedTopic: scrubLinkSecrets(suggestedTopic, secrets) } : {}),
+                  ...(taskId ? { taskId } : {}),
+                  ...(chargedCredits !== null ? { chargedCredits } : {}),
+                });
+              } catch (swapErr) {
+                if (swapped && hadExistingDest && existsSync(backupDestAbs)) {
+                  try {
+                    renameSync(backupDestAbs, destAbs);
+                  } catch {
+                    // best-effort rollback
+                  }
+                } else if (hadExistingDest && !existsSync(destAbs) && existsSync(backupDestAbs)) {
+                  try {
+                    renameSync(backupDestAbs, destAbs);
+                  } catch {
+                    // best-effort rollback
+                  }
+                }
+                safeRmPath(tmpDestAbs);
+                safeRmPath(backupDestAbs);
+                throw swapErr;
+              }
+            } finally {
+              safeRmPath(parseOutAbs);
             }
           });
           return;

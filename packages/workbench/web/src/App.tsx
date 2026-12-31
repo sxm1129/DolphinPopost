@@ -1206,6 +1206,13 @@ function AppContent() {
                     void refreshJobList().catch(() => undefined);
                     void handleSelectJob(derived.id);
                   }}
+                  onDerivedVariants={(variants) => {
+                    const newIds = new Set(variants.map((j) => j.id));
+                    const addedCount = variants.filter((v) => !jobsRef.current.some((j) => j.id === v.id)).length;
+                    setJobs((prev) => [...variants, ...prev.filter((j) => !newIds.has(j.id))]);
+                    if (addedCount > 0) setJobsTotal((n) => n + addedCount);
+                    void refreshJobList().catch(() => undefined);
+                  }}
                   onError={setErrorMsg}
                 />
               )}

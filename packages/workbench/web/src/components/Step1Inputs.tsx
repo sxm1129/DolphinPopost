@@ -82,6 +82,8 @@ export function Step1Inputs({
   const uploadingLayerIdRef = useRef<string | null>(null);
   const uploadingBgmRef = useRef(false);
   const uploadingCtaImageRef = useRef(false);
+  const linkBusyRef = useRef(false);
+  const [linkBusy, setLinkBusy] = useState(false);
   const pendingRecipeSaveCountRef = useRef(0);
   const savingRecipeStateRef = useRef(false);
   const savingRecipeRef = useRef(false);
@@ -99,6 +101,7 @@ export function Step1Inputs({
         uploadingLayerIdRef.current ||
         uploadingBgmRef.current ||
         uploadingCtaImageRef.current ||
+        linkBusyRef.current ||
         savingRecipeRef.current ||
         cloningRef.current ||
         startingRef.current ||
@@ -107,7 +110,7 @@ export function Step1Inputs({
   const getActionBusyMessage = () =>
     getStep1ActionBusyMessage({
       uploading: Boolean(
-        uploadingRef.current || uploadingLayerIdRef.current || uploadingBgmRef.current || uploadingCtaImageRef.current,
+        uploadingRef.current || uploadingLayerIdRef.current || uploadingBgmRef.current || uploadingCtaImageRef.current || linkBusyRef.current,
       ),
       cloning: cloningRef.current,
       savingRecipe: savingRecipeRef.current,
@@ -504,9 +507,9 @@ export function Step1Inputs({
       }
     }
   }, [resolutionMismatch, portraitAttention]);
-  const videoUploadDisabled = controlsDisabled;
-  const personUploadDisabled = controlsDisabled;
-  const audioUploadDisabled = controlsDisabled || Boolean(uploadingLayerId) || uploadingBgm;
+  const videoUploadDisabled = controlsDisabled || linkBusy;
+  const personUploadDisabled = controlsDisabled || linkBusy;
+  const audioUploadDisabled = controlsDisabled || linkBusy || Boolean(uploadingLayerId) || uploadingBgm;
   const personThumbSrc = personImage ? withCacheBuster(personImage.url, personImage.createdAt) : undefined;
   const refAudioSrc = refAudio ? withCacheBuster(refAudio.url, refAudio.createdAt) : undefined;
   const trimPendingConfirm = trimDirty && hasExistingPlanOrResult;
@@ -739,6 +742,34 @@ export function Step1Inputs({
         endTrimDrag={endTrimDrag}
         onResetTrim={resetTrimFromCurrentJob}
         onConfirmApplyTrim={handleConfirmApplyTrim}
+        onJobUpdated={handleJobUpdatedSync}
+        onLinkBusyChange={(b) => {
+          linkBusyRef.current = b;
+          setLinkBusy(b);
+        }}
+        onBeforeVideoImport={async () => {
+          const cur = jobRef.current;
+          if (cur.assets?.some((a) => a.role === 'ref_video') || cur.plan || hasJobDeliverables(cur) || trimDirtyRef.current) {
+            const msg = buildAssetReplaceConfirmMessage(cur, 'ref_video', trimDirtyRef.current);
+            if (msg) {
+              const ok = await confirmDialog({
+                title: '确认替换参考视频？',
+                message: msg,
+                confirmLabel: '确认导入并替换',
+                cancelLabel: '取消',
+                danger: Boolean(cur.plan || hasJobDeliverables(cur)),
+              });
+              if (!ok) return false;
+            }
+          }
+          const flushed = await prepareForVideoReplace({ includeTrim: false });
+          return flushed;
+        }}
+        onVideoImported={(nextJob) => {
+          resetTrimFromJob(nextJob);
+          handleJobUpdatedSync(nextJob);
+        }}
+        onApplyReferenceText={(text) => setTextField('topic', text.slice(0, MAX_TOPIC_LEN))}
         onError={onError}
       />
 

@@ -262,6 +262,7 @@ export function buildHybridWindowPlan(
   shots: ReadonlyArray<ShotSpanInput>,
   shotPolicies: ReplicationRecipe['shotPolicies'],
   sourceDurationSec: number,
+  options?: { tailLockAfterShot?: number },
 ): HybridWindowPlan {
   const safeTotal = Number.isFinite(sourceDurationSec) && sourceDurationSec > 0 ? round3(sourceDurationSec) : 0;
   const policyByShot = new Map<number, NonNullable<ReplicationRecipe['shotPolicies']>[number]>();
@@ -370,9 +371,20 @@ export function buildHybridWindowPlan(
     batchMaxEnd = 0;
   };
 
+  const tailLockAfterShot =
+    typeof options?.tailLockAfterShot === 'number' &&
+    Number.isInteger(options.tailLockAfterShot) &&
+    options.tailLockAfterShot >= 0
+      ? options.tailLockAfterShot
+      : undefined;
+
   for (const shot of ordered) {
     const saved = policyByShot.get(shot.shotIndex);
-    const policy: ShotPolicy = saved?.policy ?? 'local_edit';
+    const defaultPolicy: ShotPolicy =
+      tailLockAfterShot !== undefined && shot.shotIndex > tailLockAfterShot
+        ? 'keep_original'
+        : 'local_edit';
+    const policy: ShotPolicy = saved?.policy ?? defaultPolicy;
     const clampedFrom = round3(Math.max(0, shot.fromSec));
     const clampedTo = round3(Math.max(clampedFrom, shot.toSec));
     const entry: HybridTimelineEntry = {

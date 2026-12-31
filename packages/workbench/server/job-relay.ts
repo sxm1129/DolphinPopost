@@ -26,7 +26,7 @@ export class JobRelayError extends Error {
   }
 }
 
-function resolveRegularFileInside(rootDir: string, relPath: string): string | null {
+export function resolveRegularFileInside(rootDir: string, relPath: string): string | null {
   if (!relPath || isAbsolute(relPath)) return null;
   const root = resolve(rootDir);
   const abs = resolve(root, relPath);

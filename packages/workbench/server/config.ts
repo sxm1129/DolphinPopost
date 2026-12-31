@@ -1190,6 +1190,10 @@ export class ConfigStore {
     return this.resolveCredentialsFromState(stored).apiKey;
   }
 
+  getEnv(): NodeJS.ProcessEnv {
+    return { ...this.env };
+  }
+
   getResolved(): ResolvedWorkbenchConfig {
     const { config: stored } = this.readStoredState();
     return this.resolveFromState(stored);

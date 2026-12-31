@@ -31,6 +31,8 @@ export const MAX_REPLACEMENT_LAYERS = 8;
 export const MAX_LAYER_LABEL_LEN = 40;
 export const MAX_LAYER_INSTRUCTION_LEN = 500;
 export const MAX_LAYER_PROTECT_LEN = 300;
+export const MAX_SHOT_PROMPT_OVERRIDE_LEN = 1000;
+export const MAX_SHOT_HOOK_TEXT_LEN = 200;
 export const SAFE_LAYER_ID_RE = /^[a-zA-Z0-9_-]{1,48}$/;
 
 export const DEFAULT_LAYER_Z_ORDER: Readonly<Record<LayerKind, number>> = {
@@ -99,7 +101,10 @@ export interface ReplicationRecipe {
     policy: ShotPolicy;
     activeLayerIds?: string[];
     brollAssetId?: string;
+    promptOverride?: string;
+    hookText?: string;
   }>;
+  tailLockAfterShot?: number;
   aigcBadge?: AigcBadgeConfig;
 }
 
@@ -561,6 +566,14 @@ export function normalizeRecipe(raw: unknown): ReplicationRecipe | null {
                 .map((id) => id.trim())
                 .slice(0, MAX_REPLACEMENT_LAYERS)
             : undefined;
+          const promptOverride =
+            typeof s.promptOverride === 'string' && s.promptOverride.trim()
+              ? s.promptOverride.trim().slice(0, MAX_SHOT_PROMPT_OVERRIDE_LEN)
+              : undefined;
+          const hookText =
+            typeof s.hookText === 'string' && s.hookText.trim()
+              ? s.hookText.trim().slice(0, MAX_SHOT_HOOK_TEXT_LEN)
+              : undefined;
           return [
             {
               shotIndex: s.shotIndex,
@@ -569,6 +582,8 @@ export function normalizeRecipe(raw: unknown): ReplicationRecipe | null {
               ...(typeof s.brollAssetId === 'string' && s.brollAssetId.trim()
                 ? { brollAssetId: s.brollAssetId.trim().slice(0, 80) }
                 : {}),
+              ...(promptOverride ? { promptOverride } : {}),
+              ...(hookText ? { hookText } : {}),
             },
           ];
         })
@@ -589,6 +604,14 @@ export function normalizeRecipe(raw: unknown): ReplicationRecipe | null {
       }
     : undefined;
 
+  const tailLockAfterShot =
+    typeof obj.tailLockAfterShot === 'number' &&
+    Number.isInteger(obj.tailLockAfterShot) &&
+    obj.tailLockAfterShot >= 0 &&
+    obj.tailLockAfterShot < 100
+      ? obj.tailLockAfterShot
+      : undefined;
+
   return {
     version: 1,
     preset,
@@ -608,6 +631,7 @@ export function normalizeRecipe(raw: unknown): ReplicationRecipe | null {
       ...(endCardCta ? { endCardCta } : {}),
     },
     ...(shotPolicies && shotPolicies.length > 0 ? { shotPolicies } : {}),
+    ...(tailLockAfterShot !== undefined ? { tailLockAfterShot } : {}),
     ...(aigcBadge ? { aigcBadge } : {}),
   };
 }

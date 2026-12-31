@@ -35,6 +35,7 @@ interface Props {
   onStudioSessionChange?: (jobId: string, active: boolean) => void;
   onJobUpdated?: (job: JobRecord) => void;
   onDerivedJob?: (job: JobRecord) => void;
+  onDerivedVariants?: (jobs: JobRecord[]) => void;
   onGoStep?: (step: 1 | 2 | 3 | 4) => void;
   onError: (msg: string) => void;
 }
@@ -147,6 +148,7 @@ export function Step4Deliver({
   onStudioSessionChange,
   onJobUpdated,
   onDerivedJob,
+  onDerivedVariants,
   onGoStep,
   onError,
 }: Props) {
@@ -1676,6 +1678,7 @@ export function Step4Deliver({
             jobId={job.id}
             disabled={isLocked}
             onDerivedJob={onDerivedJob}
+            onDerivedVariants={onDerivedVariants}
             onError={onError}
           />
         </>

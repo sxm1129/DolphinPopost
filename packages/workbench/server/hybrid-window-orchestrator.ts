@@ -111,6 +111,99 @@ function fingerprintMedia(file: string): string {
   return `file:${extname(trimmed).toLowerCase()}:${sha256File(trimmed)}`;
 }
 
+export function applyShotHookOverride(
+  basePrompt: string,
+  override: { promptOverride?: string; hookText?: string } | undefined,
+): string {
+  if (!override) return basePrompt;
+  const promptOverride = override.promptOverride?.trim();
+  const hookText = override.hookText?.trim();
+  if (!promptOverride && !hookText) return basePrompt;
+  const base = promptOverride || basePrompt;
+  if (!hookText) return base;
+  return `${base}\n开场口播/钩子台词：${hookText}`;
+}
+
+export function resolveGroupShotOverride(
+  group: HybridWindowGroup,
+  shotPolicies: NonNullable<JobRecord['recipe']>['shotPolicies'],
+): { promptOverride?: string; hookText?: string } | undefined {
+  if (!shotPolicies || group.shotIndices.length === 0) return undefined;
+  const matches = group.shotIndices
+    .map((idx) => shotPolicies.find((p) => p.shotIndex === idx))
+    .filter((p): p is NonNullable<typeof p> => Boolean(p && (p.promptOverride?.trim() || p.hookText?.trim())));
+  if (matches.length === 0) return undefined;
+  if (group.shotIndices.length === 1) {
+    const match = matches[0]!;
+    return {
+      ...(match.promptOverride?.trim() ? { promptOverride: match.promptOverride.trim() } : {}),
+      ...(match.hookText?.trim() ? { hookText: match.hookText.trim() } : {}),
+    };
+  }
+  const promptLines = matches
+    .filter((m) => m.promptOverride?.trim())
+    .map((m) => `第 ${m.shotIndex + 1} 镜画面/钩子覆盖：${m.promptOverride!.trim()}`);
+  const hookLines = matches
+    .filter((m) => m.hookText?.trim())
+    .map((m) => `第 ${m.shotIndex + 1} 镜：${m.hookText!.trim()}`);
+  return {
+    ...(promptLines.length > 0 ? { promptOverride: promptLines.join('\n') } : {}),
+    ...(hookLines.length > 0 ? { hookText: hookLines.join('；') } : {}),
+  };
+}
+
+export function computeHybridUnitFp(params: {
+  baseUrl: string;
+  model: string;
+  resolution: string;
+  voiceMode: JobRecord['voiceMode'];
+  kind: 'local_edit_window' | 'ai_reshoot';
+  layerId?: string;
+  editInputKey?: string;
+  srcWindowSha256?: string;
+  firstFrame?: string | null;
+  images?: readonly string[];
+  prompt: string;
+  seconds: number;
+  aspect: string;
+  audio: boolean;
+  audios?: readonly string[];
+}): string {
+  const payload =
+    params.kind === 'local_edit_window'
+      ? {
+          baseUrl: params.baseUrl,
+          model: params.model,
+          resolution: params.resolution,
+          voiceMode: params.voiceMode,
+          kind: 'local_edit_window' as const,
+          ...(params.layerId ? { layerId: params.layerId } : {}),
+          editInputKey: params.editInputKey,
+          srcWindowSha256: params.srcWindowSha256,
+          images: (params.images ?? []).map(fingerprintMedia),
+          prompt: params.prompt,
+          seconds: params.seconds,
+          aspect: params.aspect,
+          audio: params.audio,
+          ...(params.audios && params.audios.length > 0 ? { audios: params.audios.map(fingerprintMedia) } : {}),
+        }
+      : {
+          baseUrl: params.baseUrl,
+          model: params.model,
+          resolution: params.resolution,
+          voiceMode: params.voiceMode,
+          kind: 'ai_reshoot' as const,
+          editInputKey: params.editInputKey,
+          firstFrame: params.firstFrame ? fingerprintMedia(params.firstFrame) : null,
+          prompt: params.prompt,
+          seconds: params.seconds,
+          aspect: params.aspect,
+          audio: params.audio,
+          ...(params.audios && params.audios.length > 0 ? { audios: params.audios.map(fingerprintMedia) } : {}),
+        };
+  return sha256Json(payload).slice(0, 16);
+}
+
 function reshootGeneratorReqHash(
   model: string,
   resolution: string,
@@ -289,7 +382,9 @@ export function resolveHybridBillableUnits(
   fps?: number,
 ) {
   const spans = resolveHybridShotSpans(plan);
-  const hybridPlan = buildHybridWindowPlan(spans, job.recipe?.shotPolicies, plan.referenceDurationSec);
+  const hybridPlan = buildHybridWindowPlan(spans, job.recipe?.shotPolicies, plan.referenceDurationSec, {
+    tailLockAfterShot: job.recipe?.tailLockAfterShot,
+  });
   if (!isHybridLayeredMux(job, plan) || !job.recipe) {
     return buildHybridBillableUnits(hybridPlan);
   }
@@ -369,7 +464,9 @@ export function validateHybridPlanConstraints(
     throw new Error('缺少可用的裁切原片，请重新分析。');
   }
   const spans = resolveHybridShotSpans(plan);
-  const hybridPlan = buildHybridWindowPlan(spans, job.recipe?.shotPolicies, plan.referenceDurationSec);
+  const hybridPlan = buildHybridWindowPlan(spans, job.recipe?.shotPolicies, plan.referenceDurationSec, {
+    tailLockAfterShot: job.recipe?.tailLockAfterShot,
+  });
   if (hybridPlan.sourceDurationSec > MAX_HYBRID_TOTAL_SEC + 1e-6) {
     throw new Error(`原片时长 ${hybridPlan.sourceDurationSec.toFixed(1)}s 超过混合编排上限 ${MAX_HYBRID_TOTAL_SEC}s，请先裁切至 60s 以内。`);
   }
@@ -655,7 +752,10 @@ export async function buildHybridExecutionPlan(params: {
           stripSeedFlags: true,
           maxFrames: windowFrames,
         });
-        const layerBase = plan.layerPrompts?.[layer.id] ?? basePrompt;
+        const layerBase = applyShotHookOverride(
+          plan.layerPrompts?.[layer.id] ?? basePrompt,
+          resolveGroupShotOverride(group, job.recipe?.shotPolicies),
+        );
         const targetKind = isPersonLayerKind(layer.kind) ? 'person' : 'object';
         const windowPromptBase = sourceEditPrompt(targetKind, layerBase, promptTrack);
         const prompt = applyCrossWindowConsistencyPrompt(windowPromptBase, group, billableTotal);
@@ -682,7 +782,7 @@ export async function buildHybridExecutionPlan(params: {
         const outPath = join(hybridDir, `out-${fileSlug}.mp4`);
         const fpFile = `${outPath}.workbench-req.sha256`;
         const reqPath = join(inputsDir, `req-hybrid-${fileSlug}.json`);
-        const fp = sha256Json({
+        const fp = computeHybridUnitFp({
           baseUrl: config.baseUrl,
           model,
           resolution,
@@ -691,13 +791,13 @@ export async function buildHybridExecutionPlan(params: {
           layerId: layer.id,
           editInputKey: plan.editInputKey,
           srcWindowSha256: sha256File(srcWindowPath),
-          images: edit.images.map(fingerprintMedia),
+          images: edit.images,
           prompt: edit.prompt,
           seconds: edit.seconds,
           aspect: edit.aspect,
           audio: edit.audio,
-          ...(edit.audios?.length ? { audios: edit.audios.map(fingerprintMedia) } : {}),
-        }).slice(0, 16);
+          audios: edit.audios,
+        });
         const reqHash = editGeneratorReqHash(model, resolution, edit, config);
         const cache = classifyUnitCache({ outPath, fpFile, fp, reqHash, redoIds, unitId });
         units.push({
@@ -721,9 +821,13 @@ export async function buildHybridExecutionPlan(params: {
       continue;
     }
 
+    const effectiveBasePrompt = applyShotHookOverride(
+      basePrompt,
+      resolveGroupShotOverride(group, job.recipe?.shotPolicies),
+    );
     const windowPromptBase = isJointMultiLayer
-      ? basePrompt
-      : sourceEditPrompt(job.editTarget, basePrompt, sliceEditTrackForWindow(plan.editTrack, group));
+      ? effectiveBasePrompt
+      : sourceEditPrompt(job.editTarget, effectiveBasePrompt, sliceEditTrackForWindow(plan.editTrack, group));
     const prompt = applyCrossWindowConsistencyPrompt(windowPromptBase, group, billableTotal);
     const slicedTrack = !isJointMultiLayer
       ? sliceEditTrackForWindow(plan.editTrack, group, { stripSeedFlags: true, maxFrames: windowFrames })
@@ -749,7 +853,7 @@ export async function buildHybridExecutionPlan(params: {
     const outPath = join(hybridDir, `out-${group.id}.mp4`);
     const fpFile = `${outPath}.workbench-req.sha256`;
     const reqPath = join(inputsDir, `req-hybrid-${group.id}.json`);
-    const fp = sha256Json({
+    const fp = computeHybridUnitFp({
       baseUrl: config.baseUrl,
       model,
       resolution,
@@ -757,13 +861,13 @@ export async function buildHybridExecutionPlan(params: {
       kind: 'local_edit_window',
       editInputKey: plan.editInputKey,
       srcWindowSha256: sha256File(srcWindowPath),
-      images: edit.images.map(fingerprintMedia),
+      images: edit.images,
       prompt: edit.prompt,
       seconds: edit.seconds,
       aspect: edit.aspect,
       audio: edit.audio,
-      ...(edit.audios?.length ? { audios: edit.audios.map(fingerprintMedia) } : {}),
-    }).slice(0, 16);
+      audios: edit.audios,
+    });
     const reqHash = editGeneratorReqHash(model, resolution, edit, config);
     const cache = classifyUnitCache({ outPath, fpFile, fp, reqHash, redoIds, unitId: group.id });
     units.push({
@@ -791,7 +895,16 @@ export async function buildHybridExecutionPlan(params: {
     }
     const id = `reshoot-${entry.shotIndex}`;
     const seconds = Math.max(MIN_EDIT_WINDOW_SEC, Math.min(MAX_EDIT_WINDOW_SEC, Math.ceil(entry.durationSec)));
-    const prompt = buildReshootPrompt(job.topic, basePrompt, entry, spanCueByShot.get(entry.shotIndex), billableTotal, job.voiceMode);
+    const shotPolicyForReshoot = job.recipe?.shotPolicies?.find((p) => p.shotIndex === entry.shotIndex);
+    const reshootBasePrompt = applyShotHookOverride(basePrompt, shotPolicyForReshoot);
+    const prompt = buildReshootPrompt(
+      job.topic,
+      reshootBasePrompt,
+      entry,
+      spanCueByShot.get(entry.shotIndex),
+      billableTotal,
+      job.voiceMode,
+    );
     let reshootDubAudioAbs: string | undefined;
     let reshootFallbackDubAbs: string | undefined;
     if (useDubAudio && entry.speakingOnCamera && params.dubAudioAbs && dubAudioSha256) {
@@ -825,20 +938,20 @@ export async function buildHybridExecutionPlan(params: {
     const outPath = join(hybridDir, `out-${id}.mp4`);
     const fpFile = `${outPath}.workbench-req.sha256`;
     const reqPath = join(inputsDir, `req-hybrid-${id}.json`);
-    const fp = sha256Json({
+    const fp = computeHybridUnitFp({
       baseUrl: config.baseUrl,
       model,
       resolution,
       voiceMode: job.voiceMode,
       kind: 'ai_reshoot',
       editInputKey: plan.editInputKey,
-      firstFrame: reshootFirstFrame ? fingerprintMedia(reshootFirstFrame) : null,
+      firstFrame: reshootFirstFrame ?? null,
       prompt: reshoot.prompt,
       seconds: reshoot.seconds,
       aspect: reshoot.aspect,
       audio: reshoot.audio,
-      ...(reshoot.audios?.length ? { audios: reshoot.audios.map(fingerprintMedia) } : {}),
-    }).slice(0, 16);
+      audios: reshoot.audios,
+    });
     const reqHash = reshootGeneratorReqHash(model, resolution, reshoot, config);
     const cache = classifyUnitCache({ outPath, fpFile, fp, reqHash, redoIds, unitId: id });
     const reshootNotice = reshootFallbackDubAbs

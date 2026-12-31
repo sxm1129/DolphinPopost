@@ -59,7 +59,9 @@ export function LayerRedoPanel({
   const isLayered = Boolean(job.plan && !hybrid && job.plan.layerStrategyResolved === 'layered_mux');
   const hybridPlan =
     hybrid && job.plan && recipe
-      ? buildHybridWindowPlan(resolveHybridShotSpans(job.plan), recipe.shotPolicies, job.plan.referenceDurationSec)
+      ? buildHybridWindowPlan(resolveHybridShotSpans(job.plan), recipe.shotPolicies, job.plan.referenceDurationSec, {
+          tailLockAfterShot: recipe.tailLockAfterShot,
+        })
       : null;
   const hybridUnits = (() => {
     if (!hybridPlan) return [];

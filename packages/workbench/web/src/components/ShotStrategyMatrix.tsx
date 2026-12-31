@@ -89,7 +89,9 @@ export function ShotStrategyMatrix({
   }, [job.id]);
 
   const recipe: ReplicationRecipe = deriveRecipeFromLegacyJob(job);
-  const hybridPlan = buildHybridWindowPlan(shots, recipe.shotPolicies, sourceDurationSec);
+  const hybridPlan = buildHybridWindowPlan(shots, recipe.shotPolicies, sourceDurationSec, {
+    tailLockAfterShot: recipe.tailLockAfterShot,
+  });
   const brollAssets = (job.assets ?? []).filter((a) => a.role === 'broll_video');
   const assetById = new Map(brollAssets.map((a) => [a.id, a]));
   const groupById = new Map(hybridPlan.windowGroups.map((g) => [g.id, g]));
@@ -155,6 +157,8 @@ export function ShotStrategyMatrix({
         policy,
         ...(prev?.activeLayerIds?.length ? { activeLayerIds: prev.activeLayerIds } : {}),
         ...(policy === 'user_broll_replace' && prev?.brollAssetId ? { brollAssetId: prev.brollAssetId } : {}),
+        ...(prev?.promptOverride ? { promptOverride: prev.promptOverride } : {}),
+        ...(prev?.hookText ? { hookText: prev.hookText } : {}),
       };
       if (existingIdx >= 0) list[existingIdx] = updated;
       else list.push(updated);
@@ -198,6 +202,8 @@ export function ShotStrategyMatrix({
           policy: 'user_broll_replace' as const,
           ...(existing?.activeLayerIds?.length ? { activeLayerIds: existing.activeLayerIds } : {}),
           brollAssetId: asset.id,
+          ...(existing?.promptOverride ? { promptOverride: existing.promptOverride } : {}),
+          ...(existing?.hookText ? { hookText: existing.hookText } : {}),
         };
         if (existingIdx >= 0) list[existingIdx] = row;
         else list.push(row);
@@ -246,12 +252,12 @@ export function ShotStrategyMatrix({
   };
 
   const handleClearBroll = (shotIndex: number, assetId: string) => {
-    enqueueTask(async (startJobId) => {
+    enqueueTask(async (startJobId, startSession) => {
       setBusyShot(shotIndex);
       onError('');
       try {
         const { job: afterDelete } = await api.deleteAsset(startJobId, assetId);
-        if (!mountedRef.current || jobIdRef.current !== startJobId) return;
+        if (!mountedRef.current || jobIdRef.current !== startJobId || sessionRef.current !== startSession) return;
         // Apply deletion result immediately so a subsequent PATCH error never leaves a ghost asset.
         jobRef.current = afterDelete;
         onJobUpdated(afterDelete);
@@ -262,6 +268,8 @@ export function ShotStrategyMatrix({
                 shotIndex: p.shotIndex,
                 policy: p.policy,
                 ...(p.activeLayerIds?.length ? { activeLayerIds: p.activeLayerIds } : {}),
+                ...(p.promptOverride ? { promptOverride: p.promptOverride } : {}),
+                ...(p.hookText ? { hookText: p.hookText } : {}),
               }
             : p,
         );
@@ -269,16 +277,18 @@ export function ShotStrategyMatrix({
           recipe: next,
           anchorStrategy: afterDelete.anchorStrategy,
         });
-        if (mountedRef.current && jobIdRef.current === startJobId) {
+        if (mountedRef.current && jobIdRef.current === startJobId && sessionRef.current === startSession) {
           jobRef.current = updated;
           onJobUpdated(updated);
         }
       } catch (err) {
-        if (mountedRef.current && jobIdRef.current === startJobId) {
+        if (mountedRef.current && jobIdRef.current === startJobId && sessionRef.current === startSession) {
           onError(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        if (mountedRef.current) setBusyShot(null);
+        if (mountedRef.current && jobIdRef.current === startJobId && sessionRef.current === startSession) {
+          setBusyShot(null);
+        }
       }
     });
   };
@@ -322,6 +332,8 @@ export function ShotStrategyMatrix({
         {hybridPlan.entries.map((entry) => {
           const group = entry.windowGroupId ? groupById.get(entry.windowGroupId) : undefined;
           const brollAsset = entry.brollAssetId ? assetById.get(entry.brollAssetId) : undefined;
+          const shotPolicySpec = recipe.shotPolicies?.find((p) => p.shotIndex === entry.shotIndex);
+          const hookOverrideLabel = shotPolicySpec?.hookText || shotPolicySpec?.promptOverride;
           const selectId = `${baseId}-shot-${entry.shotIndex}-policy`;
           const fileId = `${baseId}-shot-${entry.shotIndex}-broll`;
           return (
@@ -344,6 +356,11 @@ export function ShotStrategyMatrix({
                   </strong>
                   {entry.speakingOnCamera && <span className="wb-badge wb-badge-warn">正面口播</span>}
                   {group && <span className="wb-badge wb-badge-muted">编辑段 {group.id}</span>}
+                  {hookOverrideLabel && (
+                    <span className="wb-badge wb-badge-accent" title={shotPolicySpec?.promptOverride || shotPolicySpec?.hookText}>
+                      钩子覆盖：{hookOverrideLabel.slice(0, 24)}{hookOverrideLabel.length > 24 ? '…' : ''}
+                    </span>
+                  )}
                 </div>
                 <label className="wb-row" style={{ gap: 6, alignItems: 'center' }} htmlFor={selectId}>
                   <span className="wb-muted" style={{ fontSize: 12 }}>策略</span>

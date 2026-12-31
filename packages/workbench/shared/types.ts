@@ -263,7 +263,11 @@ export function productionQuoteKey(job: Pick<JobRecord, 'models' | 'voiceMode' |
     job.recipe?.shotPolicies && job.recipe.shotPolicies.length > 0
       ? [...job.recipe.shotPolicies]
           .sort((a, b) => a.shotIndex - b.shotIndex)
-          .map((p) => [p.shotIndex, p.policy, p.brollAssetId ?? null, p.activeLayerIds ?? null])
+          .map((p) =>
+            p.promptOverride || p.hookText
+              ? [p.shotIndex, p.policy, p.brollAssetId ?? null, p.activeLayerIds ?? null, p.promptOverride ?? null, p.hookText ?? null]
+              : [p.shotIndex, p.policy, p.brollAssetId ?? null, p.activeLayerIds ?? null],
+          )
       : [];
   return JSON.stringify([
     ...(job.anchorStrategy === 'source_edit' ? ['source_edit', job.topic ?? '', job.plan?.editInputKey,
@@ -271,6 +275,7 @@ export function productionQuoteKey(job: Pick<JobRecord, 'models' | 'voiceMode' |
       ...(job.editBox ? [job.editBox, sourceEditPrompt(job.editTarget, '', job.plan?.editTrack)] : []),
       ...multiLayers,
       ...(shotPoliciesKey.length > 0 ? [shotPoliciesKey] : []),
+      ...(job.recipe?.tailLockAfterShot !== undefined ? [['tailLock', job.recipe.tailLockAfterShot]] : []),
       job.assets?.find(a => a.role === 'person_image')?.id, job.assets?.find(a => a.role === 'ref_clip')?.id] : []),
     config?.baseUrl,
     models.video || defaults?.video, models.videoResolution || defaults?.videoResolution,
@@ -597,6 +602,67 @@ export interface JobRecord {
   assets?: JobAsset[];
 }
 
+export interface PopostLinkAuthStatus {
+  connected: boolean;
+  source: 'env' | 'device' | 'credentials' | 'none';
+  baseOrigin: string;
+  cliBuilt: boolean;
+}
+
+export interface PopostLinkQuoteResult {
+  ok: boolean;
+  charged: false;
+  linkParse?: {
+    creditsPerLink?: number;
+    balance?: number | null;
+    sufficient?: boolean | null;
+    currency?: string;
+    [key: string]: unknown;
+  };
+  code?: string;
+  error?: string;
+  next?: string;
+}
+
+export interface PopostLinkParseResult {
+  ok: true;
+  sourceUrl: string;
+  platform: string;
+  title: string;
+  kind: 'video' | 'image' | 'unknown';
+  hasVideo: boolean;
+  durationSec: number | null;
+  asset?: JobAsset;
+  job?: JobRecord;
+  suggestedTopic?: string;
+  note?: string;
+  warning?: string;
+  taskId?: string;
+  chargedCredits?: number | null;
+}
+
+export interface HookVariantInput {
+  label?: string;
+  hookPrompt: string;
+  hookText?: string;
+}
+
+export interface HookVariantSummary {
+  job: JobRecord;
+  sourceSha256: string;
+  label: string;
+  hookEndSec: number;
+  tailMode: 'cached_hybrid' | 'keep_original';
+  cachedTailUnits: number;
+  hookPolicy: 'local_edit' | 'ai_reshoot';
+}
+
+export interface HookBatchDeriveResult {
+  parentJobId: string;
+  hookEndSec: number;
+  variants: HookVariantSummary[];
+}
+
 export interface WorkbenchPublicConfig {
   baseUrl: string;
   hasApiKey: boolean;
@@ -604,6 +670,7 @@ export interface WorkbenchPublicConfig {
   defaults: JobModels;
   budget?: BudgetLimits;
   budgetSummary?: BudgetSummary;
+  popostLink?: PopostLinkAuthStatus;
   tools: {
     cliBuilt: boolean;
     ffmpeg: boolean;

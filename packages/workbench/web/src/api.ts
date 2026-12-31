@@ -12,12 +12,17 @@ import type {
   EditBox,
   AssetRole,
   GroupedModels,
+  HookBatchDeriveResult,
+  HookVariantInput,
   JobAsset,
   JobEvent,
   JobModels,
   JobPlan,
   JobRecord,
   JobsPageResponse,
+  PopostLinkAuthStatus,
+  PopostLinkParseResult,
+  PopostLinkQuoteResult,
   ScriptBeat,
   StudioSessionInfo,
   VoiceMode,
@@ -506,6 +511,41 @@ export const api = {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
+    }),
+
+  deriveHookVariants: (
+    jobId: string,
+    body: {
+      variants: HookVariantInput[];
+      hookEndSec?: number;
+      hookPolicy?: 'local_edit' | 'ai_reshoot';
+      lockTailMode?: 'auto' | 'cached_hybrid' | 'keep_original';
+      preset?: Exclude<ScenarioPreset, 'custom'>;
+    },
+  ) =>
+    requestJson<HookBatchDeriveResult>(`/api/jobs/${encodeURIComponent(jobId)}/derive-hooks`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+
+  getPopostLinkStatus: () => requestJson<PopostLinkAuthStatus>('/api/popost-link/status'),
+
+  quotePopostLink: () =>
+    requestJson<PopostLinkQuoteResult>('/api/popost-link/quote', {
+      method: 'POST',
+    }),
+
+  importLinkToJob: (
+    jobId: string,
+    body: { url: string; confirm: true; maxCredits: number; note?: string },
+    signal?: AbortSignal,
+  ) =>
+    requestJson<PopostLinkParseResult>(`/api/jobs/${encodeURIComponent(jobId)}/import-link`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
     }),
 
   getConsentManifest: (jobId: string) =>

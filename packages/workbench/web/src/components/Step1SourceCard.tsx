@@ -13,6 +13,7 @@ import {
   type Step1UploadRole,
   VIDEO_ACCEPT,
 } from './step1-helpers.ts';
+import { Step1LinkImportBox } from './Step1LinkImportBox.tsx';
 import type { Step1UploadDropHandlers } from './useStep1Uploads.ts';
 
 type JobDraftResult = ReturnType<typeof useJobDraft>;
@@ -49,6 +50,11 @@ export interface Step1SourceCardProps {
   endTrimDrag: JobDraftResult['endTrimDrag'];
   onResetTrim: () => void;
   onConfirmApplyTrim: () => Promise<void>;
+  onJobUpdated?: (job: JobRecord) => void;
+  onBeforeVideoImport?: () => Promise<boolean>;
+  onVideoImported?: (job: JobRecord) => void;
+  onLinkBusyChange?: (busy: boolean) => void;
+  onApplyReferenceText?: (text: string) => void;
   onError: (msg: string) => void;
 }
 
@@ -83,6 +89,11 @@ export function Step1SourceCard({
   endTrimDrag,
   onResetTrim,
   onConfirmApplyTrim,
+  onJobUpdated,
+  onBeforeVideoImport,
+  onVideoImported,
+  onLinkBusyChange,
+  onApplyReferenceText,
   onError,
 }: Step1SourceCardProps) {
   const videoRef = useRef<HTMLInputElement>(null);
@@ -191,6 +202,20 @@ export function Step1SourceCard({
             取消上传
           </button>
         </div>
+      )}
+
+      {!sourceEdit && (
+        <Step1LinkImportBox
+          jobId={job.id}
+          popostLink={config?.popostLink}
+          disabled={videoUploadDisabled}
+          onJobUpdated={onJobUpdated}
+          onBeforeVideoImport={onBeforeVideoImport}
+          onVideoImported={onVideoImported}
+          onBusyChange={onLinkBusyChange}
+          onApplyReferenceText={onApplyReferenceText}
+          onError={onError}
+        />
       )}
 
       {refVideo && (
