@@ -10,6 +10,7 @@ import {
 import { decodePlane, MASK_HEIGHT, MASK_WIDTH } from '../shared/subject-mask.ts';
 import {
   sourceEditPrompt,
+  type BudgetLimits,
   type EditBox,
   type EditPreflightLayerItem,
   type EditRect,
@@ -19,6 +20,7 @@ import {
   type JobRecord,
   type PortraitRisk,
 } from '../shared/types.ts';
+import type { WorkbenchDb } from './db.ts';
 import type { ResolvedWorkbenchConfig } from './config.ts';
 import { atomicWriteFsync } from './config.ts';
 import {
@@ -439,6 +441,8 @@ export interface ExecuteMultiLayerParams {
   checkJobAlive?: () => boolean;
   onRenderStart?: () => void;
   onLog?: (level: 'info' | 'warn' | 'error', stage: 'video_gen' | 'render', message: string) => void;
+  db?: WorkbenchDb;
+  budgetLimits?: BudgetLimits;
 }
 
 /**
@@ -473,6 +477,8 @@ export async function executeMultiLayerEdits(params: ExecuteMultiLayerParams): P
     checkJobAlive,
     onRenderStart,
     onLog,
+    db,
+    budgetLimits,
   } = params;
 
   const artifacts: NonNullable<NonNullable<JobRecord['result']>['layerArtifacts']> = {};
@@ -569,6 +575,26 @@ function getOwnedLayerQuote(
           ? `续取图层「${spec.layer.label}」已有远端任务...`
           : `提交图层「${spec.layer.label}」编辑生成...`,
       );
+      const quoteMeta = !isResumeOnly
+        ? approval?.budgetQuotes?.find((q) => q.unitId === `layer:${spec.layer.id}`)
+        : undefined;
+      const reservation =
+        !isResumeOnly && db
+          ? db.reserveBudgetBatch(
+              [
+                {
+                  jobId: job.id,
+                  unitId: `layer:${spec.layer.id}`,
+                  quoteId: quoteMeta?.quoteId ?? layerQuote?.id ?? null,
+                  amount: quoteMeta ? quoteMeta.amount : null,
+                  currency: quoteMeta ? quoteMeta.currency : null,
+                  billableUnits: 1,
+                },
+              ],
+              budgetLimits,
+            )[0]
+          : undefined;
+      let settled = false;
       try {
         const res = await runner(
           process.execPath,
@@ -580,6 +606,10 @@ function getOwnedLayerQuote(
         if (produced) {
           if (dest !== spec.outPath) renameSync(dest, spec.outPath);
           atomicWriteFsync(spec.fpFile, spec.fp, 0o600);
+          if (reservation && db) {
+            db.settleBudgetReservation(reservation.id, 'committed');
+            settled = true;
+          }
           artifacts[spec.layer.id] = {
             label: spec.layer.label,
             sha256: sha256File(spec.outPath),
@@ -588,18 +618,29 @@ function getOwnedLayerQuote(
         }
         genAc.signal.throwIfAborted();
         if (!produced) {
+          if (reservation && db && !settled) {
+            db.settleBudgetReservation(reservation.id, 'orphaned_unknown');
+            settled = true;
+          }
           const errMsg = `图层「${spec.layer.label}」生成失败: ${res.stderr || res.stdout.slice(-300)}`;
           artifacts[spec.layer.id] = { label: spec.layer.label, status: 'failed' };
           onLog?.('error', 'video_gen', errMsg);
           throw new Error(errMsg);
         }
         onLog?.('info', 'video_gen', `图层「${spec.layer.label}」视频生成完成。`);
+      } catch (err) {
+        if (reservation && db && !settled) {
+          db.settleBudgetReservation(reservation.id, 'orphaned_unknown');
+          settled = true;
+        }
+        throw err;
       } finally {
         if (dest !== spec.outPath) rmSync(dest, { force: true });
       }
     });
   } catch (err) {
     if (deletedMidGen) {
+      db?.releaseJobReservedBudget(job.id);
       return { layerArtifacts: artifacts, risksByLayer: {}, layerAdaptedById: {}, conflictFrames: 0, deletedMidGen: true };
     }
     throw err;

@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type {
+  BudgetSummary,
   DraftExportResult,
   DraftExportTarget,
   DraftTargetInfo,
   JobRecord,
+  StudioExportReadyEvent,
   StudioSessionInfo,
   VoiceMode,
   WorkbenchPublicConfig,
@@ -23,6 +25,9 @@ interface Props {
   config?: WorkbenchPublicConfig | null;
   isLocked?: boolean;
   studioSessionActive?: boolean;
+  studioExportReady?: StudioExportReadyEvent | null;
+  onStudioExportSynced?: (syncedEvent?: StudioExportReadyEvent | null) => void;
+  onBudgetSummaryUpdated?: (summary: BudgetSummary) => void;
   onStudioSessionChange?: (jobId: string, active: boolean) => void;
   onJobUpdated?: (job: JobRecord) => void;
   onDerivedJob?: (job: JobRecord) => void;
@@ -132,6 +137,9 @@ export function Step4Deliver({
   config = null,
   isLocked: propIsLocked,
   studioSessionActive,
+  studioExportReady = null,
+  onStudioExportSynced,
+  onBudgetSummaryUpdated,
   onStudioSessionChange,
   onJobUpdated,
   onDerivedJob,
@@ -150,6 +158,8 @@ export function Step4Deliver({
   const [blockedStudioUrl, setBlockedStudioUrl] = useState<string | null>(null);
   const [openingStudio, setOpeningStudio] = useState(false);
   const [syncingStudio, setSyncingStudio] = useState(false);
+  const [skipPostProcessing, setSkipPostProcessing] = useState(false);
+  const [resolvingBudget, setResolvingBudget] = useState(false);
   const [checking, setChecking] = useState<'recheck' | 'approve' | null>(null);
   const [syncNotice, setSyncNotice] = useState('');
   const [embedStudio, setEmbedStudio] = useState(false);
@@ -168,6 +178,7 @@ export function Step4Deliver({
   const studioRef = useRef<StudioSessionInfo | null>(null);
   const openingStudioRef = useRef(false);
   const syncingStudioRef = useRef(false);
+  const resolvingBudgetRef = useRef(false);
   const checkingRef = useRef<'recheck' | 'approve' | null>(null);
   const closingStudioRef = useRef(false);
   const approveConfirmOpenRef = useRef(false);
@@ -183,6 +194,7 @@ export function Step4Deliver({
   const prevStudioSessionActiveRef = useRef<boolean | undefined>(studioSessionActive);
   const onStudioSessionChangeRef = useRef(onStudioSessionChange);
   const onJobUpdatedRef = useRef(onJobUpdated);
+  const onBudgetSummaryUpdatedRef = useRef(onBudgetSummaryUpdated);
   const onErrorRef = useRef(onError);
   const confirmDialog = useConfirmDialog();
   jobIdRef.current = job.id;
@@ -191,6 +203,7 @@ export function Step4Deliver({
   studioSessionActiveRef.current = Boolean(studioSessionActive);
   onStudioSessionChangeRef.current = onStudioSessionChange;
   onJobUpdatedRef.current = onJobUpdated;
+  onBudgetSummaryUpdatedRef.current = onBudgetSummaryUpdated;
   onErrorRef.current = onError;
 
   const isLocked =
@@ -218,6 +231,7 @@ export function Step4Deliver({
     draftExportSeqRef.current += 1;
     openingStudioRef.current = false;
     syncingStudioRef.current = false;
+    resolvingBudgetRef.current = false;
     checkingRef.current = null;
     closingStudioRef.current = false;
     approveConfirmOpenRef.current = false;
@@ -227,6 +241,8 @@ export function Step4Deliver({
     studioRef.current = null;
     setOpeningStudio(false);
     setSyncingStudio(false);
+    setSkipPostProcessing(false);
+    setResolvingBudget(false);
     setStudio(null);
     setEmbedStudio(false);
     setBlockedStudioUrl(null);
@@ -537,11 +553,22 @@ export function Step4Deliver({
       ? job.result.durationSec
       : null;
   const studioExportAvailable = Boolean(job.result?.studioExportAvailable);
+  const hasStudioExportNotice = Boolean(studioExportAvailable || studioExportReady);
+  const hasVoiceTrack = Boolean(job.assets?.some((a) => a.role === 'voice_track'));
+  const hasEffectiveAudioMix = Boolean(
+    job.recipe &&
+      hasVoiceTrack &&
+      ((job.recipe.audioMix.mode === 'replace_voice_keep_bgm' && job.recipe.audioMix.separationEngine !== 'off') ||
+        ((job.recipe.audioMix.mode === 'full_narration_replace' || job.recipe.audioMix.mode === 'custom_bgm') &&
+          Boolean(job.recipe.audioMix.customBgmAssetId))),
+  );
+  const hasPostProcessing = Boolean(hasEffectiveAudioMix || job.recipe?.captionErase.endCardCta?.enabled);
+  const orphanedBudgetCount = job.result?.orphanedBudgetCount ?? 0;
   const safeStudioUrl = studio && isSafeHttpUrl(studio.url) ? studio.url : null;
   const safeBlockedStudioUrl = blockedStudioUrl && isSafeHttpUrl(blockedStudioUrl) ? blockedStudioUrl : null;
 
   const handleOpenStudio = async (inline: boolean) => {
-    if (!hasOutput || isLockedRef.current || openingStudioRef.current || syncingStudioRef.current || exportingDraftRef.current || checkingRef.current || approveConfirmOpenRef.current) return;
+    if (!hasOutput || isLockedRef.current || openingStudioRef.current || syncingStudioRef.current || resolvingBudgetRef.current || exportingDraftRef.current || checkingRef.current || approveConfirmOpenRef.current) return;
     const seq = ++openSeqRef.current;
     const targetJobId = job.id;
     const hadExistingSessionAtStart = Boolean(
@@ -672,19 +699,26 @@ export function Step4Deliver({
   };
 
   const handleSyncStudioExport = async () => {
-    if (!hasOutput || isLockedRef.current || syncingStudioRef.current || exportingDraftRef.current || checkingRef.current || approveConfirmOpenRef.current) return;
+    if (!hasOutput || isLockedRef.current || syncingStudioRef.current || resolvingBudgetRef.current || exportingDraftRef.current || checkingRef.current || approveConfirmOpenRef.current) return;
     const targetJobId = job.id;
+    const syncedEventSnapshot = studioExportReady;
+    const reapplyPostProcessing = !skipPostProcessing;
     syncingStudioRef.current = true;
     setSyncingStudio(true);
     setSyncNotice('');
     onError('');
     try {
-      const res = await api.syncStudioExport(targetJobId);
+      const res = await api.syncStudioExport(targetJobId, { reapplyPostProcessing });
       if (!mountedRef.current || jobIdRef.current !== targetJobId) return;
       if (res.job) {
         onJobUpdatedRef.current?.(res.job);
       }
-      setSyncNotice('已同步 Studio 最新导出，请核对本次成片的质检结果。');
+      onStudioExportSynced?.(syncedEventSnapshot);
+      setSyncNotice(
+        res.postProcessingReapplied
+          ? '已同步 Studio 最新导出并自动重放后处理（混音 / 片尾 CTA），请核对质检结果。'
+          : '已同步 Studio 最新导出，请核对本次成片的质检结果。',
+      );
     } catch (e) {
       if (mountedRef.current && jobIdRef.current === targetJobId) {
         onErrorRef.current(e instanceof Error ? e.message : String(e));
@@ -695,6 +729,39 @@ export function Step4Deliver({
       }
       if (mountedRef.current && jobIdRef.current === targetJobId) {
         setSyncingStudio(false);
+      }
+    }
+  };
+
+  const handleResolveOrphanedBudget = async (resolution: 'released' | 'committed') => {
+    if (
+      resolvingBudgetRef.current ||
+      isLockedRef.current ||
+      syncingStudioRef.current ||
+      openingStudioRef.current ||
+      exportingDraftRef.current ||
+      Boolean(checkingRef.current) ||
+      approveConfirmOpenRef.current
+    ) return;
+    const targetJobId = job.id;
+    resolvingBudgetRef.current = true;
+    setResolvingBudget(true);
+    onError('');
+    try {
+      const res = await api.resolveOrphanedBudget(targetJobId, resolution);
+      if (!mountedRef.current || jobIdRef.current !== targetJobId) return;
+      if (res.budgetSummary) onBudgetSummaryUpdatedRef.current?.(res.budgetSummary);
+      if (res.job) onJobUpdatedRef.current?.(res.job);
+    } catch (e) {
+      if (mountedRef.current && jobIdRef.current === targetJobId) {
+        onErrorRef.current(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      if (jobIdRef.current === targetJobId) {
+        resolvingBudgetRef.current = false;
+      }
+      if (mountedRef.current && jobIdRef.current === targetJobId) {
+        setResolvingBudget(false);
       }
     }
   };
@@ -735,6 +802,7 @@ export function Step4Deliver({
       exportingDraftRef.current ||
       openingStudioRef.current ||
       syncingStudioRef.current ||
+      resolvingBudgetRef.current ||
       Boolean(checkingRef.current) ||
       approveConfirmOpenRef.current
     ) {
@@ -776,6 +844,7 @@ export function Step4Deliver({
     if (
       isLockedRef.current ||
       syncingStudioRef.current ||
+      resolvingBudgetRef.current ||
       openingStudioRef.current ||
       exportingDraftRef.current ||
       checkingRef.current ||
@@ -810,6 +879,7 @@ export function Step4Deliver({
       if (
         isLockedRef.current ||
         syncingStudioRef.current ||
+        resolvingBudgetRef.current ||
         openingStudioRef.current ||
         checkingRef.current ||
         !latestJobRef.current.result?.outputMp4Url
@@ -903,7 +973,7 @@ export function Step4Deliver({
     : [];
   const warnings = limitations.filter(note => !captionNotes.includes(note));
   const draftBusy = exportingDraftTarget !== null;
-  const opBusy = isLocked || syncingStudio || openingStudio || Boolean(checking) || draftBusy;
+  const opBusy = isLocked || syncingStudio || openingStudio || resolvingBudget || Boolean(checking) || draftBusy;
   const quality = hasOutput && (
     <QualityReview
       report={job.result?.quality}
@@ -1500,6 +1570,65 @@ export function Step4Deliver({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {orphanedBudgetCount > 0 && (
+        <div className="wb-alert-warn" role="status" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <span>
+            检测到 <strong>{orphanedBudgetCount}</strong> 条中断待核对的计费预留（<code>orphaned_unknown</code>）。请先核对平台账单后手动解锁额度：
+          </span>
+          <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="wb-btn wb-btn-sm"
+              disabled={opBusy}
+              onClick={() => void handleResolveOrphanedBudget('committed')}
+            >
+              核对后记为已结算
+            </button>
+            <button
+              type="button"
+              className="wb-btn wb-btn-sm"
+              disabled={opBusy}
+              onClick={() => void handleResolveOrphanedBudget('released')}
+            >
+              确认未扣费并释放额度
+            </button>
+          </div>
+        </div>
+      )}
+
+      {hasOutput && hasStudioExportNotice && (
+        <div className="wb-alert-warn" role="status" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="wb-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <span>
+              <strong>检测到 Studio 新导出成片</strong>
+              {studioExportReady
+                ? `（${studioExportReady.relPath.split('/').pop()} · ${(studioExportReady.sizeBytes / (1024 * 1024)).toFixed(2)} MB）`
+                : ''}
+              ，不会自动覆盖交付成片 <code>final.mp4</code>。
+            </span>
+            <button
+              type="button"
+              className="wb-btn wb-btn-primary wb-btn-sm"
+              disabled={opBusy}
+              onClick={() => void handleSyncStudioExport()}
+            >
+              {syncingStudio ? '同步中...' : '一键同步并更新交付成片'}
+            </button>
+          </div>
+          {hasPostProcessing && (
+            <label className="wb-row" style={{ gap: 6, fontSize: 12, cursor: 'pointer', alignSelf: 'flex-start' }}>
+              <input
+                type="checkbox"
+                checked={skipPostProcessing}
+                disabled={opBusy}
+                onChange={(e) => setSkipPostProcessing(e.target.checked)}
+              />
+              <span>仅使用 Studio 原始音画、不叠加片尾 CTA</span>
+            </label>
+          )}
+        </div>
+      )}
+
       {director ? (
         <DirectorDelivery key={job.id} report={job.result?.quality} scenes={director.scenes}
           comparison={comparison} download={download} actions={directorActions} notice={blockedStudioAlert} onSeek={seekBoth}>

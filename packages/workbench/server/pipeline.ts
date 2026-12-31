@@ -333,8 +333,11 @@ export class ReplicationPipeline {
       }
     }
 
+    let ttsReservation: ReturnType<WorkbenchDb['reserveBudgetBatch']>[number] | undefined;
+    let ttsSettled = false;
     let removeJobFile = false;
     try {
+      assertNotAborted(input.signal);
       writeFileSync(txtAbs, trimmedPreview, 'utf8');
 
       const env = buildToolEnv(
@@ -345,13 +348,28 @@ export class ReplicationPipeline {
         job.workDir,
       );
 
+      assertNotAborted(input.signal);
+      ttsReservation = this.db.reserveBudgetBatch(
+        [{ jobId: job.id, unitId: 'tts:preview', billableUnits: 1 }],
+        resolved.budget,
+      )[0];
       const res = await this.runner(process.execPath, [resolved.tools.ttsAdapterPath, txtAbs, outAbs], {
         cwd: job.workDir,
         env,
         signal: input.signal,
         redact: resolved.apiKey,
+      }).catch((err) => {
+        if (ttsReservation && !ttsSettled) {
+          this.db.settleBudgetReservation(ttsReservation.id, 'orphaned_unknown');
+          ttsSettled = true;
+        }
+        throw err;
       });
       if (res.code !== 0 || !existsSync(outAbs)) {
+        if (ttsReservation && !ttsSettled) {
+          this.db.settleBudgetReservation(ttsReservation.id, 'orphaned_unknown');
+          ttsSettled = true;
+        }
         if (input.signal?.aborted) {
           // Keep .maas-job.json on cancel/abort so retrying identical inputs resumes instead of double-billing.
           throw createCancelledError();
@@ -362,8 +380,17 @@ export class ReplicationPipeline {
 
       const sizeBytes = statSync(outAbs).size;
       if (sizeBytes <= 0) {
+        if (ttsReservation && !ttsSettled) {
+          this.db.settleBudgetReservation(ttsReservation.id, 'orphaned_unknown');
+          ttsSettled = true;
+        }
         rmSync(outAbs, { force: true });
         throw new Error('声音克隆试听输出文件为空');
+      }
+
+      if (ttsReservation && !ttsSettled) {
+        this.db.settleBudgetReservation(ttsReservation.id, 'committed');
+        ttsSettled = true;
       }
 
       // tts.mjs already deleted .maas-job.json on exit 0; persist the paid WAV even if abort raced right at completion.
@@ -488,6 +515,7 @@ export class ReplicationPipeline {
         if (!resolved.baseUrl || !resolved.apiKey || !imageModel) {
           throw new Error('生成定妆照需要配置 MaaS 地址、API Key 和生图模型');
         }
+        assertNotAborted(opts.signal);
         writeFileSync(
           reqPath,
           JSON.stringify({
@@ -500,16 +528,36 @@ export class ReplicationPipeline {
           'utf8',
         );
         const env = buildToolEnv(resolved, { ...job.models, image: imageModel }, null, undefined, job.workDir);
+        assertNotAborted(opts.signal);
+        const anchorReservation = this.db.reserveBudgetBatch(
+          [{ jobId, unitId: 'anchor:image', billableUnits: 1 }],
+          resolved.budget,
+        )[0];
+        let anchorSettled = false;
         this.log(jobId, 'info', 'anchor', `正在调用 ${imageModel} 生成人物定妆照 (${aspect})...`);
         const res = await this.runner(process.execPath, [resolved.tools.genAdapterPath, 'image', reqPath, tmpAnchor], {
           cwd: job.workDir,
           env,
           signal: opts.signal,
           redact: resolved.apiKey,
+        }).catch((err) => {
+          if (anchorReservation && !anchorSettled) {
+            this.db.settleBudgetReservation(anchorReservation.id, 'orphaned_unknown');
+            anchorSettled = true;
+          }
+          throw err;
         });
         if (res.code !== 0 || !existsSync(tmpAnchor)) {
+          if (anchorReservation && !anchorSettled) {
+            this.db.settleBudgetReservation(anchorReservation.id, 'orphaned_unknown');
+            anchorSettled = true;
+          }
           assertNotAborted(opts.signal);
           throw new Error(`定妆照生成失败: ${res.stderr.trim() || res.stdout.trim()}`);
+        }
+        if (anchorReservation && !anchorSettled) {
+          this.db.settleBudgetReservation(anchorReservation.id, 'committed');
+          anchorSettled = true;
         }
         genSucceeded = true;
       }
@@ -1759,6 +1807,7 @@ export class ReplicationPipeline {
         return false;
       };
       interface GenTaskSpec {
+        unitId: string;
         label: string;
         reqPath: string;
         outPath: string;
@@ -1827,6 +1876,7 @@ export class ReplicationPipeline {
         } else {
           const reqName = hostOutPaths.length === 1 ? 'req-host.json' : `req-host-${String(idx + 1).padStart(2, '0')}.json`;
           pendingTasks.push({
+            unitId: edit ? 'video:host' : `video:${shot.id}`,
             label: tag,
             reqPath: join(job.workDir, 'inputs', reqName),
             outPath,
@@ -1871,6 +1921,7 @@ export class ReplicationPipeline {
               ? 'req-broll.json'
               : `req-sec-${String(idx + 1).padStart(2, '0')}.json`;
           pendingTasks.push({
+            unitId: `video:${shot.id}`,
             label: tag,
             reqPath: join(job.workDir, 'inputs', reqName),
             outPath,
@@ -1961,6 +2012,26 @@ export class ReplicationPipeline {
                 ? staging
                 : task.outPath;
           }
+          const isResumeOnlyTask = Boolean(edit && approval?.mode === 'cached');
+          const taskQuoteMeta = !isResumeOnlyTask
+            ? approval?.budgetQuotes?.find((q) => q.unitId === task.unitId)
+            : undefined;
+          const taskReservation = !isResumeOnlyTask
+            ? this.db.reserveBudgetBatch(
+                [
+                  {
+                    jobId,
+                    unitId: task.unitId,
+                    quoteId: taskQuoteMeta?.quoteId ?? (edit && approval?.mode === 'quoted' ? approval.quote?.id ?? null : null),
+                    amount: taskQuoteMeta ? taskQuoteMeta.amount : null,
+                    currency: taskQuoteMeta ? taskQuoteMeta.currency : null,
+                    billableUnits: 1,
+                  },
+                ],
+                resolved.budget,
+              )[0]
+            : undefined;
+          let taskSettled = false;
           try {
             const r = await this.runner(process.execPath, [resolved.tools.genAdapterPath, 'video', task.reqPath, dest], {
               cwd: job.workDir,
@@ -1974,13 +2045,25 @@ export class ReplicationPipeline {
               if (edit && approval && approval.mode !== 'legacy') editReceipt = r.stdout;
               if (dest !== task.outPath) renameSync(dest, task.outPath);
               atomicWriteFsync(task.fpFile, task.fp, 0o600);
+              if (taskReservation && !taskSettled) {
+                this.db.settleBudgetReservation(taskReservation.id, 'committed');
+                taskSettled = true;
+              }
             }
             assertNotAborted(genAc.signal);
             if (!produced) {
+              if (taskReservation && !taskSettled) {
+                this.db.settleBudgetReservation(taskReservation.id, 'orphaned_unknown');
+                taskSettled = true;
+              }
               throw new Error(`${task.label}生成失败: ${r.stderr || r.stdout.slice(-300)}`);
             }
             this.log(jobId, 'info', 'video_gen', task.doneMsg);
           } catch (err) {
+            if (taskReservation && !taskSettled) {
+              this.db.settleBudgetReservation(taskReservation.id, 'orphaned_unknown');
+              taskSettled = true;
+            }
             genAc.abort();
             throw err;
           } finally {
@@ -1988,7 +2071,10 @@ export class ReplicationPipeline {
           }
         });
       } catch (err) {
-        if (deletedMidGen) return;
+        if (deletedMidGen) {
+          this.db.releaseJobReservedBudget(jobId);
+          return;
+        }
         throw err;
       } finally {
         signal.removeEventListener('abort', onOuterAbort);
@@ -2034,6 +2120,8 @@ export class ReplicationPipeline {
           checkJobAlive: () => Boolean(this.db.getJob(jobId)),
           onRenderStart: () => this.setStage(jobId, 'rendering', 'speech_check', signal),
           onLog: (level, stage, message) => this.log(jobId, level, stage, message),
+          db: this.db,
+          budgetLimits: resolved.budget,
         });
         if (hybridRes.deletedMidGen) return;
         multiLayerArtifacts = hybridRes.artifacts;
@@ -2105,6 +2193,8 @@ export class ReplicationPipeline {
           checkJobAlive: () => Boolean(this.db.getJob(jobId)),
           onRenderStart: () => this.setStage(jobId, 'rendering', 'speech_check', signal),
           onLog: (level, stage, message) => this.log(jobId, level, stage, message),
+          db: this.db,
+          budgetLimits: resolved.budget,
         });
         if (multiRes.deletedMidGen) return;
         multiLayerArtifacts = multiRes.layerArtifacts;
@@ -2505,6 +2595,19 @@ export class ReplicationPipeline {
         }
       }
 
+      // Release any pre-reserved video/layer/hybrid units satisfied by local cache (keep tts:narration for fill --speak).
+      if (job.voiceMode === 'clone_narration') {
+        const unusedNonTts = this.db
+          .listBudgetReservations({ jobId, status: 'reserved' })
+          .filter((r) => r.unitId !== 'tts:narration')
+          .map((r) => r.unitId);
+        if (unusedNonTts.length > 0) {
+          this.db.releaseJobReservedBudget(jobId, unusedNonTts);
+        }
+      } else {
+        this.db.releaseJobReservedBudget(jobId);
+      }
+
       // Template fill
       this.setStage(jobId, 'rendering', 'fill', signal);
       const captionShowAll =
@@ -2547,12 +2650,30 @@ export class ReplicationPipeline {
         fillArgs.push('--speak', '--voice-asked', 'user selected voice-clone narration in workbench');
       }
       this.log(jobId, 'info', 'fill', '正在生成时间轴工程与字幕对齐 (popost video template fill)...');
+      const fillTtsReservation =
+        job.voiceMode === 'clone_narration'
+          ? this.db.reserveBudgetBatch(
+              [{ jobId, unitId: 'tts:narration', billableUnits: 1 }],
+              resolved.budget,
+            )[0]
+          : undefined;
+      let fillTtsSettled = false;
       const fillRes = await this.runner(process.execPath, fillArgs, {
         cwd: job.workDir,
         env: fillEnv,
         signal,
         redact: resolved.apiKey,
+      }).catch((err) => {
+        if (fillTtsReservation && !fillTtsSettled) {
+          this.db.settleBudgetReservation(fillTtsReservation.id, 'orphaned_unknown');
+          fillTtsSettled = true;
+        }
+        throw err;
       });
+      if (fillTtsReservation && !fillTtsSettled) {
+        this.db.settleBudgetReservation(fillTtsReservation.id, fillRes.code === 0 ? 'committed' : 'orphaned_unknown');
+        fillTtsSettled = true;
+      }
       assertNotAborted(signal);
       if (fillRes.code !== 0) {
         throw new Error(`时间轴填充失败: ${fillRes.stderr || fillRes.stdout.slice(-400)}`);
@@ -2633,56 +2754,39 @@ export class ReplicationPipeline {
       const reviewed = await this.reviewOutput(job, signal, { render: parsedRender ?? undefined, speechShare, portraitFrames });
       let wave2AudioReport: JobResult['audioMixReport'];
       let ctaTailSec = 0;
-      const mayMix = producedNarration && job.recipe && job.recipe.audioMix.mode !== 'keep_original';
-      if (mayMix || job.recipe?.captionErase.endCardCta?.enabled) {
+      const mayMix = Boolean(producedNarration && job.recipe && job.recipe.audioMix.mode !== 'keep_original');
+      const shouldAppendCta = Boolean(job.recipe?.captionErase.endCardCta?.enabled);
+      if (mayMix || shouldAppendCta) {
         const quality = reviewed.quality;
         const mainArtifactHash = quality?.artifactHash;
-        const delivery = await processReviewedDelivery(finalAbs, mainArtifactHash, signal, async staged => {
-          const mainAbs = join(job.workDir, 'project/out/main.mp4');
-          if (mayMix) copyFileSync(staged, mainAbs);
-          wave2AudioReport = await mixWave2AudioPostRender({
-            job,
-            recipe: job.recipe,
-            finalAbs: staged,
-            voiceAbs: producedNarration ? join(job.workDir, producedNarration.relPath) : null,
-            tools: resolved.tools,
-            runner: this.runner,
-            options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
-            onLog: (level, stage, message) => this.log(jobId, level, stage, message),
-          });
-          const mixed = Boolean(wave2AudioReport && wave2AudioReport.engine !== 'off');
-          if (wave2AudioReport?.fallbackReason) {
-            runLimitations.push(wave2AudioReport.fallbackReason);
-            this.log(jobId, 'warn', 'render', wave2AudioReport.fallbackReason);
-          }
-          if (mixed) {
-            const info = await probeMediaInfo(staged, this.runner, ffmpegBin, undefined, signal);
-            if (!info.hasAudio || !info.durationSec || (reviewed.durationSec && Math.abs(info.durationSec - reviewed.durationSec) > .25)) {
-              throw new Error('混音后音轨或时长异常，请检查配音和背景乐。');
-            }
-          }
-          const ctaOut = await appendWave2CtaPostQc({
-            preserveMain: mixed,
-            job,
-            plan,
-            recipe: job.recipe,
-            finalAbs: staged,
-            tools: resolved.tools,
-            runner: this.runner,
-            options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
-            onLog: (level, stage, message) => this.log(jobId, level, stage, message),
-          });
-          if ((mixed || ctaOut.ctaTailSec > 0) && await artifactHash(mainAbs, signal) !== reviewed.quality?.artifactHash) {
-            throw new Error('交付处理期间主片已更改，请重新生成。');
-          }
-          return ctaOut;
+        const replayed = await this.replayWave2PostProcessing({
+          job,
+          plan,
+          finalAbs,
+          voiceAbs: producedNarration ? join(job.workDir, producedNarration.relPath) : null,
+          mayMix,
+          shouldAppendCta,
+          signal,
+          baseArtifactHash: mainArtifactHash,
+          reviewedDurationSec: reviewed.durationSec,
         });
-        ctaTailSec = delivery.result.ctaTailSec;
-        if (quality && delivery.digest !== mainArtifactHash) {
-          quality.fileStamp = delivery.fileStamp;
-          quality.artifactHash = delivery.digest;
-          if (quality.basis) quality.basis = { ...quality.basis, ctaTailSec, mainArtifactHash };
-          reviewed.durationSec = delivery.result.finalDurationSec ??
+        wave2AudioReport = replayed.audioMixReport;
+        ctaTailSec = replayed.ctaTailSec;
+        for (const msg of replayed.warnings) {
+          runLimitations.push(msg);
+          this.log(jobId, 'warn', 'render', msg);
+        }
+        if (quality && replayed.artifactHash && replayed.artifactHash !== mainArtifactHash && replayed.fileStamp) {
+          quality.fileStamp = replayed.fileStamp;
+          quality.artifactHash = replayed.artifactHash;
+          if (quality.basis) {
+            quality.basis = {
+              ...quality.basis,
+              ctaTailSec,
+              ...(replayed.mainArtifactHash ? { mainArtifactHash: replayed.mainArtifactHash } : {}),
+            };
+          }
+          reviewed.durationSec = replayed.finalDurationSec ??
             (reviewed.durationSec !== undefined ? Number((reviewed.durationSec + ctaTailSec).toFixed(2)) : undefined);
         }
       } else {
@@ -2745,7 +2849,107 @@ export class ReplicationPipeline {
           : '复刻成片渲染完成！可并排对比预览或跳转 Popost Video Studio 精修。',
       );
     } catch (err) {
+      this.db.releaseJobReservedBudget(jobId);
       this.recordFailure(jobId, signal, err, apiKeyForRedaction);
     }
+  }
+
+  /** Replays Wave 2 post-render audio mixing and post-QC end-card CTA append on a staged copy of finalAbs. */
+  async replayWave2PostProcessing(params: {
+    job: JobRecord;
+    plan: JobPlan | null;
+    finalAbs: string;
+    voiceAbs: string | null;
+    mayMix: boolean;
+    shouldAppendCta: boolean;
+    signal: AbortSignal;
+    baseArtifactHash?: string;
+    reviewedDurationSec?: number;
+  }): Promise<{
+    audioMixReport?: JobResult['audioMixReport'];
+    ctaTailSec: number;
+    mainArtifactHash?: string;
+    finalDurationSec?: number;
+    fileStamp?: string;
+    artifactHash?: string;
+    warnings: string[];
+  }> {
+    const { job, plan, finalAbs, voiceAbs, mayMix, shouldAppendCta, signal, reviewedDurationSec } = params;
+    if (!mayMix && !shouldAppendCta) {
+      return { ctaTailSec: 0, warnings: [] };
+    }
+    const resolved = this.configStore.getResolved();
+    const ffmpegEnv = stripApiSecrets(process.env);
+    const warnings: string[] = [];
+    let wave2AudioReport: JobResult['audioMixReport'];
+    const mainArtifactHash = params.baseArtifactHash ?? (await artifactHash(finalAbs, signal));
+    const effectivePlan = plan ?? ({ canvasWidth: 1280, canvasHeight: 720 } as JobPlan);
+    const mainAbs = join(job.workDir, 'project/out/main.mp4');
+    let createdMainBackup = false;
+    let mixed = false;
+    let delivery;
+    try {
+      delivery = await processReviewedDelivery(finalAbs, mainArtifactHash, signal, async (staged) => {
+        if (mayMix) {
+          copyFileSync(staged, mainAbs);
+          createdMainBackup = true;
+          wave2AudioReport = await mixWave2AudioPostRender({
+            job,
+            recipe: job.recipe,
+            finalAbs: staged,
+            voiceAbs,
+            tools: resolved.tools,
+            runner: this.runner,
+            options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
+            onLog: (level, stage, message) => this.log(job.id, level, stage, message),
+          });
+        }
+        mixed = Boolean(wave2AudioReport && wave2AudioReport.engine !== 'off');
+        if (wave2AudioReport?.fallbackReason) {
+          warnings.push(wave2AudioReport.fallbackReason);
+        }
+        if (mixed) {
+          const info = await probeMediaInfo(staged, this.runner, resolved.tools.ffmpegBin, undefined, signal);
+          if (!info.hasAudio || !info.durationSec || (reviewedDurationSec && Math.abs(info.durationSec - reviewedDurationSec) > 0.25)) {
+            throw new Error('混音后音轨或时长异常，请检查配音和背景乐。');
+          }
+        }
+        const ctaOut = shouldAppendCta
+          ? await appendWave2CtaPostQc({
+              preserveMain: mixed,
+              job,
+              plan: effectivePlan,
+              recipe: job.recipe,
+              finalAbs: staged,
+              tools: resolved.tools,
+              runner: this.runner,
+              options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
+              onLog: (level, stage, message) => this.log(job.id, level, stage, message),
+            })
+          : { ctaTailSec: 0 };
+        if ((mixed || ctaOut.ctaTailSec > 0) && mainArtifactHash && (await artifactHash(mainAbs, signal)) !== mainArtifactHash) {
+          throw new Error('交付处理期间主片已更改，请重新生成。');
+        }
+        if (!mixed && ctaOut.ctaTailSec === 0 && createdMainBackup) {
+          rmSync(mainAbs, { force: true });
+        }
+        return ctaOut;
+      });
+    } catch (err) {
+      if (createdMainBackup) {
+        rmSync(mainAbs, { force: true });
+      }
+      throw err;
+    }
+    const modified = mixed || delivery.result.ctaTailSec > 0;
+    return {
+      audioMixReport: wave2AudioReport,
+      ctaTailSec: delivery.result.ctaTailSec,
+      ...(modified && mainArtifactHash ? { mainArtifactHash } : {}),
+      ...(delivery.result.finalDurationSec !== undefined ? { finalDurationSec: delivery.result.finalDurationSec } : {}),
+      fileStamp: delivery.fileStamp,
+      artifactHash: delivery.digest,
+      warnings,
+    };
   }
 }

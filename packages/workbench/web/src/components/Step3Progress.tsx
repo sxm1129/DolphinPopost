@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { selectionContext, type JobRecord, type JobStage, type JobStatus } from '../../../shared/types.ts';
+import { selectionContext, type BudgetSummary, type JobRecord, type JobStage, type JobStatus } from '../../../shared/types.ts';
 import { api } from '../api.ts';
 import { getReanalyzeWarning } from '../hooks/useJobDraft.ts';
 import { requiresMultiShotCostConfirm } from './Step2ReviewPlan.tsx';
@@ -43,6 +43,7 @@ const STATUS_BADGE: Record<JobStatus, { label: string; cls: string }> = {
 interface Props {
   job: JobRecord;
   onJobUpdated: (job: JobRecord) => void;
+  onBudgetSummaryUpdated?: (summary: BudgetSummary) => void;
   onError: (msg: string) => void;
   onGoStep?: (step: 1 | 2 | 3 | 4) => void;
 }
@@ -81,11 +82,12 @@ function formatElapsed(sec: number): string {
   return `${mm}:${ss}`;
 }
 
-export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
+export function Step3Progress({ job, onJobUpdated, onBudgetSummaryUpdated, onError, onGoStep }: Props) {
   const [cancelling, setCancelling] = useState(false);
   const [cancelPending, setCancelPending] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [reanalyzing, setReanalyzing] = useState(false);
+  const [resolvingBudget, setResolvingBudget] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const isRunning = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
   const runKey = isRunning ? `${job.id}:${job.status}:${job.stage}` : '';
@@ -105,19 +107,22 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
   const cancelPendingRef = useRef(false);
   const retryingRef = useRef(false);
   const reanalyzingRef = useRef(false);
+  const resolvingBudgetRef = useRef(false);
   const confirmingActionRef = useRef(false);
   const confirmSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const onJobUpdatedRef = useRef(onJobUpdated);
+  const onBudgetSummaryUpdatedRef = useRef(onBudgetSummaryUpdated);
   const onErrorRef = useRef(onError);
   const confirmDialog = useConfirmDialog();
   jobRef.current = job;
   jobIdRef.current = job.id;
   statusRef.current = job.status;
   onJobUpdatedRef.current = onJobUpdated;
+  onBudgetSummaryUpdatedRef.current = onBudgetSummaryUpdated;
   onErrorRef.current = onError;
   const isBusyRef = () =>
-    cancellingRef.current || retryingRef.current || reanalyzingRef.current || confirmingActionRef.current;
+    cancellingRef.current || retryingRef.current || reanalyzingRef.current || resolvingBudgetRef.current || confirmingActionRef.current;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -144,7 +149,33 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
   const hasPersonImage = Boolean(job.assets?.some((a) => a.role === 'person_image'));
   const hasRefAudio = Boolean(job.assets?.some((a) => a.role === 'ref_audio'));
   const missingCloneAudio = job.voiceMode === 'clone_narration' && !hasRefAudio;
-  const actionBusy = cancelling || retrying || reanalyzing;
+  const actionBusy = cancelling || retrying || reanalyzing || resolvingBudget;
+  const orphanedBudgetCount = job.result?.orphanedBudgetCount ?? 0;
+
+  const handleResolveOrphanedBudget = async (resolution: 'released' | 'committed') => {
+    if (isBusyRef() || isRunning) return;
+    const targetJobId = jobIdRef.current;
+    resolvingBudgetRef.current = true;
+    setResolvingBudget(true);
+    onErrorRef.current('');
+    try {
+      const res = await api.resolveOrphanedBudget(targetJobId, resolution);
+      if (!mountedRef.current || jobIdRef.current !== targetJobId) return;
+      if (res.budgetSummary) onBudgetSummaryUpdatedRef.current?.(res.budgetSummary);
+      if (res.job) onJobUpdatedRef.current(res.job);
+    } catch (e) {
+      if (mountedRef.current && jobIdRef.current === targetJobId) {
+        onErrorRef.current(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      if (jobIdRef.current === targetJobId) {
+        resolvingBudgetRef.current = false;
+      }
+      if (mountedRef.current && jobIdRef.current === targetJobId) {
+        setResolvingBudget(false);
+      }
+    }
+  };
   const statusBadge = editTimedOut
     ? { label: '等待超时', cls: 'wb-badge-warn' }
     : job.status === 'completed' && job.result?.quality?.status === 'needs_iteration'
@@ -157,11 +188,13 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
     cancelPendingRef.current = false;
     retryingRef.current = false;
     reanalyzingRef.current = false;
+    resolvingBudgetRef.current = false;
     confirmingActionRef.current = false;
     setCancelPending(false);
     setCancelling(false);
     setRetrying(false);
     setReanalyzing(false);
+    setResolvingBudget(false);
   }, [job.id]);
 
   useEffect(() => {
@@ -547,6 +580,32 @@ export function Step3Progress({ job, onJobUpdated, onError, onGoStep }: Props) {
       {job.status === 'queued' && !cancelPending && (
         <div className="wb-muted" role="status">
           任务排队中，等待当前执行任务完成后自动启动。
+        </div>
+      )}
+
+      {orphanedBudgetCount > 0 && (
+        <div className="wb-alert-warn" role="status" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <span>
+            检测到 <strong>{orphanedBudgetCount}</strong> 条中断待核对的计费预留（<code>orphaned_unknown</code>）。重试前请先核对平台账单，或手动解锁预算额度：
+          </span>
+          <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="wb-btn wb-btn-sm"
+              disabled={actionBusy || isRunning}
+              onClick={() => void handleResolveOrphanedBudget('committed')}
+            >
+              核对后记为已结算
+            </button>
+            <button
+              type="button"
+              className="wb-btn wb-btn-sm"
+              disabled={actionBusy || isRunning}
+              onClick={() => void handleResolveOrphanedBudget('released')}
+            >
+              确认未扣费并释放额度
+            </button>
+          </div>
         </div>
       )}
 

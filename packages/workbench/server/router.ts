@@ -40,7 +40,7 @@ import {
   type VoiceMode,
 } from '../shared/types.ts';
 import { ConfigValidationError, type ConfigStore, type ConfigUpdatePatch, type ResolvedWorkbenchConfig } from './config.ts';
-import type { UpdateJobPatch, WorkbenchDb } from './db.ts';
+import { BudgetLimitError, type BudgetReservationItem, type UpdateJobPatch, type WorkbenchDb } from './db.ts';
 import type { JobEventHub } from './event-hub.ts';
 import { parseLastJsonObject } from './child-output.ts';
 import { countTtsChars, estimateProductionCost, listGroupedModels, redactSecret } from './maas-client.ts';
@@ -549,6 +549,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
   (deps.pipeline as { setJobEnricher?: (fn: (j: JobRecord) => JobRecord) => void }).setJobEnricher?.((j) =>
     enrichJobWithStudioState(j, deps.db, () => deps.configStore.getResolved().defaults.image),
   );
+  deps.studioPool.setExportReadyListener?.((event) => {
+    deps.hub.emit(event.jobId, 'studio_export_ready', event);
+  });
 
   const assertJobNotDeleting = (jobId: string): void => {
     if (deletingJobs.has(jobId)) {
@@ -645,19 +648,25 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
       }
       // --- Health & Config ---
       if (method === 'GET' && pathname === '/api/health') {
-        sendJson(res, 200, { ok: true, queue: deps.queue.stats(), config: deps.configStore.getPublic() });
+        const pub = deps.configStore.getPublic();
+        sendJson(res, 200, {
+          ok: true,
+          queue: deps.queue.stats(),
+          config: { ...pub, budgetSummary: deps.db.getBudgetSummary(pub.budget) },
+        });
         return;
       }
 
       if (method === 'GET' && pathname === '/api/config') {
-        sendJson(res, 200, deps.configStore.getPublic());
+        const pub = deps.configStore.getPublic();
+        sendJson(res, 200, { ...pub, budgetSummary: deps.db.getBudgetSummary(pub.budget) });
         return;
       }
 
       if (method === 'PUT' && pathname === '/api/config') {
         const body = await readJsonBody<ConfigUpdatePatch>(req);
         const updated = deps.configStore.update(body);
-        sendJson(res, 200, updated);
+        sendJson(res, 200, { ...updated, budgetSummary: deps.db.getBudgetSummary(updated.budget) });
         return;
       }
 
@@ -1167,6 +1176,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             deps.hub.closeJob(jobId);
             const jobsDir = deps.configStore.jobsDir;
             const safeWorkDir = resolveInside(jobsDir, relative(jobsDir, job.workDir));
+            deps.db.releaseJobReservedBudget(jobId);
             deps.db.deleteJob(jobId);
             if (safeWorkDir) {
               try {
@@ -1813,16 +1823,78 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             requireLiveEditableJob(jobId, op);
             await deps.studioPool.closeJobAndWait(jobId);
             requireLiveEditableJob(jobId, op);
-            deps.db.updateJob(jobId, { status: 'queued', stage: 'video_gen', errorMessage: null });
-            const queued = deps.queue.enqueue({
-              jobId,
-              run: (signal) =>
-                redoLayers.length > 0
-                  ? deps.pipeline.runProduceStage(jobId, signal, redo, stillConfirmed, approval, redoLayers)
-                  : approval
-                    ? deps.pipeline.runProduceStage(jobId, signal, redo, stillConfirmed, approval)
-                    : deps.pipeline.runProduceStage(jobId, signal, redo, stillConfirmed),
-            });
+
+            const preReserveItems: BudgetReservationItem[] = [];
+            if (sourceEdit && approval) {
+              if (approval.mode === 'quoted' && approval.budgetQuotes && approval.budgetQuotes.length > 0) {
+                for (const q of approval.budgetQuotes) {
+                  preReserveItems.push({
+                    jobId,
+                    unitId: q.unitId,
+                    quoteId: q.quoteId,
+                    amount: q.amount,
+                    currency: q.currency,
+                    billableUnits: 1,
+                  });
+                }
+              } else if (approval.mode === 'legacy') {
+                if (isHybridWindowJob(currentJob, plan)) {
+                  const units = buildHybridBillableUnits(
+                    buildHybridWindowPlan(resolveHybridShotSpans(plan), currentJob.recipe?.shotPolicies, plan.referenceDurationSec),
+                  );
+                  const selectedUnits = redoLayers.length > 0 ? units.filter((u) => redoLayers.includes(u.id)) : units;
+                  for (const u of selectedUnits) {
+                    preReserveItems.push({ jobId, unitId: `hybrid:${u.id}`, billableUnits: 1 });
+                  }
+                } else if (currentJob.recipe && currentJob.recipe.layers.length > 1 && plan.layerStrategyResolved === 'layered_mux') {
+                  const selectedLayers = redoLayers.length > 0
+                    ? currentJob.recipe.layers.filter((l) => redoLayers.includes(l.id))
+                    : currentJob.recipe.layers;
+                  for (const layer of selectedLayers) {
+                    preReserveItems.push({ jobId, unitId: `layer:${layer.id}`, billableUnits: 1 });
+                  }
+                } else {
+                  preReserveItems.push({ jobId, unitId: 'video:host', billableUnits: 1 });
+                }
+              }
+            } else if (!dub) {
+              const targetShots = redo.length > 0
+                ? plan.shots.filter((s) => redo.includes(s.id))
+                : plan.shots.filter((s) => isHostShot(s) || isActiveSecondaryShot(s, plan.hasSplitScreen));
+              for (const shot of targetShots) {
+                preReserveItems.push({ jobId, unitId: `video:${shot.id}`, billableUnits: 1 });
+              }
+            }
+            if (currentJob.voiceMode === 'clone_narration') {
+              preReserveItems.push({ jobId, unitId: 'tts:narration', billableUnits: 1 });
+            }
+
+            const reserved = deps.db.reserveBudgetBatch(preReserveItems, resolved.budget);
+            const reservedUnitIds = reserved.map((r) => r.unitId);
+            let queued: { accepted: boolean; position: number };
+            try {
+              deps.db.updateJob(jobId, { status: 'queued', stage: 'video_gen', errorMessage: null });
+              queued = deps.queue.enqueue({
+                jobId,
+                beforeDispatch: (id) => {
+                  if (deletingJobs.has(id) || !deps.db.getJob(id)) {
+                    deps.db.releaseJobReservedBudget(id, reservedUnitIds);
+                  }
+                },
+                run: (signal) =>
+                  redoLayers.length > 0
+                    ? deps.pipeline.runProduceStage(jobId, signal, redo, stillConfirmed, approval, redoLayers)
+                    : approval
+                      ? deps.pipeline.runProduceStage(jobId, signal, redo, stillConfirmed, approval)
+                      : deps.pipeline.runProduceStage(jobId, signal, redo, stillConfirmed),
+              });
+              if (!queued.accepted) {
+                deps.db.releaseJobReservedBudget(jobId, reservedUnitIds);
+              }
+            } catch (err) {
+              deps.db.releaseJobReservedBudget(jobId, reservedUnitIds);
+              throw err;
+            }
             const latest = deps.db.getJob(jobId);
             const enrichedLatest = latest ? enrichJobWithStudioState(latest, deps.db, () => deps.configStore.getResolved().defaults.image) : null;
             if (enrichedLatest) deps.hub.emit(jobId, 'job', enrichedLatest);
@@ -1834,7 +1906,34 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           return;
         }
 
+        if (method === 'POST' && sub === 'budget/resolve') {
+          await withJobOp(jobId, async (op) => {
+            const body = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
+            const resolution = body.resolution;
+            if (resolution !== 'released' && resolution !== 'committed') {
+              throw new HttpError(400, 'Invalid resolution (released | committed)');
+            }
+            const resolvedCount = deps.db.resolveOrphanedBudgetReservations(jobId, resolution);
+            const latest = deps.db.getJob(jobId);
+            if (!latest || deletingJobs.has(jobId)) {
+              sendJson(res, 404, { error: 'Job not found' });
+              return;
+            }
+            const enriched = enrichJobWithStudioState(latest, deps.db, () => deps.configStore.getResolved().defaults.image);
+            deps.hub.emit(jobId, 'job', enriched);
+            const pubBudget = deps.configStore.getResolved().budget;
+            sendJson(res, 200, {
+              ok: true,
+              resolvedCount,
+              job: enriched,
+              budgetSummary: deps.db.getBudgetSummary(pubBudget, { jobId }),
+            });
+          });
+          return;
+        }
+
         if (method === 'POST' && sub === 'cancel') {
+          const wasQueued = deps.db.getJob(jobId)?.status === 'queued';
           const queueCancelled = deps.queue.cancel(jobId);
           const activeOp = activeOps.get(jobId);
           let opCancelled = false;
@@ -1844,6 +1943,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           }
           const cancelled = queueCancelled || opCancelled;
           if (queueCancelled) {
+            if (wasQueued) {
+              deps.db.releaseJobReservedBudget(jobId);
+            }
             const updated = deps.db.cancelJobIfActive(jobId, '任务已取消');
             if (updated) deps.hub.emit(jobId, 'job', enrichJobWithStudioState(updated, deps.db, () => deps.configStore.getResolved().defaults.image));
           }
@@ -2125,6 +2227,11 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
 
         if (method === 'POST' && sub === 'studio/sync') {
           await withJobOp(jobId, async (op) => {
+            const body = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
+            if (body.reapplyPostProcessing !== undefined && typeof body.reapplyPostProcessing !== 'boolean') {
+              throw new HttpError(400, 'reapplyPostProcessing must be a boolean');
+            }
+            const reapplyPostProcessing = body.reapplyPostProcessing !== false;
             const currentJob = requireLiveEditableJob(jobId, op);
             const projectDir = resolveInside(currentJob.workDir, 'project');
             if (!projectDir || !existsSync(projectDir)) {
@@ -2223,6 +2330,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               },
             };
             delete nextResult.ctaTailSec;
+            delete nextResult.audioMixReport;
             delete nextResult.reviewSheetUrl;
             delete nextResult.speechShare;
             delete nextResult.limitations;
@@ -2238,7 +2346,84 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               const reviewed = await deps.pipeline.reviewOutput(updated, op.signal, { studio: true, basis: nextResult.quality?.basis });
               op.signal.throwIfAborted();
               requireLiveEditableJob(jobId, op);
-              updated = deps.db.updateJob(jobId, { result: applyQualityDeliveryGate({ ...nextResult, ...reviewed }) });
+              Object.assign(nextResult, reviewed);
+              updated = deps.db.updateJob(jobId, { result: applyQualityDeliveryGate(nextResult) });
+            }
+            const voiceTrackAsset = deps.db.getAssetByRole(jobId, 'voice_track');
+            const mayMix = Boolean(
+              reapplyPostProcessing &&
+              updated?.recipe &&
+              updated.recipe.audioMix.mode !== 'keep_original' &&
+              voiceTrackAsset,
+            );
+            const shouldAppendCta = Boolean(
+              reapplyPostProcessing &&
+              updated?.recipe?.captionErase.endCardCta?.enabled,
+            );
+            let postProcessingReapplied = false;
+            if (updated && (mayMix || shouldAppendCta)) {
+              const voiceAbs = voiceTrackAsset ? resolveInside(updated.workDir, voiceTrackAsset.relPath) : null;
+              const replayed = await deps.pipeline.replayWave2PostProcessing({
+                job: updated,
+                plan: updated.plan,
+                finalAbs,
+                voiceAbs: voiceAbs && existsSync(voiceAbs) ? voiceAbs : null,
+                mayMix,
+                shouldAppendCta,
+                signal: op.signal,
+                baseArtifactHash: nextResult.quality?.artifactHash,
+                reviewedDurationSec: nextResult.durationSec,
+              });
+              op.signal.throwIfAborted();
+              requireLiveEditableJob(jobId, op);
+              const nextMerged: JobResult = { ...nextResult };
+              if (replayed.audioMixReport) {
+                nextMerged.audioMixReport = replayed.audioMixReport;
+              }
+              if (replayed.ctaTailSec > 0) {
+                nextMerged.ctaTailSec = replayed.ctaTailSec;
+              }
+              if (replayed.finalDurationSec !== undefined) {
+                nextMerged.durationSec = replayed.finalDurationSec;
+              } else if (replayed.ctaTailSec > 0 && nextMerged.durationSec !== undefined) {
+                nextMerged.durationSec = Number((nextMerged.durationSec + replayed.ctaTailSec).toFixed(2));
+              }
+              if (nextMerged.quality && replayed.artifactHash && replayed.fileStamp) {
+                nextMerged.quality = {
+                  ...nextMerged.quality,
+                  fileStamp: replayed.fileStamp,
+                  artifactHash: replayed.artifactHash,
+                  ...(nextMerged.quality.basis
+                    ? {
+                        basis: {
+                          ...nextMerged.quality.basis,
+                          ...(replayed.ctaTailSec > 0 ? { ctaTailSec: replayed.ctaTailSec } : {}),
+                          ...(replayed.mainArtifactHash ? { mainArtifactHash: replayed.mainArtifactHash } : {}),
+                        },
+                      }
+                    : {}),
+                };
+              }
+              if (replayed.warnings.length > 0) {
+                nextMerged.limitations = [...(nextMerged.limitations ?? []), ...replayed.warnings];
+              }
+              const updatedFinalStat = statSync(finalAbs);
+              if (updatedFinalStat.size !== finalStat.size || replayed.artifactHash !== nextResult.quality?.artifactHash) {
+                const refreshedAsset = deps.db.upsertAsset({
+                  id: randomUUID(),
+                  jobId,
+                  role: 'final_mp4',
+                  filename: 'final.mp4',
+                  relPath: 'project/out/final.mp4',
+                  mime: 'video/mp4',
+                  sizeBytes: updatedFinalStat.size,
+                });
+                nextMerged.outputMp4Url = `${refreshedAsset.url}?v=${Date.now()}`;
+              }
+              postProcessingReapplied = Boolean(
+                (replayed.audioMixReport && replayed.audioMixReport.engine !== 'off') || replayed.ctaTailSec > 0,
+              );
+              updated = deps.db.updateJob(jobId, { result: applyQualityDeliveryGate(nextMerged) });
             }
             if (!updated || deletingJobs.has(jobId)) {
               sendJson(res, 404, { error: 'Job not found' });
@@ -2246,7 +2431,13 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             }
             const enriched = enrichJobWithStudioState(updated, deps.db, () => deps.configStore.getResolved().defaults.image);
             deps.hub.emit(jobId, 'job', enriched);
-            sendJson(res, 200, { job: enriched, syncedFrom: newest.relPath, updatedAt });
+            sendJson(res, 200, {
+              job: enriched,
+              syncedFrom: newest.relPath,
+              updatedAt,
+              reapplyPostProcessing,
+              postProcessingReapplied,
+            });
           });
           return;
         }
@@ -2359,11 +2550,13 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
       const status =
         err instanceof HttpError
           ? err.status
-          : err instanceof ConfigValidationError || err instanceof RecipeValidationError
+          : err instanceof BudgetLimitError
             ? err.status
-            : err instanceof StudioPoolError
+            : err instanceof ConfigValidationError || err instanceof RecipeValidationError
               ? err.status
-              : 500;
+              : err instanceof StudioPoolError
+                ? err.status
+                : 500;
       const message = err instanceof Error ? err.message : String(err);
       captureRedactionKey();
       let safeMessage = message;

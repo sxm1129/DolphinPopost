@@ -243,10 +243,93 @@ interface Props {
   ) => void;
 }
 
+function formatDailyAmountLimits(map?: Record<string, number>): string {
+  if (!map) return '';
+  return Object.entries(map)
+    .map(([k, v]) => `${k}:${v}`)
+    .join(', ');
+}
+
+type BudgetFieldKey = 'maxJobUnits' | 'maxDailyUnits' | 'dailyAmounts';
+
+function parseBudgetPatchFromInputs(
+  jobUnitsRaw: string,
+  dailyUnitsRaw: string,
+  amountsRaw: string,
+  prevCurrencyKeys: readonly string[],
+  dirtyFields: ReadonlySet<BudgetFieldKey>,
+): {
+  maxBillableUnitsPerJob?: number | null;
+  maxDailyBillableUnits?: number | null;
+  maxDailyAmountByCurrency?: Record<string, number | null> | null;
+} | undefined {
+  const parseIntOrNull = (raw: string, label: string): number | null => {
+    const t = raw.trim();
+    if (!t) return null;
+    if (!/^\d+$/.test(t) || !Number.isSafeInteger(Number(t))) {
+      throw new Error(`${label}必须为非负整数（留空表示不限制）`);
+    }
+    return Number(t);
+  };
+  const out: {
+    maxBillableUnitsPerJob?: number | null;
+    maxDailyBillableUnits?: number | null;
+    maxDailyAmountByCurrency?: Record<string, number | null> | null;
+  } = {};
+  if (dirtyFields.has('maxJobUnits')) {
+    out.maxBillableUnitsPerJob = parseIntOrNull(jobUnitsRaw, '单任务计费单元上限');
+  }
+  if (dirtyFields.has('maxDailyUnits')) {
+    out.maxDailyBillableUnits = parseIntOrNull(dailyUnitsRaw, '每日计费单元上限');
+  }
+  if (dirtyFields.has('dailyAmounts')) {
+    const trimmedAmounts = amountsRaw.trim();
+    if (trimmedAmounts) {
+      const next: Record<string, number | null> = {};
+      for (const prevKey of prevCurrencyKeys) next[prevKey.toUpperCase()] = null;
+      for (const part of trimmedAmounts.split(/[,，]/)) {
+        const token = part.trim();
+        if (!token) continue;
+        const m = /^([A-Za-z][A-Za-z0-9_]{1,15})\s*[:=]\s*(\d+(?:\.\d+)?)$/.exec(token);
+        if (!m) {
+          throw new Error(`分币种每日金额上限格式无效：「${token}」（示例：USD:10, CNY:50）`);
+        }
+        const cur = m[1]!.toUpperCase();
+        const val = Number(m[2]!);
+        if (!Number.isFinite(val) || val < 0) {
+          throw new Error(`分币种每日金额上限无效：「${token}」`);
+        }
+        next[cur] = val;
+      }
+      out.maxDailyAmountByCurrency = next;
+    } else if (prevCurrencyKeys.length > 0) {
+      out.maxDailyAmountByCurrency = null;
+    } else {
+      out.maxDailyAmountByCurrency = null;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSaved }: Props) {
   const [baseUrl, setBaseUrl] = useState(config.baseUrl);
   const [apiKey, setApiKey] = useState('');
   const [defaults, setDefaults] = useState<JobModels>(config.defaults);
+  const [maxJobUnits, setMaxJobUnits] = useState(
+    config.budget?.maxBillableUnitsPerJob !== undefined ? String(config.budget.maxBillableUnitsPerJob) : '',
+  );
+  const [maxDailyUnits, setMaxDailyUnits] = useState(
+    config.budget?.maxDailyBillableUnits !== undefined ? String(config.budget.maxDailyBillableUnits) : '',
+  );
+  const [dailyAmountsText, setDailyAmountsText] = useState(
+    formatDailyAmountLimits(config.budget?.maxDailyAmountByCurrency),
+  );
+  const [dirtyBudgetCount, setDirtyBudgetCount] = useState(0);
+  const dirtyBudgetRef = useRef<Set<BudgetFieldKey>>(new Set());
+  const baselineBudgetCurrencyKeysRef = useRef<string[]>(
+    Object.keys(config.budget?.maxDailyAmountByCurrency ?? {}),
+  );
+  const budgetDirty = dirtyBudgetCount > 0;
   const [catalog, setCatalog] = useState<GroupedModels>(models);
   const [saving, setSaving] = useState(false);
   const [clearingKey, setClearingKey] = useState(false);
@@ -279,7 +362,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
     ? baseUrlDirtyRef.current && baseUrl.trim() !== baselineBaseUrlRef.current.trim()
     : baseUrl.trim() !== baselineBaseUrlRef.current.trim();
   const gatewayDirty = baseUrlChanged || apiKey.trim().length > 0;
-  const isDirty = gatewayDirty || dirtyDefaultsCount > 0;
+  const isDirty = gatewayDirty || dirtyDefaultsCount > 0 || budgetDirty;
 
   const requestClose = useCallback(() => {
     backdropDownRef.current = false;
@@ -422,12 +505,23 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
           dirtyDefaults[key] = defaults[key];
         }
       }
+      const budgetPatch =
+        dirtyBudgetRef.current.size > 0
+          ? parseBudgetPatchFromInputs(
+              maxJobUnits,
+              maxDailyUnits,
+              dailyAmountsText,
+              baselineBudgetCurrencyKeysRef.current,
+              dirtyBudgetRef.current,
+            )
+          : undefined;
       const patch: Parameters<typeof api.updateConfig>[0] = {
         ...(baseUrlChanged || (!configLoadFailed && trimmedUrl !== config.baseUrl)
           ? { baseUrl: trimmedUrl }
           : {}),
         ...(trimmedKey ? { apiKey: trimmedKey } : {}),
         ...(Object.keys(dirtyDefaults).length > 0 ? { defaults: dirtyDefaults } : {}),
+        ...(budgetPatch ? { budget: budgetPatch } : {}),
       };
       const prevBaselineBaseUrl = baselineBaseUrlRef.current;
       const endpointOrKeyChanged = Boolean(patch.baseUrl || patch.apiKey);
@@ -443,6 +537,16 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
       setShowApiKey(false);
       setBaseUrl(updated.baseUrl);
       setDefaults(updated.defaults);
+      setMaxJobUnits(
+        updated.budget?.maxBillableUnitsPerJob !== undefined ? String(updated.budget.maxBillableUnitsPerJob) : '',
+      );
+      setMaxDailyUnits(
+        updated.budget?.maxDailyBillableUnits !== undefined ? String(updated.budget.maxDailyBillableUnits) : '',
+      );
+      setDailyAmountsText(formatDailyAmountLimits(updated.budget?.maxDailyAmountByCurrency));
+      baselineBudgetCurrencyKeysRef.current = Object.keys(updated.budget?.maxDailyAmountByCurrency ?? {});
+      dirtyBudgetRef.current.clear();
+      setDirtyBudgetCount(0);
       setApiKey('');
 
       if (updated.baseUrl && updated.hasApiKey) {
@@ -598,6 +702,20 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
               : freshCfg.defaults.videoResolution,
             tts: dirtyDefaultsRef.current.has('tts') ? prev.tts : freshCfg.defaults.tts,
           }));
+          if (!dirtyBudgetRef.current.has('maxJobUnits')) {
+            setMaxJobUnits(
+              freshCfg.budget?.maxBillableUnitsPerJob !== undefined ? String(freshCfg.budget.maxBillableUnitsPerJob) : '',
+            );
+          }
+          if (!dirtyBudgetRef.current.has('maxDailyUnits')) {
+            setMaxDailyUnits(
+              freshCfg.budget?.maxDailyBillableUnits !== undefined ? String(freshCfg.budget.maxDailyBillableUnits) : '',
+            );
+          }
+          if (!dirtyBudgetRef.current.has('dailyAmounts')) {
+            baselineBudgetCurrencyKeysRef.current = Object.keys(freshCfg.budget?.maxDailyAmountByCurrency ?? {});
+            setDailyAmountsText(formatDailyAmountLimits(freshCfg.budget?.maxDailyAmountByCurrency));
+          }
         } catch {
           if (seq !== actionSeqRef.current) return;
           effectiveCfg = null;
@@ -953,6 +1071,90 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
             </div>
 
             {renderSelect('声音克隆 / TTS 模型', 'tts', catalog.tts)}
+
+            <div className="wb-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div className="wb-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                <div className="wb-label" style={{ fontWeight: 600 }}>本地预算保险丝（双轨上限）</div>
+                {(config.budgetSummary?.orphanedCount ?? 0) > 0 && (
+                  <span className="wb-badge wb-badge-warn">
+                    待核对中断预留 {config.budgetSummary!.orphanedCount} 条
+                  </span>
+                )}
+              </div>
+              {config.budgetSummary && (
+                <div className="wb-muted" style={{ fontSize: 11 }}>
+                  今日（{config.budgetSummary.dayUtc} UTC）已占用计费单元：{config.budgetSummary.dailyBillableUnitsUsed}
+                  {config.budgetSummary.dailyBillableUnitsLimit !== null
+                    ? ` / ${config.budgetSummary.dailyBillableUnitsLimit}`
+                    : '（不限）'}
+                  {config.budgetSummary.dailyByCurrency.length > 0 &&
+                    ` · 金额：${config.budgetSummary.dailyByCurrency
+                      .map((c) => `${c.currency} ${c.used.toFixed(2)}${c.limit !== null ? `/${c.limit}` : ''}`)
+                      .join('，')}`}
+                </div>
+              )}
+              <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                <div className="wb-field" style={{ flex: 1, minWidth: 130 }}>
+                  <label className="wb-label" htmlFor="settings-budget-job-units">
+                    单任务计费单元上限
+                  </label>
+                  <input
+                    id="settings-budget-job-units"
+                    type="text"
+                    inputMode="numeric"
+                    className="wb-input"
+                    value={maxJobUnits}
+                    disabled={busy}
+                    placeholder="留空不限"
+                    onChange={(e) => {
+                      setMaxJobUnits(e.target.value);
+                      dirtyBudgetRef.current.add('maxJobUnits');
+                      setDirtyBudgetCount(dirtyBudgetRef.current.size);
+                    }}
+                  />
+                </div>
+                <div className="wb-field" style={{ flex: 1, minWidth: 130 }}>
+                  <label className="wb-label" htmlFor="settings-budget-daily-units">
+                    每日计费单元上限
+                  </label>
+                  <input
+                    id="settings-budget-daily-units"
+                    type="text"
+                    inputMode="numeric"
+                    className="wb-input"
+                    value={maxDailyUnits}
+                    disabled={busy}
+                    placeholder="留空不限"
+                    onChange={(e) => {
+                      setMaxDailyUnits(e.target.value);
+                      dirtyBudgetRef.current.add('maxDailyUnits');
+                      setDirtyBudgetCount(dirtyBudgetRef.current.size);
+                    }}
+                  />
+                </div>
+              </div>
+              <div className="wb-field">
+                <label className="wb-label" htmlFor="settings-budget-daily-amounts">
+                  每日分币种金额上限（如 USD:10, CNY:50）
+                </label>
+                <input
+                  id="settings-budget-daily-amounts"
+                  type="text"
+                  className="wb-input"
+                  value={dailyAmountsText}
+                  disabled={busy}
+                  placeholder="留空不限，例：USD:10, CNY:50"
+                  onChange={(e) => {
+                    setDailyAmountsText(e.target.value);
+                    dirtyBudgetRef.current.add('dailyAmounts');
+                    setDirtyBudgetCount(dirtyBudgetRef.current.size);
+                  }}
+                />
+              </div>
+              <span className="wb-muted" style={{ fontSize: 11 }}>
+                兼容有报价网关（按币种金额分桶拦截）与无报价旧网关（按计费单元次数拦截）；服务重启中断的预留会标记为待核对，不会静默释放。
+              </span>
+            </div>
 
             <div className="wb-card" style={{ padding: 12 }}>
               <div className="wb-label" style={{ fontWeight: 600 }}>本机基础工具健康度</div>

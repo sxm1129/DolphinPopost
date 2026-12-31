@@ -20,7 +20,7 @@ import {
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { JobModels, WorkbenchPublicConfig } from '../shared/types.ts';
+import type { BudgetLimits, JobModels, WorkbenchPublicConfig } from '../shared/types.ts';
 
 export class ConfigValidationError extends Error {
   readonly status = 400;
@@ -34,10 +34,16 @@ export interface StoredWorkbenchConfig {
   baseUrl?: string;
   apiKey?: string;
   defaults?: Partial<JobModels>;
+  budget?: BudgetLimits;
 }
 
-export interface ConfigUpdatePatch extends StoredWorkbenchConfig {
+export interface ConfigUpdatePatch extends Omit<StoredWorkbenchConfig, 'budget'> {
   clearApiKey?: boolean;
+  budget?: {
+    maxDailyAmountByCurrency?: Record<string, number | null> | null;
+    maxBillableUnitsPerJob?: number | null;
+    maxDailyBillableUnits?: number | null;
+  };
 }
 
 export interface ConfigUpdateResult extends WorkbenchPublicConfig {
@@ -64,6 +70,7 @@ export interface ResolvedWorkbenchConfig {
   baseUrl: string;
   apiKey: string;
   defaults: JobModels;
+  budget?: BudgetLimits;
   workbenchHome: string;
   configPath: string;
   dbPath: string;
@@ -912,6 +919,95 @@ function validateDefaultsPatch(raw: unknown): Partial<JobModels> {
   return out;
 }
 
+const CURRENCY_CODE_RE = /^[A-Z][A-Z0-9_]{1,15}$/;
+
+function validateBudgetPatch(
+  raw: unknown,
+  current?: BudgetLimits,
+): BudgetLimits | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new ConfigValidationError('budget must be a plain object');
+  }
+  const obj = raw as Record<string, unknown>;
+  const out: BudgetLimits = {};
+  if (current?.maxBillableUnitsPerJob !== undefined) out.maxBillableUnitsPerJob = current.maxBillableUnitsPerJob;
+  if (current?.maxDailyBillableUnits !== undefined) out.maxDailyBillableUnits = current.maxDailyBillableUnits;
+  if (current?.maxDailyAmountByCurrency && Object.keys(current.maxDailyAmountByCurrency).length > 0) {
+    out.maxDailyAmountByCurrency = { ...current.maxDailyAmountByCurrency };
+  }
+
+  for (const field of ['maxBillableUnitsPerJob', 'maxDailyBillableUnits'] as const) {
+    if (!Object.hasOwn(obj, field)) continue;
+    const val = obj[field];
+    if (val === null) {
+      delete out[field];
+      continue;
+    }
+    if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
+      throw new ConfigValidationError(`budget.${field} must be a non-negative integer or null`);
+    }
+    out[field] = val;
+  }
+
+  if (Object.hasOwn(obj, 'maxDailyAmountByCurrency')) {
+    const rawMap = obj.maxDailyAmountByCurrency;
+    if (rawMap === null) {
+      delete out.maxDailyAmountByCurrency;
+    } else {
+      if (typeof rawMap !== 'object' || Array.isArray(rawMap)) {
+        throw new ConfigValidationError('budget.maxDailyAmountByCurrency must be a plain object or null');
+      }
+      const nextMap: Record<string, number> = { ...(out.maxDailyAmountByCurrency ?? {}) };
+      for (const [rawKey, val] of Object.entries(rawMap as Record<string, unknown>)) {
+        const key = rawKey.trim().toUpperCase();
+        if (!CURRENCY_CODE_RE.test(key)) {
+          throw new ConfigValidationError(`Invalid currency code in budget.maxDailyAmountByCurrency: ${rawKey}`);
+        }
+        if (val === null) {
+          delete nextMap[key];
+          continue;
+        }
+        if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) {
+          throw new ConfigValidationError(`budget.maxDailyAmountByCurrency.${key} must be a non-negative finite number or null`);
+        }
+        nextMap[key] = val;
+      }
+      if (Object.keys(nextMap).length > 0) {
+        out.maxDailyAmountByCurrency = nextMap;
+      } else {
+        delete out.maxDailyAmountByCurrency;
+      }
+    }
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function sanitizeStoredBudget(raw: unknown): BudgetLimits | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: BudgetLimits = {};
+  if (typeof obj.maxBillableUnitsPerJob === 'number' && Number.isInteger(obj.maxBillableUnitsPerJob) && obj.maxBillableUnitsPerJob >= 0) {
+    out.maxBillableUnitsPerJob = obj.maxBillableUnitsPerJob;
+  }
+  if (typeof obj.maxDailyBillableUnits === 'number' && Number.isInteger(obj.maxDailyBillableUnits) && obj.maxDailyBillableUnits >= 0) {
+    out.maxDailyBillableUnits = obj.maxDailyBillableUnits;
+  }
+  if (obj.maxDailyAmountByCurrency && typeof obj.maxDailyAmountByCurrency === 'object' && !Array.isArray(obj.maxDailyAmountByCurrency)) {
+    const cleanMap: Record<string, number> = {};
+    for (const [rawKey, val] of Object.entries(obj.maxDailyAmountByCurrency as Record<string, unknown>)) {
+      const key = rawKey.trim().toUpperCase();
+      if (CURRENCY_CODE_RE.test(key) && typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+        cleanMap[key] = val;
+      }
+    }
+    if (Object.keys(cleanMap).length > 0) {
+      out.maxDailyAmountByCurrency = cleanMap;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function sanitizeStoredConfig(raw: unknown): StoredWorkbenchConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const obj = raw as Record<string, unknown>;
@@ -942,6 +1038,10 @@ function sanitizeStoredConfig(raw: unknown): StoredWorkbenchConfig {
     if (Object.keys(defaults).length > 0) {
       out.defaults = defaults;
     }
+  }
+  const budget = sanitizeStoredBudget(obj.budget);
+  if (budget) {
+    out.budget = budget;
   }
   return out;
 }
@@ -1016,10 +1116,45 @@ export class ConfigStore {
       tts: storedTts !== undefined ? storedTts : asTrimmedString(this.env.MAAS_TTS_MODEL) || '',
     };
 
+    const resolveEnvNonNegInt = (rawVal: string | undefined): number | undefined => {
+      if (!rawVal || !rawVal.trim()) return undefined;
+      const n = Number(rawVal.trim());
+      return Number.isInteger(n) && n >= 0 ? n : undefined;
+    };
+    const budget: BudgetLimits = {};
+    const jobUnitCap =
+      stored.budget?.maxBillableUnitsPerJob !== undefined
+        ? stored.budget.maxBillableUnitsPerJob
+        : resolveEnvNonNegInt(this.env.WORKBENCH_MAX_JOB_UNITS);
+    if (jobUnitCap !== undefined) budget.maxBillableUnitsPerJob = jobUnitCap;
+    const dailyUnitCap =
+      stored.budget?.maxDailyBillableUnits !== undefined
+        ? stored.budget.maxDailyBillableUnits
+        : resolveEnvNonNegInt(this.env.WORKBENCH_MAX_DAILY_UNITS);
+    if (dailyUnitCap !== undefined) budget.maxDailyBillableUnits = dailyUnitCap;
+    const mergedDailyAmounts: Record<string, number> = {};
+    if (this.env.WORKBENCH_MAX_DAILY_AMOUNT?.trim()) {
+      try {
+        const parsedEnvAmounts = sanitizeStoredBudget({ maxDailyAmountByCurrency: JSON.parse(this.env.WORKBENCH_MAX_DAILY_AMOUNT) });
+        if (parsedEnvAmounts?.maxDailyAmountByCurrency) {
+          Object.assign(mergedDailyAmounts, parsedEnvAmounts.maxDailyAmountByCurrency);
+        }
+      } catch {
+        console.warn('[workbench] Ignoring invalid WORKBENCH_MAX_DAILY_AMOUNT JSON.');
+      }
+    }
+    if (stored.budget?.maxDailyAmountByCurrency) {
+      Object.assign(mergedDailyAmounts, stored.budget.maxDailyAmountByCurrency);
+    }
+    if (Object.keys(mergedDailyAmounts).length > 0) {
+      budget.maxDailyAmountByCurrency = mergedDailyAmounts;
+    }
+
     return {
       baseUrl,
       apiKey,
       defaults,
+      ...(Object.keys(budget).length > 0 ? { budget } : {}),
       workbenchHome: this.workbenchHome,
       configPath: this.configPath,
       dbPath: this.dbPath,
@@ -1034,6 +1169,7 @@ export class ConfigStore {
       hasApiKey: resolved.apiKey.length > 0,
       maskedApiKey: maskSecret(resolved.apiKey),
       defaults: resolved.defaults,
+      ...(resolved.budget ? { budget: resolved.budget } : {}),
       tools: {
         cliBuilt: existsSync(resolved.tools.cliPath),
         ffmpeg: resolved.tools.ffmpegAvailable,
@@ -1086,11 +1222,18 @@ export class ConfigStore {
       );
     }
     const current = state.config;
+    const validatedBudget =
+      raw.budget !== undefined ? validateBudgetPatch(raw.budget, current.budget) : current.budget;
     const prevCreds = this.resolveCredentialsFromState(current);
     const next: StoredWorkbenchConfig = {
       ...current,
       defaults: { ...current.defaults, ...validatedDefaults },
     };
+    if (validatedBudget && Object.keys(validatedBudget).length > 0) {
+      next.budget = validatedBudget;
+    } else {
+      delete next.budget;
+    }
 
     let nextBaseUrl = prevCreds.baseUrl;
     if (raw.baseUrl !== undefined) {

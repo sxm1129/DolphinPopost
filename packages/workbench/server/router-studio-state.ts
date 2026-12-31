@@ -433,7 +433,8 @@ export function enrichJobWithStudioState(
       }
     }
 
-    if (!job.result && !studioModifiedAt && !studioExportAvailable && !anchorPromptStale) {
+    const orphanedBudgetCount = db.countOrphanedBudgetReservations(job.id);
+    if (!job.result && !studioModifiedAt && !studioExportAvailable && !anchorPromptStale && orphanedBudgetCount === 0) {
       return job;
     }
 
@@ -450,6 +451,11 @@ export function enrichJobWithStudioState(
       nextResult.anchorPromptStale = true;
     } else {
       delete nextResult.anchorPromptStale;
+    }
+    if (orphanedBudgetCount > 0) {
+      nextResult.orphanedBudgetCount = orphanedBudgetCount;
+    } else {
+      delete nextResult.orphanedBudgetCount;
     }
     return { ...job, result: nextResult };
   } catch {

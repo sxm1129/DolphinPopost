@@ -1,5 +1,6 @@
 export interface QueuedTask {
   jobId: string;
+  beforeDispatch?: (jobId: string) => void;
   run: (signal: AbortSignal) => Promise<void>;
 }
 
@@ -127,6 +128,7 @@ export class JobQueue {
 
       let runPromise: Promise<void>;
       try {
+        next.beforeDispatch?.(next.jobId);
         runPromise = Promise.resolve(next.run(next.controller.signal));
       } catch (err) {
         this.reportTaskError(next.jobId, err);

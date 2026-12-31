@@ -1,6 +1,7 @@
 import type { ReplicationRecipe, ScenarioPreset } from '../../shared/recipe.ts';
 import type {
   AnchorStrategy,
+  BudgetSummary,
   VisionConsent,
   DraftExportResult,
   DraftExportTarget,
@@ -204,6 +205,11 @@ export const api = {
     apiKey?: string;
     clearApiKey?: boolean;
     defaults?: Partial<JobModels>;
+    budget?: {
+      maxDailyAmountByCurrency?: Record<string, number | null> | null;
+      maxBillableUnitsPerJob?: number | null;
+      maxDailyBillableUnits?: number | null;
+    };
   }) =>
     requestJson<WorkbenchPublicConfig & { apiKeyCleared?: boolean }>('/api/config', {
       method: 'PUT',
@@ -428,8 +434,29 @@ export const api = {
       { method: 'POST' },
     ),
 
-  syncStudioExport: (jobId: string) =>
-    requestJson<{ job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}/studio/sync`, { method: 'POST' }),
+  syncStudioExport: (jobId: string, options?: { reapplyPostProcessing?: boolean }) =>
+    requestJson<{
+      job: JobRecord;
+      syncedFrom?: string;
+      reapplyPostProcessing?: boolean;
+      postProcessingReapplied?: boolean;
+    }>(`/api/jobs/${encodeURIComponent(jobId)}/studio/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ reapplyPostProcessing: options?.reapplyPostProcessing !== false }),
+    }),
+
+  resolveOrphanedBudget: (jobId: string, resolution: 'released' | 'committed') =>
+    requestJson<{
+      ok: boolean;
+      resolvedCount: number;
+      job: JobRecord;
+      budgetSummary: BudgetSummary;
+    }>(`/api/jobs/${encodeURIComponent(jobId)}/budget/resolve`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ resolution }),
+    }),
 
   getDraftTargets: (jobId: string) =>
     requestJson<{ applications: DraftTargetInfo[] }>(

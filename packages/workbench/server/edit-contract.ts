@@ -245,11 +245,19 @@ export interface BoundQuote {
   key: string;
 }
 
+export interface BoundQuoteBudgetMeta {
+  unitId: string;
+  quoteId: string;
+  amount: number;
+  currency: string;
+}
+
 export interface EditApproval {
   mode: EditPreflight['mode'];
   expires: number;
   quote?: BoundQuote;
   layerQuotes?: Record<string, BoundQuote>;
+  budgetQuotes?: BoundQuoteBudgetMeta[];
   maxGatewayImages?: number | null;
 }
 
@@ -406,6 +414,7 @@ export class EditTickets {
 
       const items: EditPreflightLayerItem[] = [];
       const layerQuotes: Record<string, BoundQuote> = Object.create(null);
+      const budgetQuotes: BoundQuoteBudgetMeta[] = [];
       let earliestExpiry = Infinity;
 
       for (const unit of execPlan.units) {
@@ -449,6 +458,12 @@ export class EditTickets {
           bodyHash: hash(wire),
           key: randomUUID(),
         };
+        budgetQuotes.push({
+          unitId: `hybrid:${unit.id}`,
+          quoteId: validated.quoteId,
+          amount: Number(validated.reserve),
+          currency: validated.currency,
+        });
         items.push({
           layerId: unit.id,
           label: unit.label,
@@ -481,6 +496,7 @@ export class EditTickets {
           ...(agg.mode === 'quoted'
             ? {
                 layerQuotes,
+                budgetQuotes,
                 expiresMs: earliestExpiry,
               }
             : {}),
@@ -529,6 +545,7 @@ export class EditTickets {
 
       const items: EditPreflightLayerItem[] = [];
       const layerQuotes: Record<string, BoundQuote> = Object.create(null);
+      const budgetQuotes: BoundQuoteBudgetMeta[] = [];
       let earliestExpiry = Infinity;
 
       for (const spec of specs) {
@@ -561,6 +578,12 @@ export class EditTickets {
           bodyHash: hash(wire),
           key: randomUUID(),
         };
+        budgetQuotes.push({
+          unitId: `layer:${spec.layer.id}`,
+          quoteId: validated.quoteId,
+          amount: Number(validated.reserve),
+          currency: validated.currency,
+        });
         items.push({
           layerId: spec.layer.id,
           label: spec.layer.label,
@@ -586,6 +609,7 @@ export class EditTickets {
           ...(agg.mode === 'quoted'
             ? {
                 layerQuotes,
+                budgetQuotes,
                 expiresMs: earliestExpiry,
               }
             : {}),
@@ -717,6 +741,14 @@ export class EditTickets {
           bodyHash: hash(body),
           key: randomUUID(),
         },
+        budgetQuotes: [
+          {
+            unitId: 'video:host',
+            quoteId: validated.quoteId,
+            amount: Number(validated.reserve),
+            currency: validated.currency,
+          },
+        ],
       },
     );
   }

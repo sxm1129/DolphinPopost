@@ -1,7 +1,9 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
-import type { StudioSessionInfo } from '../shared/types.ts';
+import { existsSync, lstatSync, mkdirSync, readdirSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import type { StudioExportReadyEvent, StudioSessionInfo } from '../shared/types.ts';
+import { readSafeMarkerFile } from './pipeline-media-probe.ts';
+import { findNewestStudioExport, STUDIO_SYNC_MTIME_SKEW_MS, studioExportIsStale, type StudioExportCandidate } from './router-studio-state.ts';
 
 export class StudioPoolError extends Error {
   readonly status: number;
@@ -17,15 +19,53 @@ const STRIPPED_ENV_KEYS = new Set(['MAAS_API_KEY', 'POPOST_API_KEY', 'POPOST_LLM
 const DEFAULT_MAX_SESSIONS = 4;
 const DEFAULT_MIN_ACTIVE_PROTECT_MS = 2 * 60_000;
 const DEFAULT_EXPORT_ACTIVE_STALE_MS = 15 * 60_000;
+const DEFAULT_EXPORT_WATCH_DEBOUNCE_MS = 200;
+const DEFAULT_EXPORT_WATCH_POLL_MS = 2000;
+
+export interface StudioPoolOptions {
+  onExportReady?: (event: StudioExportReadyEvent) => void;
+  exportWatchDebounceMs?: number;
+  exportWatchPollMs?: number;
+}
 
 interface ManagedStudio {
   jobId: string;
   url: string;
   port: number;
+  projectDir: string;
   workDir?: string;
   proc: ChildProcess;
   lastUsedAt: number;
   done: Promise<void>;
+  watchers: Map<string, FSWatcher>;
+  watchTimer: ReturnType<typeof setTimeout> | null;
+  watchPollTimer: ReturnType<typeof setInterval> | null;
+  baselineExportKey: string | null;
+  lastNotifiedExportKey: string | null;
+}
+
+function readExportSourceHash(projectDir: string, candidate: StudioExportCandidate): string | null {
+  if (!candidate.relPath.startsWith('project/.studio/exports/')) return null;
+  try {
+    const markerPath = join(projectDir, '.studio', 'last-export.json');
+    const marker = readSafeMarkerFile(markerPath);
+    if (!marker.exists || marker.error) return null;
+    const info = JSON.parse(marker.content) as { file?: unknown; sourceHash?: unknown };
+    const resolvedProject = resolve(projectDir);
+    const file = typeof info?.file === 'string' ? resolve(resolvedProject, info.file) : null;
+    const matchesExport =
+      file === resolve(candidate.absPath) || file === resolve(join(dirname(resolvedProject), candidate.relPath));
+    if (matchesExport && typeof info.sourceHash === 'string' && info.sourceHash.trim()) {
+      return info.sourceHash.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function buildExportKey(candidate: StudioExportCandidate, sourceHash: string | null): string {
+  return `${candidate.relPath}|${candidate.sizeBytes}|${candidate.mtimeMs}|${sourceHash ?? ''}`;
 }
 
 interface OpeningStudio {
@@ -378,6 +418,9 @@ export class StudioProcessPool {
   private readonly maxSessions: number;
   private readonly minActiveProtectMs: number;
   private readonly exportActiveStaleMs: number;
+  private readonly exportWatchDebounceMs: number;
+  private readonly exportWatchPollMs: number;
+  private onExportReady: ((event: StudioExportReadyEvent) => void) | null = null;
   private closed = false;
 
   constructor(
@@ -386,6 +429,7 @@ export class StudioProcessPool {
     maxSessions = DEFAULT_MAX_SESSIONS,
     minActiveProtectMs = DEFAULT_MIN_ACTIVE_PROTECT_MS,
     exportActiveStaleMs = DEFAULT_EXPORT_ACTIVE_STALE_MS,
+    options?: StudioPoolOptions,
   ) {
     this.idleTtlMs = idleTtlMs;
     this.startupTimeoutMs = startupTimeoutMs;
@@ -399,8 +443,144 @@ export class StudioProcessPool {
       Number.isFinite(exportActiveStaleMs) && exportActiveStaleMs >= 0
         ? exportActiveStaleMs
         : DEFAULT_EXPORT_ACTIVE_STALE_MS;
+    this.exportWatchDebounceMs =
+      typeof options?.exportWatchDebounceMs === 'number' &&
+      Number.isFinite(options.exportWatchDebounceMs) &&
+      options.exportWatchDebounceMs >= 0
+        ? options.exportWatchDebounceMs
+        : DEFAULT_EXPORT_WATCH_DEBOUNCE_MS;
+    this.exportWatchPollMs =
+      typeof options?.exportWatchPollMs === 'number' &&
+      Number.isFinite(options.exportWatchPollMs) &&
+      options.exportWatchPollMs > 0
+        ? options.exportWatchPollMs
+        : DEFAULT_EXPORT_WATCH_POLL_MS;
+    this.onExportReady = options?.onExportReady ?? null;
     this.sweeper = setInterval(() => this.evictIdleSessions(), 60_000);
     this.sweeper.unref();
+  }
+
+  setExportReadyListener(listener: ((event: StudioExportReadyEvent) => void) | null): void {
+    this.onExportReady = listener;
+  }
+
+  private stopSessionWatchers(entry: ManagedStudio): void {
+    if (entry.watchTimer !== null) {
+      clearTimeout(entry.watchTimer);
+      entry.watchTimer = null;
+    }
+    if (entry.watchPollTimer !== null) {
+      clearInterval(entry.watchPollTimer);
+      entry.watchPollTimer = null;
+    }
+    for (const watcher of entry.watchers.values()) {
+      try {
+        watcher.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+    entry.watchers.clear();
+  }
+
+  private attachExportWatchers(entry: ManagedStudio): void {
+    if (this.closed || this.sessions.get(entry.jobId) !== entry) return;
+    const dirs = [
+      entry.projectDir,
+      join(entry.projectDir, '.studio'),
+      join(entry.projectDir, '.studio', 'exports'),
+    ];
+    for (const dir of dirs) {
+      if (entry.watchers.has(dir)) continue;
+      try {
+        const st = lstatSync(dir);
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+        const watcher = watch(dir, { persistent: false }, () => {
+          this.scheduleExportCheck(entry);
+        });
+        watcher.on('error', () => {
+          try {
+            watcher.close();
+          } catch {
+            // ignore
+          }
+          if (entry.watchers.get(dir) === watcher) {
+            entry.watchers.delete(dir);
+          }
+        });
+        entry.watchers.set(dir, watcher);
+      } catch {
+        // Directory may not exist yet; retry on subsequent checks
+      }
+    }
+  }
+
+  private scheduleExportCheck(entry: ManagedStudio): void {
+    if (this.closed || this.sessions.get(entry.jobId) !== entry) return;
+    if (entry.watchTimer !== null) {
+      clearTimeout(entry.watchTimer);
+    }
+    entry.watchTimer = setTimeout(() => {
+      entry.watchTimer = null;
+      this.checkSessionExport(entry);
+    }, this.exportWatchDebounceMs);
+    entry.watchTimer.unref();
+  }
+
+  private checkSessionExport(entry: ManagedStudio): void {
+    if (this.closed || this.sessions.get(entry.jobId) !== entry) return;
+    if (!isProcessAlive(entry.proc) || entry.proc.killed) return;
+    this.attachExportWatchers(entry);
+    if (this.isExporting(entry)) return;
+    const newest = findNewestStudioExport(entry.projectDir);
+    if (!newest) return;
+    if (studioExportIsStale(entry.projectDir, newest)) return;
+    const finalAbs = join(entry.projectDir, 'out', 'final.mp4');
+    try {
+      const finalSt = statSync(finalAbs);
+      if (finalSt.isFile() && finalSt.size > 0 && newest.mtimeMs <= finalSt.mtimeMs + STUDIO_SYNC_MTIME_SKEW_MS) {
+        return;
+      }
+    } catch {
+      // No final.mp4 yet
+    }
+    const sourceHash = readExportSourceHash(entry.projectDir, newest);
+    // Wait for last-export.json to catch up when it exists for another file instead of emitting a premature mtime-fallback event.
+    if (
+      newest.relPath.startsWith('project/.studio/exports/') &&
+      existsSync(join(entry.projectDir, '.studio', 'last-export.json')) &&
+      sourceHash === null
+    ) {
+      return;
+    }
+    const key = buildExportKey(newest, sourceHash);
+    if (key === entry.baselineExportKey || key === entry.lastNotifiedExportKey) {
+      return;
+    }
+    entry.lastNotifiedExportKey = key;
+    try {
+      this.onExportReady?.({
+        jobId: entry.jobId,
+        relPath: newest.relPath,
+        sizeBytes: newest.sizeBytes,
+        mtimeMs: newest.mtimeMs,
+        sourceHash,
+      });
+    } catch {
+      // Never let a listener failure crash the Studio pool watcher
+    }
+  }
+
+  private startSessionWatchers(entry: ManagedStudio): void {
+    const initial = findNewestStudioExport(entry.projectDir);
+    if (initial && !studioExportIsStale(entry.projectDir, initial)) {
+      entry.baselineExportKey = buildExportKey(initial, readExportSourceHash(entry.projectDir, initial));
+    }
+    this.attachExportWatchers(entry);
+    entry.watchPollTimer = setInterval(() => {
+      this.checkSessionExport(entry);
+    }, this.exportWatchPollMs);
+    entry.watchPollTimer.unref();
   }
 
   touch(jobId: string): boolean {
@@ -744,7 +924,9 @@ export class StudioProcessPool {
       proc.on('error', (err) => {
         clearOpeningProc();
         detachAbort();
-        if (this.sessions.get(options.jobId)?.proc === proc) {
+        const current = this.sessions.get(options.jobId);
+        if (current?.proc === proc) {
+          this.stopSessionWatchers(current);
           this.sessions.delete(options.jobId);
         }
         if (!settled) {
@@ -828,12 +1010,19 @@ export class StudioProcessPool {
               jobId: options.jobId,
               url: parsed.url,
               port,
+              projectDir: options.projectDir,
               workDir: resolvedWorkDir,
               proc,
               lastUsedAt: Date.now(),
               done,
+              watchers: new Map(),
+              watchTimer: null,
+              watchPollTimer: null,
+              baselineExportKey: null,
+              lastNotifiedExportKey: null,
             };
             this.sessions.set(options.jobId, entry);
+            this.startSessionWatchers(entry);
             resolve({ jobId: entry.jobId, url: entry.url, port: entry.port });
             return;
           }
@@ -858,7 +1047,9 @@ export class StudioProcessPool {
       proc.on('exit', (code) => {
         clearOpeningProc();
         detachAbort();
-        if (this.sessions.get(options.jobId)?.proc === proc) {
+        const current = this.sessions.get(options.jobId);
+        if (current?.proc === proc) {
+          this.stopSessionWatchers(current);
           this.sessions.delete(options.jobId);
         }
         if (!settled) {
@@ -898,6 +1089,7 @@ export class StudioProcessPool {
     }
     const entry = this.sessions.get(jobId);
     if (!entry) return;
+    this.stopSessionWatchers(entry);
     this.sessions.delete(jobId);
     void this.trackClosing(jobId, terminateChildAndWait(entry.proc, entry.done, 3500), entry.proc);
   }
@@ -920,6 +1112,7 @@ export class StudioProcessPool {
 
     const entry = this.sessions.get(jobId);
     if (entry) {
+      this.stopSessionWatchers(entry);
       this.sessions.delete(jobId);
       waits.push(this.trackClosing(jobId, terminateChildAndWait(entry.proc, entry.done, timeoutMs), entry.proc));
     }
@@ -960,6 +1153,7 @@ export class StudioProcessPool {
       terminateChildSync(openingEntry.proc, deps);
     }
     for (const [jobId, entry] of this.sessions.entries()) {
+      this.stopSessionWatchers(entry);
       this.sessions.delete(jobId);
       terminateChildSync(entry.proc, deps);
     }

@@ -1,4 +1,5 @@
 import { chmodSync, mkdirSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
@@ -6,6 +7,11 @@ import type { ReplicationRecipe } from '../shared/recipe.ts';
 import type {
   AnchorStrategy,
   AssetRole,
+  BudgetCurrencyUsage,
+  BudgetLimits,
+  BudgetReservationRecord,
+  BudgetReservationStatus,
+  BudgetSummary,
   CostEstimate,
   EditTarget,
   EditBox,
@@ -19,6 +25,63 @@ import type {
   JobStatus,
   VoiceMode,
 } from '../shared/types.ts';
+
+export class BudgetLimitError extends Error {
+  readonly status = 429;
+  readonly code = 'BUDGET_LIMIT_EXCEEDED';
+  readonly details: {
+    track: 'daily_amount' | 'job_units' | 'daily_units';
+    currency?: string;
+    used: number;
+    adding: number;
+    limit: number;
+    jobId?: string;
+  };
+  constructor(
+    message: string,
+    details: BudgetLimitError['details'],
+  ) {
+    super(message);
+    this.name = 'BudgetLimitError';
+    this.details = details;
+  }
+}
+
+export interface BudgetReservationItem {
+  id?: string;
+  jobId: string;
+  unitId: string;
+  quoteId?: string | null;
+  amount?: number | null;
+  currency?: string | null;
+  billableUnits?: number;
+}
+
+interface RawBudgetReservationRow {
+  id: string;
+  job_id: string;
+  unit_id: string;
+  quote_id: string | null;
+  amount: number | null;
+  currency: string | null;
+  billable_units: number;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+const rowToBudgetReservation = (row: RawBudgetReservationRow): BudgetReservationRecord => ({
+  id: row.id,
+  jobId: row.job_id,
+  unitId: row.unit_id,
+  quoteId: row.quote_id,
+  amount: row.amount,
+  currency: row.currency,
+  billableUnits: Number(row.billable_units),
+  status: row.status as BudgetReservationStatus,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
 
 interface RawJobRow {
   id: string;
@@ -283,9 +346,24 @@ export class WorkbenchDb {
         created_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS budget_reservations (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        unit_id TEXT NOT NULL,
+        quote_id TEXT,
+        amount REAL,
+        currency TEXT,
+        billable_units INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_jobs_updated ON jobs(updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_assets_job ON job_assets(job_id, role);
       CREATE INDEX IF NOT EXISTS idx_events_job ON job_events(job_id, id);
+      CREATE INDEX IF NOT EXISTS idx_budget_res_job ON budget_reservations(job_id, status);
+      CREATE INDEX IF NOT EXISTS idx_budget_res_day ON budget_reservations(created_at, status);
     `);
 
     const verRow = this.db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
@@ -314,20 +392,55 @@ export class WorkbenchDb {
       if (!cols.some(c => c.name === 'recipe_json')) this.db.exec('ALTER TABLE jobs ADD COLUMN recipe_json TEXT;');
       this.db.exec('PRAGMA user_version = 4;');
     }
+    if (version < 5) {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS budget_reservations (
+          id TEXT PRIMARY KEY,
+          job_id TEXT NOT NULL,
+          unit_id TEXT NOT NULL,
+          quote_id TEXT,
+          amount REAL,
+          currency TEXT,
+          billable_units INTEGER NOT NULL DEFAULT 1,
+          status TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_budget_res_job ON budget_reservations(job_id, status);
+        CREATE INDEX IF NOT EXISTS idx_budget_res_day ON budget_reservations(created_at, status);
+        PRAGMA user_version = 5;
+      `);
+    }
   }
 
-  /** Marks jobs that were mid-flight during a previous server shutdown as failed so users can resume safely. */
+  /** Marks jobs that were mid-flight during a previous server shutdown as failed so users can resume safely, and flags in-flight budget reservations as orphaned_unknown. */
   recoverInterruptedJobs(): number {
     const now = new Date().toISOString();
-    const stmt = this.db.prepare(`
-      UPDATE jobs
-      SET status = 'failed',
-          error_message = '任务因工作台服务重启中断，可点击重试从已完成阶段断点继续（不会重复扣费已提交的视频任务）。',
-          updated_at = ?
-      WHERE status IN ('queued', 'analyzing', 'generating', 'rendering')
-    `);
-    const info = stmt.run(now);
-    return Number(info.changes ?? 0);
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const info = this.db.prepare(`
+        UPDATE jobs
+        SET status = 'failed',
+            error_message = '任务因工作台服务重启中断，可点击重试从已完成阶段断点继续（不会重复扣费已提交的视频任务）。',
+            updated_at = ?
+        WHERE status IN ('queued', 'analyzing', 'generating', 'rendering')
+      `).run(now);
+      this.db.prepare(`
+        UPDATE budget_reservations
+        SET status = 'orphaned_unknown',
+            updated_at = ?
+        WHERE status = 'reserved'
+      `).run(now);
+      this.db.exec('COMMIT;');
+      return Number(info.changes ?? 0);
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
   }
 
   createJob(input: CreateJobInput): JobRecord {
@@ -599,6 +712,393 @@ export class WorkbenchDb {
       message: r.message,
       createdAt: r.created_at,
     }));
+  }
+
+  reserveBudgetBatch(
+    items: readonly BudgetReservationItem[],
+    limits?: BudgetLimits,
+    now: Date = new Date(),
+  ): BudgetReservationRecord[] {
+    if (items.length === 0) return [];
+    const nowIso = now.toISOString();
+    const dayUtc = nowIso.slice(0, 10);
+    const dayStartIso = `${dayUtc}T00:00:00.000Z`;
+    const nextDay = new Date(`${dayUtc}T00:00:00.000Z`);
+    nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+    const dayEndIso = nextDay.toISOString();
+    const activeStatuses = "('reserved', 'committed', 'orphaned_unknown')";
+    const normalizedDailyLimits = new Map<string, number>();
+    if (limits?.maxDailyAmountByCurrency) {
+      for (const [k, v] of Object.entries(limits.maxDailyAmountByCurrency)) {
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+          normalizedDailyLimits.set(k.trim().toUpperCase(), v);
+        }
+      }
+    }
+    const normalizedItems = items.map((item) => {
+      const billableUnits = item.billableUnits === undefined ? 1 : item.billableUnits;
+      if (!Number.isInteger(billableUnits) || billableUnits < 1) {
+        throw new Error(`Invalid billableUnits for ${item.unitId}: ${String(billableUnits)}`);
+      }
+      let amount: number | null = null;
+      let currency: string | null = null;
+      if (item.amount !== undefined && item.amount !== null) {
+        if (typeof item.amount !== 'number' || !Number.isFinite(item.amount) || item.amount < 0) {
+          throw new Error(`Invalid budget amount for ${item.unitId}: ${String(item.amount)}`);
+        }
+        amount = item.amount;
+        currency = typeof item.currency === 'string' && item.currency.trim()
+          ? item.currency.trim().toUpperCase()
+          : null;
+        if (!currency) {
+          throw new Error(`Missing currency for priced budget unit ${item.unitId}`);
+        }
+      }
+      return {
+        id: item.id ?? `bres-${randomUUID()}`,
+        jobId: item.jobId,
+        unitId: item.unitId,
+        quoteId: item.quoteId ?? null,
+        amount,
+        currency,
+        billableUnits,
+      };
+    });
+
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const result: BudgetReservationRecord[] = [];
+      const toInsert: typeof normalizedItems = [];
+      const seenNewKey = new Set<string>();
+      const findReserved = this.db.prepare(
+        "SELECT * FROM budget_reservations WHERE job_id = ? AND unit_id = ? AND status = 'reserved' ORDER BY created_at DESC LIMIT 1",
+      );
+      const releaseStmt = this.db.prepare(
+        "UPDATE budget_reservations SET status = 'released', updated_at = ? WHERE id = ? AND status = 'reserved'",
+      );
+
+      for (const item of normalizedItems) {
+        const key = `${item.jobId}\0${item.unitId}`;
+        if (seenNewKey.has(key)) {
+          throw new Error(`Duplicate budget reservation unit in batch: ${item.jobId}/${item.unitId}`);
+        }
+        seenNewKey.add(key);
+        const existing = findReserved.get(item.jobId, item.unitId) as unknown as RawBudgetReservationRow | undefined;
+        if (existing) {
+          const sameDay = existing.created_at.slice(0, 10) === dayUtc;
+          const sameCurrency = (existing.currency ? existing.currency.toUpperCase() : null) === item.currency;
+          const enoughUnits = Number(existing.billable_units) >= item.billableUnits;
+          const enoughAmount =
+            item.amount === null ||
+            (existing.amount !== null && item.amount <= Number(existing.amount) + (item.amount === 0 ? 0 : 1e-9));
+          if (sameDay && sameCurrency && enoughUnits && enoughAmount) {
+            result.push(rowToBudgetReservation(existing));
+            continue;
+          }
+          // Release stale/under-sized reservation before re-evaluating caps with the fresh item.
+          releaseStmt.run(nowIso, existing.id);
+        }
+        toInsert.push(item);
+      }
+
+      if (toInsert.length > 0) {
+        // Track 1: Per-currency daily amount cap (amount IS NOT NULL)
+        const addingByCurrency = new Map<string, number>();
+        for (const item of toInsert) {
+          if (item.amount !== null && item.currency !== null) {
+            addingByCurrency.set(item.currency, (addingByCurrency.get(item.currency) ?? 0) + item.amount);
+          }
+        }
+        if (addingByCurrency.size > 0 && normalizedDailyLimits.size > 0) {
+          const rows = this.db
+            .prepare(
+              `SELECT UPPER(currency) AS currency, COALESCE(SUM(amount), 0) AS total
+               FROM budget_reservations
+               WHERE created_at >= ? AND created_at < ?
+                 AND status IN ${activeStatuses}
+                 AND amount IS NOT NULL
+                 AND currency IS NOT NULL
+               GROUP BY UPPER(currency)`,
+            )
+            .all(dayStartIso, dayEndIso) as Array<{ currency?: string; total?: number }>;
+          const usedByCurrency = new Map<string, number>();
+          for (const r of rows) {
+            if (r.currency) usedByCurrency.set(r.currency.toUpperCase(), Number(r.total ?? 0));
+          }
+          for (const [currency, adding] of addingByCurrency.entries()) {
+            const limit = normalizedDailyLimits.get(currency);
+            if (limit !== undefined) {
+              const used = usedByCurrency.get(currency) ?? 0;
+              const exceeded = limit === 0 ? used + adding > 0 : used + adding > limit + 1e-9;
+              if (exceeded) {
+                throw new BudgetLimitError(
+                  `已触发每日 ${currency} 金额预算上限：当前已占用/预留 ${used.toFixed(4)} ${currency}，本次需预留 ${adding.toFixed(4)} ${currency}，上限 ${limit.toFixed(4)} ${currency}（可在设置中调整或核对中断预留）。`,
+                  { track: 'daily_amount', currency, used, adding, limit },
+                );
+              }
+            }
+          }
+        }
+
+        // Track 2: Per-job & daily billable unit count caps (covers legacy unquoted gateways)
+        const maxJobUnits = limits?.maxBillableUnitsPerJob;
+        if (typeof maxJobUnits === 'number' && Number.isFinite(maxJobUnits) && maxJobUnits >= 0) {
+          const addingByJob = new Map<string, number>();
+          for (const item of toInsert) {
+            addingByJob.set(item.jobId, (addingByJob.get(item.jobId) ?? 0) + item.billableUnits);
+          }
+          const jobSumStmt = this.db.prepare(
+            `SELECT COALESCE(SUM(billable_units), 0) AS total
+             FROM budget_reservations
+             WHERE job_id = ? AND status IN ${activeStatuses}`,
+          );
+          for (const [jobId, adding] of addingByJob.entries()) {
+            const row = jobSumStmt.get(jobId) as { total?: number } | undefined;
+            const used = Number(row?.total ?? 0);
+            if (used + adding > maxJobUnits) {
+              throw new BudgetLimitError(
+                `已触发单任务计费单元上限：本任务已占用/预留 ${used} 个单元，本次需 ${adding} 个，上限 ${maxJobUnits} 个（可在设置中调整或核对中断预留）。`,
+                { track: 'job_units', jobId, used, adding, limit: maxJobUnits },
+              );
+            }
+          }
+        }
+
+        const maxDailyUnits = limits?.maxDailyBillableUnits;
+        if (typeof maxDailyUnits === 'number' && Number.isFinite(maxDailyUnits) && maxDailyUnits >= 0) {
+          const addingTotal = toInsert.reduce((sum, item) => sum + item.billableUnits, 0);
+          const row = this.db
+            .prepare(
+              `SELECT COALESCE(SUM(billable_units), 0) AS total
+               FROM budget_reservations
+               WHERE created_at >= ? AND created_at < ? AND status IN ${activeStatuses}`,
+            )
+            .get(dayStartIso, dayEndIso) as { total?: number } | undefined;
+          const used = Number(row?.total ?? 0);
+          if (used + addingTotal > maxDailyUnits) {
+            throw new BudgetLimitError(
+              `已触发每日计费单元上限：今日已占用/预留 ${used} 个单元，本次需 ${addingTotal} 个，上限 ${maxDailyUnits} 个（可在设置中调整或核对中断预留）。`,
+              { track: 'daily_units', used, adding: addingTotal, limit: maxDailyUnits },
+            );
+          }
+        }
+
+        const insertStmt = this.db.prepare(`
+          INSERT INTO budget_reservations (
+            id, job_id, unit_id, quote_id, amount, currency, billable_units, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)
+        `);
+        for (const item of toInsert) {
+          insertStmt.run(
+            item.id,
+            item.jobId,
+            item.unitId,
+            item.quoteId,
+            item.amount,
+            item.currency,
+            item.billableUnits,
+            nowIso,
+            nowIso,
+          );
+          result.push({
+            id: item.id,
+            jobId: item.jobId,
+            unitId: item.unitId,
+            quoteId: item.quoteId,
+            amount: item.amount,
+            currency: item.currency,
+            billableUnits: item.billableUnits,
+            status: 'reserved',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        }
+      }
+
+      this.db.exec('COMMIT;');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore if already rolled back
+      }
+      throw err;
+    }
+  }
+
+  settleBudgetReservation(
+    id: string,
+    status: Exclude<BudgetReservationStatus, 'reserved'>,
+    actualAmount?: number | null,
+  ): BudgetReservationRecord | null {
+    const nowIso = new Date().toISOString();
+    if (actualAmount !== undefined && actualAmount !== null) {
+      if (typeof actualAmount !== 'number' || !Number.isFinite(actualAmount) || actualAmount < 0) {
+        throw new Error(`Invalid actualAmount: ${String(actualAmount)}`);
+      }
+      this.db
+        .prepare("UPDATE budget_reservations SET status = ?, amount = ?, updated_at = ? WHERE id = ? AND status IN ('reserved', 'orphaned_unknown')")
+        .run(status, actualAmount, nowIso, id);
+    } else {
+      this.db
+        .prepare("UPDATE budget_reservations SET status = ?, updated_at = ? WHERE id = ? AND status IN ('reserved', 'orphaned_unknown')")
+        .run(status, nowIso, id);
+    }
+    const row = this.db
+      .prepare('SELECT * FROM budget_reservations WHERE id = ?')
+      .get(id) as unknown as RawBudgetReservationRow | undefined;
+    return row ? rowToBudgetReservation(row) : null;
+  }
+
+  releaseJobReservedBudget(jobId: string, unitIds?: readonly string[]): number {
+    const nowIso = new Date().toISOString();
+    if (unitIds && unitIds.length > 0) {
+      const placeholders = unitIds.map(() => '?').join(', ');
+      const info = this.db
+        .prepare(`UPDATE budget_reservations SET status = 'released', updated_at = ? WHERE job_id = ? AND status = 'reserved' AND unit_id IN (${placeholders})`)
+        .run(nowIso, jobId, ...unitIds);
+      return Number(info.changes ?? 0);
+    }
+    const info = this.db
+      .prepare("UPDATE budget_reservations SET status = 'released', updated_at = ? WHERE job_id = ? AND status = 'reserved'")
+      .run(nowIso, jobId);
+    return Number(info.changes ?? 0);
+  }
+
+  resolveOrphanedBudgetReservations(jobId: string, resolution: 'released' | 'committed'): number {
+    const nowIso = new Date().toISOString();
+    const info = this.db
+      .prepare("UPDATE budget_reservations SET status = ?, updated_at = ? WHERE job_id = ? AND status = 'orphaned_unknown'")
+      .run(resolution, nowIso, jobId);
+    return Number(info.changes ?? 0);
+  }
+
+  countOrphanedBudgetReservations(jobId?: string): number {
+    const row = jobId
+      ? (this.db
+          .prepare("SELECT COUNT(*) AS cnt FROM budget_reservations WHERE job_id = ? AND status = 'orphaned_unknown'")
+          .get(jobId) as { cnt?: number } | undefined)
+      : (this.db
+          .prepare("SELECT COUNT(*) AS cnt FROM budget_reservations WHERE status = 'orphaned_unknown'")
+          .get() as { cnt?: number } | undefined);
+    return Number(row?.cnt ?? 0);
+  }
+
+  listBudgetReservations(filter?: { jobId?: string; status?: BudgetReservationStatus }): BudgetReservationRecord[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filter?.jobId) {
+      clauses.push('job_id = ?');
+      params.push(filter.jobId);
+    }
+    if (filter?.status) {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM budget_reservations ${where} ORDER BY created_at DESC, id DESC`)
+      .all(...params) as unknown as RawBudgetReservationRow[];
+    return rows.map(rowToBudgetReservation);
+  }
+
+  getBudgetSummary(limits?: BudgetLimits, options?: { jobId?: string; now?: Date }): BudgetSummary {
+    const dayUtc = (options?.now ?? new Date()).toISOString().slice(0, 10);
+    const dayStartIso = `${dayUtc}T00:00:00.000Z`;
+    const nextDay = new Date(`${dayUtc}T00:00:00.000Z`);
+    nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+    const dayEndIso = nextDay.toISOString();
+    const activeStatuses = "('reserved', 'committed', 'orphaned_unknown')";
+    const normalizedDailyLimits = new Map<string, number>();
+    if (limits?.maxDailyAmountByCurrency) {
+      for (const [k, v] of Object.entries(limits.maxDailyAmountByCurrency)) {
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+          normalizedDailyLimits.set(k.trim().toUpperCase(), v);
+        }
+      }
+    }
+    const dailyUnitsRow = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(billable_units), 0) AS total
+         FROM budget_reservations
+         WHERE created_at >= ? AND created_at < ? AND status IN ${activeStatuses}`,
+      )
+      .get(dayStartIso, dayEndIso) as { total?: number } | undefined;
+    const byCurrencyRows = this.db
+      .prepare(
+        `SELECT UPPER(currency) AS currency, status, COALESCE(SUM(amount), 0) AS total
+         FROM budget_reservations
+         WHERE created_at >= ? AND created_at < ?
+           AND status IN ${activeStatuses}
+           AND amount IS NOT NULL
+           AND currency IS NOT NULL
+         GROUP BY UPPER(currency), status`,
+      )
+      .all(dayStartIso, dayEndIso) as Array<{ currency?: string; status?: string; total?: number }>;
+
+    const currencyMap = new Map<string, BudgetCurrencyUsage>();
+    const ensureCurrency = (cur: string): BudgetCurrencyUsage => {
+      let entry = currencyMap.get(cur);
+      if (!entry) {
+        const rawLimit = normalizedDailyLimits.get(cur);
+        entry = {
+          currency: cur,
+          used: 0,
+          reserved: 0,
+          committed: 0,
+          orphanedUnknown: 0,
+          limit: rawLimit !== undefined ? rawLimit : null,
+        };
+        currencyMap.set(cur, entry);
+      }
+      return entry;
+    };
+    for (const row of byCurrencyRows) {
+      if (!row.currency) continue;
+      const entry = ensureCurrency(row.currency.toUpperCase());
+      const total = Number(row.total ?? 0);
+      if (row.status === 'reserved') entry.reserved += total;
+      else if (row.status === 'committed') entry.committed += total;
+      else if (row.status === 'orphaned_unknown') entry.orphanedUnknown += total;
+      entry.used = entry.reserved + entry.committed + entry.orphanedUnknown;
+    }
+    for (const cur of normalizedDailyLimits.keys()) {
+      ensureCurrency(cur);
+    }
+
+    const orphanedCount = this.countOrphanedBudgetReservations();
+    const summary: BudgetSummary = {
+      dayUtc,
+      limits: limits ?? {},
+      dailyBillableUnitsUsed: Number(dailyUnitsRow?.total ?? 0),
+      dailyBillableUnitsLimit:
+        typeof limits?.maxDailyBillableUnits === 'number' &&
+        Number.isFinite(limits.maxDailyBillableUnits) &&
+        limits.maxDailyBillableUnits >= 0
+          ? limits.maxDailyBillableUnits
+          : null,
+      dailyByCurrency: [...currencyMap.values()].sort((a, b) => a.currency.localeCompare(b.currency)),
+      orphanedCount,
+    };
+    if (options?.jobId) {
+      const jobUnitsRow = this.db
+        .prepare(
+          `SELECT COALESCE(SUM(billable_units), 0) AS total
+           FROM budget_reservations
+           WHERE job_id = ? AND status IN ${activeStatuses}`,
+        )
+        .get(options.jobId) as { total?: number } | undefined;
+      summary.jobOrphanedCount = this.countOrphanedBudgetReservations(options.jobId);
+      summary.jobBillableUnitsUsed = Number(jobUnitsRow?.total ?? 0);
+      summary.jobBillableUnitsLimit =
+        typeof limits?.maxBillableUnitsPerJob === 'number' &&
+        Number.isFinite(limits.maxBillableUnitsPerJob) &&
+        limits.maxBillableUnitsPerJob >= 0
+          ? limits.maxBillableUnitsPerJob
+          : null;
+    }
+    return summary;
   }
 
   close(): void {

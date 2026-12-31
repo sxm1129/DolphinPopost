@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { defaultVideoModel, pickSupportedVideoResolution } from '../../shared/portrait-model.ts';
-import type { GroupedModels, JobEvent, JobRecord, WorkbenchPublicConfig } from '../../shared/types.ts';
+import type { BudgetSummary, GroupedModels, JobEvent, JobRecord, StudioExportReadyEvent, WorkbenchPublicConfig } from '../../shared/types.ts';
 import { api, DEFAULT_JOB_TITLE, EMPTY_MODELS, FALLBACK_CONFIG, type MaaSConnectionState } from './api.ts';
 import { ConfirmDialogProvider, useConfirmDialog } from './components/ConfirmDialog.tsx';
 import { RightPreviewPanel } from './components/RightPreviewPanel.tsx';
@@ -149,6 +149,7 @@ function AppContent() {
   const [sseNonce, setSseNonce] = useState(0);
   const [dismissedStatusKey, setDismissedStatusKey] = useState('');
   const [activeStudioJobIds, setActiveStudioJobIds] = useState<string[]>([]);
+  const [studioExportReadyByJob, setStudioExportReadyByJob] = useState<Record<string, StudioExportReadyEvent>>({});
   const [rightPanelPref, setRightPanelPref] = useState<'auto' | 'open' | 'collapsed'>('auto');
   const [creatingJob, setCreatingJob] = useState(false);
 
@@ -240,10 +241,28 @@ function AppContent() {
     });
   }, []);
 
+  const clearStudioExportReady = useCallback((jobId: string, maxMtimeMs?: number) => {
+    setStudioExportReadyByJob((prev) => {
+      const existing = prev[jobId];
+      if (!existing) return prev;
+      if (maxMtimeMs !== undefined && existing.mtimeMs > maxMtimeMs) return prev;
+      const next = { ...prev };
+      delete next[jobId];
+      return next;
+    });
+  }, []);
+
+  const handleBudgetSummaryUpdated = useCallback((summary: BudgetSummary) => {
+    setConfig((prev) => (prev ? { ...prev, budgetSummary: summary } : prev));
+  }, []);
+
   const applyServerJob = useCallback((updated: JobRecord) => {
     if (deletedJobIdsRef.current.has(updated.id)) return false;
     if (RUNNING_STATUSES.has(updated.status)) {
       handleStudioSessionChange(updated.id, false);
+      clearStudioExportReady(updated.id);
+    } else if (updated.result === null || updated.result?.studioExportAvailable === false) {
+      clearStudioExportReady(updated.id);
     }
     setJobs((prev) =>
       prev.map((j) => (j.id === updated.id && shouldApplyServerJob(j, updated) ? updated : j)),
@@ -265,7 +284,7 @@ function AppContent() {
       return true;
     }
     return false;
-  }, [handleStudioSessionChange]);
+  }, [handleStudioSessionChange, clearStudioExportReady]);
 
   useEffect(() => {
     let cancelled = false;
@@ -419,6 +438,17 @@ function AppContent() {
       const ev = safeParseJson<JobEvent>((e as MessageEvent).data);
       if (!ev || typeof ev.id !== 'number' || ev.jobId !== activeJobIdRef.current) return;
       setEvents((prev) => (prev.some((x) => x.id === ev.id) ? prev : [...prev.slice(-199), ev]));
+    });
+
+    es.addEventListener('studio_export_ready', (e) => {
+      if (closed) return;
+      const ev = safeParseJson<StudioExportReadyEvent>((e as MessageEvent).data);
+      if (!ev || typeof ev.relPath !== 'string' || ev.jobId !== activeJobIdRef.current) return;
+      setStudioExportReadyByJob((prev) => {
+        const existing = prev[ev.jobId];
+        if (existing && existing.mtimeMs > ev.mtimeMs) return prev;
+        return { ...prev, [ev.jobId]: ev };
+      });
     });
 
     return () => {
@@ -631,6 +661,9 @@ function AppContent() {
       activeJobRef.current = detail.job;
       activeJobIdRef.current = detail.job.id;
       setActiveJob(detail.job);
+      if (detail.job.result?.studioExportAvailable !== true) {
+        clearStudioExportReady(detail.job.id);
+      }
       setEvents(detail.events);
       setStep(inferStep(detail.job));
     } catch (e) {
@@ -751,6 +784,7 @@ function AppContent() {
     try {
       await api.deleteJob(jobId);
       handleStudioSessionChange(jobId, false);
+      clearStudioExportReady(jobId);
       const firstDelete = !deletedJobIdsRef.current.has(jobId);
       deletedJobIdsRef.current.add(jobId);
       refreshSeqRef.current += 1;
@@ -1145,6 +1179,7 @@ function AppContent() {
                   key={activeJob.id}
                   job={activeJob}
                   onJobUpdated={handleJobUpdated}
+                  onBudgetSummaryUpdated={handleBudgetSummaryUpdated}
                   onError={setErrorMsg}
                   onGoStep={(target) => void handleStepChange(target)}
                 />
@@ -1157,6 +1192,11 @@ function AppContent() {
                   onGoStep={(target) => void handleStepChange(target)}
                   isLocked={activeIsLocked}
                   studioSessionActive={activeStudioJobIds.includes(activeJob.id)}
+                  studioExportReady={studioExportReadyByJob[activeJob.id] ?? null}
+                  onStudioExportSynced={(syncedEvent) => {
+                    clearStudioExportReady(activeJob.id, syncedEvent?.mtimeMs);
+                  }}
+                  onBudgetSummaryUpdated={handleBudgetSummaryUpdated}
                   onStudioSessionChange={handleStudioSessionChange}
                   onJobUpdated={handleJobUpdated}
                   onDerivedJob={(derived) => {

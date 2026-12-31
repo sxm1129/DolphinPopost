@@ -507,6 +507,7 @@ export interface JobResult {
     fallbackReason?: string;
   };
   ctaTailSec?: number;
+  orphanedBudgetCount?: number;
 }
 
 export interface JobAsset {
@@ -563,6 +564,8 @@ export interface WorkbenchPublicConfig {
   hasApiKey: boolean;
   maskedApiKey: string;
   defaults: JobModels;
+  budget?: BudgetLimits;
+  budgetSummary?: BudgetSummary;
   tools: {
     cliBuilt: boolean;
     ffmpeg: boolean;
@@ -650,6 +653,56 @@ export interface StudioSessionInfo {
   jobId: string;
   url: string;
   port: number;
+}
+
+export interface StudioExportReadyEvent {
+  jobId: string;
+  relPath: string;
+  sizeBytes: number;
+  mtimeMs: number;
+  sourceHash: string | null;
+}
+
+export type BudgetReservationStatus = 'reserved' | 'committed' | 'released' | 'orphaned_unknown';
+
+export interface BudgetLimits {
+  maxDailyAmountByCurrency?: Record<string, number>;
+  maxBillableUnitsPerJob?: number;
+  maxDailyBillableUnits?: number;
+}
+
+export interface BudgetReservationRecord {
+  id: string;
+  jobId: string;
+  unitId: string;
+  quoteId: string | null;
+  amount: number | null;
+  currency: string | null;
+  billableUnits: number;
+  status: BudgetReservationStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BudgetCurrencyUsage {
+  currency: string;
+  used: number;
+  reserved: number;
+  committed: number;
+  orphanedUnknown: number;
+  limit: number | null;
+}
+
+export interface BudgetSummary {
+  dayUtc: string;
+  limits: BudgetLimits;
+  dailyBillableUnitsUsed: number;
+  dailyBillableUnitsLimit: number | null;
+  dailyByCurrency: BudgetCurrencyUsage[];
+  orphanedCount: number;
+  jobOrphanedCount?: number;
+  jobBillableUnitsUsed?: number;
+  jobBillableUnitsLimit?: number | null;
 }
 
 export type DraftExportTarget = 'jianying' | 'capcut';

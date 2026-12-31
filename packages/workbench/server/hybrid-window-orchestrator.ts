@@ -22,8 +22,9 @@ import {
   type HybridWindowGroup,
   type HybridWindowPlan,
 } from '../shared/hybrid-plan.ts';
-import { sourceEditPrompt, type EditTrack, type JobPlan, type JobRecord, type JobResult } from '../shared/types.ts';
+import { sourceEditPrompt, type BudgetLimits, type EditTrack, type JobPlan, type JobRecord, type JobResult } from '../shared/types.ts';
 import { atomicWriteFsync, type ResolvedWorkbenchConfig } from './config.ts';
+import type { WorkbenchDb } from './db.ts';
 import {
   editGeneratorReqHash,
   editWireBody,
@@ -622,6 +623,8 @@ export async function executeHybridWindows(params: {
   checkJobAlive?: () => boolean;
   onRenderStart?: () => void;
   onLog?: (level: 'info' | 'warn' | 'error', stage: 'video_gen' | 'render', message: string) => void;
+  db?: WorkbenchDb;
+  budgetLimits?: BudgetLimits;
 }): Promise<{
   totalDurationSec: number;
   windowCount: number;
@@ -630,7 +633,7 @@ export async function executeHybridWindows(params: {
   deletedMidGen: boolean;
   artifacts: NonNullable<JobResult['layerArtifacts']>;
 }> {
-  const { job, plan, config, approval, redoUnitIds, outAbs, width, height, fps, ffmpegBin, runner, genEnv, ffmpegEnv, signal, checkJobAlive, onRenderStart, onLog } = params;
+  const { job, plan, config, approval, redoUnitIds, outAbs, width, height, fps, ffmpegBin, runner, genEnv, ffmpegEnv, signal, checkJobAlive, onRenderStart, onLog, db, budgetLimits } = params;
   const clipFps = safeFpsFromProbe(fps);
   const execPlan = await buildHybridExecutionPlan({
     job,
@@ -725,6 +728,26 @@ export async function executeHybridWindows(params: {
         'video_gen',
         isResumeOnly ? `续取「${unit.label}」已有远端任务...` : `提交「${unit.label}」生成...`,
       );
+      const quoteMeta = !isResumeOnly
+        ? approval?.budgetQuotes?.find((q) => q.unitId === `hybrid:${unit.id}`)
+        : undefined;
+      const reservation =
+        !isResumeOnly && db
+          ? db.reserveBudgetBatch(
+              [
+                {
+                  jobId: job.id,
+                  unitId: `hybrid:${unit.id}`,
+                  quoteId: quoteMeta?.quoteId ?? quote?.id ?? null,
+                  amount: quoteMeta ? quoteMeta.amount : null,
+                  currency: quoteMeta ? quoteMeta.currency : null,
+                  billableUnits: 1,
+                },
+              ],
+              budgetLimits,
+            )[0]
+          : undefined;
+      let settled = false;
       try {
         const res = await runner(
           process.execPath,
@@ -735,20 +758,35 @@ export async function executeHybridWindows(params: {
         if (produced) {
           if (dest !== unit.outPath) renameSync(dest, unit.outPath);
           atomicWriteFsync(unit.fpFile, unit.fp, 0o600);
+          if (reservation && db) {
+            db.settleBudgetReservation(reservation.id, 'committed');
+            settled = true;
+          }
           artifacts[unit.id] = { label: unit.label, sha256: sha256File(unit.outPath), status: 'done' };
         }
         genAc.signal.throwIfAborted();
         if (!produced) {
+          if (reservation && db && !settled) {
+            db.settleBudgetReservation(reservation.id, 'orphaned_unknown');
+            settled = true;
+          }
           artifacts[unit.id] = { label: unit.label, status: 'failed' };
           throw new Error(`「${unit.label}」生成失败: ${res.stderr || res.stdout.slice(-300)}`);
         }
         onLog?.('info', 'video_gen', `「${unit.label}」生成完成。`);
+      } catch (err) {
+        if (reservation && db && !settled) {
+          db.settleBudgetReservation(reservation.id, 'orphaned_unknown');
+          settled = true;
+        }
+        throw err;
       } finally {
         if (dest !== unit.outPath) rmSync(dest, { force: true });
       }
     });
   } catch (err) {
     if (deletedMidGen) {
+      db?.releaseJobReservedBudget(job.id);
       return {
         totalDurationSec: 0,
         windowCount: execPlan.hybridPlan.windowGroups.length,
