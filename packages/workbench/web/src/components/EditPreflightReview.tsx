@@ -84,19 +84,29 @@ function Result({ result }: { result: EditPreflight }) {
     </> : result.mode === 'cached'
       ? <strong>本地缓存或已有任务 · {result.narrationModel ? '仅复用视频' : '不发起新的付费生成'}</strong>
       : <strong className="wb-alert-warn">兼容模式 · 无实时报价，实际费用以平台账单为准。</strong>}
-    {result.narrationModel && <strong className="wb-alert-warn">视频预检不含配音。将使用 {result.narrationModel} 合成旁白，配音未命中缓存时会单独计费。仅叠加声音，不驱动口型。</strong>}
+    {result.narrationModel && (
+      <strong className="wb-alert-warn">
+        {result.lipSyncRoute === 'audio_driven_edit'
+          ? `已绑定前置目标配音驱动口型（${result.narrationModel}），生成后保留口型音轨；视频预检不含配音费用，未命中缓存时会单独计费。`
+          : `视频预检不含配音。将使用 ${result.narrationModel} 合成旁白，配音未命中缓存时会单独计费。仅叠加声音，不驱动口型。`}
+      </strong>
+    )}
     {result.expiresAt && <span className="wb-price-num wb-label">有效期至 <time dateTime={result.expiresAt}>{new Date(result.expiresAt).toLocaleString()}</time></span>}
     {typeof result.supportsReferenceAudios === 'boolean' && (
       <div className={result.supportsReferenceAudios ? 'wb-muted' : 'wb-alert-warn'} style={{ fontSize: 12 }}>
         <div>
           {result.supportsReferenceAudios
-            ? '口型能力：当前模型支持音驱口型。'
+            ? result.lipSyncRoute === 'audio_driven_edit' && result.dubAudioReady
+              ? '口型能力：已启用目标配音真音驱口型。'
+              : '口型能力：当前模型支持音驱口型。'
             : '口型能力：当前模型不支持音驱口型；若原片含正面口播且需换声，请留意口型可能不贴合。'}
         </div>
         <details className="wb-tech-details">
           <summary>技术详情</summary>
           <code>
             能力位：reference_audios={String(result.supportsReferenceAudios)}
+            {result.lipSyncRoute ? ` · route=${result.lipSyncRoute}` : ''}
+            {typeof result.dubAudioReady === 'boolean' ? ` · dubReady=${String(result.dubAudioReady)}` : ''}
             {result.strategy ? ` · strategy=${result.strategy}` : ''}
           </code>
         </details>

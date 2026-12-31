@@ -200,6 +200,7 @@ export interface WindowLayerInput {
   track: EditTrack;
   zOrder: number;
   portraitEdit: boolean;
+  preferEditedAudio?: boolean;
 }
 
 export async function compositeHybridWindow(params: {
@@ -215,6 +216,8 @@ export async function compositeHybridWindow(params: {
   runner: ChildRunner;
   options: ChildRunOptions;
   layers: ReadonlyArray<WindowLayerInput>;
+  keepEditedAudio?: boolean;
+  audioInputAbs?: string;
   onLog?: (level: 'info' | 'warn' | 'error', stage: 'video_gen' | 'render', message: string) => void;
 }): Promise<{
   windowPath: string;
@@ -224,7 +227,7 @@ export async function compositeHybridWindow(params: {
   risks: PortraitRisk[];
   fellBackToOriginal: boolean;
 }> {
-  const { group, srcWindowAbs, outAbs, width, height, fps, conflictPolicy, tools, ffmpegBin, runner, options, layers, onLog } = params;
+  const { group, srcWindowAbs, outAbs, width, height, fps, conflictPolicy, tools, ffmpegBin, runner, options, layers, keepEditedAudio, audioInputAbs, onLog } = params;
   const windowFrames = Math.max(3, Math.round(group.editDurationSec * fps));
 
   // 0 visible layers -> straight original window passthrough (zero cost, zero mux).
@@ -235,7 +238,7 @@ export async function compositeHybridWindow(params: {
       adaptedFrames: windowFrames,
       windowFrames,
       risks: [],
-      fellBackToOriginal: false,
+      fellBackToOriginal: true,
     };
   }
 
@@ -258,6 +261,8 @@ export async function compositeHybridWindow(params: {
         frames: windowFrames,
         track: only.track,
         portraitEdit: canPortrait,
+        keepEditedAudio,
+        audioInputAbs,
         allowZeroAdapted: true,
         tools,
         ffmpeg: ffmpegBin,
@@ -318,6 +323,8 @@ export async function compositeHybridWindow(params: {
       conflictPolicy,
       softMatte: true,
       prevalidatedWindow: true,
+      keepEditedAudio,
+      audioInputAbs,
       layers: layers.map((l) => ({
         id: l.layerId,
         edited: l.editedAbs,
@@ -325,6 +332,7 @@ export async function compositeHybridWindow(params: {
         track: l.track,
         zOrder: l.zOrder,
         portraitEdit: Boolean(l.portraitEdit && tools.vision && l.track.segmentation && l.track.label === 0),
+        preferEditedAudio: Boolean(l.preferEditedAudio),
       })),
     });
     renameSync(tmpOut, outAbs);
@@ -359,7 +367,7 @@ export async function compositeHybridWindow(params: {
       adaptedFrames: portraitAdapted ?? windowFrames,
       windowFrames,
       risks,
-      fellBackToOriginal: false,
+      fellBackToOriginal: receipt.outputSha256 === sourceSha256,
     };
   } finally {
     rmSync(tmpOut, { force: true });

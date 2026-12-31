@@ -103,6 +103,12 @@ export function Step2ReviewPlan({
   const [producing, setProducing] = useState(false);
   const [showCostConfirm, setShowCostConfirm] = useState(false);
   const [preflightBusy, setPreflightBusy] = useState(false);
+  const [dubPrepBusy, setDubPrepBusy] = useState(false);
+  const [dubPrepNotice, setDubPrepNotice] = useState('');
+  const [dubPrepAudioUrl, setDubPrepAudioUrl] = useState('');
+  const activeJobIdRef = useRef(job.id);
+  activeJobIdRef.current = job.id;
+  const dubPrepSeqRef = useRef(0);
   const [gapsAccepted, setGapsAccepted] = useState(false);
   const [redoSelection, setRedoSelection] = useState<string[]>([]);
   const [secondaryTimeDrafts, setSecondaryTimeDrafts] = useState<Record<string, string>>({});
@@ -213,6 +219,27 @@ export function Step2ReviewPlan({
         videoResolutionDirtyRef.current,
     );
   }, []);
+
+  const dubAssetId = job.assets?.find((a) => a.role === 'dub_target')?.id ?? '';
+  const refAudioId = job.assets?.find((a) => a.role === 'ref_audio')?.id ?? '';
+  const dubBeatsKey = (plan?.beats ?? []).map((b) => `${b.index}:${b.newText}`).join('|');
+  const dubInputSig = [
+    job.id,
+    dubAssetId,
+    job.result?.dubTargetUrl ?? '',
+    refAudioId,
+    job.refAudioText,
+    job.models.tts,
+    job.recipe?.audioMix.lipSyncMode ?? 'auto',
+    dubBeatsKey,
+  ].join('::');
+
+  useEffect(() => {
+    dubPrepSeqRef.current += 1;
+    setDubPrepNotice('');
+    setDubPrepAudioUrl('');
+    setDubPrepBusy(false);
+  }, [dubInputSig]);
 
   // Reset dirty flags when job transitions into locked running status
   useEffect(() => {
@@ -988,11 +1015,64 @@ export function Step2ReviewPlan({
 
         {job.recipe &&
           job.recipe.audioMix.mode !== 'keep_original' &&
-          plan.shots.some((s) => s.speakingOnCamera) && (
-            <div className="wb-alert-warn" role="status">
-              检测到正面口播镜头。当前仅叠加新配音，即使模型支持音频参考也不会驱动口型，声音可能与画面不一致。
-            </div>
-          )}
+          (plan.shots.some((s) => s.speakingOnCamera) || Boolean(plan.editShotSpans?.some((s) => s.speakingOnCamera))) && (() => {
+            const dubAsset = job.assets?.find((a) => a.role === 'dub_target');
+            const dubUrl = dubPrepAudioUrl || withCacheBuster(job.result?.dubTargetUrl ?? dubAsset?.url, dubAsset?.createdAt);
+            const hasUnsavedDubChanges = isDirty || voiceModeDirty || metaDirty;
+            const canPrepDub = sourceEdit && voiceMode === 'clone_narration' && job.recipe.audioMix.lipSyncMode === 'auto' && hasRefAudio && plan.beats.some((b) => b.newText.trim().length > 0);
+            const handlePrepareDub = async () => {
+              if (hasUnsavedDubChanges) {
+                onError('请先保存当前台词、配音模式或模型修改，再合成目标配音。');
+                return;
+              }
+              const targetJobId = job.id;
+              const seq = ++dubPrepSeqRef.current;
+              setDubPrepBusy(true);
+              setDubPrepNotice('');
+              try {
+                const res = await api.prepareDubAudio(targetJobId);
+                if (!mountedRef.current || activeJobIdRef.current !== targetJobId || dubPrepSeqRef.current !== seq) return;
+                if (res.skipped) {
+                  setDubPrepNotice(res.reason || '当前配置未启用音驱口型，将按纯配音叠混处理。');
+                } else if (res.url) {
+                  setDubPrepAudioUrl(res.url);
+                  setDubPrepNotice(res.cached ? '已复用目标配音缓存，请试听确认后再发起预检。' : '目标配音已合成，请试听确认后再发起预检。');
+                }
+              } catch (err) {
+                if (!mountedRef.current || activeJobIdRef.current !== targetJobId || dubPrepSeqRef.current !== seq) return;
+                onError(err instanceof Error ? err.message : String(err));
+              } finally {
+                if (mountedRef.current && activeJobIdRef.current === targetJobId && dubPrepSeqRef.current === seq) setDubPrepBusy(false);
+              }
+            };
+            return (
+              <div className="wb-alert-warn" role="status" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <span>
+                  检测到正面口播镜头。若当前模型支持音频参考，可先合成目标配音并试听确认，再经预检启用真音驱口型；否则将安全降级为配音叠混。
+                </span>
+                {canPrepDub && (
+                  <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-sm"
+                      disabled={isLocked || saving || regenLoading || producing || dubPrepBusy || hasUnsavedDubChanges}
+                      title={hasUnsavedDubChanges ? '请先保存修改后再合成目标配音' : undefined}
+                      onClick={() => void handlePrepareDub()}
+                    >
+                      {dubPrepBusy ? '合成目标配音中…' : dubUrl ? '刷新目标配音试听' : '合成目标配音试听'}
+                    </button>
+                    {hasUnsavedDubChanges && (
+                      <span className="wb-muted" style={{ fontSize: 12 }}>有未保存修改，请先保存后再合成试听。</span>
+                    )}
+                    {dubPrepNotice && <span className="wb-muted" style={{ fontSize: 12 }}>{dubPrepNotice}</span>}
+                  </div>
+                )}
+                {canPrepDub && dubUrl && (
+                  <audio controls preload="metadata" src={dubUrl} style={{ width: '100%', height: 32 }} />
+                )}
+              </div>
+            );
+          })()}
 
         {gate.missingCloneAudio && (
           <div className="wb-alert-warn">

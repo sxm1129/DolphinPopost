@@ -14,8 +14,18 @@ import {
   resolveHybridTemplateFps,
   validateHybridPlanConstraints,
 } from './hybrid-window-orchestrator.ts';
+import {
+  probeAudioFileMeta,
+  readExistingDubTarget,
+  resolveDubBindingState,
+  type DubBindingState,
+} from './dub-audio.ts';
 import { listGroupedModels, normalizeMaasBaseUrl, readResponseTextLimited } from './maas-client.ts';
-import { supportsReferenceAudiosFromProfile } from './lip-sync-policy.ts';
+import {
+  supportsAudioDrivenFieldGuards,
+  supportsReferenceAudiosFromProfile,
+  type LipSyncDecision,
+} from './lip-sync-policy.ts';
 import { aggregateLayerPreflights, buildLayerExecutionSpecs } from './multi-layer-orchestrator.ts';
 import { defaultChildRunner, type ChildRunner } from './pipeline.ts';
 import { prepareLayerReferenceImages } from './product-edit.ts';
@@ -161,7 +171,11 @@ export function checkEditProfile(
   body: RecordValue,
   imageBytes: number | readonly number[],
   videoBytes?: number,
-  options?: { requireReferenceVideos?: boolean },
+  options?: {
+    requireReferenceVideos?: boolean;
+    audioBytes?: number | readonly number[];
+    audioSeconds?: number | readonly number[];
+  },
 ) {
   const requireReferenceVideos = options?.requireReferenceVideos !== false;
   if (profile.model_name !== body.model || !Array.isArray(profile.scenarios) ||
@@ -176,6 +190,18 @@ export function checkEditProfile(
     ? Math.max(1, imageSizes.length)
     : Math.max(requireReferenceVideos ? 1 : 0, refImages.length || imageSizes.length);
   const audioCountActual = Array.isArray(body.reference_audios) ? body.reference_audios.length : 0;
+  const audioByteList = options?.audioBytes === undefined
+    ? []
+    : Array.isArray(options.audioBytes)
+      ? options.audioBytes
+      : [options.audioBytes];
+  const audioSecList = options?.audioSeconds === undefined
+    ? []
+    : Array.isArray(options.audioSeconds)
+      ? options.audioSeconds
+      : [options.audioSeconds];
+  const maxAudioByteActual = audioByteList.length > 0 ? Math.max(...audioByteList) : undefined;
+  const maxAudioSecActual = audioSecList.length > 0 ? Math.max(...audioSecList) : undefined;
   const checks: Record<string, number> = {
     ...(imageCountActual > 0 ? { max_images: imageCountActual } : {}),
     ...(requireReferenceVideos || refVideos.length > 0 ? { max_videos: Math.max(1, refVideos.length) } : {}),
@@ -183,7 +209,16 @@ export function checkEditProfile(
     max_image_bytes: maxImageByteActual,
     ...(typeof videoBytes === 'number' ? { max_video_bytes: videoBytes } : {}),
     ...(audioCountActual > 0 ? { max_audios: audioCountActual } : {}),
+    ...(audioCountActual > 0 && typeof maxAudioByteActual === 'number' && Number.isFinite(maxAudioByteActual)
+      ? { max_audio_bytes: maxAudioByteActual }
+      : {}),
+    ...(audioCountActual > 0 && typeof maxAudioSecActual === 'number' && Number.isFinite(maxAudioSecActual)
+      ? { max_audio_seconds: maxAudioSecActual }
+      : {}),
   };
+  if (audioCountActual > 0 && typeof limits.max_audio_seconds === 'number' && maxAudioSecActual === undefined) {
+    throw new Error('无法探测目标配音时长，无法校验模型 max_audio_seconds 限制，请确认本地 FFmpeg 可用。');
+  }
   for (const [name, actual] of Object.entries(checks)) {
     const max = limits[name];
     if (typeof max === 'number' && actual > max) throw new Error('参考素材超过模型限制 ' + name + '，上限 ' + max);
@@ -238,6 +273,15 @@ async function request(config: Config, path: string, input: unknown, signal: Abo
   return fieldMap(data.data);
 }
 
+export async function fetchIntegrationProfile(
+  config: Config,
+  model: string,
+  signal: AbortSignal,
+  send: typeof fetch = fetch,
+): Promise<RecordValue | null> {
+  return request(config, 'integration-profile', { model }, signal, send);
+}
+
 export interface BoundQuote {
   id: string;
   expiresAt: string;
@@ -259,6 +303,10 @@ export interface EditApproval {
   layerQuotes?: Record<string, BoundQuote>;
   budgetQuotes?: BoundQuoteBudgetMeta[];
   maxGatewayImages?: number | null;
+  supportsReferenceAudios?: boolean;
+  lipSyncRoute?: LipSyncDecision;
+  dubAudioAbs?: string;
+  dubAudioSha256?: string;
 }
 
 function validatePreflightQuote(
@@ -299,17 +347,46 @@ function validatePreflightQuote(
 export class EditTickets {
   private active = new Map<string, { view: EditPreflight; binding: string; approval: EditApproval }>();
 
-  private binding(job: JobRecord, config: Config, redo: readonly string[], redoLayers: readonly string[] = []) {
+  private binding(
+    job: JobRecord,
+    config: Config,
+    redo: readonly string[],
+    redoLayers: readonly string[] = [],
+    dub?: Pick<DubBindingState, 'lipSyncRoute' | 'dubAudioSha256'>,
+  ) {
+    const dubAudioSha256 = dub?.dubAudioSha256 ?? readExistingDubTarget(job.workDir)?.sha256 ?? '';
+    const lipSyncRoute = dub?.lipSyncRoute ?? job.recipe?.audioMix.lipSyncMode ?? 'auto';
     return hash([job.id, job.topic, job.plan, job.recipe, job.models, job.estimate, job.voiceMode,
-      job.assets?.find(a => a.role === 'ref_audio')?.id, job.refAudioText, config.baseUrl, config.apiKey, config.defaults, redo, redoLayers]);
+      job.assets?.find(a => a.role === 'ref_audio')?.id, job.refAudioText, config.baseUrl, config.apiKey, config.defaults, redo, redoLayers,
+      lipSyncRoute, dubAudioSha256,
+      (process.env.MAAS_VIDEO_REF_IMAGES_FIELD || 'reference_images').trim(),
+      (process.env.MAAS_VIDEO_REF_AUDIOS_FIELD || 'reference_audios').trim()]);
   }
 
   take(job: JobRecord, config: Config, redo: readonly string[], ticket: unknown, redoLayers: readonly string[] = []) {
     const saved = this.active.get(job.id);
-    if (!saved || saved.view.ticket !== ticket || saved.binding !== this.binding(job,config,redo,redoLayers) ||
-        saved.approval.expires <= Date.now()) throw new Error('预检已过期或请求发生变化，请重新预检并确认。');
+    if (!saved || saved.approval.expires <= Date.now()) {
+      throw new Error('预检已过期或请求发生变化，请重新预检并确认。');
+    }
+    const dubState = resolveDubBindingState({
+      job,
+      plan: job.plan,
+      baseUrl: config.baseUrl,
+      defaultTtsModel: config.defaults.tts,
+      supportsReferenceAudios: Boolean(saved.approval.supportsReferenceAudios),
+    });
+    if (
+      saved.view.ticket !== ticket ||
+      saved.binding !== this.binding(job, config, redo, redoLayers, dubState) ||
+      (saved.approval.lipSyncRoute === 'audio_driven_edit' &&
+        (!dubState.ready || dubState.dubAudioSha256 !== saved.approval.dubAudioSha256))
+    ) {
+      throw new Error('预检已过期或请求发生变化，请重新预检并确认。');
+    }
     if (isHybridWindowJob(job, job.plan!)) {
       validateSourceEditInputBinding(job, job.plan!, { allowHybridDuration: true });
+    } else if (saved.approval.lipSyncRoute === 'audio_driven_edit' && saved.approval.dubAudioAbs) {
+      sourceEditRequest(job, job.plan!, { dubAudioAbs: saved.approval.dubAudioAbs, lipSyncRoute: 'audio_driven_edit' });
     } else {
       sourceEditRequest(job, job.plan!);
     }
@@ -331,21 +408,54 @@ export class EditTickets {
     const plan = job.plan!;
     const model = job.models.video || config.defaults.video;
     const resolution = job.models.videoResolution || config.defaults.videoResolution;
-    const binding = this.binding(job,config,redo,redoLayers);
     const issue = (
       result: Omit<EditPreflight, 'ticket'>,
       approvalExtras?: Omit<EditApproval, 'mode' | 'expires'> & { expiresMs?: number },
+      dubBinding?: Pick<DubBindingState, 'lipSyncRoute' | 'dubAudioSha256'>,
     ) => {
       const expires =
         approvalExtras?.expiresMs ??
         (approvalExtras?.quote ? Date.parse(approvalExtras.quote.expiresAt) : Date.now() + 120_000);
       if (!Number.isFinite(expires) || expires <= Date.now()) throw new Error('报价已过期，请重新预检。');
+      const binding = this.binding(job, config, redo, redoLayers, dubBinding);
       const view = { ...result,
         ...(job.voiceMode === 'clone_narration' ? { narrationModel: job.models.tts || config.defaults.tts } : {}),
         expiresAt: new Date(expires).toISOString(), ticket: randomUUID() };
       const { expiresMs: _ignored, ...rest } = approvalExtras ?? {};
       this.active.set(job.id, { view, binding, approval: { mode: view.mode, expires, ...rest } });
       return view;
+    };
+    const resolvePreparedDub = (supportsRefAudios: boolean): DubBindingState => {
+      const dubState = resolveDubBindingState({
+        job,
+        plan,
+        baseUrl: config.baseUrl,
+        defaultTtsModel: config.defaults.tts,
+        supportsReferenceAudios: supportsRefAudios,
+      });
+      if (dubState.lipSyncRoute === 'audio_driven_edit' && supportsRefAudios && supportsAudioDrivenFieldGuards() && !dubState.ready) {
+        throw new Error('检测到正面口播且当前模型支持音驱口型，请先合成并试听目标配音（prepare-dub-audio）后再预检。');
+      }
+      return dubState;
+    };
+    const collectAudioLimits = async (audios: readonly string[] | undefined) => {
+      if (!audios || audios.length === 0) return {};
+      const metas = await Promise.all(
+        audios.map((file) =>
+          probeAudioFileMeta(file, config.tools.ffmpegBin, runner, {
+            cwd: job.workDir,
+            env: stripApiSecrets(process.env, { includePopostHome: true }),
+            signal,
+            redact: config.apiKey,
+          }),
+        ),
+      );
+      const audioBytes = metas.map((m) => m.bytes);
+      const audioSeconds = metas.map((m) => m.durationSec).filter((d): d is number => typeof d === 'number');
+      return {
+        audioBytes,
+        ...(audioSeconds.length > 0 ? { audioSeconds } : {}),
+      };
     };
 
     const isObjectOnlyEdit =
@@ -364,12 +474,26 @@ export class EditTickets {
         }));
       const hasBillableUnits = hybridPlan.windowGroups.length > 0 || hybridPlan.aiReshootShotCount > 0;
       if (!hasBillableUnits) {
-        return issue({
-          mode: 'cached',
-          strategy: 'hybrid_windows',
-          layers: zeroFeeItems,
-          warning: '全部镜头为原样保留或本地实拍替换，本次不发起付费视频生成。',
+        const fallbackDub = resolveDubBindingState({
+          job,
+          plan,
+          baseUrl: config.baseUrl,
+          defaultTtsModel: config.defaults.tts,
+          supportsReferenceAudios: false,
         });
+        return issue(
+          {
+            mode: 'cached',
+            strategy: 'hybrid_windows',
+            supportsReferenceAudios: false,
+            lipSyncRoute: fallbackDub.lipSyncRoute,
+            dubAudioReady: false,
+            layers: zeroFeeItems,
+            warning: '全部镜头为原样保留或本地实拍替换，本次不发起付费视频生成。',
+          },
+          { supportsReferenceAudios: false, lipSyncRoute: fallbackDub.lipSyncRoute },
+          fallbackDub,
+        );
       }
 
       const catalog = await listGroupedModels(config.baseUrl, config.apiKey, send, signal).catch((error) => {
@@ -393,6 +517,7 @@ export class EditTickets {
       const rawMaxImages = fieldMap(profile?.media_limits).max_images;
       const maxGatewayImages = typeof rawMaxImages === 'number' && rawMaxImages >= 1 ? rawMaxImages : null;
       const supportsReferenceAudios = supportsReferenceAudiosFromProfile(profile);
+      const dubState = resolvePreparedDub(supportsReferenceAudios);
 
       const execPlan = await buildHybridExecutionPlan({
         job,
@@ -404,15 +529,32 @@ export class EditTickets {
         ffmpegBin: config.tools.ffmpegBin,
         runner,
         options: { cwd: job.workDir, env: stripApiSecrets(process.env, { includePopostHome: true }), signal, redact: config.apiKey },
+        ...(dubState.lipSyncRoute === 'audio_driven_edit' && dubState.dubAudioAbs
+          ? { dubAudioAbs: dubState.dubAudioAbs, dubAudioSha256: dubState.dubAudioSha256 }
+          : {}),
       });
 
       if (execPlan.units.length === 0) {
-        return issue({
-          mode: 'cached',
-          strategy: 'hybrid_windows',
-          layers: zeroFeeItems,
-          warning: '全部窗口无可见替换图层或均为保留/实拍，本次不发起付费视频生成。',
-        });
+        return issue(
+          {
+            mode: 'cached',
+            strategy: 'hybrid_windows',
+            supportsReferenceAudios,
+            lipSyncRoute: dubState.lipSyncRoute,
+            dubAudioReady: dubState.ready,
+            layers: zeroFeeItems,
+            warning: '全部窗口无可见替换图层或均为保留/实拍，本次不发起付费视频生成。',
+          },
+          {
+            maxGatewayImages,
+            supportsReferenceAudios,
+            lipSyncRoute: dubState.lipSyncRoute,
+            ...(dubState.lipSyncRoute === 'audio_driven_edit' && dubState.dubAudioAbs
+              ? { dubAudioAbs: dubState.dubAudioAbs, dubAudioSha256: dubState.dubAudioSha256 }
+              : {}),
+          },
+          dubState,
+        );
       }
 
       const needsLocalEditGen = execPlan.units.some((u) => u.kind === 'local_edit_window' && u.cacheState === 'generate');
@@ -449,9 +591,12 @@ export class EditTickets {
         const videoBytes =
           unit.kind === 'local_edit_window' && unit.edit ? statSync(unit.edit.videos[0]!).size : undefined;
         const previewShape = buildHybridUnitPreviewShape(model, resolution, unit);
+        const unitAudios = unit.kind === 'local_edit_window' ? unit.edit?.audios : unit.reshoot?.audios;
+        const audioLimits = await collectAudioLimits(unitAudios);
         const warn = [
           checkEditProfile(profile, previewShape, imageBytes, videoBytes, {
             requireReferenceVideos: unit.kind === 'local_edit_window',
+            ...audioLimits,
           }),
           unit.staleNotice,
         ]
@@ -496,12 +641,19 @@ export class EditTickets {
           ...agg,
           strategy: 'hybrid_windows',
           supportsReferenceAudios,
+          lipSyncRoute: dubState.lipSyncRoute,
+          dubAudioReady: dubState.ready,
           ...(agg.mode === 'cached'
             ? { warning: '全部待生成分段均命中本地缓存，其余镜头为零费保留/实拍，本次不发起新的付费视频生成。' }
             : {}),
         },
         {
           maxGatewayImages,
+          supportsReferenceAudios,
+          lipSyncRoute: dubState.lipSyncRoute,
+          ...(dubState.lipSyncRoute === 'audio_driven_edit' && dubState.dubAudioAbs
+            ? { dubAudioAbs: dubState.dubAudioAbs, dubAudioSha256: dubState.dubAudioSha256 }
+            : {}),
           ...(agg.mode === 'quoted'
             ? {
                 layerQuotes,
@@ -510,6 +662,7 @@ export class EditTickets {
               }
             : {}),
         },
+        dubState,
       );
     }
 
@@ -534,6 +687,7 @@ export class EditTickets {
       const rawMaxImages = fieldMap(profile?.media_limits).max_images;
       const maxGatewayImages = typeof rawMaxImages === 'number' && rawMaxImages >= 1 ? rawMaxImages : null;
       const supportsReferenceAudios = supportsReferenceAudiosFromProfile(profile);
+      const dubState = resolvePreparedDub(supportsReferenceAudios);
 
       const specs = await buildLayerExecutionSpecs({
         job,
@@ -545,6 +699,9 @@ export class EditTickets {
         ffmpeg: config.tools.ffmpegBin,
         runner,
         options: { cwd: job.workDir, env: stripApiSecrets(process.env, { includePopostHome: true }), signal, redact: config.apiKey },
+        ...(dubState.lipSyncRoute === 'audio_driven_edit' && dubState.dubAudioAbs
+          ? { dubAudioAbs: dubState.dubAudioAbs }
+          : {}),
       });
 
       const needsGeneration = specs.some((s) => s.cacheState === 'generate');
@@ -574,7 +731,8 @@ export class EditTickets {
         const imageBytes = spec.edit.images.map((img) => statSync(img).size);
         const videoBytes = statSync(spec.edit.videos[0]!).size;
         const previewShape = buildPreviewShape(model, resolution, spec.edit);
-        const warn = [checkEditProfile(profile, previewShape, imageBytes, videoBytes), spec.staleNotice]
+        const audioLimits = await collectAudioLimits(spec.edit.audios);
+        const warn = [checkEditProfile(profile, previewShape, imageBytes, videoBytes, audioLimits), spec.staleNotice]
           .filter(Boolean)
           .join(' ') || undefined;
         const wire = editWireBody(model, resolution, spec.edit);
@@ -612,9 +770,19 @@ export class EditTickets {
       }
       const agg = aggregateLayerPreflights(items, 'layered_mux');
       return issue(
-        { ...agg, supportsReferenceAudios },
+        {
+          ...agg,
+          supportsReferenceAudios,
+          lipSyncRoute: dubState.lipSyncRoute,
+          dubAudioReady: dubState.ready,
+        },
         {
           maxGatewayImages,
+          supportsReferenceAudios,
+          lipSyncRoute: dubState.lipSyncRoute,
+          ...(dubState.lipSyncRoute === 'audio_driven_edit' && dubState.dubAudioAbs
+            ? { dubAudioAbs: dubState.dubAudioAbs, dubAudioSha256: dubState.dubAudioSha256 }
+            : {}),
           ...(agg.mode === 'quoted'
             ? {
                 layerQuotes,
@@ -623,6 +791,7 @@ export class EditTickets {
               }
             : {}),
         },
+        dubState,
       );
     }
 
@@ -655,12 +824,35 @@ export class EditTickets {
     };
 
     const rawCache = checkCachedFor(edit);
-    if (rawCache.hit) {
-      return issue({
-        mode: 'cached',
-        ...(isJointMultiLayer ? { strategy: 'joint_single_call' as const } : {}),
-        warning: '仅复用已有视频或续取已有任务，不发起新生成。',
+    const maybeAudioDriven = Boolean(
+      job.voiceMode === 'clone_narration' &&
+        job.recipe &&
+        job.recipe.audioMix.mode !== 'keep_original' &&
+        job.recipe.audioMix.lipSyncMode === 'auto' &&
+        plan.beats.some((b) => b.newText.trim().length > 0) &&
+        ((plan.editShotSpans?.some((s) => s.speakingOnCamera)) || plan.shots.some((s) => s.speakingOnCamera)) &&
+        supportsAudioDrivenFieldGuards(),
+    );
+    if (rawCache.hit && !maybeAudioDriven) {
+      const fallbackDub = resolveDubBindingState({
+        job,
+        plan,
+        baseUrl: config.baseUrl,
+        defaultTtsModel: config.defaults.tts,
+        supportsReferenceAudios: false,
       });
+      return issue(
+        {
+          mode: 'cached',
+          ...(isJointMultiLayer ? { strategy: 'joint_single_call' as const } : {}),
+          supportsReferenceAudios: false,
+          lipSyncRoute: fallbackDub.lipSyncRoute,
+          dubAudioReady: false,
+          warning: '仅复用已有视频或续取已有任务，不发起新生成。',
+        },
+        { supportsReferenceAudios: false, lipSyncRoute: fallbackDub.lipSyncRoute },
+        fallbackDub,
+      );
     }
 
     const catalog = await listGroupedModels(config.baseUrl, config.apiKey, send, signal).catch(error => {
@@ -675,9 +867,13 @@ export class EditTickets {
     const rawMaxImages = fieldMap(profile?.media_limits).max_images;
     const maxGatewayImages = typeof rawMaxImages === 'number' && rawMaxImages >= 1 ? rawMaxImages : null;
     const supportsReferenceAudios = supportsReferenceAudiosFromProfile(profile);
+    const dubState = resolvePreparedDub(supportsReferenceAudios);
 
     // Normalize oversized (>2MB / >1536px) reference images and stitch multi-angle single-layer product refs if max_images===1.
-    const editInputRaw = sourceEditRequest(job, plan);
+    const editInputRaw =
+      dubState.lipSyncRoute === 'audio_driven_edit' && dubState.dubAudioAbs
+        ? sourceEditRequest(job, plan, { dubAudioAbs: dubState.dubAudioAbs, lipSyncRoute: 'audio_driven_edit' })
+        : sourceEditRequest(job, plan);
     const preparedRefs =
       editInputRaw.images.length > 0
         ? await prepareLayerReferenceImages({
@@ -692,19 +888,31 @@ export class EditTickets {
         : { images: editInputRaw.images, stitched: false };
     const editInput: Edit = { ...editInputRaw, images: preparedRefs.images };
 
-    const preparedCache =
+    const preparedChanged =
       preparedRefs.images.length !== edit.images.length ||
-      preparedRefs.images.some((p, idx) => p !== edit.images[idx])
-        ? checkCachedFor(editInput)
-        : rawCache;
+      preparedRefs.images.some((p, idx) => p !== edit.images[idx]) ||
+      Boolean(editInputRaw.audios?.length) !== Boolean(edit.audios?.length) ||
+      editInputRaw.audio !== edit.audio;
+    const preparedCache = preparedChanged ? checkCachedFor(editInput) : rawCache;
     if (preparedCache.hit) {
       return issue(
         {
           mode: 'cached',
           ...(isJointMultiLayer ? { strategy: 'joint_single_call' as const } : {}),
+          supportsReferenceAudios,
+          lipSyncRoute: dubState.lipSyncRoute,
+          dubAudioReady: dubState.ready,
           warning: '仅复用已有视频或续取已有任务，不发起新生成。',
         },
-        { maxGatewayImages },
+        {
+          maxGatewayImages,
+          supportsReferenceAudios,
+          lipSyncRoute: dubState.lipSyncRoute,
+          ...(dubState.lipSyncRoute === 'audio_driven_edit' && dubState.dubAudioAbs
+            ? { dubAudioAbs: dubState.dubAudioAbs, dubAudioSha256: dubState.dubAudioSha256 }
+            : {}),
+        },
+        dubState,
       );
     }
 
@@ -719,15 +927,20 @@ export class EditTickets {
         {
           mode: 'legacy',
           ...(isJointMultiLayer ? { strategy: 'joint_single_call' as const } : {}),
+          supportsReferenceAudios: false,
+          lipSyncRoute: dubState.lipSyncRoute,
+          dubAudioReady: false,
           warning: withStaleNotice('该服务未提供能力契约，无法取得实时预检报价。继续将按旧接口计费。'),
         },
-        { maxGatewayImages },
+        { maxGatewayImages, supportsReferenceAudios: false, lipSyncRoute: dubState.lipSyncRoute },
+        dubState,
       );
     }
     const imageBytes = editInput.images.map((img) => statSync(img).size);
     const videoBytes = statSync(editInput.videos[0]!).size;
     const previewShape = buildPreviewShape(model, resolution, editInput);
-    const warning = withStaleNotice(checkEditProfile(profile, previewShape, imageBytes, videoBytes));
+    const audioLimits = await collectAudioLimits(editInput.audios);
+    const warning = withStaleNotice(checkEditProfile(profile, previewShape, imageBytes, videoBytes, audioLimits));
     const body = editWireBody(model, resolution, editInput);
     const q = await request(config,'generations/preflight',body,signal,send);
     const validated = validatePreflightQuote(q, model, profile);
@@ -740,9 +953,16 @@ export class EditTickets {
         reserve: validated.reserve,
         warning,
         supportsReferenceAudios,
+        lipSyncRoute: dubState.lipSyncRoute,
+        dubAudioReady: dubState.ready,
       },
       {
         maxGatewayImages,
+        supportsReferenceAudios,
+        lipSyncRoute: dubState.lipSyncRoute,
+        ...(dubState.lipSyncRoute === 'audio_driven_edit' && dubState.dubAudioAbs
+          ? { dubAudioAbs: dubState.dubAudioAbs, dubAudioSha256: dubState.dubAudioSha256 }
+          : {}),
         expiresMs: validated.expiresMs,
         quote: {
           id: validated.quoteId,
@@ -759,6 +979,7 @@ export class EditTickets {
           },
         ],
       },
+      dubState,
     );
   }
 }

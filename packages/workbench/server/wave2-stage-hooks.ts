@@ -5,6 +5,7 @@ import type { ReplicationRecipe } from '../shared/recipe.ts';
 import type { JobPlan, JobRecord, JobResult } from '../shared/types.ts';
 import {
   mixNarrationWithBgm,
+  mixVideoAudioWithBgm,
   probeMediaSummary,
   resolveEffectiveAudioMix,
   optionalMediaRunner,
@@ -212,12 +213,13 @@ export async function mixWave2AudioPostRender(params: {
   recipe: ReplicationRecipe | null | undefined;
   finalAbs: string;
   voiceAbs: string | null;
+  preserveVideoAudio?: boolean;
   tools: ResolvedToolPaths;
   runner: ChildRunner;
   options: ChildRunOptions;
   onLog?: (level: 'info' | 'warn', stage: 'render', message: string) => void;
 }): Promise<JobResult['audioMixReport'] | undefined> {
-  const { job, recipe, finalAbs, voiceAbs, tools, options, onLog } = params;
+  const { job, recipe, finalAbs, voiceAbs, preserveVideoAudio = false, tools, options, onLog } = params;
   const runner = optionalMediaRunner(params.runner);
   if (!recipe || recipe.audioMix.mode === 'keep_original') return undefined;
   const audioPlan = resolveEffectiveAudioMix(recipe, job, tools);
@@ -226,7 +228,8 @@ export async function mixWave2AudioPostRender(params: {
       ? { engine: 'off', bgmGainDb: audioPlan.bgmGainDb, duckApplied: false, fallbackReason: audioPlan.fallbackReason }
       : undefined;
   }
-  if (!voiceAbs || !existsSync(voiceAbs)) {
+  const canKeepVideoAudio = preserveVideoAudio;
+  if (!canKeepVideoAudio && (!voiceAbs || !existsSync(voiceAbs))) {
     return { engine: 'off', bgmGainDb: audioPlan.bgmGainDb, duckApplied: false, fallbackReason: '未产出独立配音音轨，保留渲染原音。' };
   }
   const sep = await separateSourceAudio({ inputClipAbs: join(job.workDir, 'inputs/ref-clip.mp4'),
@@ -235,16 +238,39 @@ export async function mixWave2AudioPostRender(params: {
   if (!sep.ok || !bgmPath) {
     return { engine: 'off', bgmGainDb: audioPlan.bgmGainDb, duckApplied: false, fallbackReason };
   }
-  const mixed = await mixNarrationWithBgm({
-    videoAbs: finalAbs,
-    voiceAbs,
-    bgmAbs: bgmPath,
-    outAbs: finalAbs,
-    bgmGainDb: audioPlan.bgmGainDb,
-    ffmpegBin: tools.ffmpegBin,
-    runner,
-    options,
-  });
+  const mixed = canKeepVideoAudio
+    ? await mixVideoAudioWithBgm({
+        videoAbs: finalAbs,
+        bgmAbs: bgmPath,
+        outAbs: finalAbs,
+        bgmGainDb: audioPlan.bgmGainDb,
+        ffmpegBin: tools.ffmpegBin,
+        runner,
+        options,
+      }).then((res) =>
+        !res.ok && voiceAbs && existsSync(voiceAbs)
+          ? mixNarrationWithBgm({
+              videoAbs: finalAbs,
+              voiceAbs,
+              bgmAbs: bgmPath,
+              outAbs: finalAbs,
+              bgmGainDb: audioPlan.bgmGainDb,
+              ffmpegBin: tools.ffmpegBin,
+              runner,
+              options,
+            })
+          : res,
+      )
+    : await mixNarrationWithBgm({
+        videoAbs: finalAbs,
+        voiceAbs: voiceAbs!,
+        bgmAbs: bgmPath,
+        outAbs: finalAbs,
+        bgmGainDb: audioPlan.bgmGainDb,
+        ffmpegBin: tools.ffmpegBin,
+        runner,
+        options,
+      });
   if (mixed.ok) {
     onLog?.('info', 'render', `已完成无损双轨混音（${engine}，BGM ${audioPlan.bgmGainDb}dB，自动闪避）。`);
   } else {

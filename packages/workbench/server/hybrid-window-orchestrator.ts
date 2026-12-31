@@ -45,6 +45,8 @@ import {
   type EditApproval,
   type EditPayload,
 } from './edit-contract.ts';
+import { sliceDubAudioForWindow } from './dub-audio.ts';
+import { probeMediaSummary } from './audio-separation.ts';
 import { sha256File } from './file-hash.ts';
 import { runCrossWindowIdentityLock, type CrossWindowSegmentProbe } from './hybrid-identity-lock.ts';
 import {
@@ -53,6 +55,7 @@ import {
   sliceEditTrackForWindow,
   type WindowLayerInput,
 } from './hybrid-window-mux.ts';
+import { supportsAudioDrivenFieldGuards } from './lip-sync-policy.ts';
 import { normalizeMaasBaseUrl } from './maas-client.ts';
 import { resolveLayerImagePaths } from './multi-layer-orchestrator.ts';
 import type { ChildRunner } from './pipeline.ts';
@@ -111,7 +114,7 @@ function fingerprintMedia(file: string): string {
 function reshootGeneratorReqHash(
   model: string,
   resolution: string,
-  payload: { prompt: string; seconds: number; aspect: string; audio: boolean; firstFrame?: string },
+  payload: { prompt: string; seconds: number; aspect: string; audio: boolean; firstFrame?: string; audios?: string[] },
   config: ResolvedWorkbenchConfig,
 ): string {
   const env = process.env;
@@ -132,9 +135,18 @@ function reshootGeneratorReqHash(
     lastFrame: null,
     images: null,
     videos: null,
-    audios: null,
+    audios: payload.audios && payload.audios.length > 0 ? payload.audios.map(fingerprintMedia) : null,
   }).slice(0, 16);
 }
+
+const AUDIO_MIME = new Map<string, string>([
+  ['.wav', 'audio/wav'],
+  ['.mp3', 'audio/mpeg'],
+  ['.m4a', 'audio/mp4'],
+  ['.ogg', 'audio/ogg'],
+  ['.flac', 'audio/flac'],
+  ['.aac', 'audio/aac'],
+]);
 
 function encodeFirstFrameBody(model: string, resolution: string, payload: {
   prompt: string;
@@ -142,6 +154,7 @@ function encodeFirstFrameBody(model: string, resolution: string, payload: {
   aspect: string;
   audio: boolean;
   firstFrame?: string;
+  audios?: string[];
 }, previewOnly: boolean): Record<string, unknown> {
   const body: Record<string, unknown> = {
     model: model.trim(),
@@ -151,24 +164,47 @@ function encodeFirstFrameBody(model: string, resolution: string, payload: {
     generate_audio: payload.audio !== false,
     ...(payload.aspect && payload.aspect !== 'adaptive' ? { ratio: payload.aspect } : {}),
   };
+  const env = process.env;
+  const limit = (raw: string | undefined, fallback: number) =>
+    Number.isFinite(Number(raw)) && Number(raw) > 0 ? Math.floor(Number(raw)) : fallback;
+  const single = limit(env.POPOST_MEDIA_MAX_UPLOAD_BYTES, 100 * 1024 * 1024);
+  const total = limit(env.POPOST_MEDIA_MAX_TOTAL_UPLOAD_BYTES, 120 * 1024 * 1024);
+  let encodedBytes = 0;
   if (payload.firstFrame) {
     if (previewOnly) {
       body.first_frame_image = 'preview';
     } else {
-      const env = process.env;
-      const limit = (raw: string | undefined, fallback: number) =>
-        Number.isFinite(Number(raw)) && Number(raw) > 0 ? Math.floor(Number(raw)) : fallback;
-      const single = limit(env.POPOST_MEDIA_MAX_UPLOAD_BYTES, 100 * 1024 * 1024);
-      const total = limit(env.POPOST_MEDIA_MAX_TOTAL_UPLOAD_BYTES, 120 * 1024 * 1024);
       const mime = IMAGE_MIME.get(extname(payload.firstFrame).toLowerCase());
       if (!mime) throw new Error('AI 重拍首帧图格式不支持，请上传 JPG/PNG/WebP。');
       const size = statSync(payload.firstFrame).size;
       if (size > single) throw new Error('AI 重拍首帧图超过上传限制，请压缩后重新预检。');
       const prefix = `data:${mime};base64,`;
-      if (prefix.length + 4 * Math.ceil(size / 3) > total) {
+      encodedBytes += prefix.length + 4 * Math.ceil(size / 3);
+      if (encodedBytes > total) {
         throw new Error('AI 重拍首帧图编码后超过上传限制，请压缩后重新预检。');
       }
       body.first_frame_image = prefix + readFileSync(payload.firstFrame, 'base64');
+    }
+  }
+  if (!payload.firstFrame && payload.audios && payload.audios.length > 0) {
+    if (previewOnly) {
+      body.reference_audios = payload.audios.map(() => 'preview');
+    } else {
+      if ((env.MAAS_VIDEO_REF_AUDIOS_FIELD || 'reference_audios').trim() !== 'reference_audios') {
+        throw new Error('当前模型预检不支持自定义音频字段，请恢复标准 reference_audios。');
+      }
+      const encodedAudios: string[] = [];
+      for (const file of payload.audios) {
+        const mime = AUDIO_MIME.get(extname(file).toLowerCase());
+        if (!mime) throw new Error('不支持的参考音频格式。');
+        const size = statSync(file).size;
+        if (size > single) throw new Error('参考音频超过上传限制，请压缩后重新预检。');
+        const prefix = `data:${mime};base64,`;
+        encodedBytes += prefix.length + 4 * Math.ceil(size / 3);
+        if (encodedBytes > total) throw new Error('素材编码后总量超过上传限制，请压缩后重新预检。');
+        encodedAudios.push(prefix + readFileSync(file, 'base64'));
+      }
+      body.reference_audios = encodedAudios;
     }
   }
   return body;
@@ -200,6 +236,7 @@ export interface HybridExecutionUnit {
     aspect: string;
     audio: boolean;
     firstFrame?: string;
+    audios?: string[];
   };
 }
 
@@ -208,6 +245,8 @@ export interface HybridExecutionPlan {
   refClipAbs: string;
   units: HybridExecutionUnit[];
   srcWindowPathByGroupId: Record<string, string>;
+  dubWindowPathByGroupId: Record<string, string>;
+  dubReshootPathByShot: Record<number, string>;
   brollPathByShot: Record<number, string>;
   maxGatewayImages: number | null;
   isLayeredMultiWindow: boolean;
@@ -225,6 +264,7 @@ export function buildHybridUnitWireBody(model: string, resolution: string, unit:
 
 export function buildHybridUnitPreviewShape(model: string, resolution: string, unit: HybridExecutionUnit): Record<string, unknown> {
   if (unit.kind === 'local_edit_window' && unit.edit) {
+    const audios = unit.edit.audios ?? [];
     return {
       model,
       prompt: unit.edit.prompt,
@@ -234,6 +274,7 @@ export function buildHybridUnitPreviewShape(model: string, resolution: string, u
       ...(unit.edit.aspect && unit.edit.aspect !== 'adaptive' ? { ratio: unit.edit.aspect } : {}),
       reference_images: unit.edit.images.map(() => 'preview'),
       reference_videos: unit.edit.videos.map(() => 'preview'),
+      ...(audios.length > 0 ? { reference_audios: audios.map(() => 'preview') } : {}),
     };
   }
   if (unit.kind === 'ai_reshoot' && unit.reshoot) {
@@ -476,6 +517,8 @@ export async function buildHybridExecutionPlan(params: {
   maxGatewayImages?: number | null;
   redoUnitIds?: readonly string[];
   fps?: number;
+  dubAudioAbs?: string;
+  dubAudioSha256?: string;
   ffmpegBin: string;
   runner: ChildRunner;
   options: Parameters<typeof clipWindowRange>[0]['options'];
@@ -484,6 +527,16 @@ export async function buildHybridExecutionPlan(params: {
   const clipFps = safeFpsFromProbe(params.fps ?? resolveHybridTemplateFps(job.workDir));
   const maxGatewayImages = params.maxGatewayImages ?? null;
   const redoIds = new Set(params.redoUnitIds ?? []);
+  const useDubAudio = Boolean(
+    params.dubAudioAbs &&
+      existsSync(params.dubAudioAbs) &&
+      supportsAudioDrivenFieldGuards() &&
+      job.voiceMode === 'clone_narration' &&
+      job.recipe?.audioMix.mode !== 'keep_original' &&
+      job.recipe?.audioMix.lipSyncMode !== 'off',
+  );
+  const dubAudioSha256 =
+    useDubAudio && params.dubAudioAbs ? params.dubAudioSha256 ?? sha256File(params.dubAudioAbs) : undefined;
   const { hybridPlan, refClipAbs, brollPathByShot } = validateHybridPlanConstraints(job, plan, clipFps);
   const refClipSha256 = sha256File(refClipAbs);
   const basePrompt = plan.shots[0]?.prompt?.trim() || job.topic.trim();
@@ -525,6 +578,8 @@ export async function buildHybridExecutionPlan(params: {
 
   const units: HybridExecutionUnit[] = [];
   const srcWindowPathByGroupId: Record<string, string> = {};
+  const dubWindowPathByGroupId: Record<string, string> = {};
+  const dubReshootPathByShot: Record<number, string> = {};
   const preparedByLayerId = new Map<string, string[]>();
   if (isLayeredMultiWindow && job.recipe) {
     for (const layer of job.recipe.layers) {
@@ -560,6 +615,23 @@ export async function buildHybridExecutionPlan(params: {
       options,
     });
     srcWindowPathByGroupId[group.id] = srcWindowPath;
+    const groupHasSpeaking = hybridPlan.entries.some(
+      (e) => group.shotIndices.includes(e.shotIndex) && e.speakingOnCamera,
+    );
+    let windowDubAudioAbs: string | undefined;
+    if (useDubAudio && groupHasSpeaking && params.dubAudioAbs && dubAudioSha256) {
+      windowDubAudioAbs = await sliceDubAudioForWindow({
+        dubAudioAbs: params.dubAudioAbs,
+        dubAudioSha256,
+        outAbs: join(hybridDir, `dub-${group.id}.wav`),
+        fromSec: group.editFromSec,
+        toSec: group.editToSec,
+        ffmpegBin,
+        runner,
+        options,
+      });
+      dubWindowPathByGroupId[group.id] = windowDubAudioAbs;
+    }
     const seconds = Math.max(MIN_EDIT_WINDOW_SEC, Math.min(MAX_EDIT_WINDOW_SEC, Math.ceil(group.editDurationSec)));
     const groupLabel =
       group.shotIndices.length === 1
@@ -588,14 +660,25 @@ export async function buildHybridExecutionPlan(params: {
         const windowPromptBase = sourceEditPrompt(targetKind, layerBase, promptTrack);
         const prompt = applyCrossWindowConsistencyPrompt(windowPromptBase, group, billableTotal);
         const layerImages = preparedByLayerId.get(layer.id) ?? preparedImages.images;
-        const edit: EditPayload = {
-          prompt,
-          seconds,
-          aspect,
-          audio: false,
-          videos: [srcWindowPath],
-          images: layerImages,
-        };
+        const layerAudioDrive = Boolean(windowDubAudioAbs && isPersonLayerKind(layer.kind));
+        const edit: EditPayload = layerAudioDrive && windowDubAudioAbs
+          ? {
+              prompt,
+              seconds,
+              aspect,
+              audio: true,
+              videos: [srcWindowPath],
+              images: layerImages,
+              audios: [windowDubAudioAbs],
+            }
+          : {
+              prompt,
+              seconds,
+              aspect,
+              audio: false,
+              videos: [srcWindowPath],
+              images: layerImages,
+            };
         const outPath = join(hybridDir, `out-${fileSlug}.mp4`);
         const fpFile = `${outPath}.workbench-req.sha256`;
         const reqPath = join(inputsDir, `req-hybrid-${fileSlug}.json`);
@@ -612,7 +695,8 @@ export async function buildHybridExecutionPlan(params: {
           prompt: edit.prompt,
           seconds: edit.seconds,
           aspect: edit.aspect,
-          audio: false,
+          audio: edit.audio,
+          ...(edit.audios?.length ? { audios: edit.audios.map(fingerprintMedia) } : {}),
         }).slice(0, 16);
         const reqHash = editGeneratorReqHash(model, resolution, edit, config);
         const cache = classifyUnitCache({ outPath, fpFile, fp, reqHash, redoIds, unitId });
@@ -644,14 +728,24 @@ export async function buildHybridExecutionPlan(params: {
     const slicedTrack = !isJointMultiLayer
       ? sliceEditTrackForWindow(plan.editTrack, group, { stripSeedFlags: true, maxFrames: windowFrames })
       : undefined;
-    const edit: EditPayload = {
-      prompt,
-      seconds,
-      aspect,
-      audio: false,
-      videos: [srcWindowPath],
-      images: preparedImages.images,
-    };
+    const edit: EditPayload = windowDubAudioAbs
+      ? {
+          prompt,
+          seconds,
+          aspect,
+          audio: true,
+          videos: [srcWindowPath],
+          images: preparedImages.images,
+          audios: [windowDubAudioAbs],
+        }
+      : {
+          prompt,
+          seconds,
+          aspect,
+          audio: false,
+          videos: [srcWindowPath],
+          images: preparedImages.images,
+        };
     const outPath = join(hybridDir, `out-${group.id}.mp4`);
     const fpFile = `${outPath}.workbench-req.sha256`;
     const reqPath = join(inputsDir, `req-hybrid-${group.id}.json`);
@@ -667,7 +761,8 @@ export async function buildHybridExecutionPlan(params: {
       prompt: edit.prompt,
       seconds: edit.seconds,
       aspect: edit.aspect,
-      audio: false,
+      audio: edit.audio,
+      ...(edit.audios?.length ? { audios: edit.audios.map(fingerprintMedia) } : {}),
     }).slice(0, 16);
     const reqHash = editGeneratorReqHash(model, resolution, edit, config);
     const cache = classifyUnitCache({ outPath, fpFile, fp, reqHash, redoIds, unitId: group.id });
@@ -697,13 +792,35 @@ export async function buildHybridExecutionPlan(params: {
     const id = `reshoot-${entry.shotIndex}`;
     const seconds = Math.max(MIN_EDIT_WINDOW_SEC, Math.min(MAX_EDIT_WINDOW_SEC, Math.ceil(entry.durationSec)));
     const prompt = buildReshootPrompt(job.topic, basePrompt, entry, spanCueByShot.get(entry.shotIndex), billableTotal, job.voiceMode);
-    const audio = job.voiceMode !== 'clone_narration';
+    let reshootDubAudioAbs: string | undefined;
+    let reshootFallbackDubAbs: string | undefined;
+    if (useDubAudio && entry.speakingOnCamera && params.dubAudioAbs && dubAudioSha256) {
+      const slicedReshootDub = await sliceDubAudioForWindow({
+        dubAudioAbs: params.dubAudioAbs,
+        dubAudioSha256,
+        outAbs: join(hybridDir, `dub-${id}.wav`),
+        fromSec: entry.fromSec,
+        toSec: entry.toSec,
+        ffmpegBin,
+        runner,
+        options,
+      });
+      if (!reshootFirstFrame) {
+        reshootDubAudioAbs = slicedReshootDub;
+      } else {
+        // gen.mjs forbids combining firstFrame with reference_audios; attach aligned dub audio post-generation.
+        reshootFallbackDubAbs = slicedReshootDub;
+        dubReshootPathByShot[entry.shotIndex] = slicedReshootDub;
+      }
+    }
+    const audio = reshootDubAudioAbs ? true : job.voiceMode !== 'clone_narration';
     const reshoot = {
       prompt,
       seconds,
       aspect,
       audio,
       ...(reshootFirstFrame ? { firstFrame: reshootFirstFrame } : {}),
+      ...(reshootDubAudioAbs ? { audios: [reshootDubAudioAbs] } : {}),
     };
     const outPath = join(hybridDir, `out-${id}.mp4`);
     const fpFile = `${outPath}.workbench-req.sha256`;
@@ -720,9 +837,15 @@ export async function buildHybridExecutionPlan(params: {
       seconds: reshoot.seconds,
       aspect: reshoot.aspect,
       audio: reshoot.audio,
+      ...(reshoot.audios?.length ? { audios: reshoot.audios.map(fingerprintMedia) } : {}),
     }).slice(0, 16);
     const reqHash = reshootGeneratorReqHash(model, resolution, reshoot, config);
     const cache = classifyUnitCache({ outPath, fpFile, fp, reqHash, redoIds, unitId: id });
+    const reshootNotice = reshootFallbackDubAbs
+      ? [cache.staleNotice, `第 ${entry.shotIndex + 1} 镜含首帧图，不支持直传 reference_audios，将合入对齐目标配音音轨。`]
+          .filter(Boolean)
+          .join(' ')
+      : cache.staleNotice;
     units.push({
       id,
       label: `AI 重拍 第 ${entry.shotIndex + 1} 镜`,
@@ -732,12 +855,13 @@ export async function buildHybridExecutionPlan(params: {
       fpFile,
       fp,
       ...cache,
+      ...(reshootNotice ? { staleNotice: reshootNotice } : {}),
       entry,
       reshoot,
     });
   }
 
-  return { hybridPlan, refClipAbs, units, srcWindowPathByGroupId, brollPathByShot, maxGatewayImages, isLayeredMultiWindow };
+  return { hybridPlan, refClipAbs, units, srcWindowPathByGroupId, dubWindowPathByGroupId, dubReshootPathByShot, brollPathByShot, maxGatewayImages, isLayeredMultiWindow };
 }
 
 async function runWithConcurrency<T>(
@@ -807,6 +931,9 @@ export async function executeHybridWindows(params: {
     maxGatewayImages: approval?.maxGatewayImages,
     redoUnitIds,
     fps: clipFps,
+    ...(approval?.lipSyncRoute === 'audio_driven_edit' && approval.dubAudioAbs
+      ? { dubAudioAbs: approval.dubAudioAbs, dubAudioSha256: approval.dubAudioSha256 }
+      : {}),
     ffmpegBin,
     runner,
     options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: config.apiKey },
@@ -855,9 +982,10 @@ export async function executeHybridWindows(params: {
               prompt: unit.edit.prompt,
               seconds: unit.edit.seconds,
               aspect: unit.edit.aspect,
-              audio: false,
+              audio: unit.edit.audio === true,
               videos: unit.edit.videos,
               images: unit.edit.images,
+              ...(unit.edit.audios?.length ? { audios: unit.edit.audios } : {}),
               ...(isResumeOnly ? { resumeOnly: true } : {}),
               ...(quote ? { maasQuote: quote } : {}),
             }
@@ -868,6 +996,7 @@ export async function executeHybridWindows(params: {
                 aspect: unit.reshoot.aspect,
                 audio: unit.reshoot.audio,
                 ...(unit.reshoot.firstFrame ? { firstFrame: unit.reshoot.firstFrame } : {}),
+                ...(unit.reshoot.audios?.length ? { audios: unit.reshoot.audios } : {}),
                 ...(isResumeOnly ? { resumeOnly: true } : {}),
                 ...(quote ? { maasQuote: quote } : {}),
               }
@@ -972,6 +1101,7 @@ export async function executeHybridWindows(params: {
   const segments: HybridSegmentInput[] = [];
   const tempFiles: string[] = [];
   const windowOutputByGroupId = new Map<string, string>();
+  const windowFellBackByGroupId = new Map<string, boolean>();
   const allRisks: PortraitRisk[] = [];
   let totalPortraitAdapted = 0;
   let totalPortraitFrames = 0;
@@ -988,6 +1118,7 @@ export async function executeHybridWindows(params: {
         throw new Error(`局部编辑窗口 ${group.id} 原片缺失。`);
       }
       const groupUnits = execPlan.units.filter((u) => u.kind === 'local_edit_window' && u.windowId === group.id);
+      const windowDubAudioAbs = execPlan.dubWindowPathByGroupId[group.id];
       const muxOutAbs = join(hybridDir, `mux-${group.id}-${randomUUID().slice(0, 8)}.mp4`);
 
       if (execPlan.isLayeredMultiWindow) {
@@ -1005,6 +1136,7 @@ export async function executeHybridWindows(params: {
               u.slicedTrack?.segmentation &&
               u.slicedTrack.label === 0,
           ),
+          preferEditedAudio: isPersonLayerKind(u.layerSpec!.kind),
         }));
         if (layerInputs.length > 0) tempFiles.push(muxOutAbs);
         const muxRes = await compositeHybridWindow({
@@ -1020,9 +1152,11 @@ export async function executeHybridWindows(params: {
           runner,
           options: ffmpegOpts,
           layers: layerInputs,
+          ...(windowDubAudioAbs ? { keepEditedAudio: true, audioInputAbs: windowDubAudioAbs } : {}),
           onLog,
         });
         windowOutputByGroupId.set(group.id, muxRes.windowPath);
+        windowFellBackByGroupId.set(group.id, muxRes.fellBackToOriginal);
         for (const [uId, adapted] of Object.entries(muxRes.adaptedByUnitId)) {
           if (artifacts[uId]) artifacts[uId]!.adapted = adapted;
         }
@@ -1047,6 +1181,7 @@ export async function executeHybridWindows(params: {
         const unit = groupUnits[0];
         if (!unit || !existsSync(unit.outPath)) {
           windowOutputByGroupId.set(group.id, srcWindowAbs);
+          windowFellBackByGroupId.set(group.id, true);
           continue;
         }
         const isJointMulti = Boolean(
@@ -1083,11 +1218,14 @@ export async function executeHybridWindows(params: {
                 track: unit.slicedTrack,
                 zOrder: 20,
                 portraitEdit: true,
+                preferEditedAudio: true,
               },
             ],
+            ...(windowDubAudioAbs ? { keepEditedAudio: true, audioInputAbs: windowDubAudioAbs } : {}),
             onLog,
           });
           windowOutputByGroupId.set(group.id, muxRes.windowPath);
+          windowFellBackByGroupId.set(group.id, muxRes.fellBackToOriginal);
           if (artifacts[unit.id]) artifacts[unit.id]!.adapted = muxRes.adaptedFrames;
           sawPortraitWindow = true;
           totalPortraitAdapted += muxRes.adaptedFrames;
@@ -1136,11 +1274,34 @@ export async function executeHybridWindows(params: {
       } else if (entry.policy === 'ai_reshoot') {
         const unit = unitById.get(`reshoot-${entry.shotIndex}`);
         if (!unit || !existsSync(unit.outPath)) throw new Error(`第 ${entry.shotIndex + 1} 镜 AI 重拍结果缺失`);
-        segments.push({ shotIndex: entry.shotIndex, policy: 'ai_reshoot', path: unit.outPath, targetDurationSec: entry.durationSec });
+        const reshootDubAbs = execPlan.dubReshootPathByShot[entry.shotIndex];
+        let segPath = unit.outPath;
+        if (reshootDubAbs) {
+          const muxedReshootPath = join(hybridDir, `seg-reshoot-${entry.shotIndex}-${randomUUID().slice(0, 8)}.mp4`);
+          tempFiles.push(muxedReshootPath);
+          const muxed = await trimWindowBackToContent({
+            editedAbs: unit.outPath,
+            outAbs: muxedReshootPath,
+            offsetSec: 0,
+            durationSec: entry.durationSec,
+            width,
+            height,
+            fps: clipFps,
+            muteAudio: false,
+            audioFromAbs: reshootDubAbs,
+            audioFromSec: 0,
+            ffmpegBin,
+            runner,
+            options: ffmpegOpts,
+          });
+          if (!muxed.ok) throw new Error(`合入第 ${entry.shotIndex + 1} 镜 AI 重拍目标配音失败: ${muxed.error || '未知错误'}`);
+          segPath = muxedReshootPath;
+        }
+        segments.push({ shotIndex: entry.shotIndex, policy: 'ai_reshoot', path: segPath, targetDurationSec: entry.durationSec });
         identityProbes.push({
           id: unit.id,
           redoUnitId: unit.id,
-          pathAbs: unit.outPath,
+          pathAbs: segPath,
           fromSec: entry.fromSec,
           toSec: entry.toSec,
           hasPerson: job.recipe?.layers.length
@@ -1155,6 +1316,21 @@ export async function executeHybridWindows(params: {
         }
         const offsetSec = group.padBeforeSec + Math.max(0, entry.fromSec - group.contentFromSec);
         const trimmedPath = join(hybridDir, `seg-${entry.shotIndex}-${randomUUID().slice(0, 8)}.mp4`);
+        const windowDubAudioAbs = execPlan.dubWindowPathByGroupId[group.id];
+        let audioOpts: { muteAudio?: boolean; audioFromAbs?: string; audioFromSec?: number };
+        if (windowDubAudioAbs) {
+          const fellBack = Boolean(windowFellBackByGroupId.get(group.id));
+          const winAudio = fellBack
+            ? { ok: true, hasAudio: false }
+            : await probeMediaSummary(windowOutPath, ffmpegBin, runner, ffmpegOpts);
+          audioOpts = winAudio.ok && winAudio.hasAudio
+            ? { muteAudio: false }
+            : { muteAudio: false, audioFromAbs: windowDubAudioAbs, audioFromSec: offsetSec };
+        } else if (job.voiceMode === 'native_host') {
+          audioOpts = { audioFromAbs: execPlan.refClipAbs, audioFromSec: entry.fromSec };
+        } else {
+          audioOpts = { muteAudio: true };
+        }
         tempFiles.push(trimmedPath);
         const trimmed = await trimWindowBackToContent({
           editedAbs: windowOutPath,
@@ -1164,9 +1340,7 @@ export async function executeHybridWindows(params: {
           width,
           height,
           fps: clipFps,
-          ...(job.voiceMode === 'native_host'
-            ? { audioFromAbs: execPlan.refClipAbs, audioFromSec: entry.fromSec }
-            : { muteAudio: true }),
+          ...audioOpts,
           ffmpegBin,
           runner,
           options: ffmpegOpts,

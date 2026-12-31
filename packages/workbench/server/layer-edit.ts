@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
-import { statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { copyFile, link, lstat, mkdtemp, open, readFile, rm, type FileHandle } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MASK_HEIGHT as H, MASK_WIDTH as W } from '../shared/subject-mask.ts';
 import type { ConflictPolicy } from '../shared/recipe.ts';
 import type { EditBox, EditTrack, JobRecord, PortraitRisk } from '../shared/types.ts';
+import { probeMediaSummary } from './audio-separation.ts';
 import { parseLastJsonObject } from './child-output.ts';
 import { detectTools } from './config.ts';
 import { sha256File } from './file-hash.ts';
@@ -22,12 +23,16 @@ interface Layer {
   track: EditTrack;
   zOrder?: number;
   portraitEdit?: boolean;
+  /** Prefer this layer's own edited audio track when keepEditedAudio is enabled. */
+  preferEditedAudio?: boolean;
 }
 type Request = Omit<Parameters<typeof muxEdit>[0], 'edited' | 'track' | 'onLayer' | 'onLayerDetail' | 'portraitEdit' | 'allowZeroAdapted'> & {
   width: number; height: number; layers: Layer[];
   conflictPolicy?: ConflictPolicy;
   softMatte?: boolean;
   prevalidatedWindow?: boolean;
+  keepEditedAudio?: boolean;
+  audioInputAbs?: string;
 };
 
 export async function verifyClock(
@@ -73,6 +78,7 @@ interface Plane {
   matte?: string;
   matteFactor: 1 | 2;
   zOrder: number;
+  preferEditedAudio?: boolean;
   risks?: PortraitRisk[];
   visibleFrames: number;
   visiblePixels: number;
@@ -317,6 +323,8 @@ export async function muxLayers(req: Request) {
         cwd: dir, input, edited, out: file, width, height, fps, frames, runner,
         options: { ...options, cwd: dir }, tools, ffmpeg, track: layer.track,
         portraitEdit: layer.portraitEdit,
+        keepEditedAudio: req.keepEditedAudio,
+        audioInputAbs: req.audioInputAbs,
         allowZeroAdapted: Boolean(req.prevalidatedWindow),
         ...(useSoftMatte
           ? {
@@ -351,6 +359,7 @@ export async function muxLayers(req: Request) {
         ...(hasMatte ? { matte: mattePath } : {}),
         matteFactor,
         zOrder: typeof layer.zOrder === 'number' && Number.isFinite(layer.zOrder) ? layer.zOrder : 0,
+        preferEditedAudio: Boolean(layer.preferEditedAudio),
         ...(stats?.risks?.length ? { risks: stats.risks } : {}),
         id: layer.id, label: layer.track.label, editedSha256, trackSha256,
         adapted: stats?.adapted ?? 0, visibleFrames: 0, visiblePixels: 0,
@@ -405,9 +414,12 @@ export async function muxLayers(req: Request) {
     // Equal nominal fps does not imply equal timestamps after container rounding.
     const clock = `setpts=PTS-STARTPTS,fps=${fps}`;
     const filters = [`[0:v]${clock},format=yuv444p[base0]`];
+    const explicitAudioAbs = req.audioInputAbs && existsSync(req.audioInputAbs) ? req.audioInputAbs : undefined;
     let nextInputIdx = 1;
+    const planeInputIndices: number[] = [];
     for (const [i, p] of orderedPlanes.entries()) {
       const editIdx = nextInputIdx++;
+      planeInputIndices.push(editIdx);
       args.push('-i', p.file);
       if (p.matte) {
         const softIdx = nextInputIdx++;
@@ -438,8 +450,44 @@ export async function muxLayers(req: Request) {
         );
       }
     }
-    const result = await runner(ffmpeg,[...args,'-filter_complex',filters.join(';'),'-map',`[base${orderedPlanes.length}]`,
-      '-map','0:a:0?','-c:a','copy','-t',String(frames/fps),'-c:v','libx264','-crf','16','-pix_fmt','yuv420p',resultPath],options);
+    // Prefer an audio-owning (person) plane's edited audio track over explicitAudioAbs fallback,
+    // never hardcoding index 1 (which under z_order may be a silent object layer).
+    let mergeAudioInputArgs: string[] = [];
+    let mergeAudioMapArgs = ['-map', '0:a:0?'];
+    let mergeAudioCodecArgs = ['-c:a', 'copy'];
+    if (req.keepEditedAudio) {
+      let chosenPlaneIdx = -1;
+      const candidateOrder = [
+        ...orderedPlanes.map((p, i) => ({ p, i })).filter(({ p }) => p.preferEditedAudio),
+        ...orderedPlanes.map((p, i) => ({ p, i })).filter(({ p }) => !p.preferEditedAudio),
+      ];
+      for (const { p, i } of candidateOrder) {
+        const probe = await probeMediaSummary(p.file, ffmpeg, runner, options);
+        if (probe.ok && probe.hasAudio) {
+          chosenPlaneIdx = planeInputIndices[i]!;
+          break;
+        }
+      }
+      if (chosenPlaneIdx > 0) {
+        mergeAudioMapArgs = ['-map', `${chosenPlaneIdx}:a:0`];
+        mergeAudioCodecArgs = ['-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2'];
+      } else if (explicitAudioAbs) {
+        const extIdx = nextInputIdx++;
+        mergeAudioInputArgs = ['-i', explicitAudioAbs];
+        mergeAudioMapArgs = ['-map', `${extIdx}:a:0`];
+        mergeAudioCodecArgs = ['-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2'];
+      } else {
+        mergeAudioMapArgs = [];
+        mergeAudioCodecArgs = ['-an'];
+      }
+    } else if (explicitAudioAbs) {
+      const extIdx = nextInputIdx++;
+      mergeAudioInputArgs = ['-i', explicitAudioAbs];
+      mergeAudioMapArgs = ['-map', `${extIdx}:a:0`];
+      mergeAudioCodecArgs = ['-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2'];
+    }
+    const result = await runner(ffmpeg,[...args,...mergeAudioInputArgs,'-filter_complex',filters.join(';'),'-map',`[base${orderedPlanes.length}]`,
+      ...mergeAudioMapArgs,...mergeAudioCodecArgs,'-t',String(frames/fps),'-c:v','libx264','-crf','16','-pix_fmt','yuv420p',resultPath],options);
     options.signal?.throwIfAborted();
     if (result.code !== 0) throw new Error('独立图层合成失败。');
     await verifyClock(req,resultPath);

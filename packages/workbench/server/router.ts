@@ -1,4 +1,6 @@
-import { EditTickets, type EditApproval } from './edit-contract.ts';
+import { resolveInsideRegularFile } from './dub-audio.ts';
+import { EditTickets, fetchIntegrationProfile, type EditApproval } from './edit-contract.ts';
+import { resolveJobLipSyncRoute, supportsAudioDrivenFieldGuards, supportsReferenceAudiosFromProfile } from './lip-sync-policy.ts';
 import { editHistory } from './edit-history.ts';
 import { execFile } from 'node:child_process';
 import { visionModels } from '../shared/director-models.ts';
@@ -1462,10 +1464,11 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               sendJson(res, 400, { error: '请先上传参考声音文件' });
               return;
             }
-            const refAudioPath = resolveInside(currentJob.workDir, refAudio.relPath);
-            if (!refAudioPath) {
-              throw new HttpError(403, 'Invalid reference audio path');
+            const refAudioFile = resolveInsideRegularFile(currentJob.workDir, refAudio.relPath);
+            if (!refAudioFile) {
+              throw new HttpError(400, '参考声音文件缺失或非法，请重新上传。');
             }
+            const refAudioPath = refAudioFile.absPath;
             if (refAudioTextRaw !== undefined) {
               deps.db.updateJob(jobId, { refAudioText: refAudioTextRaw.trim() });
             }
@@ -1489,6 +1492,98 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               throw new HttpError(409, '任务操作已取消');
             }
             sendJson(res, 200, { ...out, url: `${out.url}?v=${Date.now()}` });
+          });
+          return;
+        }
+
+        if (method === 'POST' && sub === 'prepare-dub-audio') {
+          await withJobOp(jobId, async (op) => {
+            const body = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
+            const currentJob = requireLiveEditableJob(jobId, op);
+            if (currentJob.anchorStrategy !== 'source_edit') {
+              throw new HttpError(400, '仅原视频编辑支持前置音驱目标配音合成。');
+            }
+            if (!currentJob.plan) {
+              throw new HttpError(400, '请先完成拆解与脚本规划。');
+            }
+            const allowVoiceReplace = Boolean(currentJob.recipe && currentJob.recipe.audioMix.mode !== 'keep_original');
+            if (!allowVoiceReplace || currentJob.voiceMode !== 'clone_narration') {
+              throw new HttpError(400, '请先启用换声模式并选择克隆旁白。');
+            }
+            const refAudio = deps.db.getAssetByRole(jobId, 'ref_audio');
+            if (!refAudio) {
+              throw new HttpError(400, '请先上传参考声音文件。');
+            }
+            const refAudioFile = resolveInsideRegularFile(currentJob.workDir, refAudio.relPath);
+            if (!refAudioFile) {
+              throw new HttpError(400, '参考声音文件缺失或非法，请重新上传。');
+            }
+            const refAudioPath = refAudioFile.absPath;
+            const refAudioTextRaw = validateOptionalBoundedString(body.refAudioText, 'refAudioText', MAX_REF_AUDIO_TEXT_LEN);
+            const ttsModelRaw = validateOptionalBoundedString(body.ttsModel, 'ttsModel', MAX_MODEL_NAME_LEN);
+            const resolved = deps.configStore.getResolved();
+            const videoModel = currentJob.models.video || resolved.defaults.video;
+            const ttsModel = ttsModelRaw?.trim() || currentJob.models.tts || resolved.defaults.tts;
+            if (!resolved.baseUrl || !resolved.apiKey || !ttsModel) {
+              throw new HttpError(400, '请先在设置或任务中配置 MaaS 地址、API Key 与声音克隆模型。');
+            }
+            const profile = videoModel
+              ? await fetchIntegrationProfile(resolved, videoModel, op.signal, deps.fetchImpl).catch((err) => {
+                  if (op.signal.aborted) throw err;
+                  throw new HttpError(409, redactSecret(err instanceof Error ? err.message : '能力契约探测失败', resolved.apiKey).slice(0, 240));
+                })
+              : null;
+            const supportsReferenceAudios = supportsReferenceAudiosFromProfile(profile);
+            const lipSyncRoute = resolveJobLipSyncRoute({
+              anchorStrategy: currentJob.anchorStrategy,
+              voiceMode: currentJob.voiceMode,
+              audioMixMode: currentJob.recipe?.audioMix.mode,
+              lipSyncMode: currentJob.recipe?.audioMix.lipSyncMode,
+              beats: currentJob.plan.beats,
+              shots: currentJob.plan.shots,
+              editShotSpans: currentJob.plan.editShotSpans,
+              supportsReferenceAudios,
+            });
+            if (lipSyncRoute !== 'audio_driven_edit' || !supportsReferenceAudios || !supportsAudioDrivenFieldGuards()) {
+              sendJson(res, 200, {
+                prepared: false,
+                skipped: true,
+                lipSyncRoute,
+                supportsReferenceAudios,
+                reason: !supportsReferenceAudios
+                  ? '当前视频模型不支持 reference_audios 音驱口型，已跳过前置目标配音合成。'
+                  : !supportsAudioDrivenFieldGuards()
+                    ? '当前自定义字段配置不支持 reference_audios 音驱口型，已安全降级。'
+                    : '当前镜头无需音驱口型（非正面口播或已关闭口型同步），已跳过前置目标配音合成。',
+              });
+              return;
+            }
+            if (refAudioTextRaw !== undefined) {
+              deps.db.updateJob(jobId, { refAudioText: refAudioTextRaw.trim() });
+            }
+            const out = await deps.pipeline.prepareDubTargetAudio({
+              jobId,
+              refAudioPath,
+              refAudioText: refAudioTextRaw !== undefined ? refAudioTextRaw : currentJob.refAudioText,
+              ttsModel,
+              force: body.force === true,
+              signal: op.signal,
+            });
+            if (deletingJobs.has(jobId) || !deps.db.getJob(jobId)) {
+              sendJson(res, 404, { error: 'Job not found' });
+              return;
+            }
+            if (op.signal.aborted) {
+              throw new HttpError(409, '任务操作已取消');
+            }
+            sendJson(res, 200, {
+              prepared: true,
+              skipped: false,
+              lipSyncRoute,
+              supportsReferenceAudios,
+              ...out,
+              url: `${out.url}?v=${Date.now()}`,
+            });
           });
           return;
         }
@@ -1870,7 +1965,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                 preReserveItems.push({ jobId, unitId: `video:${shot.id}`, billableUnits: 1 });
               }
             }
-            if (currentJob.voiceMode === 'clone_narration') {
+            if (currentJob.voiceMode === 'clone_narration' && !(sourceEdit && approval?.lipSyncRoute === 'audio_driven_edit')) {
               preReserveItems.push({ jobId, unitId: 'tts:narration', billableUnits: 1 });
             }
 
@@ -2356,11 +2451,13 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               updated = deps.db.updateJob(jobId, { result: applyQualityDeliveryGate(nextResult) });
             }
             const voiceTrackAsset = deps.db.getAssetByRole(jobId, 'voice_track');
+            const dubTargetAsset = !voiceTrackAsset ? deps.db.getAssetByRole(jobId, 'dub_target') : null;
+            const audioMixAsset = voiceTrackAsset ?? dubTargetAsset;
             const mayMix = Boolean(
               reapplyPostProcessing &&
               updated?.recipe &&
               updated.recipe.audioMix.mode !== 'keep_original' &&
-              voiceTrackAsset,
+              audioMixAsset,
             );
             const shouldAppendCta = Boolean(
               reapplyPostProcessing &&
@@ -2372,12 +2469,13 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             );
             let postProcessingReapplied = false;
             if (updated && (mayMix || shouldAppendCta || shouldApplyAigcBadge)) {
-              const voiceAbs = voiceTrackAsset ? resolveInside(updated.workDir, voiceTrackAsset.relPath) : null;
+              const voiceAbs = audioMixAsset ? resolveInside(updated.workDir, audioMixAsset.relPath) : null;
               const replayed = await deps.pipeline.replayWave2PostProcessing({
                 job: updated,
                 plan: updated.plan,
                 finalAbs,
                 voiceAbs: voiceAbs && existsSync(voiceAbs) ? voiceAbs : null,
+                preserveVideoAudio: Boolean(!voiceTrackAsset && dubTargetAsset && updated.recipe?.audioMix.mode !== 'keep_original'),
                 mayMix,
                 shouldAppendCta,
                 shouldApplyAigcBadge,

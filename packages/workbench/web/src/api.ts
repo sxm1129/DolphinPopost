@@ -404,6 +404,30 @@ export const api = {
       signal,
     }),
 
+  prepareDubAudio: (
+    jobId: string,
+    body?: { refAudioText?: string; ttsModel?: string; force?: boolean },
+    signal?: AbortSignal,
+  ) =>
+    requestJson<{
+      prepared: boolean;
+      skipped: boolean;
+      lipSyncRoute: 'direct_voiceover' | 'audio_driven_edit' | 'prompt_user_choice';
+      supportsReferenceAudios: boolean;
+      reason?: string;
+      url?: string;
+      relPath?: string;
+      sizeBytes?: number;
+      cacheKey?: string;
+      dubAudioSha256?: string;
+      cached?: boolean;
+    }>(`/api/jobs/${encodeURIComponent(jobId)}/prepare-dub-audio`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body ?? {}),
+      signal,
+    }),
+
   startProduce: (jobId: string, confirmation?: (ConfirmedPlan & { confirmSourceEdit?: never }) | TicketedEdit) =>
     requestJson<{ ok: boolean; position: number; job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}/produce`, {
       method: 'POST',

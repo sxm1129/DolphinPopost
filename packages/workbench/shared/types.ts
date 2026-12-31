@@ -102,6 +102,7 @@ export type AssetRole =
   | 'person_image'
   | 'ref_audio'
   | 'cloned_preview'
+  | 'dub_target'
   | 'voice_track'
   | 'anchor_image'
   | 'generated_clip'
@@ -512,6 +513,7 @@ export interface JobResult {
   refClipMp4Url?: string;
   anchorImageUrl?: string;
   previewWavUrl?: string;
+  dubTargetUrl?: string;
   clonedWavUrl?: string;
   reviewSheetUrl?: string;
   speechShare?: number;
@@ -655,6 +657,8 @@ export interface EditPreflight {
   expiresAt?: string;
   warning?: string;
   supportsReferenceAudios?: boolean;
+  lipSyncRoute?: 'direct_voiceover' | 'audio_driven_edit' | 'prompt_user_choice';
+  dubAudioReady?: boolean;
 }
 
 export interface EditSuccess {

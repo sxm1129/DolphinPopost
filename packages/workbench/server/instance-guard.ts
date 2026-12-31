@@ -1,7 +1,9 @@
 import { mkdtemp, open, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { trackAt, type EditTrack, type PortraitRisk } from '../shared/types.ts';
 import { MASK_WIDTH as W, MASK_HEIGHT as H, pixelMaskAt } from '../shared/subject-mask.ts';
+import { probeMediaSummary } from './audio-separation.ts';
 import type { ChildRunner, ChildRunOptions } from './pipeline.ts';
 import type { ResolvedToolPaths } from './config.ts';
 
@@ -53,6 +55,10 @@ interface MuxRequest {
   track?: EditTrack; width?: number; height?: number; runner: ChildRunner; options: ChildRunOptions;
   tools?: ResolvedToolPaths;
   portraitEdit?: boolean;
+  /** When true, preserve the edited video's own audio track (e.g. lip-synced dub) instead of copying original audio. */
+  keepEditedAudio?: boolean;
+  /** Explicit audio file to mux instead of original input audio (used as primary or fallback when edited video is silent). */
+  audioInputAbs?: string;
   /** When true (e.g. turned-back hybrid window), adapted === 0 falls back to original source pixels instead of throwing. */
   allowZeroAdapted?: boolean;
   /** A temporary raw mask. Consume it before the callback resolves. */
@@ -297,7 +303,29 @@ export async function muxEdit(req: MuxRequest) {
   // Preserve the original audio and limit missing tails to 125 ms.
   const reference = `setpts=PTS-STARTPTS,fps=${fps}`;
   const {clock,boundaries} = await alignCuts(req,`${reference},tpad=stop_mode=clone:stop=${Math.max(1, Math.round(fps*.125))},trim=end_frame=${frames}`,reference);
-  let video = ['-map', '0:v:0', '-map', '1:a:0?', '-vf', clock];
+  const keepEditedAudio = Boolean(req.keepEditedAudio);
+  const explicitAudioAbs = req.audioInputAbs && existsSync(req.audioInputAbs) ? req.audioInputAbs : undefined;
+  let editedHasAudio = false;
+  if (keepEditedAudio) {
+    const probe = await probeMediaSummary(edited, ffmpeg, runner, options);
+    editedHasAudio = probe.ok && probe.hasAudio;
+  }
+  const useExternalAudio = Boolean(explicitAudioAbs && (!keepEditedAudio || !editedHasAudio));
+  const useEditedAudio = Boolean(keepEditedAudio && editedHasAudio);
+  const audioCodecArgs = useExternalAudio || useEditedAudio
+    ? ['-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2']
+    : keepEditedAudio
+      ? ['-an']
+      : ['-c:a', 'copy'];
+  const audioInputArgs = useExternalAudio ? ['-i', explicitAudioAbs!] : [];
+  const audioMapArgs = useExternalAudio
+    ? ['-map', '2:a:0']
+    : useEditedAudio
+      ? ['-map', '0:a:0']
+      : keepEditedAudio
+        ? []
+        : ['-map', '1:a:0?'];
+  let video = ['-map', '0:v:0', ...audioMapArgs, '-vf', clock];
   let dir: string | undefined;
   let stats;
   try {
@@ -324,34 +352,36 @@ export async function muxEdit(req: MuxRequest) {
       }
       if (zeroAdaptedFallback) {
         // Graceful fallback for turned-back/occluded window: protect original source pixels at matching scale.
-        video = ['-map', '1:v:0', '-map', '1:a:0?', '-vf', `${reference},${scale},format=yuv420p,tpad=stop_mode=clone:stop=${Math.max(1, Math.round(fps*.125))},trim=end_frame=${frames}`];
+        video = ['-map', '1:v:0', ...audioMapArgs, '-vf', `${reference},${scale},format=yuv420p,tpad=stop_mode=clone:stop=${Math.max(1, Math.round(fps*.125))},trim=end_frame=${frames}`];
       } else {
         const detail = req.portraitEdit ? ',unsharp=5:5:0.42:3:3:0' : '';
         const align = stats?.motion ? await registration(folder,stats.motion,width,height,fps) : '';
         const raw = (format: string, file: string, factor = 1) => ['-f','rawvideo','-pixel_format',format,
           '-video_size',`${W*factor}x${H*factor}`,'-framerate',String(fps),'-i',join(folder,file)];
+        const maskIdx = useExternalAudio ? 3 : 2;
+        const patchIdx = maskIdx + 1;
         // A bilinear repair alpha would spill across a hard veto. Retain
         // smooth colour scaling but project the authorised cells exactly.
         const patch = req.portraitEdit ? [
-          '[3:v]split[repair][coverage]',
+          `[${patchIdx}:v]split[repair][coverage]`,
           `[repair]${scale},format=yuv420p[paint]`,
           `[coverage]alphaextract,scale=${size}:flags=neighbor,setsar=1[allowed]`,
           '[paint][allowed]alphamerge[patch]',
-        ] : [`[3:v]${scale},format=yuva420p[patch]`];
+        ] : [`[${patchIdx}:v]${scale},format=yuva420p[patch]`];
         video = [...raw('gray',stats?'blend.gray':'source.gray',stats && detailAlpha ? 2 : 1), ...(stats ? raw('bgra','repair.bgra') : []),
           '-filter_complex', [
             `[0:v]${clock},${scale}${detail},format=yuv420p${align}[edit]`,
             `[1:v]${reference},${scale},format=yuv420p[${stats?'original':'ref'}]`,
             ...(stats ? [...patch, '[original][patch]overlay=shortest=1[ref]'] : []),
-            `[2:v]${scale},format=gray[alpha]`,
+            `[${maskIdx}:v]${scale},format=gray[alpha]`,
             '[edit][alpha]alphamerge=shortest=1[top]',
             '[ref][top]overlay=shortest=1[v]',
-          ].join(';'), '-map','[v]','-map','1:a:0?'];
+          ].join(';'), '-map','[v]',...audioMapArgs];
       }
     }
     const mux = await runner(ffmpeg, [
-      '-y', '-v', 'error', '-progress', 'pipe:1', '-i', edited, '-i', input, ...video,
-      '-t', String(frames / fps), '-c:v', 'libx264', '-crf', '16', '-pix_fmt', 'yuv420p', '-c:a', 'copy', out,
+      '-y', '-v', 'error', '-progress', 'pipe:1', '-i', edited, '-i', input, ...audioInputArgs, ...video,
+      '-t', String(frames / fps), '-c:v', 'libx264', '-crf', '16', '-pix_fmt', 'yuv420p', ...audioCodecArgs, out,
     ], stats?.motion ? {...options,cwd} : options);
     options.signal?.throwIfAborted();
     if (mux.code !== 0) throw new Error('无法合成原视频和编辑画面，请检查回片尺寸与时长。');

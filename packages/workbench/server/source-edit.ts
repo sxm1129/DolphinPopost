@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { isHybridWindowJob, MAX_HYBRID_TOTAL_SEC, MIN_EDIT_WINDOW_SEC } from '../shared/hybrid-plan.ts';
 import { isPersonLayerKind } from '../shared/recipe.ts';
@@ -8,8 +8,15 @@ import { referencePath } from './edit-reference.ts';
 import { validTrack } from './instance-track.ts';
 import { sha256File } from './file-hash.ts';
 import { editConflict } from './edit-intent.ts';
+import { supportsAudioDrivenFieldGuards, type LipSyncDecision } from './lip-sync-policy.ts';
 import { buildLayerPrompt } from './product-edit.ts';
 import { MAX_SINGLE_CLIP_SEC } from './storyboard.ts';
+
+export interface DubBindingOptions {
+  dubAudioAbs?: string;
+  dubAudioSha256?: string;
+  lipSyncRoute?: LipSyncDecision;
+}
 
 export function resolveEditTargetAssets(job: Pick<JobRecord, 'assets' | 'recipe'>): JobAsset[] {
   const byId = new Map<string, JobAsset>((job.assets ?? []).map((a) => [a.id, a]));
@@ -80,7 +87,7 @@ export function effectiveSourceClipRel(job: Pick<JobRecord, 'workDir' | 'recipe'
 // Bind the reviewed trim (including its audio), target and time range to the
 // actual files. A retry must never send different bytes under an old approval.
 export function editInputKey(job: JobRecord, track?: EditTrack,
-  ref?: JobPlan['editReference'], portraitEdit = false) {
+  ref?: JobPlan['editReference'], portraitEdit = false, dub?: DubBindingOptions) {
   checkEditInputs(job, job.trimEndSec - job.trimStartSec, { allowHybridDuration: Boolean(job.recipe) });
   const targetImages = resolveEditTargetAssets(job);
   const clip = job.assets?.find(a => a.role === 'ref_clip');
@@ -106,8 +113,20 @@ export function editInputKey(job: JobRecord, track?: EditTrack,
           job.recipe.layers.map((l) => [l.id, l.kind, l.zOrder, l.refAssetIds, l.editBox]),
         ]
       : [];
+  const dubAudioSha =
+    dub?.dubAudioSha256 ??
+    (dub?.dubAudioAbs
+      ? (() => {
+          const st = lstatSync(dub.dubAudioAbs, { throwIfNoEntry: false });
+          return st && !st.isSymbolicLink() && st.isFile() && st.size > 0 ? sha256File(dub.dubAudioAbs) : undefined;
+        })()
+      : undefined);
+  const dubKey =
+    dub && (dub.lipSyncRoute === 'audio_driven_edit' || dubAudioSha)
+      ? [['dub-v1', dub.lipSyncRoute ?? '', dubAudioSha ?? '']]
+      : [];
   return createHash('sha256')
-    .update(JSON.stringify([job.trimStartSec, job.trimEndSec, inputs, ...(ref ? [ref] : []), ...(portraitEdit ? ['portrait-v1'] : []), ...scope, ...selection, ...recipeKey]))
+    .update(JSON.stringify([job.trimStartSec, job.trimEndSec, inputs, ...(ref ? [ref] : []), ...(portraitEdit ? ['portrait-v1'] : []), ...scope, ...selection, ...recipeKey, ...dubKey]))
     .digest('hex');
 }
 
@@ -156,7 +175,19 @@ export function validateSourceEditInputBinding(job: JobRecord, plan: JobPlan, op
   return { shot, targetImages };
 }
 
-export function sourceEditRequest(job: JobRecord, plan: JobPlan) {
+export function sourceEditRequest(
+  job: JobRecord,
+  plan: JobPlan,
+  options?: { dubAudioAbs?: string; lipSyncRoute?: LipSyncDecision },
+): {
+  prompt: string;
+  seconds: number;
+  aspect: string;
+  audio: boolean;
+  videos: string[];
+  images: string[];
+  audios?: string[];
+} {
   if (isHybridWindowJob(job, plan)) {
     throw new Error('混合多窗口任务需走 hybrid 编排接口，不支持单次整段编辑请求。');
   }
@@ -167,6 +198,26 @@ export function sourceEditRequest(job: JobRecord, plan: JobPlan) {
   const isJointMultiLayer = Boolean(
     job.recipe && job.recipe.layers.length > 1 && plan.layerStrategyResolved === 'joint_single_call',
   );
+  const wantsAudioDrive = Boolean(
+    options?.dubAudioAbs &&
+      (options.lipSyncRoute === undefined || options.lipSyncRoute === 'audio_driven_edit') &&
+      supportsAudioDrivenFieldGuards(),
+  );
+  if (wantsAudioDrive && options?.dubAudioAbs) {
+    const dubStat = lstatSync(options.dubAudioAbs, { throwIfNoEntry: false });
+    if (!dubStat || dubStat.isSymbolicLink() || !dubStat.isFile() || dubStat.size <= 0) {
+      throw new Error('音驱口型目标配音文件缺失或为空，请先合成目标配音后再继续。');
+    }
+    return {
+      prompt: isJointMultiLayer ? shot.prompt : sourceEditPrompt(job.editTarget, shot.prompt, plan.editTrack),
+      seconds: shot.seconds,
+      aspect: shot.aspect,
+      audio: true,
+      videos: [referencePath(join(job.workDir, effectiveSourceClipRel(job)), plan.editReference)],
+      images: targetImages.map((img) => join(job.workDir, img.relPath)),
+      audios: [options.dubAudioAbs],
+    };
+  }
   return {
     prompt: isJointMultiLayer ? shot.prompt : sourceEditPrompt(job.editTarget, shot.prompt, plan.editTrack),
     seconds: shot.seconds, aspect: shot.aspect, audio: false,

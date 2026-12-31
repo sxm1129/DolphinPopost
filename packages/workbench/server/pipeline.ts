@@ -63,6 +63,15 @@ import {
 } from './multi-layer-orchestrator.ts';
 import { prepareLayerReferenceImages } from './product-edit.ts';
 import { isPersonLayerKind, isSourceDub, requiresNarration } from '../shared/recipe.ts';
+import {
+  computeDubTargetCacheKey,
+  DUB_TARGET_KEY_REL,
+  DUB_TARGET_REL,
+  DUB_TARGET_TXT_REL,
+  readCachedDubTarget,
+  resolveInsideRegularFile,
+} from './dub-audio.ts';
+import { supportsAudioDrivenFieldGuards } from './lip-sync-policy.ts';
 import { expireVisual, layoutStamp, localVision, stageSubjects, visualStamp } from './vision.ts';
 import { composeMasterClip, normalizeClip, type HostClipInput, type SecondaryClipInput } from './composer.ts';
 import {
@@ -424,6 +433,244 @@ export class ReplicationPipeline {
       if (removeJobFile) {
         rmSync(jobFileAbs, { force: true });
       }
+    }
+  }
+
+  /**
+   * Pre-TTS synthesis stage for audio-driven lip-sync editing (inputs/dub-target.wav).
+   * Cached deterministically by sha256Json([beats.map(b => b.newText), refAudioSha256, refAudioText, ttsModel, baseUrl]).
+   */
+  async prepareDubTargetAudio(input: {
+    jobId: string;
+    refAudioPath: string;
+    refAudioText: string;
+    ttsModel?: string;
+    force?: boolean;
+    signal?: AbortSignal;
+  }): Promise<{
+    url: string;
+    relPath: string;
+    sizeBytes: number;
+    cacheKey: string;
+    dubAudioSha256: string;
+    cached: boolean;
+  }> {
+    assertNotAborted(input.signal);
+    const job = this.db.getJob(input.jobId);
+    if (!job) throw new Error('Job not found');
+    if (!job.plan) throw new Error('请先完成拆解与脚本规划');
+    const resolved = this.configStore.getResolved();
+    if (!resolved.baseUrl || !resolved.apiKey) {
+      throw new Error('请先在设置中配置 MaaS Base URL 与 API Key');
+    }
+    const ttsModel = input.ttsModel?.trim() || job.models.tts || resolved.defaults.tts;
+    if (!ttsModel) throw new Error('请先选择声音克隆模型');
+    const activeBeats = job.plan.beats
+      .map((beat) => ({ beat, text: unmarkCaptionText(beat.newText).trim() }))
+      .filter((row) => row.text.length > 0);
+    if (activeBeats.length === 0) throw new Error('目标配音文案为空，请先填写至少一条台词');
+    const refAudioSt = lstatSync(input.refAudioPath, { throwIfNoEntry: false });
+    if (!refAudioSt || refAudioSt.isSymbolicLink() || !refAudioSt.isFile() || refAudioSt.size <= 0) {
+      throw new Error('参考声音文件缺失或非法，请重新上传后再合成目标配音。');
+    }
+    const refAudioSha256 = sha256File(input.refAudioPath);
+    const cacheKey = computeDubTargetCacheKey({
+      beats: job.plan.beats,
+      refAudioSha256,
+      refAudioText: input.refAudioText,
+      ttsModel,
+      baseUrl: resolved.baseUrl,
+    });
+    const inputsDir = join(job.workDir, 'inputs');
+    mkdirSync(inputsDir, { recursive: true });
+    const outAbs = join(job.workDir, DUB_TARGET_REL);
+    const keyAbs = join(job.workDir, DUB_TARGET_KEY_REL);
+    const txtAbs = join(job.workDir, DUB_TARGET_TXT_REL);
+    const keyPrefix = cacheKey.slice(0, 12);
+    const stagingAbs = join(inputsDir, `dub-target-${keyPrefix}.wav`);
+    const needsTimelineAlign =
+      resolved.tools.ffmpegAvailable &&
+      (activeBeats.length >= 2 || activeBeats[0]!.beat.startSec >= 0.05);
+
+    const cached = !input.force ? readCachedDubTarget(job.workDir, cacheKey) : null;
+    if (cached) {
+      const existingAsset = this.db.getAssetByRole(job.id, 'dub_target');
+      const asset =
+        !existingAsset || existingAsset.relPath !== DUB_TARGET_REL || existingAsset.sizeBytes !== cached.sizeBytes
+          ? this.db.upsertAsset({
+              id: randomUUID(),
+              jobId: job.id,
+              role: 'dub_target',
+              filename: 'dub-target.wav',
+              relPath: DUB_TARGET_REL,
+              mime: 'audio/wav',
+              sizeBytes: cached.sizeBytes,
+            })
+          : existingAsset;
+      const latest = this.db.getJob(job.id);
+      if (latest && latest.result?.dubTargetUrl?.split('?')[0] !== asset.url) {
+        const updated = this.db.updateJob(job.id, {
+          result: { ...(latest.result ?? {}), dubTargetUrl: `${asset.url}?v=${Date.now()}` },
+        });
+        if (updated) this.emitJob(job.id, updated);
+      }
+      this.log(job.id, 'info', 'plan', '复用已合成的音驱目标配音缓存 (inputs/dub-target.wav)。');
+      return {
+        url: asset.url,
+        relPath: DUB_TARGET_REL,
+        sizeBytes: cached.sizeBytes,
+        cacheKey,
+        dubAudioSha256: cached.sha256,
+        cached: true,
+      };
+    }
+
+    const env = buildToolEnv(
+      resolved,
+      { ...job.models, tts: ttsModel },
+      input.refAudioPath,
+      input.refAudioText,
+      job.workDir,
+    );
+    const cleanupFiles: string[] = [];
+    const synthOne = async (unitId: string, text: string, targetWav: string, targetTxt: string, allowReuse: boolean) => {
+      const targetSidecar = `${targetWav}.maas-job.json`;
+      const existingSt = lstatSync(targetWav, { throwIfNoEntry: false });
+      const hasPendingSidecar = Boolean(lstatSync(targetSidecar, { throwIfNoEntry: false }));
+      if (allowReuse && !hasPendingSidecar && existingSt && !existingSt.isSymbolicLink() && existingSt.isFile() && existingSt.size > 0) {
+        return;
+      }
+      let reservation: ReturnType<WorkbenchDb['reserveBudgetBatch']>[number] | undefined;
+      let settled = false;
+      try {
+        assertNotAborted(input.signal);
+        writeFileSync(targetTxt, text, 'utf8');
+        reservation = this.db.reserveBudgetBatch(
+          [{ jobId: job.id, unitId, billableUnits: 1 }],
+          resolved.budget,
+        )[0];
+        const res = await this.runner(process.execPath, [resolved.tools.ttsAdapterPath, targetTxt, targetWav], {
+          cwd: job.workDir,
+          env,
+          signal: input.signal,
+          redact: resolved.apiKey,
+        });
+        if (res.code !== 0 || !existsSync(targetWav) || statSync(targetWav).size <= 0) {
+          if (reservation && !settled) {
+            this.db.settleBudgetReservation(reservation.id, 'orphaned_unknown');
+            settled = true;
+          }
+          if (input.signal?.aborted) throw createCancelledError();
+          throw new Error(res.stderr.trim() || `目标配音合成失败 (exit ${res.code})`);
+        }
+        if (reservation && !settled) {
+          this.db.settleBudgetReservation(reservation.id, 'committed');
+          settled = true;
+        }
+        cleanupFiles.push(targetSidecar);
+      } catch (err) {
+        if (reservation && !settled) {
+          this.db.settleBudgetReservation(reservation.id, 'orphaned_unknown');
+          settled = true;
+        }
+        throw err;
+      } finally {
+        rmSync(targetTxt, { force: true });
+      }
+    };
+
+    try {
+      if (!needsTimelineAlign) {
+        const joinedText = activeBeats.map((r) => r.text).join('\n');
+        await synthOne('tts:dub-target', joinedText, stagingAbs, txtAbs, false);
+      } else {
+        const beatStems: Array<{ path: string; startMs: number; endSec: number }> = [];
+        for (const row of activeBeats) {
+          const stemWav = join(inputsDir, `dub-beat-${keyPrefix}-${row.beat.index}.wav`);
+          const stemTxt = join(inputsDir, `dub-beat-${keyPrefix}-${row.beat.index}.txt`);
+          await synthOne(`tts:dub-beat-${row.beat.index}`, row.text, stemWav, stemTxt, !input.force);
+          beatStems.push({
+            path: stemWav,
+            startMs: Math.max(0, Math.round(row.beat.startSec * 1000)),
+            endSec: Math.max(row.beat.startSec, row.beat.endSec),
+          });
+        }
+        const totalDurSec = Math.max(
+          0.5,
+          Number.isFinite(job.plan.referenceDurationSec) ? job.plan.referenceDurationSec : 0,
+          ...beatStems.map((s) => s.endSec),
+        );
+        const ffArgs: string[] = [
+          '-y', '-loglevel', 'error',
+          '-f', 'lavfi', '-t', totalDurSec.toFixed(4), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+        ];
+        const filterParts: string[] = [];
+        const mixInputs: string[] = ['[0:a]'];
+        for (const [idx, stem] of beatStems.entries()) {
+          ffArgs.push('-i', stem.path);
+          const lbl = `b${idx}`;
+          filterParts.push(
+            `[${idx + 1}:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay=${stem.startMs}|${stem.startMs}[${lbl}]`,
+          );
+          mixInputs.push(`[${lbl}]`);
+        }
+        filterParts.push(
+          `${mixInputs.join('')}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=0:normalize=0[aout]`,
+        );
+        ffArgs.push(
+          '-filter_complex', filterParts.join(';'),
+          '-map', '[aout]',
+          '-t', totalDurSec.toFixed(4),
+          '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le',
+          stagingAbs,
+        );
+        const muxRes = await this.runner(resolved.tools.ffmpegBin, ffArgs, {
+          cwd: job.workDir,
+          env: stripApiSecrets(process.env),
+          signal: input.signal,
+          redact: resolved.apiKey,
+        });
+        if (muxRes.code !== 0 || !existsSync(stagingAbs) || statSync(stagingAbs).size <= 44) {
+          throw new Error(`对齐目标配音时间轴失败: ${muxRes.stderr.trim() || `ffmpeg exit ${muxRes.code}`}`);
+        }
+        for (const stem of beatStems) cleanupFiles.push(stem.path);
+      }
+
+      // Drop stale cache key before atomic rename so an interrupted swap never serves new bytes under an old key.
+      rmSync(keyAbs, { force: true });
+      renameSync(stagingAbs, outAbs);
+      atomicWriteFsync(keyAbs, cacheKey, 0o600);
+      if (!this.db.getJob(job.id)) throw new Error('Job not found');
+      const verified = resolveInsideRegularFile(job.workDir, DUB_TARGET_REL);
+      if (!verified) throw new Error('目标配音文件落盘校验失败');
+      const dubAudioSha256 = sha256File(verified.absPath);
+      const asset = this.db.upsertAsset({
+        id: randomUUID(),
+        jobId: job.id,
+        role: 'dub_target',
+        filename: 'dub-target.wav',
+        relPath: DUB_TARGET_REL,
+        mime: 'audio/wav',
+        sizeBytes: verified.sizeBytes,
+      });
+      const latest = this.db.getJob(job.id);
+      if (latest) {
+        const updated = this.db.updateJob(job.id, {
+          result: { ...(latest.result ?? {}), dubTargetUrl: `${asset.url}?v=${Date.now()}` },
+        });
+        if (updated) this.emitJob(job.id, updated);
+      }
+      this.log(job.id, 'info', 'plan', '音驱目标配音已合成 (inputs/dub-target.wav)，可试听确认后发起预检。');
+      return {
+        url: asset.url,
+        relPath: DUB_TARGET_REL,
+        sizeBytes: verified.sizeBytes,
+        cacheKey,
+        dubAudioSha256,
+        cached: false,
+      };
+    } finally {
+      for (const f of cleanupFiles) rmSync(f, { force: true });
     }
   }
 
@@ -1691,7 +1938,17 @@ export class ReplicationPipeline {
       mkdirSync(join(job.workDir, 'inputs'), { recursive: true });
 
       if (editing && plan.portraitEdit && !resolved.tools.vision) throw new Error('一键换人需要本地视觉环境，请恢复后重试。');
-      const rawEdit = editing && !hybridMode ? sourceEditRequest(job, plan) : undefined;
+      const audioDrivenEdit = Boolean(
+        editing &&
+          approval?.lipSyncRoute === 'audio_driven_edit' &&
+          approval.dubAudioAbs &&
+          supportsAudioDrivenFieldGuards(),
+      );
+      const rawEdit = editing && !hybridMode
+        ? audioDrivenEdit && approval?.dubAudioAbs
+          ? sourceEditRequest(job, plan, { dubAudioAbs: approval.dubAudioAbs, lipSyncRoute: 'audio_driven_edit' })
+          : sourceEditRequest(job, plan)
+        : undefined;
       if (hybridMode) validateSourceEditInputBinding(job, plan, { allowHybridDuration: true });
       const isJointMultiLayer = Boolean(
         rawEdit && job.recipe && job.recipe.layers.length > 1 && plan.layerStrategyResolved === 'joint_single_call',
@@ -2172,6 +2429,7 @@ export class ReplicationPipeline {
           config: resolved,
           redoLayerIds,
           maxGatewayImages: approval?.maxGatewayImages,
+          ...(audioDrivenEdit && approval?.dubAudioAbs ? { dubAudioAbs: approval.dubAudioAbs } : {}),
           ffmpeg: ffmpegBin,
           runner: this.runner,
           options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
@@ -2254,7 +2512,8 @@ export class ReplicationPipeline {
               options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
               conflictPolicy: job.recipe.conflictPolicy,
               softMatte: true,
-              layers: trackedJointLayers.map(({ layer, track }) => ({
+              ...(audioDrivenEdit ? { keepEditedAudio: true, audioInputAbs: approval?.dubAudioAbs } : {}),
+              layers: trackedJointLayers.map(({ layer, track }, idx) => ({
                 id: layer.id,
                 edited: hostOut,
                 sourceSha256,
@@ -2262,6 +2521,7 @@ export class ReplicationPipeline {
                 track,
                 zOrder: layer.zOrder,
                 portraitEdit: layer.kind === 'person_head',
+                preferEditedAudio: audioDrivenEdit && idx === 0,
               })),
             });
             assertNotAborted(signal);
@@ -2295,6 +2555,7 @@ export class ReplicationPipeline {
             portraitEdit: isJointMultiLayer ? false : plan.portraitEdit,
             track: isJointMultiLayer ? undefined : plan.editTrack,
             width: plan.canvasWidth, height: plan.canvasHeight,
+            ...(audioDrivenEdit ? { keepEditedAudio: true, audioInputAbs: approval?.dubAudioAbs } : {}),
             runner: this.runner, options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey } });
           assertNotAborted(signal);
           if (!existsSync(activeClipAbs)) throw new Error('原视频编辑结果无法与原声合并，请检查视频输出。');
@@ -2628,7 +2889,7 @@ export class ReplicationPipeline {
         footage: direct ? `assets/${basename(hostOutPaths[idx]!.path)}` : activeClipRel,
         in: direct ? sourceFrames[idx] ?? 0 : idx === 0 ? 0 : 'continue',
         speed: 1,
-        ...(job.voiceMode === 'clone_narration' ? { audio: false } : {}),
+        ...(job.voiceMode === 'clone_narration' && !audioDrivenEdit ? { audio: false } : {}),
       }));
       const fillJson = {
         shots: fillShots,
@@ -2639,15 +2900,15 @@ export class ReplicationPipeline {
           ? { beds: [{ footage: activeClipRel, shots: [1, plan.shotCount] }] } : {}),
         captions: job.plan.beats.map((b) => b.newText),
         ...(captionShowAll ? { captionShow: 'all' as const } : {}),
-        ...(job.voiceMode === 'clone_narration' ? { voice: 'default' } : {}),
+        ...(job.voiceMode === 'clone_narration' && !audioDrivenEdit ? { voice: 'default' } : {}),
       };
       const fillPath = join(job.workDir, 'fill.json');
       atomicWriteFsync(fillPath, JSON.stringify(fillJson, null, 2), 0o600);
 
       const fillArgs = [resolved.tools.cliPath, 'video', 'template', 'fill', 'template', '--fill', fillPath, '--out', 'project'];
       const fillEnv: NodeJS.ProcessEnv =
-        job.voiceMode === 'clone_narration' ? { ...env } : { ...localCliEnv };
-      if (job.voiceMode === 'clone_narration') {
+        job.voiceMode === 'clone_narration' && !audioDrivenEdit ? { ...env } : { ...localCliEnv };
+      if (job.voiceMode === 'clone_narration' && !audioDrivenEdit) {
         // voice/index.ts hashes MAAS_BASE_URL/model/voice/refText/refAudio into cache keys,
         // so enabling cache solely for fill --speak avoids double-billing succeeded lines on retry.
         delete fillEnv.POPOST_VIDEO_CACHE;
@@ -2655,7 +2916,7 @@ export class ReplicationPipeline {
       }
       this.log(jobId, 'info', 'fill', '正在生成时间轴工程与字幕对齐 (popost video template fill)...');
       const fillTtsReservation =
-        job.voiceMode === 'clone_narration'
+        job.voiceMode === 'clone_narration' && !audioDrivenEdit
           ? this.db.reserveBudgetBatch(
               [{ jobId, unitId: 'tts:narration', billableUnits: 1 }],
               resolved.budget,
@@ -2703,13 +2964,22 @@ export class ReplicationPipeline {
         }
       }
 
+      if (audioDrivenEdit) {
+        // Clear any leftover narration track from a prior non-audio-driven run so studio/sync never picks stale voice.m4a.
+        const staleVoiceRemoved = cleanupVoiceArtifactsForNativeHost(job.workDir);
+        this.db.deleteAssetsByRoles(jobId, ['voice_track']);
+        if (staleVoiceRemoved > 0) {
+          this.log(jobId, 'info', 'fill', `已清理 ${staleVoiceRemoved} 个旧版旁白音轨文件，防止覆盖音驱口型音轨。`);
+        }
+      }
+
       // Register produced narration audio (project/assets/voice.m4a or fallbacks) under dedicated voice_track role
       let producedNarrationUrl: string | undefined;
       const producedNarration =
-        job.voiceMode === 'clone_narration'
+        job.voiceMode === 'clone_narration' && !audioDrivenEdit
           ? findProducedNarrationFile(job.workDir)
           : null;
-      if (job.voiceMode === 'clone_narration' && producedNarration) {
+      if (job.voiceMode === 'clone_narration' && !audioDrivenEdit && producedNarration) {
         assertNotAborted(signal);
         if (!this.db.getJob(jobId)) return;
         const narAsset = this.db.upsertAsset({
@@ -2759,7 +3029,7 @@ export class ReplicationPipeline {
       let wave2AudioReport: JobResult['audioMixReport'];
       let ctaTailSec = 0;
       let aigcBadgeApplied: JobResult['aigcBadgeApplied'];
-      const mayMix = Boolean(producedNarration && job.recipe && job.recipe.audioMix.mode !== 'keep_original');
+      const mayMix = Boolean((producedNarration || audioDrivenEdit) && job.recipe && job.recipe.audioMix.mode !== 'keep_original');
       const shouldAppendCta = Boolean(job.recipe?.captionErase.endCardCta?.enabled);
       const shouldApplyAigcBadge = Boolean(job.recipe?.aigcBadge?.enabled);
       if (mayMix || shouldAppendCta || shouldApplyAigcBadge) {
@@ -2769,7 +3039,10 @@ export class ReplicationPipeline {
           job,
           plan,
           finalAbs,
-          voiceAbs: producedNarration ? join(job.workDir, producedNarration.relPath) : null,
+          voiceAbs: audioDrivenEdit
+            ? approval?.dubAudioAbs ?? null
+            : producedNarration ? join(job.workDir, producedNarration.relPath) : null,
+          preserveVideoAudio: Boolean(audioDrivenEdit && job.recipe?.audioMix.mode !== 'keep_original'),
           mayMix,
           shouldAppendCta,
           shouldApplyAigcBadge,
@@ -2870,6 +3143,7 @@ export class ReplicationPipeline {
     plan: JobPlan | null;
     finalAbs: string;
     voiceAbs: string | null;
+    preserveVideoAudio?: boolean;
     mayMix: boolean;
     shouldAppendCta: boolean;
     shouldApplyAigcBadge?: boolean;
@@ -2891,6 +3165,7 @@ export class ReplicationPipeline {
       plan,
       finalAbs,
       voiceAbs,
+      preserveVideoAudio = false,
       mayMix,
       shouldAppendCta,
       shouldApplyAigcBadge = false,
@@ -2924,6 +3199,7 @@ export class ReplicationPipeline {
             recipe: job.recipe,
             finalAbs: staged,
             voiceAbs,
+            preserveVideoAudio,
             tools: resolved.tools,
             runner: this.runner,
             options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },

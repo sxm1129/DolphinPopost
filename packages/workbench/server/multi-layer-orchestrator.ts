@@ -34,6 +34,7 @@ import {
 import { referencePath } from './edit-reference.ts';
 import { sha256File } from './file-hash.ts';
 import { muxLayers } from './layer-edit.ts';
+import { supportsAudioDrivenFieldGuards } from './lip-sync-policy.ts';
 import type { ChildRunner, ChildRunOptions } from './pipeline.ts';
 import { buildJointMultiLayerPrompt, buildLayerPrompt, prepareLayerReferenceImages } from './product-edit.ts';
 import { effectiveSourceClipRel } from './source-edit.ts';
@@ -229,11 +230,17 @@ export async function buildLayerExecutionSpecs(params: {
   config: ResolvedWorkbenchConfig;
   redoLayerIds?: readonly string[];
   maxGatewayImages?: number | null;
+  dubAudioAbs?: string;
   ffmpeg: string;
   runner: ChildRunner;
   options: ChildRunOptions;
 }): Promise<LayerExecutionSpec[]> {
-  const { job, plan, recipe, config, redoLayerIds = [], maxGatewayImages, ffmpeg, runner, options } = params;
+  const { job, plan, recipe, config, redoLayerIds = [], maxGatewayImages, dubAudioAbs, ffmpeg, runner, options } = params;
+  const useDubAudio = Boolean(
+    dubAudioAbs &&
+      existsSync(dubAudioAbs) &&
+      supportsAudioDrivenFieldGuards(),
+  );
   const redoSet = new Set(redoLayerIds);
   const model = job.models.video || config.defaults.video;
   const resolution = job.models.videoResolution || config.defaults.videoResolution;
@@ -260,15 +267,26 @@ export async function buildLayerExecutionSpecs(params: {
     });
     const basePrompt = plan.layerPrompts?.[layer.id] ?? buildLayerPrompt(layer);
     const targetKind = isPersonLayerKind(layer.kind) ? 'person' : 'object';
+    const layerAudioDrive = Boolean(useDubAudio && isPersonLayerKind(layer.kind) && dubAudioAbs);
     const prompt = sourceEditPrompt(targetKind, basePrompt, track);
-    const edit: EditPayload = {
-      prompt,
-      seconds,
-      aspect,
-      audio: false,
-      videos: [videoRef],
-      images: prepared.images,
-    };
+    const edit: EditPayload = layerAudioDrive && dubAudioAbs
+      ? {
+          prompt,
+          seconds,
+          aspect,
+          audio: true,
+          videos: [videoRef],
+          images: prepared.images,
+          audios: [dubAudioAbs],
+        }
+      : {
+          prompt,
+          seconds,
+          aspect,
+          audio: false,
+          videos: [videoRef],
+          images: prepared.images,
+        };
     const outPath = layerOutputPath(job.workDir, layer.id);
     const fpFile = `${outPath}.workbench-req.sha256`;
     const fp = createHash('sha256')
@@ -669,6 +687,9 @@ function getOwnedLayerQuote(
       options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: config.apiKey },
       conflictPolicy: recipe.conflictPolicy,
       softMatte: true,
+      ...(approval?.lipSyncRoute === 'audio_driven_edit' && approval?.dubAudioAbs && supportsAudioDrivenFieldGuards()
+        ? { keepEditedAudio: true, audioInputAbs: approval.dubAudioAbs }
+        : {}),
       layers: specs.map((s) => ({
         id: s.layer.id,
         edited: s.outPath,
@@ -677,6 +698,7 @@ function getOwnedLayerQuote(
         track: s.track,
         zOrder: s.layer.zOrder,
         portraitEdit: s.layer.kind === 'person_head',
+        preferEditedAudio: isPersonLayerKind(s.layer.kind),
       })),
     });
     signal.throwIfAborted();

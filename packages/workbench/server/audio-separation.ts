@@ -378,6 +378,83 @@ export async function separateSourceAudio(params: {
 }
 
 /**
+ * Lossless video (-c:v copy) post-render dual-track mux keeping the rendered video's
+ * own lip-synced voice track [0:a] and mixing only separated BGM [1:a] with gentle sidechain ducking.
+ */
+export async function mixVideoAudioWithBgm(params: {
+  videoAbs: string;
+  bgmAbs: string;
+  outAbs: string;
+  bgmGainDb: number;
+  duckRatio?: number;
+  ffmpegBin: string;
+  runner: ChildRunner;
+  options: ChildRunOptions;
+}): Promise<{ ok: boolean; duckApplied: boolean }> {
+  const { videoAbs, bgmAbs, outAbs, bgmGainDb, duckRatio = 4, ffmpegBin, runner, options } = params;
+  if (!existsSync(videoAbs) || !existsSync(bgmAbs)) {
+    return { ok: false, duckApplied: false };
+  }
+  if (!(await hasAudioStream(videoAbs, ffmpegBin, runner, options))) {
+    return { ok: false, duckApplied: false };
+  }
+  const safeGain = Math.max(-24, Math.min(6, Number.isFinite(bgmGainDb) ? bgmGainDb : -12));
+  const safeRatio = Math.max(1, Math.min(20, Number.isFinite(duckRatio) ? duckRatio : 4));
+  const tmpOut = `${outAbs}.mix-bgm-${randomUUID().slice(0, 8)}.mp4`;
+  const filter = [
+    `[0:a]aformat=sample_rates=48000:channel_layouts=stereo,loudnorm=I=-16:TP=-1.5:LRA=11,apad,asplit=2[voice][sc]`,
+    `[1:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${safeGain}dB,aloop=loop=-1:size=2e+09[bgm]`,
+    `[bgm][sc]sidechaincompress=threshold=0.04:ratio=${safeRatio}:attack=25:release=250[ducked]`,
+    `[voice][ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]`,
+  ].join(';');
+
+  try {
+    const res = await runWithBoundedTimeout(
+      runner,
+      ffmpegBin,
+      [
+        '-y',
+        '-loglevel',
+        'error',
+        '-i',
+        videoAbs,
+        '-i',
+        bgmAbs,
+        '-filter_complex',
+        filter,
+        '-map',
+        '0:V:0',
+        '-map',
+        '[aout]',
+        '-c:v',
+        'copy',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-shortest',
+        '-movflags',
+        '+faststart',
+        tmpOut,
+      ],
+      options,
+      AUDIO_FFMPEG_TIMEOUT_MS,
+    );
+    if (res.code === 0 && existsSync(tmpOut) && statSync(tmpOut).size > 0) {
+      renameSync(tmpOut, outAbs);
+      return { ok: true, duckApplied: true };
+    }
+    return { ok: false, duckApplied: false };
+  } finally {
+    rmSync(tmpOut, { force: true });
+  }
+}
+
+/**
  * Lossless video (-c:v copy) post-render dual-track mux:
  * voice (-16 LUFS) + BGM (bgmGainDb + gentle sidechain duck during speech) -> 48kHz stereo AAC.
  */

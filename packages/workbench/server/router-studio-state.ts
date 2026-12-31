@@ -100,6 +100,10 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim'
       'inputs/ref-clip-clean.key',
       'inputs/bgm.wav',
       'inputs/vocals.wav',
+      'inputs/dub-target.wav',
+      'inputs/dub-target.key',
+      'inputs/dub-target.txt',
+      'inputs/dub-target.wav.maas-job.json',
       'ref',
       'template',
       'generated',
@@ -110,7 +114,7 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim'
     const anchorAsset = db.getAssetByRole(job.id, 'anchor_image');
     const clonedPreviewAsset = db.getAssetByRole(job.id, 'cloned_preview');
     const voiceTrackAsset = db.getAssetByRole(job.id, 'voice_track');
-    const rolesToDelete: AssetRole[] = ['ref_clip', 'generated_clip', 'layer_edited_clip', 'final_mp4'];
+    const rolesToDelete: AssetRole[] = ['ref_clip', 'generated_clip', 'layer_edited_clip', 'dub_target', 'final_mp4'];
     if (anchorAsset && anchorAsset.relPath.startsWith('project/')) {
       rolesToDelete.push('anchor_image');
       safeRmPath(resolveInside(job.workDir, 'inputs/host-anchor-prompt.txt'));
@@ -172,14 +176,26 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim'
     if (previewAsset) {
       safeRmPath(resolveInside(job.workDir, previewAsset.relPath));
     }
-    for (const rel of ['inputs/cloned-preview.wav', 'inputs/cloned-preview.key', 'inputs/cloned-preview.txt']) {
+    for (const rel of [
+      'inputs/cloned-preview.wav',
+      'inputs/cloned-preview.key',
+      'inputs/cloned-preview.txt',
+      'inputs/dub-target.wav',
+      'inputs/dub-target.key',
+      'inputs/dub-target.txt',
+      'inputs/dub-target.wav.maas-job.json',
+    ]) {
       safeRmPath(resolveInside(job.workDir, rel));
     }
     const inputsDir = resolveInside(job.workDir, 'inputs');
     if (inputsDir) {
       try {
         for (const entry of readdirSync(inputsDir, { withFileTypes: true })) {
-          if (entry.name.startsWith('cloned-preview-')) {
+          if (
+            entry.name.startsWith('cloned-preview-') ||
+            entry.name.startsWith('dub-target-') ||
+            entry.name.startsWith('dub-beat-')
+          ) {
             // Direct child path avoids following a planted symlink target outside workDir.
             safeRmPath(join(inputsDir, entry.name));
           }
@@ -188,12 +204,23 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim'
         // ignore missing or unreadable inputs dir
       }
     }
-    db.deleteAssetsByRoles(job.id, ['cloned_preview']);
+    const hybridDir = resolveInside(job.workDir, 'project/assets/hybrid');
+    if (hybridDir) {
+      try {
+        for (const entry of readdirSync(hybridDir, { withFileTypes: true })) {
+          if (entry.name.startsWith('dub-')) safeRmPath(join(hybridDir, entry.name));
+        }
+      } catch {
+        // ignore missing or unreadable hybrid dir
+      }
+    }
+    db.deleteAssetsByRoles(job.id, ['cloned_preview', 'dub_target']);
     const latest = db.getJob(job.id);
     if (latest) {
       const nextResult: JobResult = latest.result ? { ...latest.result } : {};
       delete nextResult.clonedWavUrl;
       delete nextResult.previewWavUrl;
+      delete nextResult.dubTargetUrl;
       const patch: UpdateJobPatch = {};
       const { hadFinalArtifacts, statusReset } = clearFinalDeliverables(latest, db, nextResult, {
         removeVoiceTrack: true,
