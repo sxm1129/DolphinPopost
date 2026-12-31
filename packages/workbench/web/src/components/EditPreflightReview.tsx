@@ -87,11 +87,20 @@ function Result({ result }: { result: EditPreflight }) {
     {result.narrationModel && <strong className="wb-alert-warn">视频预检不含配音。将使用 {result.narrationModel} 合成旁白，配音未命中缓存时会单独计费。仅叠加声音，不驱动口型。</strong>}
     {result.expiresAt && <span className="wb-price-num wb-label">有效期至 <time dateTime={result.expiresAt}>{new Date(result.expiresAt).toLocaleString()}</time></span>}
     {typeof result.supportsReferenceAudios === 'boolean' && (
-      <span className={result.supportsReferenceAudios ? 'wb-muted' : 'wb-alert-warn'} style={{ fontSize: 12 }}>
-        {result.supportsReferenceAudios
-          ? '口型能力：当前模型支持 reference_audios 音驱口型。'
-          : '口型能力：当前模型不支持 reference_audios 音驱口型；若原片含正面口播且需换声，请留意口型可能不贴合。'}
-      </span>
+      <div className={result.supportsReferenceAudios ? 'wb-muted' : 'wb-alert-warn'} style={{ fontSize: 12 }}>
+        <div>
+          {result.supportsReferenceAudios
+            ? '口型能力：当前模型支持音驱口型。'
+            : '口型能力：当前模型不支持音驱口型；若原片含正面口播且需换声，请留意口型可能不贴合。'}
+        </div>
+        <details className="wb-tech-details">
+          <summary>技术详情</summary>
+          <code>
+            能力位：reference_audios={String(result.supportsReferenceAudios)}
+            {result.strategy ? ` · strategy=${result.strategy}` : ''}
+          </code>
+        </details>
+      </div>
     )}
     {result.warning && <span className="wb-alert-warn">{result.warning}</span>}
   </div>;
@@ -169,9 +178,13 @@ export function EditPreflightReview({ jobId, portrait, disabled, topNotices, onB
       </> : children}
     </div>
     <div className="wb-modal-foot">
-      <span className="wb-muted" style={{ fontSize: 12 }}>
-        预检或刷新时会先保存修改。获取实时报价需要上传裁切原片（含原声）、目标图及编辑指令至 MaaS，预检不会启动付费生成。
-      </span>
+      <div className="wb-muted" style={{ fontSize: 12 }}>
+        <div>预检或刷新时会先保存修改。获取实时报价需要上传裁切原片（含原声）、目标图及编辑指令至已配置的模型服务，预检不会启动付费生成。</div>
+        <details className="wb-tech-details">
+          <summary>技术详情</summary>
+          <span>上传目标为右上角配置的 MaaS 服务地址，仅用于报价预检与授权生成。</span>
+        </details>
+      </div>
       {error && <div className="wb-alert-warn" role="alert">{error}</div>}
       <div className="wb-row" style={{ justifyContent: 'flex-end' }}>
         <button

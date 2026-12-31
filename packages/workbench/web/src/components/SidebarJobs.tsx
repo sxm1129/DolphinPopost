@@ -248,12 +248,12 @@ export function SidebarJobs({
                   {
                     entry: 'product_swap' as CreateJobEntry,
                     title: SCENARIO_PRESETS.find((p) => p.id === 'product_swap')?.title ?? '一键换品',
-                    desc: SCENARIO_PRESETS.find((p) => p.id === 'product_swap')?.description ?? '多角度商品图换手持礼盒或广告屏（4–15s）',
+                    desc: SCENARIO_PRESETS.find((p) => p.id === 'product_swap')?.description ?? '多角度商品图换手持礼盒或广告屏（4–60s）',
                   },
                   {
                     entry: 'portrait_and_product' as CreateJobEntry,
                     title: SCENARIO_PRESETS.find((p) => p.id === 'portrait_and_product')?.title ?? '同片换人 + 换品',
-                    desc: SCENARIO_PRESETS.find((p) => p.id === 'portrait_and_product')?.description ?? '多主体独立分层无损合成（4–15s）',
+                    desc: SCENARIO_PRESETS.find((p) => p.id === 'portrait_and_product')?.description ?? '多主体独立分层无损合成（4–60s）',
                   },
                   {
                     entry: 'overseas_dub' as CreateJobEntry,

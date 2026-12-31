@@ -39,8 +39,7 @@ export const MAX_ANCHOR_PROMPT_LEN = 2000;
 const WIDE_CHAR_RE =
   /[\u{1100}-\u{115f}\u{2e80}-\u{303f}\u{3040}-\u{30ff}\u{3100}-\u{9fff}\u{ac00}-\u{d7af}\u{f900}-\u{faff}\u{fe30}-\u{fe4f}\u{ff00}-\u{ff60}\u{ffe0}-\u{ffe6}\u{1f300}-\u{1faff}\u{20000}-\u{3134f}]/u;
 
-function unmarkCaptionText(line: string): string {
-  const chars = Array.from(line.trim());
+function findPairedStarRuns(chars: string[]): [number, number][] {
   const runs: [number, number][] = [];
   chars.forEach((c, i) => {
     if (c !== '*') return;
@@ -48,7 +47,12 @@ function unmarkCaptionText(line: string): string {
     if (last && last[1] === i) last[1] = i + 1;
     else runs.push([i, i + 1]);
   });
-  const paired = runs.slice(0, runs.length - (runs.length % 2));
+  return runs.slice(0, runs.length - (runs.length % 2));
+}
+
+function unmarkCaptionText(line: string): string {
+  const chars = Array.from(line.trim());
+  const paired = findPairedStarRuns(chars);
   if (paired.length === 0) return chars.join('');
   const drop = new Set<number>();
   for (const [a, b] of paired) {
@@ -58,6 +62,19 @@ function unmarkCaptionText(line: string): string {
     .filter((_c, i) => !drop.has(i))
     .join('')
     .trim();
+}
+
+export function extractCaptionHighlightChips(line: string): string[] {
+  const chars = Array.from(line.trim());
+  const paired = findPairedStarRuns(chars);
+  const chips: string[] = [];
+  for (let k = 0; k < paired.length; k += 2) {
+    const open = paired[k]!;
+    const close = paired[k + 1]!;
+    const phrase = chars.slice(open[1], close[0]).join('').trim();
+    if (phrase) chips.push(phrase);
+  }
+  return chips;
 }
 
 export function getBeatCapacityStatus(beat: BeatWithMeta): { charCount: number; isOver: boolean; summary: string } {
@@ -1470,7 +1487,11 @@ export function Step2ReviewPlan({
         )}
         {gate.missingHostShot && (
           <div className="wb-alert-err" role="alert">
-            计划中缺少主口播分镜 (host_talk)，请返回「① 素材与克隆试听」重新拆解。
+            <div>计划中缺少主口播分镜，请返回「① 素材与克隆试听」重新拆解。</div>
+            <details className="wb-tech-details">
+              <summary>技术详情</summary>
+              <code>缺失分镜类型枚举：host_talk</code>
+            </details>
           </div>
         )}
         {gate.planExceedsMaxClip && (
@@ -1493,6 +1514,7 @@ export function Step2ReviewPlan({
             plan.beats.map((b) => {
               const capStatus = getBeatCapacityStatus(b);
               const isOver = capStatus.isOver;
+              const highlightChips = extractCaptionHighlightChips(b.newText);
 
               return (
                 <div className="wb-beat-row" key={b.index}>
@@ -1520,6 +1542,16 @@ export function Step2ReviewPlan({
                       disabled={editDisabled}
                       onChange={(e) => updateBeat(b.index, e.target.value)}
                     />
+                    {highlightChips.length > 0 && (
+                      <div className="wb-highlight-chips" role="group" aria-label={`第 ${b.index + 1} 句高亮重点词预览`}>
+                        <span className="wb-muted" style={{ fontSize: 11 }}>高亮预览</span>
+                        {highlightChips.map((chip, chipIdx) => (
+                          <span key={`${chipIdx}-${chip}`} className="wb-badge wb-badge-accent wb-highlight-chip">
+                            {chip}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     <div className="wb-char-meta">
                       <span className={isOver ? 'wb-char-over' : 'wb-muted'}>{capStatus.summary}</span>
                     </div>
@@ -1626,9 +1658,9 @@ export function Step2ReviewPlan({
                       }}
                     >
                       {!isActiveSecondary && <option value="">未启用（选择模式以启用）</option>}
-                      <option value="split_screen">分屏 (split_screen)</option>
-                      <option value="overlay">画中画 (overlay)</option>
-                      <option value="cutaway">全屏切镜 (cutaway)</option>
+                      <option value="split_screen">分屏</option>
+                      <option value="overlay">画中画</option>
+                      <option value="cutaway">全屏切镜</option>
                     </select>
                     <label className="wb-muted" style={{ fontSize: 12 }}>
                       开始(s)
@@ -1703,6 +1735,12 @@ export function Step2ReviewPlan({
                       />
                     </label>
                   </div>
+                )}
+                {isSecondary && (
+                  <details className="wb-tech-details">
+                    <summary>技术详情</summary>
+                    <code>当前合成模式枚举：{isActiveSecondary ? shotMode : '未启用'}（split_screen / overlay / cutaway）</code>
+                  </details>
                 )}
                 <textarea
                   id={inputId}
@@ -1986,7 +2024,11 @@ export function Step2ReviewPlan({
           <>
             {layeredMuxBlocked && (
               <div className="wb-alert-warn" role="status">
-                当前方案为「独立分层并行合成（layered_mux）」，暂不支持直接按镜头改写编排策略；如需按镜头混编，请返回第 1 步切换为「单次多图联合编辑」后重新分析。
+                <div>当前方案为「独立分层并行合成」，暂不支持直接按镜头改写编排策略；如需按镜头混编，请返回第 1 步切换为「单次多图联合编辑」后重新分析。</div>
+                <details className="wb-tech-details">
+                  <summary>技术详情</summary>
+                  <code>layerStrategyResolved: layered_mux</code>
+                </details>
               </div>
             )}
             <ShotStrategyMatrix

@@ -118,7 +118,7 @@ export const SCENARIO_PRESETS: readonly ScenarioPresetMeta[] = [
     shortTitle: '一键换人',
     badge: '保原声原装',
     description: '自动锁定主角并替换脸、发型与眼镜，保留原服装、动作、原声与背景，支持逐镜精修复核。',
-    durationHint: '4–15s',
+    durationHint: '4–60s',
     defaultTitle: '一键换人任务',
     anchorStrategy: 'source_edit',
     editTarget: 'person',
@@ -129,7 +129,7 @@ export const SCENARIO_PRESETS: readonly ScenarioPresetMeta[] = [
     shortTitle: '一键换品',
     badge: '商品 / 大屏',
     description: '上传 1–3 张商品多角度图并框选原片商品或广告大屏，保留人物手部遮挡、透视与原声。',
-    durationHint: '4–15s',
+    durationHint: '4–60s',
     defaultTitle: '一键换品任务',
     anchorStrategy: 'source_edit',
     editTarget: 'object',
@@ -140,7 +140,7 @@ export const SCENARIO_PRESETS: readonly ScenarioPresetMeta[] = [
     shortTitle: '换人 + 换品',
     badge: '多主体分层',
     description: '同一段视频同时替换主角形象与手中商品/背景大屏，支持独立分层无损合成或单次联合编辑。',
-    durationHint: '4–15s',
+    durationHint: '4–60s',
     defaultTitle: '换人+换品任务',
     anchorStrategy: 'source_edit',
     editTarget: 'person',
@@ -161,7 +161,7 @@ export const SCENARIO_PRESETS: readonly ScenarioPresetMeta[] = [
     title: '出海翻译换声',
     shortTitle: '出海换声',
     badge: '保 BGM · 擦字幕',
-    description: '分离保留原片背景乐，自动擦除原硬字幕并叠新语种花字与克隆配音，当前仅叠加配音，不驱动口型。',
+    description: '分离保留原片背景乐，自动擦除原硬字幕并叠加克隆配音（如需新语种花字，成片后可导出至剪映 / CapCut 或进 Studio 添加）；当前仅叠加配音，不驱动口型。',
     durationHint: '最长 60s',
     defaultTitle: '出海翻译换声任务',
     anchorStrategy: 'faithful_bg',
@@ -337,15 +337,8 @@ export function evaluateSlotCompatibility(
     errors.push(`单次最多支持 ${MAX_REPLACEMENT_LAYERS} 个独立替换主体图层。`);
   }
 
-  if (typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0) {
-    if (durationSec < 4) {
-      errors.push('局部主体替换需要至少 4 秒的原视频片段，请调整裁切区间。');
-    } else if (durationSec > 15) {
-      warnings.push('当前选段超过 15 秒，请先裁切至 4–15 秒连续片段（超 15 秒自动切点分段将在后续 Wave 3 开放）。');
-    }
-  }
-
   const totalRefImages = recipe.layers.reduce((sum, l) => sum + Math.max(1, l.refAssetIds.length), 0);
+  let resolvedStrategy: 'single' | 'layered_mux' | 'joint_single_call' = 'single';
 
   if (recipe.layers.length === 1) {
     const only = recipe.layers[0]!;
@@ -358,28 +351,40 @@ export function evaluateSlotCompatibility(
     } else {
       notices.push('保留原片人物、手部遮挡层次、原声与背景，支持 1–3 张商品多角度参考图。');
     }
-    return { valid: errors.length === 0, resolvedStrategy: 'single', notices, warnings, errors };
+  } else {
+    const canJoint = typeof maxGatewayImages === 'number' ? maxGatewayImages >= totalRefImages : true;
+    if (recipe.multiLayerStrategy === 'joint_single_call') {
+      if (!canJoint) {
+        warnings.push(
+          `当前网关单次最多支持 ${maxGatewayImages} 张参考图，不足以承载 ${totalRefImages} 张联合参考图，已自动回退为「独立分层并行合成」。`,
+        );
+        resolvedStrategy = 'layered_mux';
+      } else {
+        resolvedStrategy = 'joint_single_call';
+        notices.push('已选择「单次多图联合编辑」（仅需 1 份视频编辑费）；若成片出现主体串扰，可在步骤④一键转为分层重跑。');
+      }
+    } else {
+      resolvedStrategy = 'layered_mux';
+      notices.push(
+        `检测到 ${recipe.layers.length} 个替换主体：默认走「独立分层并行合成」（每层从原片出发零二次衰减、支持单层重跑；重叠策略：${
+          recipe.conflictPolicy === 'z_order' ? '前景 Z-Order 优先' : '重叠处保留原片'
+        }）。`,
+      );
+    }
   }
 
-  const canJoint = typeof maxGatewayImages === 'number' ? maxGatewayImages >= totalRefImages : true;
-  let resolvedStrategy: 'layered_mux' | 'joint_single_call' = 'layered_mux';
-  if (recipe.multiLayerStrategy === 'joint_single_call') {
-    if (!canJoint) {
+  if (typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0) {
+    if (durationSec < 4) {
+      errors.push('局部主体替换需要至少 4 秒的原视频片段，请调整裁切区间。');
+    } else if (durationSec > 60) {
+      errors.push('局部主体替换单次最多支持 60 秒原视频片段，请缩短裁切区间。');
+    } else if (durationSec > 15) {
       warnings.push(
-        `当前网关单次最多支持 ${maxGatewayImages} 张参考图，不足以承载 ${totalRefImages} 张联合参考图，已自动回退为「独立分层并行合成」。`,
+        recipe.layers.length > 1 && resolvedStrategy !== 'joint_single_call'
+          ? '当前选段超过 15 秒（支持 4–60 秒）：多主体超 15 秒分段编排暂不支持独立分层，请在步骤②调整策略或选择「单次多图联合编辑」。'
+          : '当前选段超过 15 秒（支持 4–60 秒）：提交分析后将在步骤②按切点自动分段混合编排。',
       );
-      resolvedStrategy = 'layered_mux';
-    } else {
-      resolvedStrategy = 'joint_single_call';
-      notices.push('已选择「单次多图联合编辑」（仅需 1 份视频编辑费）；若成片出现主体串扰，可在步骤④一键转为分层重跑。');
     }
-  } else {
-    resolvedStrategy = 'layered_mux';
-    notices.push(
-      `检测到 ${recipe.layers.length} 个替换主体：默认走「独立分层并行合成」（每层从原片出发零二次衰减、支持单层重跑；重叠策略：${
-        recipe.conflictPolicy === 'z_order' ? '前景 Z-Order 优先' : '重叠处保留原片'
-      }）。`,
-    );
   }
 
   return { valid: errors.length === 0, resolvedStrategy, notices, warnings, errors };

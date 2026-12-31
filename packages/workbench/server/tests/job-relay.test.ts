@@ -76,6 +76,65 @@ describe('S11 job-relay: deriveJobFromOutput', () => {
     expect(readFileSync(finalAbs, 'utf8')).toBe('fake-mp4-bytes-for-relay-check');
   });
 
+  it('allows up to 60s for source_edit relay and auto-sets joint_single_call on >15s portrait_and_product', () => {
+    const root = mkdtempSync(join(tmpdir(), 'wb-relay-60s-'));
+    dirs.push(root);
+    const db = new WorkbenchDb(join(root, 'workbench.db'));
+    dbs.push(db);
+    const jobsDir = join(root, 'jobs');
+    const parentWorkDir = join(jobsDir, 'parent-60s');
+    mkdirSync(join(parentWorkDir, 'project/out'), { recursive: true });
+    writeFileSync(join(parentWorkDir, 'project/out/final.mp4'), 'relay-60s-video');
+
+    const parent = db.createJob({
+      id: 'parent-60s',
+      title: '长视频母版',
+      topic: '换人换品',
+      voiceMode: 'native_host',
+      autoRun: false,
+      trimStartSec: 0,
+      trimEndSec: 28,
+      anchorStrategy: 'faithful_bg',
+      editTarget: 'auto',
+      refAudioText: '',
+      models: { llm: '', image: '', video: 'm-vid', videoResolution: '720P', tts: '' },
+      workDir: parentWorkDir,
+    });
+    const setDuration = (sec: number) => {
+      db.updateJob(parent.id, {
+        refVideoDurationSec: sec,
+        status: 'completed',
+        stage: 'done',
+        result: { outputMp4Url: '/api/jobs/parent-60s/files/project/out/final.mp4', durationSec: sec },
+      });
+      return db.getJob(parent.id)!;
+    };
+
+    // 28s single-layer source_edit keeps full 28s (no longer truncated to 15s)
+    const { job: product28 } = deriveJobFromOutput({ parentJob: setDuration(28), db, jobsDir, preset: 'product_swap' });
+    expect(product28.trimEndSec).toBe(28);
+    expect(product28.recipe?.multiLayerStrategy).toBe('auto');
+
+    // 28s portrait_and_product auto-switches to joint_single_call to avoid multi-window layered_mux fail-closed
+    const { job: dual28 } = deriveJobFromOutput({ parentJob: setDuration(28), db, jobsDir, preset: 'portrait_and_product' });
+    expect(dual28.trimEndSec).toBe(28);
+    expect(dual28.recipe?.multiLayerStrategy).toBe('joint_single_call');
+
+    // 15s boundary keeps default 'auto'; 15.01s triggers 'joint_single_call'
+    const { job: dual15 } = deriveJobFromOutput({ parentJob: setDuration(15), db, jobsDir, preset: 'portrait_and_product' });
+    expect(dual15.trimEndSec).toBe(15);
+    expect(dual15.recipe?.multiLayerStrategy).toBe('auto');
+
+    const { job: dual1501 } = deriveJobFromOutput({ parentJob: setDuration(15.01), db, jobsDir, preset: 'portrait_and_product' });
+    expect(dual1501.trimEndSec).toBe(15.01);
+    expect(dual1501.recipe?.multiLayerStrategy).toBe('joint_single_call');
+
+    // >60s clamps trimEndSec to 60 and still sets joint_single_call on portrait_and_product
+    const { job: dual75 } = deriveJobFromOutput({ parentJob: setDuration(75), db, jobsDir, preset: 'portrait_and_product' });
+    expect(dual75.trimEndSec).toBe(60);
+    expect(dual75.recipe?.multiLayerStrategy).toBe('joint_single_call');
+  });
+
   it('rejects missing output (409), invalid presets (400), symlinks (409), <4s source_edit (409) and rolls back DB row', () => {
     const root = mkdtempSync(join(tmpdir(), 'wb-relay-err-'));
     dirs.push(root);

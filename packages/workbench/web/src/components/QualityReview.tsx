@@ -165,6 +165,7 @@ function ShotDiagnosis({ shot, issues, onSeek }: {
 interface Props {
   report?: QualityReport;
   sourceEdit?: boolean;
+  hideFooterActions?: boolean;
   disabled: boolean;
   pending: 'recheck' | 'approve' | null;
   onCheck: (action: 'recheck' | 'approve') => void;
@@ -172,7 +173,7 @@ interface Props {
   onEdit?: () => void;
 }
 
-export function QualityReview({ report, sourceEdit, disabled, pending, onCheck, onSeek, onEdit }: Props) {
+export function QualityReview({ report, sourceEdit, hideFooterActions = false, disabled, pending, onCheck, onSeek, onEdit }: Props) {
   const badge = qualityBadge(report);
   const cuts = report?.cuts;
   const events = report?.motionEvents;
@@ -333,17 +334,19 @@ export function QualityReview({ report, sourceEdit, disabled, pending, onCheck, 
           )}
         </>
       )}
-      <div className="wb-row">
-        {onEdit && <button type="button" className="wb-btn wb-btn-sm" disabled={disabled} onClick={onEdit}>
-          {sourceEdit ? '返回②修改整段编辑指令' : '返回②修改分镜或指定重做'}
-        </button>}
-        {report?.status === 'needs_review' && report.canApprove && report.artifactHash && (
-          <button type="button" className="wb-btn wb-btn-sm wb-btn-primary" disabled={disabled}
-            onClick={() => onCheck('approve')}>
-            {pending === 'approve' ? '提交中…' : '人工验收通过'}
-          </button>
-        )}
-      </div>
+      {!hideFooterActions && (onEdit || (report?.status === 'needs_review' && report.canApprove && report.artifactHash)) && (
+        <div className="wb-row">
+          {onEdit && <button type="button" className="wb-btn wb-btn-sm" disabled={disabled} onClick={onEdit}>
+            {sourceEdit ? '返回②修改整段编辑指令' : '返回②修改分镜或指定重做'}
+          </button>}
+          {report?.status === 'needs_review' && report.canApprove && report.artifactHash && (
+            <button type="button" className="wb-btn wb-btn-sm wb-btn-primary" disabled={disabled}
+              onClick={() => onCheck('approve')}>
+              {pending === 'approve' ? '提交中…' : '人工验收通过'}
+            </button>
+          )}
+        </div>
+      )}
     </section>
   );
 }

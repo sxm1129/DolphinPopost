@@ -204,7 +204,11 @@ export function LayerRedoPanel({
 
       {hybrid && (
         <div className="wb-alert-warn" role="status">
-          当前任务为按镜头混合窗口编排（hybrid_windows），不支持独立分层（layered_mux）单层重跑。如需重做特定分段，请调整镜头策略后重新生成。
+          <div>当前任务为按镜头混合窗口编排，不支持独立分层单层重跑。如需重做特定分段，请调整镜头策略后重新生成。</div>
+          <details className="wb-tech-details">
+            <summary>技术详情</summary>
+            <code>当前编排：hybrid_windows · 单层重跑仅支持 layered_mux</code>
+          </details>
         </div>
       )}
 

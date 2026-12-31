@@ -53,10 +53,12 @@ it('shows both players and a review download before the technical report, with p
   const details = container.querySelector('[aria-label="成片质检"]')!.closest('details')!;
   expect(details.open).toBe(false);
   expect(details.textContent).toContain('综合相似度 85%');
-  expect(details.textContent).toContain('人工验收通过');
+  expect(details.textContent).not.toContain('人工验收通过');
+  expect(details.textContent).not.toContain('返回②');
   expect(details.querySelector('video')).toBeNull();
-  act(() => details.querySelector('summary')!.click());
-  act(() => Array.from(details.querySelectorAll('button')).find(b => b.textContent?.includes('返回②'))!.click());
+  const actions = container.querySelector('.wb-director-actions')!;
+  expect(actions.textContent).toContain('人工验收通过');
+  act(() => Array.from(actions.querySelectorAll('button')).find(b => b.textContent?.includes('返回②'))!.click());
   expect(onGoStep).toHaveBeenCalledWith(2);
 });
 

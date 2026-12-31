@@ -1031,21 +1031,31 @@ export function Step1Inputs({
   const portraitAttention = Boolean(
     portrait && (portrait.current.status === 'blocked' || portrait.current.status === 'unknown'),
   );
+  const hasPostProcessEnabled =
+    activeRecipe.captionErase.enabled === true ||
+    activeRecipe.captionErase.endCardCta?.enabled === true ||
+    activeRecipe.audioMix.mode !== 'keep_original';
+  const shouldForcePostProcessOpen =
+    hasPostProcessEnabled || activeRecipe.preset === 'overseas_dub';
+  const [postProcessOpen, setPostProcessOpen] = useState(false);
+  useEffect(() => {
+    setPostProcessOpen(false);
+  }, [job.id]);
   const [modelsOpen, setModelsOpen] = useState(
-    () => customOverrideCount > 0 || resolutionMismatch || !effectiveVideo || portraitAttention,
+    () => customOverrideCount > 0 || resolutionMismatch || portraitAttention,
   );
   const prevModelAttentionKeyRef = useRef(
-    `${resolutionMismatch}:${!effectiveVideo}:${portraitAttention}`,
+    `${resolutionMismatch}:${portraitAttention}`,
   );
   useEffect(() => {
-    const nextKey = `${resolutionMismatch}:${!effectiveVideo}:${portraitAttention}`;
+    const nextKey = `${resolutionMismatch}:${portraitAttention}`;
     if (nextKey !== prevModelAttentionKeyRef.current) {
       prevModelAttentionKeyRef.current = nextKey;
-      if (resolutionMismatch || !effectiveVideo || portraitAttention) {
+      if (resolutionMismatch || portraitAttention) {
         setModelsOpen(true);
       }
     }
-  }, [resolutionMismatch, effectiveVideo, portraitAttention]);
+  }, [resolutionMismatch, portraitAttention]);
   const videoUploadDisabled = controlsDisabled;
   const personUploadDisabled = controlsDisabled;
   const audioUploadDisabled = controlsDisabled || Boolean(uploadingLayerId) || uploadingBgm;
@@ -1260,12 +1270,31 @@ export function Step1Inputs({
         </div>
       )}
 
+      {config && !effectiveVideo && (
+        <div className="wb-alert-warn wb-single-line-guide" role="status">
+          <span>尚未配置默认视频模型，请先在右上角「模型与密钥」设置默认模型，或展开下方覆写面板单独指定。</span>
+          <button
+            type="button"
+            className="wb-btn wb-btn-sm"
+            onClick={() => setModelsOpen(true)}
+          >
+            展开选择
+          </button>
+        </div>
+      )}
+
       {!sourceEdit && config && (!config.tools.genAdapter || !config.tools.ttsAdapter) && (
         <div className="wb-alert-warn" role="status">
-          <strong>适配器提醒：</strong>
-          检测到 {!config.tools.genAdapter ? '生图/视频适配器' : ''}
-          {!config.tools.genAdapter && !config.tools.ttsAdapter ? ' 与 ' : ''}
-          {!config.tools.ttsAdapter ? 'TTS 适配器' : ''} 缺失，请检查 skills/popost/tools/video/ 目录。
+          <div>
+            <strong>适配器提醒：</strong>
+            检测到 {!config.tools.genAdapter ? '生图/视频适配器' : ''}
+            {!config.tools.genAdapter && !config.tools.ttsAdapter ? ' 与 ' : ''}
+            {!config.tools.ttsAdapter ? 'TTS 适配器' : ''} 缺失，请检查本地适配器目录。
+          </div>
+          <details className="wb-tech-details">
+            <summary>技术详情</summary>
+            <code>请检查 skills/popost/tools/video/ 目录下的适配器脚本是否完整。</code>
+          </details>
         </div>
       )}
 
@@ -1531,11 +1560,23 @@ export function Step1Inputs({
 
         {trimPendingConfirm && (
           <div className="wb-alert-warn wb-alert-dismissible" role="status">
-            <span>
-              {sourceEdit ? '修改裁切区间' + EDIT_RESET_WARNING : hasJobDeliverables(job)
-                ? '当前任务已有成片或 Studio 导出，修改裁切区间将关闭 Studio，清空方案与预估费用，并永久删除定妆照、final.mp4、project/.studio/exports、project/out.mp4 及整个 project/ 工程目录（含 Studio 精修导出、ref/、template/、generated/ 与 inputs/ref-clip.*），任务回退至草稿并需重新拆解。'
-                : `当前任务已有拆解方案${hasJobAnchorAsset(job) ? '与定妆照' : ''}，修改裁切区间将关闭 Studio，清空方案与预估费用，并永久删除整个 project/ 工程目录（含定妆照、ref/、template/、generated/ 与 inputs/ref-clip.*），任务回退至草稿并需重新拆解。`}
-            </span>
+            <div style={{ flex: 1, minWidth: 220 }}>
+              <span>
+                {sourceEdit ? '修改裁切区间' + EDIT_RESET_WARNING : hasJobDeliverables(job)
+                  ? '当前任务已有成片或 Studio 导出，修改裁切区间将关闭 Studio、清空方案与预估费用，并永久删除定妆照、成片及工程文件，任务回退至草稿并需重新拆解。'
+                  : `当前任务已有拆解方案${hasJobAnchorAsset(job) ? '与定妆照' : ''}，修改裁切区间将关闭 Studio、清空方案与预估费用，并永久删除已有工程文件，任务回退至草稿并需重新拆解。`}
+              </span>
+              {!sourceEdit && (
+                <details className="wb-tech-details">
+                  <summary>技术详情</summary>
+                  <code>
+                    {hasJobDeliverables(job)
+                      ? '清理范围：final.mp4、project/.studio/exports、project/out.mp4、project/（含 ref/、template/、generated/）及 inputs/ref-clip.*'
+                      : '清理范围：project/（含定妆照、ref/、template/、generated/）及 inputs/ref-clip.*'}
+                  </code>
+                </details>
+              )}
+            </div>
             <div className="wb-row">
               <button
                 type="button"
@@ -1612,23 +1653,53 @@ export function Step1Inputs({
         </>
       )}
 
-      <AudioMixCard
-        recipe={activeRecipe}
-        assets={job.assets ?? []}
-        config={config ?? null}
-        disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm}
-        uploadingBgm={uploadingBgm}
-        onChange={(next) => void handlePersistRecipe(next)}
-        onUploadBgm={(file) => void uploadCustomBgm(file)}
-        onDeleteAsset={(assetId) => void handleDeleteLayerAsset(assetId)}
-      />
+      <details
+        className="wb-card wb-postprocess-details"
+        data-forced-open={shouldForcePostProcessOpen ? 'true' : 'false'}
+        open={shouldForcePostProcessOpen ? true : postProcessOpen}
+        onToggle={(e) => {
+          if (shouldForcePostProcessOpen) {
+            if (!e.currentTarget.open) e.currentTarget.open = true;
+            return;
+          }
+          setPostProcessOpen(e.currentTarget.open);
+        }}
+      >
+        <summary
+          className={`wb-advanced-summary${shouldForcePostProcessOpen ? ' wb-postprocess-locked' : ''}`}
+          aria-disabled={shouldForcePostProcessOpen ? 'true' : undefined}
+          tabIndex={shouldForcePostProcessOpen ? -1 : undefined}
+          onClick={(e) => {
+            if (shouldForcePostProcessOpen) e.preventDefault();
+          }}
+        >
+          <span className={shouldForcePostProcessOpen ? 'wb-postprocess-title-locked' : 'wb-advanced-title'}>
+            高级音画后处理（BGM 分离 / 擦原片字幕 / 片尾 CTA）
+          </span>
+          <span className={`wb-badge ${hasPostProcessEnabled ? 'wb-badge-accent' : 'wb-badge-muted'}`}>
+            {hasPostProcessEnabled ? '已启用后处理' : shouldForcePostProcessOpen ? '出海换声已展开' : '未启用'}
+          </span>
+        </summary>
+        <div className="wb-advanced-body wb-postprocess-body">
+          <AudioMixCard
+            recipe={activeRecipe}
+            assets={job.assets ?? []}
+            config={config ?? null}
+            disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm}
+            uploadingBgm={uploadingBgm}
+            onChange={(next) => void handlePersistRecipe(next)}
+            onUploadBgm={(file) => void uploadCustomBgm(file)}
+            onDeleteAsset={(assetId) => void handleDeleteLayerAsset(assetId)}
+          />
 
-      <CaptionEraseControl
-        recipe={activeRecipe}
-        config={config ?? null}
-        disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm}
-        onChange={(next) => void handlePersistRecipe(next)}
-      />
+          <CaptionEraseControl
+            recipe={activeRecipe}
+            config={config ?? null}
+            disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm}
+            onChange={(next) => void handlePersistRecipe(next)}
+          />
+        </div>
+      </details>
 
       <div className="wb-card">
         <div className="wb-card-title">
@@ -2125,9 +2196,13 @@ export function Step1Inputs({
       <div className="wb-step-sticky-bar">
         <div className="wb-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
           {sourceEdit ? (
-            <span className="wb-muted" style={{ flex: 1, minWidth: 220 }}>
-              步骤②征得同意后，预检会按需向 MaaS 上传裁切原片（含原声）、目标图和编辑指令。确认费用后才会启动付费生成。
-            </span>
+            <div className="wb-muted" style={{ flex: 1, minWidth: 220 }}>
+              <div>步骤②征得同意后，预检会按需向已配置的模型服务上传裁切原片（含原声）、目标图和编辑指令。确认费用后才会启动付费生成。</div>
+              <details className="wb-tech-details">
+                <summary>技术详情</summary>
+                <span>上传目标为右上角配置的 MaaS 服务地址，仅用于预检报价与授权生成。</span>
+              </details>
+            </div>
           ) : (
             <div className="wb-field" style={{ flex: 1, minWidth: 220 }}>
               <span className="wb-muted">本地拆解不会生成定妆照或视频。下一步可编辑脚本并确认费用。</span>

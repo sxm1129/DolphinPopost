@@ -311,4 +311,48 @@ describe('S01 ReplicationRecipe contract & SQLite v4 migration', () => {
     }
     expect(isDefaultLayerLabel('我的自定义礼盒')).toBe(false);
   });
+
+  it('[Wave A1] aligns 4–60s hints, guides overseas_dub fancy captions to 剪映/CapCut/Studio, and drops stale Wave 3 copy', () => {
+    for (const preset of SCENARIO_PRESETS) {
+      expect(preset.durationHint).not.toContain('4–15s');
+    }
+    const dub = SCENARIO_PRESETS.find((p) => p.id === 'overseas_dub')!;
+    expect(dub.description).toContain('剪映');
+    expect(dub.description).toContain('CapCut');
+    expect(dub.description).toContain('Studio');
+
+    const single = createRecipeForPreset('product_swap');
+    const mid = evaluateSlotCompatibility(single, 24, 3);
+    expect(mid.valid).toBe(true);
+    expect(mid.errors).toHaveLength(0);
+    expect(mid.warnings[0]).toContain('4–60 秒');
+    expect(mid.warnings[0]).not.toContain('Wave 3');
+    expect(mid.warnings[0]).not.toContain('4–15 秒');
+
+    const over60 = evaluateSlotCompatibility(single, 65, 3);
+    expect(over60.valid).toBe(false);
+    expect(over60.errors[0]).toContain('60 秒');
+
+    const dualAuto = createRecipeForPreset('portrait_and_product');
+    const dualWarn = evaluateSlotCompatibility(dualAuto, 24, 3);
+    expect(dualWarn.valid).toBe(true);
+    expect(dualWarn.warnings[0]).toContain('单次多图联合编辑');
+    expect(dualWarn.warnings[0]).not.toContain('Wave 3');
+
+    const dualJoint = createRecipeForPreset('portrait_and_product');
+    dualJoint.multiLayerStrategy = 'joint_single_call';
+    const dualJointWarn = evaluateSlotCompatibility(dualJoint, 24, 3);
+    expect(dualJointWarn.warnings[0]).toContain('自动分段混合编排');
+
+    // When joint_single_call falls back to layered_mux due to gateway max_images < totalRefImages,
+    // >15s warning must align with resolvedStrategy ('layered_mux'), not promise auto-segmentation.
+    const dualJointFallback = createRecipeForPreset('portrait_and_product');
+    dualJointFallback.multiLayerStrategy = 'joint_single_call';
+    dualJointFallback.layers[1]!.refAssetIds = ['p1', 'p2'];
+    const fb = evaluateSlotCompatibility(dualJointFallback, 24, 2);
+    expect(fb.resolvedStrategy).toBe('layered_mux');
+    expect(fb.warnings.some((w) => w.includes('已自动回退为「独立分层并行合成」'))).toBe(true);
+    expect(fb.warnings.some((w) => w.includes('暂不支持独立分层'))).toBe(true);
+    expect(fb.warnings.some((w) => w.includes('将在步骤②按切点自动分段混合编排'))).toBe(false);
+  });
 });

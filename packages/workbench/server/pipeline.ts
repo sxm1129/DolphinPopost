@@ -3794,9 +3794,11 @@ export class ReplicationPipeline {
       }>(fillRes.stdout);
       for (const p of parsedFill?.problems ?? []) {
         if (p?.level === 'warning' && p.message) {
-          runLimitations.push(p.message);
           const expectedZeroCaption =
             editing && plan.beats.length === 0 && /^The (?:fill|plan) has 0 caption lines;/.test(p.message);
+          if (!expectedZeroCaption) {
+            runLimitations.push(p.message);
+          }
           this.log(jobId, expectedZeroCaption ? 'info' : 'warn', 'fill', p.message);
         }
       }

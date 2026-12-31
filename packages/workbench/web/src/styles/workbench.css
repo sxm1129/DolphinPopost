@@ -468,7 +468,8 @@ textarea:focus-visible,
   gap: 12px;
 }
 
-.wb-card.wb-advanced-details {
+.wb-card.wb-advanced-details,
+.wb-card.wb-postprocess-details {
   padding: 0;
   gap: 0;
   overflow: hidden;
@@ -506,8 +507,70 @@ textarea:focus-visible,
   transition: transform 0.15s ease;
 }
 
-.wb-card.wb-advanced-details[open] .wb-advanced-title::before {
+.wb-card.wb-advanced-details[open] .wb-advanced-title::before,
+.wb-card.wb-postprocess-details[open] .wb-advanced-title::before {
   transform: rotate(90deg);
+}
+
+.wb-postprocess-locked {
+  cursor: default;
+}
+
+.wb-advanced-summary.wb-postprocess-locked:hover {
+  background: transparent;
+}
+
+.wb-advanced-summary.wb-postprocess-locked:focus-visible {
+  outline: none;
+}
+
+.wb-postprocess-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.wb-tech-details {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.wb-tech-details > summary {
+  cursor: pointer;
+  user-select: none;
+  width: fit-content;
+  color: var(--text-2);
+}
+
+.wb-tech-details > summary:hover {
+  color: var(--text-1);
+}
+
+.wb-tech-details > code,
+.wb-tech-details > span {
+  display: block;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+
+.wb-single-line-guide {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.wb-highlight-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.wb-badge.wb-highlight-chip {
+  font-weight: 600;
 }
 
 .wb-advanced-summary:hover {

@@ -87,7 +87,10 @@ export function deriveJobFromOutput(params: {
   if (isSourceEdit && durationSec < 4) {
     throw new JobRelayError(409, `原成片时长 ${durationSec.toFixed(2)}s 不足 4 秒，无法派生局部编辑接力任务。`);
   }
-  const trimEndSec = isSourceEdit ? Math.min(15, durationSec) : Math.min(60, durationSec);
+  if (isSourceEdit && durationSec > 15 && preset === 'portrait_and_product') {
+    recipe.multiLayerStrategy = 'joint_single_call';
+  }
+  const trimEndSec = Math.min(60, durationSec);
 
   const id = `job-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`;
   const workDir = join(jobsDir, id);

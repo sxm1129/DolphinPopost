@@ -4,12 +4,14 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -614,6 +616,7 @@ const toolsCache = new Map<string, { expiresAt: number; value: ResolvedToolPaths
 
 export function clearDetectToolsCache(): void {
   toolsCache.clear();
+  lamaDigestCache.clear();
 }
 
 function findVenvPython(home: string, toolDir: string, platform: NodeJS.Platform = process.platform): string | null {
@@ -661,6 +664,88 @@ const SYSTEM_BROWSERS = [
  * Lightweight zero-dependency Chromium availability probe aligned with skills/popost/src/render/browser.ts.
  * When POPOST_CHROME or PLAYWRIGHT_CHROMIUM is explicitly set, only that path is checked (no system fallback).
  */
+export const LAMA_MODEL_SIZE = 208044816;
+export const LAMA_MODEL_SHA256 = '1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6';
+const LAMA_DIGEST_CACHE_MAX_ENTRIES = 16;
+const LAMA_HASH_CHUNK_BYTES = 1024 * 1024;
+const lamaDigestCache = new Map<string, { mtimeMs: number; size: number; sha256: string }>();
+
+/**
+ * Verifies local LaMa ONNX weights by exact size and SHA-256 (matching tools/neural_plate.py),
+ * caching computed digests by (mtimeMs, size) to avoid re-hashing 208MB on every probe.
+ */
+export function verifyLamaModel(
+  candidate: string,
+  options?: {
+    expectedSize?: number;
+    expectedSha256?: string;
+    cache?: Map<string, { mtimeMs: number; size: number; sha256: string }>;
+  },
+): string | null {
+  const expectedSize = options?.expectedSize ?? LAMA_MODEL_SIZE;
+  const expectedSha256 = options?.expectedSha256 ?? LAMA_MODEL_SHA256;
+  const cache = options?.cache ?? lamaDigestCache;
+  const cacheKey = resolve(candidate);
+
+  let st;
+  try {
+    st = statSync(candidate);
+  } catch {
+    return null;
+  }
+  if (!st.isFile() || st.size !== expectedSize) {
+    return null;
+  }
+
+  const cached = cache.get(cacheKey);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    cache.delete(cacheKey);
+    cache.set(cacheKey, cached);
+    return cached.sha256 === expectedSha256 ? candidate : null;
+  }
+
+  let fd: number | null = null;
+  try {
+    fd = openSync(candidate, 'r');
+    const fst = fstatSync(fd);
+    if (!fst.isFile() || fst.size !== expectedSize) {
+      return null;
+    }
+    const hash = createHash('sha256');
+    const buf = Buffer.allocUnsafe(LAMA_HASH_CHUNK_BYTES);
+    let totalBytes = 0;
+    while (true) {
+      const bytesRead = readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > expectedSize) return null;
+      hash.update(buf.subarray(0, bytesRead));
+    }
+    if (totalBytes !== expectedSize) {
+      return null;
+    }
+    const sha256 = hash.digest('hex');
+    if (cache.has(cacheKey)) {
+      cache.delete(cacheKey);
+    } else if (cache.size >= LAMA_DIGEST_CACHE_MAX_ENTRIES) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) cache.delete(oldestKey);
+    }
+    cache.set(cacheKey, { mtimeMs: fst.mtimeMs, size: fst.size, sha256 });
+    return sha256 === expectedSha256 ? candidate : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
 export function detectChrome(
   env: NodeJS.ProcessEnv,
   home: string,
@@ -764,13 +849,7 @@ export function detectTools(
   const audioPython = audioPythonRaw && /[\\/]/.test(audioPythonRaw) ? localPath(audioPythonRaw) : (audioPythonRaw || null);
   const audioSepCmd = asTrimmedString(env.POPOST_AUDIO_SEP_CMD) || null;
   const lamaCandidate = join(home, '.cache/popost/lama_fp32.onnx');
-  const lamaModelPath = (() => {
-    try {
-      return existsSync(lamaCandidate) && statSync(lamaCandidate).size === 208044816 ? lamaCandidate : null;
-    } catch {
-      return null;
-    }
-  })();
+  const lamaModelPath = verifyLamaModel(lamaCandidate);
 
   const value: ResolvedToolPaths = {
     repoRoot,

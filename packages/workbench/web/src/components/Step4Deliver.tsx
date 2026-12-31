@@ -787,6 +787,7 @@ export function Step4Deliver({
     <QualityReview
       report={job.result?.quality}
       sourceEdit={job.anchorStrategy === 'source_edit'}
+      hideFooterActions={Boolean(director)}
       disabled={isLocked || syncingStudio || openingStudio || Boolean(checking)}
       pending={checking}
       onCheck={(action) => void handleQuality(action)}

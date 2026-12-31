@@ -10,6 +10,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
@@ -24,10 +25,13 @@ import {
   detectTools,
   ensureSpaceSafeCommand,
   formatWindowsCmdWrapper,
+  LAMA_MODEL_SHA256,
+  LAMA_MODEL_SIZE,
   maskSecret,
   normalizeHttpUrl,
   prepareSecureWin32WrapperDir,
   shouldVerifyWin32WrapperAcl,
+  verifyLamaModel,
 } from '../config.ts';
 
 const dirs: string[] = [];
@@ -900,5 +904,47 @@ describe('ConfigStore', () => {
         else process.env.USERNAME = prevUsername;
       }
     });
+  });
+
+  it('[Wave A1] verifies LaMa model SHA-256 matching neural_plate.py with (mtimeMs, size) cache', () => {
+    const neuralPlateSrc = readFileSync(join(import.meta.dirname, '../../tools/neural_plate.py'), 'utf8');
+    const digestMatch = /^DIGEST\s*=\s*"([0-9a-f]{64})"/m.exec(neuralPlateSrc);
+    expect(digestMatch?.[1]).toBe(LAMA_MODEL_SHA256);
+    expect(neuralPlateSrc).toContain(String(LAMA_MODEL_SIZE));
+
+    const dir = mkdtempSync(join(tmpdir(), 'wb-lama-'));
+    dirs.push(dir);
+    const file = join(dir, 'lama.onnx');
+    const goodBytes = Buffer.from('good-lama-fixture-bytes');
+    const badBytes = Buffer.from('xood-lama-fixture-bytes');
+    expect(badBytes.length).toBe(goodBytes.length);
+    const goodHash = createHash('sha256').update(goodBytes).digest('hex');
+    const cache = new Map<string, { mtimeMs: number; size: number; sha256: string }>();
+
+    // Missing or wrong size rejected without caching
+    expect(verifyLamaModel(file, { expectedSize: goodBytes.length, expectedSha256: goodHash, cache })).toBeNull();
+    writeFileSync(file, Buffer.from('short'));
+    expect(verifyLamaModel(file, { expectedSize: goodBytes.length, expectedSha256: goodHash, cache })).toBeNull();
+    expect(cache.size).toBe(0);
+
+    // Valid content passes and caches digest by (mtimeMs, size)
+    writeFileSync(file, goodBytes);
+    const fixedTime = new Date('2026-12-31T00:00:00.000Z');
+    utimesSync(file, fixedTime, fixedTime);
+    expect(verifyLamaModel(file, { expectedSize: goodBytes.length, expectedSha256: goodHash, cache })).toBe(file);
+    expect(cache.size).toBe(1);
+
+    // Cache hit skips re-hashing when (mtimeMs, size) are unchanged
+    writeFileSync(file, badBytes);
+    utimesSync(file, fixedTime, fixedTime);
+    expect(verifyLamaModel(file, { expectedSize: goodBytes.length, expectedSha256: goodHash, cache })).toBe(file);
+
+    // Advancing mtimeMs invalidates cache and rejects corrupted bytes
+    const nextTime = new Date('2026-12-31T00:01:00.000Z');
+    utimesSync(file, nextTime, nextTime);
+    expect(verifyLamaModel(file, { expectedSize: goodBytes.length, expectedSha256: goodHash, cache })).toBeNull();
+
+    // Directory is rejected cleanly
+    expect(verifyLamaModel(dir, { expectedSize: goodBytes.length, expectedSha256: goodHash, cache })).toBeNull();
   });
 });

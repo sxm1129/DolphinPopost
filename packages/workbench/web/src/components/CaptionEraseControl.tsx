@@ -115,9 +115,13 @@ export function CaptionEraseControl({ recipe, config, disabled = false, onChange
       {captionErase.enabled && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           {captionErase.boxes.length === 0 ? (
-            <p className="wb-muted" style={{ margin: 0, fontSize: 12 }}>
-              拆解分析后将自动读取 ref/text.json 中的文字框与角色分类（caption / title / label / watermark / in-picture），届时可在此逐框微调。
-            </p>
+            <div className="wb-muted" style={{ margin: 0, fontSize: 12 }}>
+              <div>拆解分析后将自动识别画面中的文字框与类型（字幕 / 标题 / 角标 / 水印 / 画面内原字），届时可在此逐框微调。</div>
+              <details className="wb-tech-details">
+                <summary>技术详情</summary>
+                <code>数据源：ref/text.json · 角色枚举：caption / title / label / watermark / in-picture</code>
+              </details>
+            </div>
           ) : (
             <>
               <div className="wb-muted" style={{ fontSize: 12 }}>
@@ -165,7 +169,7 @@ export function CaptionEraseControl({ recipe, config, disabled = false, onChange
           disabled={disabled}
           onChange={(e) => updateCta({ enabled: e.target.checked })}
         />
-        <span>在主片质检通过后无损拼接品牌尾帧 CTA 卡片（不干扰原片切点与时长质检）</span>
+        <span>在主片质检通过后编码拼接品牌尾帧 CTA 卡片（不干扰原片切点与时长质检）</span>
       </label>
 
       {cta.enabled && (
