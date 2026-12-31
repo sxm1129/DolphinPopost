@@ -652,6 +652,52 @@ export interface StudioSessionInfo {
   port: number;
 }
 
+export type DraftExportTarget = 'jianying' | 'capcut';
+
+export interface DraftTargetInfo {
+  target: DraftExportTarget;
+  label: string;
+  supported: boolean;
+  usable: boolean;
+  appPath?: string;
+  executable?: string;
+  root?: string;
+  running: boolean;
+  error?: string;
+}
+
+export interface DraftCompanionItem {
+  kind: 'voice_track' | 'separated_bgm' | 'end_card_cta';
+  label: string;
+  sourceRelPath?: string;
+  copiedRelPath?: string;
+  includedInDraft: boolean;
+  note: string;
+}
+
+export interface DraftExportResult {
+  version: 1;
+  receiptId: string;
+  target: DraftExportTarget;
+  directory: string;
+  root: string;
+  name: string;
+  sourceHash: string;
+  clips: number;
+  audio: number;
+  captions: number;
+  productLabel: string;
+  productRunning: boolean;
+  canOpen: boolean;
+  open?: { ok: boolean; restarted: boolean; quitPending?: boolean; message?: string };
+  companions?: {
+    dirRelPath?: string;
+    manifestRelPath?: string;
+    readmeRelPath?: string;
+    items: DraftCompanionItem[];
+  };
+}
+
 export const MAX_TITLE_LEN = 120;
 export const MAX_TOPIC_LEN = 500;
 export const MAX_REF_AUDIO_TEXT_LEN = 1000;

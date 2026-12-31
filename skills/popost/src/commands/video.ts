@@ -9,6 +9,7 @@
 import type { CommandMain } from '../runtime';
 import { cleanCommands } from '../video/commands/clean';
 import { clipCommands } from '../video/commands/clips';
+import { draftCommands } from '../video/commands/draft';
 import { castCommands, speechCommands } from '../video/commands/cast';
 import { productCommands } from '../video/commands/product';
 import { sittingCommands } from '../video/commands/sitting';
@@ -37,7 +38,7 @@ import { runSubcommand, type Subcommand } from '../workflow/subcommands';
 
 const PROG = 'popost video';
 const COMMANDS: Commands = { ...mediaCommands, ...motionGuideCommands, ...cleanCommands, ...makeCommands, ...readCommands, ...loopCommands, ...generateCommands, ...sourceCommands, ...clipCommands, ...speechCommands, ...takeCommands, 'speech-check': speechCheck };
-const GROUPS: Readonly<Record<string, Commands>> = { ...makeGroups, ...readGroups, ...loopGroups, elements: elementsCommands, routes: routesCommands, ground: groundCommands, cast: castCommands, product: productCommands, sitting: sittingCommands, inputs: inputsCommands, voice: voiceProfileCommands, music: musicCommands, upscale: upscaleCommands, sfx: sfxCommands, transcriber: transcriberCommands, 'speech-kind': speechKindCommands, replication: replicationCommands };
+const GROUPS: Readonly<Record<string, Commands>> = { ...makeGroups, ...readGroups, ...loopGroups, elements: elementsCommands, routes: routesCommands, ground: groundCommands, cast: castCommands, product: productCommands, sitting: sittingCommands, inputs: inputsCommands, voice: voiceProfileCommands, music: musicCommands, upscale: upscaleCommands, sfx: sfxCommands, transcriber: transcriberCommands, 'speech-kind': speechKindCommands, replication: replicationCommands, draft: draftCommands };
 
 /** The groups appear in the command list (help, usage errors) as commands that take a command of their own. */
 const groupEntry = (commands: Commands): Subcommand => ({

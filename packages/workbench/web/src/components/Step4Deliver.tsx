@@ -1,5 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import type { JobRecord, StudioSessionInfo, VoiceMode, WorkbenchPublicConfig } from '../../../shared/types.ts';
+import type {
+  DraftExportResult,
+  DraftExportTarget,
+  DraftTargetInfo,
+  JobRecord,
+  StudioSessionInfo,
+  VoiceMode,
+  WorkbenchPublicConfig,
+} from '../../../shared/types.ts';
 import { api, deliveryPreviewUrls, isSafeHttpUrl, withCacheBuster } from '../api.ts';
 import { DirectorDelivery } from './DirectorDelivery.tsx';
 import { JobRelayBar } from './JobRelayBar.tsx';
@@ -52,6 +60,14 @@ function adjacentFrame(video: HTMLVideoElement | null, fps: number, count: numbe
 }
 
 const CLONED_PREVIEW_URL_RE = /cloned-preview/i;
+
+function createDraftRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  const hex = () => Math.floor(Math.random() * 0x10000).toString(16).padStart(4, '0');
+  return `${hex()}${hex()}-${hex()}-4${hex().slice(1)}-a${hex().slice(1)}-${hex()}${hex()}${hex()}`;
+}
 
 export function getCloseStudioConfirmMessage(externalTabOpened: boolean): string {
   return externalTabOpened
@@ -139,6 +155,12 @@ export function Step4Deliver({
   const [embedStudio, setEmbedStudio] = useState(false);
   const [studioReloadKey, setStudioReloadKey] = useState(0);
   const [failedMedia, setFailedMedia] = useState<Record<string, true>>({});
+  const [draftTargets, setDraftTargets] = useState<DraftTargetInfo[] | null>(null);
+  const [checkingDraftTargets, setCheckingDraftTargets] = useState(false);
+  const [exportingDraftTarget, setExportingDraftTarget] = useState<DraftExportTarget | null>(null);
+  const [draftExportAction, setDraftExportAction] = useState<'export' | 'open' | null>(null);
+  const [draftExportResult, setDraftExportResult] = useState<DraftExportResult | null>(null);
+  const [draftExportError, setDraftExportError] = useState('');
   const mountedRef = useRef(true);
   const jobIdRef = useRef(job.id);
   const latestJobRef = useRef(job);
@@ -152,6 +174,10 @@ export function Step4Deliver({
   const closeStudioSeqRef = useRef(0);
   const approveSeqRef = useRef(0);
   const openSeqRef = useRef(0);
+  const draftTargetsSeqRef = useRef(0);
+  const draftExportSeqRef = useRef(0);
+  const checkingDraftTargetsRef = useRef(false);
+  const exportingDraftRef = useRef(false);
   const externalTabOpenedRef = useRef(false);
   const studioSessionActiveRef = useRef(Boolean(studioSessionActive));
   const prevStudioSessionActiveRef = useRef<boolean | undefined>(studioSessionActive);
@@ -188,11 +214,15 @@ export function Step4Deliver({
     openSeqRef.current += 1;
     closeStudioSeqRef.current += 1;
     approveSeqRef.current += 1;
+    draftTargetsSeqRef.current += 1;
+    draftExportSeqRef.current += 1;
     openingStudioRef.current = false;
     syncingStudioRef.current = false;
     checkingRef.current = null;
     closingStudioRef.current = false;
     approveConfirmOpenRef.current = false;
+    checkingDraftTargetsRef.current = false;
+    exportingDraftRef.current = false;
     externalTabOpenedRef.current = false;
     studioRef.current = null;
     setOpeningStudio(false);
@@ -203,13 +233,28 @@ export function Step4Deliver({
     setSyncNotice('');
     setChecking(null);
     setFailedMedia({});
+    setDraftTargets(null);
+    setCheckingDraftTargets(false);
+    setExportingDraftTarget(null);
+    setDraftExportAction(null);
+    setDraftExportResult(null);
+    setDraftExportError('');
   }, [job.id]);
 
   useEffect(() => {
     if (isLocked) {
       openSeqRef.current += 1;
+      draftTargetsSeqRef.current += 1;
+      draftExportSeqRef.current += 1;
       openingStudioRef.current = false;
+      checkingDraftTargetsRef.current = false;
+      exportingDraftRef.current = false;
       setOpeningStudio(false);
+      setCheckingDraftTargets(false);
+      setExportingDraftTarget(null);
+      setDraftExportAction(null);
+      setDraftExportResult(null);
+      setDraftExportError('');
       externalTabOpenedRef.current = false;
       studioSessionActiveRef.current = false;
       studioRef.current = null;
@@ -496,7 +541,7 @@ export function Step4Deliver({
   const safeBlockedStudioUrl = blockedStudioUrl && isSafeHttpUrl(blockedStudioUrl) ? blockedStudioUrl : null;
 
   const handleOpenStudio = async (inline: boolean) => {
-    if (!hasOutput || isLockedRef.current || openingStudioRef.current || syncingStudioRef.current || checkingRef.current || approveConfirmOpenRef.current) return;
+    if (!hasOutput || isLockedRef.current || openingStudioRef.current || syncingStudioRef.current || exportingDraftRef.current || checkingRef.current || approveConfirmOpenRef.current) return;
     const seq = ++openSeqRef.current;
     const targetJobId = job.id;
     const hadExistingSessionAtStart = Boolean(
@@ -627,7 +672,7 @@ export function Step4Deliver({
   };
 
   const handleSyncStudioExport = async () => {
-    if (!hasOutput || isLockedRef.current || syncingStudioRef.current || checkingRef.current || approveConfirmOpenRef.current) return;
+    if (!hasOutput || isLockedRef.current || syncingStudioRef.current || exportingDraftRef.current || checkingRef.current || approveConfirmOpenRef.current) return;
     const targetJobId = job.id;
     syncingStudioRef.current = true;
     setSyncingStudio(true);
@@ -654,11 +699,85 @@ export function Step4Deliver({
     }
   };
 
+  const handleCheckDraftTargets = async () => {
+    if (isLockedRef.current || checkingDraftTargetsRef.current) return;
+    const seq = ++draftTargetsSeqRef.current;
+    const targetJobId = job.id;
+    checkingDraftTargetsRef.current = true;
+    setCheckingDraftTargets(true);
+    setDraftExportError('');
+    try {
+      const res = await api.getDraftTargets(targetJobId);
+      if (!mountedRef.current || jobIdRef.current !== targetJobId || seq !== draftTargetsSeqRef.current) return;
+      setDraftTargets(res.applications);
+    } catch (e) {
+      if (!mountedRef.current || jobIdRef.current !== targetJobId || seq !== draftTargetsSeqRef.current) return;
+      const message = e instanceof Error ? e.message : String(e);
+      setDraftExportError(message);
+      onErrorRef.current(message);
+    } finally {
+      if (jobIdRef.current === targetJobId && seq === draftTargetsSeqRef.current) {
+        checkingDraftTargetsRef.current = false;
+      }
+      if (mountedRef.current && jobIdRef.current === targetJobId && seq === draftTargetsSeqRef.current) {
+        setCheckingDraftTargets(false);
+      }
+    }
+  };
+
+  const handleExportDraft = async (
+    target: DraftExportTarget,
+    options?: { open?: boolean; receiptId?: string },
+  ) => {
+    if (
+      !hasOutput ||
+      isLockedRef.current ||
+      exportingDraftRef.current ||
+      openingStudioRef.current ||
+      syncingStudioRef.current ||
+      Boolean(checkingRef.current) ||
+      approveConfirmOpenRef.current
+    ) {
+      return;
+    }
+    const seq = ++draftExportSeqRef.current;
+    const targetJobId = job.id;
+    const requestId = options?.receiptId ?? createDraftRequestId();
+    exportingDraftRef.current = true;
+    setExportingDraftTarget(target);
+    setDraftExportAction(options?.open ? 'open' : 'export');
+    setDraftExportError('');
+    onErrorRef.current('');
+    try {
+      const res = await api.exportNativeDraft(targetJobId, {
+        target,
+        requestId,
+        ...(options?.open ? { open: true } : {}),
+      });
+      if (!mountedRef.current || jobIdRef.current !== targetJobId || seq !== draftExportSeqRef.current) return;
+      setDraftExportResult(res);
+    } catch (e) {
+      if (!mountedRef.current || jobIdRef.current !== targetJobId || seq !== draftExportSeqRef.current) return;
+      const message = e instanceof Error ? e.message : String(e);
+      setDraftExportError(message);
+      onErrorRef.current(message);
+    } finally {
+      if (jobIdRef.current === targetJobId && seq === draftExportSeqRef.current) {
+        exportingDraftRef.current = false;
+      }
+      if (mountedRef.current && jobIdRef.current === targetJobId && seq === draftExportSeqRef.current) {
+        setExportingDraftTarget(null);
+        setDraftExportAction(null);
+      }
+    }
+  };
+
   const handleQuality = async (action: 'recheck' | 'approve') => {
     if (
       isLockedRef.current ||
       syncingStudioRef.current ||
       openingStudioRef.current ||
+      exportingDraftRef.current ||
       checkingRef.current ||
       approveConfirmOpenRef.current ||
       !hasOutput
@@ -783,12 +902,14 @@ export function Step4Deliver({
     ? limitations.filter(note => /^The (fill|plan) has 0 caption lines;/.test(note))
     : [];
   const warnings = limitations.filter(note => !captionNotes.includes(note));
+  const draftBusy = exportingDraftTarget !== null;
+  const opBusy = isLocked || syncingStudio || openingStudio || Boolean(checking) || draftBusy;
   const quality = hasOutput && (
     <QualityReview
       report={job.result?.quality}
       sourceEdit={job.anchorStrategy === 'source_edit'}
       hideFooterActions={Boolean(director)}
-      disabled={isLocked || syncingStudio || openingStudio || Boolean(checking)}
+      disabled={opBusy}
       pending={checking}
       onCheck={(action) => void handleQuality(action)}
       onSeek={seekBoth}
@@ -1116,15 +1237,17 @@ export function Step4Deliver({
               type="button"
               className={`wb-btn ${studioExportAvailable ? 'wb-btn-primary' : ''}`}
               onClick={() => void handleSyncStudioExport()}
-              disabled={isLocked || Boolean(checking) || syncingStudio || !hasOutput || (!studioExportAvailable && !hasStudioSession)}
+              disabled={opBusy || !hasOutput || (!studioExportAvailable && !hasStudioSession)}
               title={
                 isLocked
                   ? '任务运行中，暂不可同步 Studio 导出'
-                  : !hasOutput
-                    ? '请先完成成片渲染'
-                    : !studioExportAvailable && !hasStudioSession
-                      ? '请先打开 Popost Studio 并完成一次导出后再同步'
-                      : '将 Popost Studio 最新导出的 MP4 同步为当前交付成片'
+                  : draftBusy
+                    ? '草稿导出进行中，请稍候'
+                    : !hasOutput
+                      ? '请先完成成片渲染'
+                      : !studioExportAvailable && !hasStudioSession
+                        ? '请先打开 Popost Studio 并完成一次导出后再同步'
+                        : '将 Popost Studio 最新导出的 MP4 同步为当前交付成片'
               }
             >
               {syncingStudio
@@ -1137,7 +1260,7 @@ export function Step4Deliver({
               type="button"
               className="wb-btn"
               onClick={() => void handleOpenStudio(true)}
-              disabled={isLocked || syncingStudio || Boolean(checking) || openingStudio || !hasOutput}
+              disabled={opBusy || !hasOutput}
               title={
                 isLocked
                   ? '任务正在运行中，暂不可打开 Studio'
@@ -1167,7 +1290,7 @@ export function Step4Deliver({
               type="button"
               className="wb-btn"
               onClick={() => void handleOpenStudio(false)}
-              disabled={isLocked || syncingStudio || Boolean(checking) || openingStudio || !hasOutput}
+              disabled={opBusy || !hasOutput}
               title={
                 isLocked
                   ? '任务正在运行中，暂不可打开 Studio'
@@ -1184,11 +1307,107 @@ export function Step4Deliver({
         {!director && blockedStudioAlert}
       </div>
 
+      {hasOutput && (
+        <section className="wb-card wb-draft-export-card" aria-label="免开 Studio 导出至剪映或 CapCut 草稿">
+          <div className="wb-card-title" style={{ marginBottom: 4 }}>
+            <span>一键直写剪映 / CapCut 草稿（免开 Studio）</span>
+            <button
+              type="button"
+              className="wb-btn wb-btn-sm"
+              disabled={isLocked || checkingDraftTargets || !hasOutput}
+              onClick={() => void handleCheckDraftTargets()}
+            >
+              {checkingDraftTargets ? '检测中…' : '检测本机草稿箱'}
+            </button>
+          </div>
+          <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="wb-btn wb-btn-sm"
+              disabled={opBusy || !hasOutput}
+              onClick={() => void handleExportDraft('jianying')}
+            >
+              {exportingDraftTarget === 'jianying' && draftExportAction === 'export' ? '正在写入剪映草稿…' : '导出至剪映草稿'}
+            </button>
+            <button
+              type="button"
+              className="wb-btn wb-btn-sm"
+              disabled={opBusy || !hasOutput}
+              onClick={() => void handleExportDraft('capcut')}
+            >
+              {exportingDraftTarget === 'capcut' && draftExportAction === 'export' ? '正在写入 CapCut 草稿…' : '导出至 CapCut 草稿'}
+            </button>
+            {draftTargets?.map((app) => (
+              <span
+                key={app.target}
+                className={`wb-badge ${app.usable ? 'wb-badge-ok' : 'wb-badge-muted'}`}
+                title={app.error || app.root || undefined}
+              >
+                {app.label}：{app.usable ? (app.running ? '已安装 · 运行中' : '已安装') : (app.supported ? '未安装或不可用' : '当前系统不支持')}
+              </span>
+            ))}
+          </div>
+          <span className="wb-muted" style={{ fontSize: 12 }}>
+            直接把工程视频分段、音轨与字幕写入本机剪映 / CapCut 草稿目录；如含独立配音或分离 BGM 将一并附带说明而不改动原片。
+          </span>
+          {draftExportError && (
+            <div className="wb-alert-err" role="alert">
+              {draftExportError}
+            </div>
+          )}
+          {draftExportResult && (
+            <div className="wb-info-banner wb-draft-export-result" role="status">
+              <div className="wb-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <strong>
+                  已保存 {draftExportResult.productLabel} 草稿：{draftExportResult.name}
+                </strong>
+                {draftExportResult.canOpen && (
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-sm"
+                    disabled={opBusy}
+                    onClick={() => void handleExportDraft(draftExportResult.target, { open: true, receiptId: draftExportResult.receiptId })}
+                  >
+                    {exportingDraftTarget === draftExportResult.target && draftExportAction === 'open'
+                      ? '正在启动…'
+                      : `打开 / 重启${draftExportResult.productLabel}`}
+                  </button>
+                )}
+              </div>
+              <div className="wb-muted" style={{ fontSize: 12 }}>
+                片段 {draftExportResult.clips} · 音轨 {draftExportResult.audio} · 字幕 {draftExportResult.captions}
+                {draftExportResult.productRunning && !draftExportResult.open ? '（目标软件当前运行中，重启后可在草稿列表看到新草稿）' : ''}
+              </div>
+              <code className="wb-draft-path">{draftExportResult.directory}</code>
+              {draftExportResult.open && (
+                <div className={draftExportResult.open.ok ? 'wb-muted' : 'wb-alert-warn'} style={{ fontSize: 12 }}>
+                  {draftExportResult.open.ok
+                    ? (draftExportResult.open.restarted ? `已重启${draftExportResult.productLabel}。` : `已打开${draftExportResult.productLabel}。`)
+                    : draftExportResult.open.quitPending
+                      ? `草稿已保存，但${draftExportResult.productLabel}尚未完成退出；请手动关闭后再重新打开。`
+                      : (draftExportResult.open.message || `草稿已保存，请手动打开${draftExportResult.productLabel}。`)}
+                </div>
+              )}
+              {draftExportResult.companions && draftExportResult.companions.items.length > 0 && (
+                <ul className="wb-draft-companions">
+                  {draftExportResult.companions.items.map((item) => (
+                    <li key={`${item.kind}-${item.sourceRelPath ?? item.label}`}>
+                      <strong>{item.label}：</strong>
+                      {item.note}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
       {hasOutput && job.anchorStrategy === 'source_edit' && job.recipe && job.recipe.layers.length > 1 && (
         <LayerRedoPanel
           job={job}
           config={config}
-          disabled={isLocked || syncingStudio || openingStudio || Boolean(checking)}
+          disabled={opBusy}
           onJobUpdated={onJobUpdated}
           onGoStep={onGoStep}
           onError={onError}
@@ -1227,7 +1446,7 @@ export function Step4Deliver({
         <button
           type="button"
           className="wb-btn wb-btn-sm"
-          disabled={isLocked || syncingStudio || openingStudio || Boolean(checking)}
+          disabled={opBusy}
           onClick={() => onGoStep(2)}
         >
           {job.anchorStrategy === 'source_edit' ? '返回②修改整段编辑指令' : '返回②修改方案'}
@@ -1236,7 +1455,7 @@ export function Step4Deliver({
       <button
         type="button"
         className="wb-btn wb-btn-sm"
-        disabled={isLocked || syncingStudio || Boolean(checking) || openingStudio || !hasOutput}
+        disabled={opBusy || !hasOutput}
         onClick={() => void handleOpenStudio(false)}
       >
         {openingStudio ? '启动 Studio...' : '在 Studio 精修 ↗'}
@@ -1245,7 +1464,7 @@ export function Step4Deliver({
         <button
           type="button"
           className={`wb-btn wb-btn-sm${studioExportAvailable ? ' wb-btn-primary' : ''}`}
-          disabled={isLocked || Boolean(checking) || syncingStudio || !hasOutput}
+          disabled={opBusy || !hasOutput}
           onClick={() => void handleSyncStudioExport()}
         >
           {syncingStudio
@@ -1270,7 +1489,7 @@ export function Step4Deliver({
         <button
           type="button"
           className="wb-btn wb-btn-sm wb-btn-primary"
-          disabled={isLocked || syncingStudio || openingStudio || Boolean(checking)}
+          disabled={opBusy}
           onClick={() => void handleQuality('approve')}
         >
           {checking === 'approve' ? '提交中…' : '人工验收通过'}

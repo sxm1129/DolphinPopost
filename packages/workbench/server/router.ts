@@ -12,11 +12,13 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
   statSync,
   utimesSync,
+  writeFileSync,
 } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isDeepStrictEqual } from 'node:util';
@@ -35,6 +37,10 @@ import {
   QUALITY_POLICY_VERSION,
   type AnchorStrategy,
   type AssetRole,
+  type DraftCompanionItem,
+  type DraftExportResult,
+  type DraftExportTarget,
+  type DraftTargetInfo,
   type JobModels,
   type JobPlan,
   type JobRecord,
@@ -47,6 +53,7 @@ import {
 import { ConfigValidationError, type ConfigStore, type ConfigUpdatePatch, type ResolvedWorkbenchConfig } from './config.ts';
 import type { UpdateJobPatch, WorkbenchDb } from './db.ts';
 import type { JobEventHub } from './event-hub.ts';
+import { parseLastJsonObject } from './child-output.ts';
 import { countTtsChars, estimateProductionCost, listGroupedModels, redactSecret } from './maas-client.ts';
 import { refreshCaptionInput } from './caption-update.ts';
 import { effectiveSourceClipRel, resolveEditTargetAssets, validEditDuration, validHybridEditDuration } from './source-edit.ts';
@@ -210,6 +217,11 @@ const MAX_CANVAS_DIM = 8192;
 const MAX_PLAN_DURATION_SEC = 86_400;
 const DEFAULT_JOB_TITLE = '新爆款视频复刻';
 const PROBE_TIMEOUT_MS = 30_000;
+const DRAFT_EXPORT_TIMEOUT_MS = 10 * 60_000;
+const SAFE_JOB_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const DRAFT_REQUEST_ID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+const VALID_DRAFT_TARGETS = new Set<string>(['jianying', 'capcut']);
+const SAFE_DRAFT_AUDIO_EXTS = new Set(['.wav', '.mp3', '.m4a', '.ogg', '.flac', '.aac']);
 const SAFE_LANGUAGE_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
 const STUDIO_SYNC_MTIME_SKEW_MS = 2000;
 const MAX_STUDIO_SOURCE_BYTES = 16 * 1024 * 1024;
@@ -768,6 +780,225 @@ function safeRmPath(absPath: string | null): void {
     rmSync(absPath, { recursive: true, force: true });
   } catch {
     // ignore cleanup errors
+  }
+}
+
+function isRegularNonSymlinkFile(absPath: string | null): boolean {
+  if (!absPath) return false;
+  try {
+    const st = lstatSync(absPath);
+    return !st.isSymbolicLink() && st.isFile() && st.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function writeFileAtomicNoSymlink(destAbs: string, content: string | Buffer): void {
+  if (existsSync(destAbs) && lstatSync(destAbs).isSymbolicLink()) {
+    throw new Error('refusing to overwrite symlink');
+  }
+  const tmpAbs = `${destAbs}.${randomUUID().slice(0, 8)}.tmp`;
+  try {
+    writeFileSync(tmpAbs, content);
+    renameSync(tmpAbs, destAbs);
+  } catch (err) {
+    safeRmPath(tmpAbs);
+    throw err;
+  }
+}
+
+function readReferencedProjectFiles(workDir: string): Set<string> {
+  const out = new Set<string>();
+  const videoJsonAbs = resolveInside(workDir, 'project/video.json');
+  if (!videoJsonAbs || !isRegularNonSymlinkFile(videoJsonAbs)) return out;
+  try {
+    if (statSync(videoJsonAbs).size > MAX_STUDIO_SOURCE_BYTES) return out;
+    const parsed = JSON.parse(readFileSync(videoJsonAbs, 'utf8')) as { materials?: Array<{ file?: unknown }> };
+    for (const mat of parsed.materials ?? []) {
+      if (typeof mat?.file === 'string' && mat.file.trim()) {
+        out.add(mat.file.trim().replace(/\\/g, '/').replace(/^\.\//, ''));
+      }
+    }
+  } catch {
+    // ignore unreadable project manifest when only building companion hints
+  }
+  return out;
+}
+
+function attachDraftCompanions(
+  job: JobRecord,
+  db: WorkbenchDb,
+  cliResult: { directory: string; root: string; receiptId: string; target: DraftExportTarget },
+  requestId: string,
+): DraftExportResult['companions'] | undefined {
+  const items: DraftCompanionItem[] = [];
+  const referenced = readReferencedProjectFiles(job.workDir);
+  const projectDir = resolveInside(job.workDir, 'project');
+  const voiceAsset = db.getAssetByRole(job.id, 'voice_track');
+  const voiceAbs = voiceAsset ? resolveInside(job.workDir, voiceAsset.relPath) : null;
+  const validVoice = Boolean(voiceAsset && isRegularNonSymlinkFile(voiceAbs));
+
+  const audioMode = job.recipe?.audioMix.mode ?? 'keep_original';
+  const separationEnabled = audioMode === 'replace_voice_keep_bgm' && job.recipe?.audioMix.separationEngine !== 'off';
+  const customBgmId = job.recipe?.audioMix.customBgmAssetId;
+  const usesCustomBgm = audioMode === 'custom_bgm' || (audioMode === 'full_narration_replace' && Boolean(customBgmId));
+  const separatedAsset = separationEnabled ? db.getAssetByRole(job.id, 'separated_bgm') : null;
+  const customBgmAsset = usesCustomBgm && customBgmId
+    ? (job.assets ?? []).find((a) => a.id === customBgmId && a.role === 'bgm_audio')
+    : undefined;
+  const bgmCandidate: { relPath: string; source: 'separated' | 'custom_bgm' } | null = (() => {
+    if (separationEnabled) {
+      if (separatedAsset && isRegularNonSymlinkFile(resolveInside(job.workDir, separatedAsset.relPath))) {
+        return { relPath: separatedAsset.relPath, source: 'separated' };
+      }
+      if (isRegularNonSymlinkFile(resolveInside(job.workDir, 'inputs/bgm.wav'))) {
+        return { relPath: 'inputs/bgm.wav', source: 'separated' };
+      }
+    }
+    if (usesCustomBgm && customBgmAsset && isRegularNonSymlinkFile(resolveInside(job.workDir, customBgmAsset.relPath))) {
+      return { relPath: customBgmAsset.relPath, source: 'custom_bgm' };
+    }
+    return null;
+  })();
+  const expectsBgmCompanion = separationEnabled || usesCustomBgm;
+
+  const ctaTailSec = job.result?.ctaTailSec ?? job.result?.quality?.basis?.ctaTailSec ?? 0;
+  const ctaCfg = job.recipe?.captionErase.endCardCta;
+  const hasCta = ctaTailSec > 0 || Boolean(ctaCfg?.enabled);
+  if (!validVoice && !bgmCandidate && !expectsBgmCompanion && !hasCta) {
+    return undefined;
+  }
+
+  let extrasDirAbs: string | null = null;
+  if (isAbsolute(cliResult.root) && isAbsolute(cliResult.directory)) {
+    const rootReal = resolveCanonicalPath(cliResult.root);
+    const dirReal = resolveCanonicalPath(cliResult.directory);
+    if (
+      rootReal &&
+      dirReal &&
+      isRelInside(relative(rootReal, dirReal)) &&
+      basename(cliResult.directory).toLowerCase() === `popost-${requestId.toLowerCase()}`
+    ) {
+      try {
+        const dirStat = lstatSync(cliResult.directory);
+        const markerAbs = join(dirReal, '.popost-export.json');
+        if (!dirStat.isSymbolicLink() && dirStat.isDirectory() && isRegularNonSymlinkFile(markerAbs)) {
+          const marker = JSON.parse(readFileSync(markerAbs, 'utf8')) as { receiptId?: unknown; target?: unknown };
+          if (
+            typeof marker.receiptId === 'string' &&
+            marker.receiptId.toLowerCase() === requestId.toLowerCase() &&
+            marker.target === cliResult.target
+          ) {
+            const candidateExtras = join(dirReal, 'extras');
+            mkdirSync(candidateExtras, { recursive: true });
+            const exStat = lstatSync(candidateExtras);
+            if (!exStat.isSymbolicLink() && exStat.isDirectory()) extrasDirAbs = candidateExtras;
+          }
+        }
+      } catch {
+        extrasDirAbs = null;
+      }
+    }
+  }
+
+  const copyCompanion = (srcAbs: string, baseName: string): string | undefined => {
+    if (!extrasDirAbs) return undefined;
+    const rawExt = extname(srcAbs).toLowerCase();
+    const fileName = `${baseName}${SAFE_DRAFT_AUDIO_EXTS.has(rawExt) ? rawExt : '.wav'}`;
+    const destAbs = join(extrasDirAbs, fileName);
+    try {
+      if (existsSync(destAbs) && lstatSync(destAbs).isSymbolicLink()) return undefined;
+      const tmpAbs = `${destAbs}.${randomUUID().slice(0, 8)}.tmp`;
+      try {
+        copyFileSync(srcAbs, tmpAbs);
+        renameSync(tmpAbs, destAbs);
+      } catch (err) {
+        safeRmPath(tmpAbs);
+        throw err;
+      }
+      return `extras/${fileName}`;
+    } catch {
+      return undefined;
+    }
+  };
+
+  if (voiceAsset && voiceAbs && validVoice) {
+    const projectRel = projectDir ? relative(projectDir, voiceAbs).replace(/\\/g, '/') : '';
+    const includedInDraft = Boolean(projectRel && !projectRel.startsWith('..') && referenced.has(projectRel));
+    const copiedRelPath = copyCompanion(voiceAbs, 'voice-track');
+    items.push({
+      kind: 'voice_track',
+      label: '独立克隆人声轨',
+      sourceRelPath: voiceAsset.relPath,
+      ...(copiedRelPath ? { copiedRelPath } : {}),
+      includedInDraft,
+      note: copiedRelPath
+        ? includedInDraft
+          ? `已写入草稿音频轨，并另存副本 ${copiedRelPath} 便于单独调音；原工程与 final.mp4 未改动。`
+          : `原 video.json 未包含此独立配音轨，已拷入 ${copiedRelPath} 供拖入轨道使用；原工程与 final.mp4 未改动。`
+        : includedInDraft
+          ? '已写入草稿音频轨（附属副本未拷入，原工程与 final.mp4 未改动）。'
+          : '检测到独立配音轨，但未能拷入草稿目录（请手动从任务目录导入，原成片未改动）。',
+    });
+  }
+
+  if (bgmCandidate) {
+    const bgmAbs = resolveInside(job.workDir, bgmCandidate.relPath)!;
+    const isCustom = bgmCandidate.source === 'custom_bgm';
+    const copiedRelPath = copyCompanion(bgmAbs, isCustom ? 'custom-bgm' : 'separated-bgm');
+    const gainDb = job.result?.audioMixReport?.bgmGainDb ?? job.recipe?.audioMix.bgmGainDb;
+    const gainHint = typeof gainDb === 'number' && Number.isFinite(gainDb) ? `，建议增益 ${gainDb}dB` : '';
+    items.push({
+      kind: 'separated_bgm',
+      label: isCustom ? '自定义 BGM 音轨' : '分离背景音乐轨 (BGM)',
+      sourceRelPath: bgmCandidate.relPath,
+      ...(copiedRelPath ? { copiedRelPath } : {}),
+      includedInDraft: false,
+      note: copiedRelPath
+        ? `后处理混音不在 video.json 工程轨内，已拷入 ${copiedRelPath}${gainHint}，可拖入剪映/CapCut 背景音乐轨；原成片 final.mp4 未改动。`
+        : `检测到独立 BGM（${bgmCandidate.relPath}），但未能拷入草稿目录；原成片 final.mp4 未改动。`,
+    });
+  } else if (expectsBgmCompanion) {
+    items.push({
+      kind: 'separated_bgm',
+      label: usesCustomBgm ? '自定义 BGM 音轨' : '背景音乐轨 (BGM)',
+      includedInDraft: false,
+      note: usesCustomBgm
+        ? '当前任务配置了自定义 BGM，但未找到可拷入的音频文件；草稿仅含工程音轨，原成片 final.mp4 未改动。'
+        : '当前任务配置了分离背景音乐模式，但未找到可拷入的独立 BGM 文件；草稿仅含工程音轨，原成片 final.mp4 未改动。',
+    });
+  }
+
+  if (hasCta) {
+    const ctaTitle = ctaCfg?.title?.trim() ? `（${ctaCfg.title.trim()}）` : '';
+    items.push({
+      kind: 'end_card_cta',
+      label: '品牌尾帧 CTA 卡片',
+      includedInDraft: false,
+      note: ctaTailSec > 0
+        ? `成片 final.mp4 末尾已编码拼接 ${ctaTailSec}s 品牌尾帧 CTA${ctaTitle}；该尾卡不在 video.json 时间轴内，请在剪映/CapCut 中按需补齐片尾或截取 final.mp4 尾段，原片未改动。`
+        : `当前任务启用了品牌尾帧 CTA${ctaTitle}，但草稿工程 video.json 不含后置拼接尾卡，请在剪映/CapCut 中按需补齐，原片未改动。`,
+    });
+  }
+
+  if (!extrasDirAbs) return { items };
+  const manifestRelPath = 'extras/popost-companions.json';
+  const readmeRelPath = 'extras/README-popost.txt';
+  try {
+    writeFileAtomicNoSymlink(
+      join(extrasDirAbs, 'popost-companions.json'),
+      JSON.stringify({ version: 1, receiptId: cliResult.receiptId, target: cliResult.target, items }, null, 2) + '\n',
+    );
+    const readmeLines = [
+      'Popost 导出草稿附属说明（原工程 video.json 与成片 final.mp4 均保持只读未改动）',
+      '',
+      ...items.map((item, idx) => `${idx + 1}. [${item.label}] ${item.note}`),
+      '',
+    ];
+    writeFileAtomicNoSymlink(join(extrasDirAbs, 'README-popost.txt'), readmeLines.join('\n'));
+    return { dirRelPath: 'extras', manifestRelPath, readmeRelPath, items };
+  } catch {
+    return { items };
   }
 }
 
@@ -2254,6 +2485,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
       if (jobMatch) {
         const jobId = safeDecode(jobMatch[1] ?? '');
         const sub = jobMatch[2] ?? '';
+        if ((sub === 'draft-targets' || sub === 'draft-export') && !SAFE_JOB_ID_RE.test(jobId)) {
+          throw new HttpError(400, 'Invalid jobId');
+        }
         if (deletingJobs.has(jobId)) {
           sendJson(res, 404, { error: 'Job not found' });
           return;
@@ -3310,6 +3544,142 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
         if (method === 'DELETE' && sub === 'studio') {
           await deps.studioPool.closeJobAndWait(jobId);
           sendJson(res, 200, { ok: true });
+          return;
+        }
+
+        if (method === 'GET' && sub === 'draft-targets') {
+          const resolved = deps.configStore.getResolved();
+          if (!existsSync(resolved.tools.cliPath)) {
+            sendJson(res, 400, { error: 'Popost CLI 尚未构建，请先在仓库根目录运行 npm run build:skill' });
+            return;
+          }
+          const reqController = new AbortController();
+          const onClose = () => {
+            if (!res.writableEnded) reqController.abort();
+          };
+          res.once('close', onClose);
+          try {
+            const timeoutSignal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
+            const signal = AbortSignal.any([reqController.signal, timeoutSignal]);
+            const cliRun = await createBoundedProbeRunner(signal, PROBE_TIMEOUT_MS, {
+              POPOST_FFMPEG: resolved.tools.ffmpegBin,
+              POPOST_HOME: join(job.workDir, '.popost-home'),
+            })(process.execPath, [resolved.tools.cliPath, 'video', 'draft', 'targets']);
+            if (reqController.signal.aborted) return;
+            if (timeoutSignal.aborted) throw new HttpError(504, '检测剪映 / CapCut 超时，请重试');
+            const parsed = parseLastJsonObject<{ ok?: boolean; applications?: DraftTargetInfo[]; error?: string }>(cliRun.stdout);
+            if (cliRun.code !== 0 || parsed?.ok !== true || !Array.isArray(parsed.applications)) {
+              const msg = (typeof parsed?.error === 'string' && parsed.error.trim()) || cliRun.stderr.trim() || '检测剪映 / CapCut 失败';
+              throw new HttpError(cliRun.code === 2 ? 400 : 500, msg);
+            }
+            sendJson(res, 200, { applications: parsed.applications });
+          } finally {
+            res.removeListener('close', onClose);
+          }
+          return;
+        }
+
+        if (method === 'POST' && sub === 'draft-export') {
+          await withJobOp(jobId, async (op) => {
+            const body = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
+            const rawTarget = typeof body.target === 'string' ? body.target : '';
+            if (!VALID_DRAFT_TARGETS.has(rawTarget)) {
+              throw new HttpError(400, 'Invalid target (expected jianying or capcut)');
+            }
+            const target = rawTarget as DraftExportTarget;
+            const requestId = typeof body.requestId === 'string' ? body.requestId.trim() : '';
+            if (!DRAFT_REQUEST_ID_RE.test(requestId)) {
+              throw new HttpError(400, 'Invalid requestId (expected UUID)');
+            }
+            if (body.open !== undefined && typeof body.open !== 'boolean') {
+              throw new HttpError(400, 'open must be a boolean');
+            }
+            const open = body.open === true;
+            const currentJob = requireLiveEditableJob(jobId, op);
+            const resolved = deps.configStore.getResolved();
+            if (!existsSync(resolved.tools.cliPath)) {
+              sendJson(res, 400, { error: 'Popost CLI 尚未构建，请先在仓库根目录运行 npm run build:skill' });
+              return;
+            }
+            const projectDir = resolveInside(currentJob.workDir, 'project');
+            const videoJsonAbs = resolveInside(currentJob.workDir, 'project/video.json');
+            if (!projectDir || !isRegularNonSymlinkFile(videoJsonAbs)) {
+              sendJson(res, 400, { error: '该任务尚未生成 video.json，请先完成渲染后再导出剪映 / CapCut 草稿' });
+              return;
+            }
+            const timeoutSignal = AbortSignal.timeout(DRAFT_EXPORT_TIMEOUT_MS);
+            const exportSignal = AbortSignal.any([op.signal, timeoutSignal]);
+            const argv = [
+              resolved.tools.cliPath,
+              'video',
+              'draft',
+              'export',
+              projectDir,
+              '--target',
+              target,
+              '--request-id',
+              requestId,
+              ...(open ? ['--open'] : []),
+            ];
+            let cliRun: Awaited<ReturnType<ChildRunner>>;
+            try {
+              cliRun = await defaultChildRunner(process.execPath, argv, {
+                cwd: currentJob.workDir,
+                env: {
+                  ...stripApiSecrets(process.env, { includePopostHome: true }),
+                  POPOST_FFMPEG: resolved.tools.ffmpegBin,
+                  POPOST_HOME: join(currentJob.workDir, '.popost-home'),
+                },
+                signal: exportSignal,
+                redact: resolved.apiKey,
+              });
+            } catch (err) {
+              if (op.signal.aborted) throw new HttpError(409, '任务操作已取消');
+              if (timeoutSignal.aborted) throw new HttpError(504, '导出剪映 / CapCut 草稿超时，请重试或检查目标软件状态');
+              throw err;
+            }
+            if (op.signal.aborted) throw new HttpError(409, '任务操作已取消');
+            if (timeoutSignal.aborted) throw new HttpError(504, '导出剪映 / CapCut 草稿超时，请重试或检查目标软件状态');
+            const parsed = parseLastJsonObject<Partial<DraftExportResult> & { ok?: boolean; error?: string }>(cliRun.stdout);
+            if (
+              cliRun.code !== 0 ||
+              parsed?.ok !== true ||
+              typeof parsed.directory !== 'string' ||
+              typeof parsed.root !== 'string' ||
+              typeof parsed.receiptId !== 'string'
+            ) {
+              const msg = (typeof parsed?.error === 'string' && parsed.error.trim()) || cliRun.stderr.trim() || '导出剪映 / CapCut 草稿失败';
+              throw new HttpError(cliRun.code === 2 ? 400 : 500, msg);
+            }
+            if (parsed.receiptId.toLowerCase() !== requestId.toLowerCase() || parsed.target !== target) {
+              throw new HttpError(500, '导出结果回执与请求参数不一致');
+            }
+            const latestJob = requireLiveEditableJob(jobId, op);
+            const companions = attachDraftCompanions(
+              latestJob,
+              deps.db,
+              { directory: parsed.directory, root: parsed.root, receiptId: parsed.receiptId, target },
+              requestId,
+            );
+            const payload: DraftExportResult = {
+              version: 1,
+              receiptId: parsed.receiptId,
+              target,
+              directory: parsed.directory,
+              root: parsed.root,
+              name: typeof parsed.name === 'string' ? parsed.name : basename(parsed.directory),
+              sourceHash: typeof parsed.sourceHash === 'string' ? parsed.sourceHash : '',
+              clips: typeof parsed.clips === 'number' ? parsed.clips : 0,
+              audio: typeof parsed.audio === 'number' ? parsed.audio : 0,
+              captions: typeof parsed.captions === 'number' ? parsed.captions : 0,
+              productLabel: typeof parsed.productLabel === 'string' ? parsed.productLabel : (target === 'jianying' ? '剪映专业版' : 'CapCut'),
+              productRunning: Boolean(parsed.productRunning),
+              canOpen: Boolean(parsed.canOpen),
+              ...(parsed.open ? { open: parsed.open } : {}),
+              ...(companions ? { companions } : {}),
+            };
+            sendJson(res, 200, payload);
+          });
           return;
         }
 

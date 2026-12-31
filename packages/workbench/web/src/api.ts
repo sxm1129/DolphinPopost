@@ -2,6 +2,9 @@ import type { ReplicationRecipe, ScenarioPreset } from '../../shared/recipe.ts';
 import type {
   AnchorStrategy,
   VisionConsent,
+  DraftExportResult,
+  DraftExportTarget,
+  DraftTargetInfo,
   EditPreflight,
   EditTarget,
   EditBox,
@@ -427,6 +430,24 @@ export const api = {
 
   syncStudioExport: (jobId: string) =>
     requestJson<{ job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}/studio/sync`, { method: 'POST' }),
+
+  getDraftTargets: (jobId: string) =>
+    requestJson<{ applications: DraftTargetInfo[] }>(
+      `/api/jobs/${encodeURIComponent(jobId)}/draft-targets`,
+    ),
+
+  exportNativeDraft: (
+    jobId: string,
+    body: { target: DraftExportTarget; requestId: string; open?: boolean },
+  ) =>
+    requestJson<DraftExportResult>(
+      `/api/jobs/${encodeURIComponent(jobId)}/draft-export`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+    ),
 
   deriveJob: (jobId: string, body: { preset: ScenarioPreset; title?: string }) =>
     requestJson<{ job: JobRecord; sourceSha256: string }>(`/api/jobs/${encodeURIComponent(jobId)}/derive`, {

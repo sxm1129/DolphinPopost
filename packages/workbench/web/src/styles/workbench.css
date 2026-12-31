@@ -1092,6 +1092,32 @@ textarea:focus-visible,
   overflow-wrap: anywhere;
 }
 
+.wb-draft-export-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wb-draft-export-result {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wb-draft-path {
+  display: block;
+  font-size: 11px;
+  word-break: break-all;
+  color: var(--text-1);
+}
+
+.wb-draft-companions {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--text-1);
+}
+
 .wb-preview-stage {
   flex: 1;
   padding: 14px;

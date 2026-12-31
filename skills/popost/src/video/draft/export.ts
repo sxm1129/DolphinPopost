@@ -51,7 +51,7 @@ const tempo = (speed: number): string => {
 };
 const cached = async (rt: Runtime, file: string, make: (temporary: string) => Promise<unknown>): Promise<void> => {
   if ((await rt.fs.stat(file))?.isFile) return;
-  const temporary = file + '.partial' + rt.path.extname(file);
+  const temporary = file + '.' + rt.randomUUID() + '.partial' + rt.path.extname(file);
   await rt.fs.mkdir(rt.path.dirname(file));
   try { await make(temporary); await rt.fs.rename(temporary, file); }
   finally { await rt.fs.rm(temporary); }
