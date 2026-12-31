@@ -233,6 +233,90 @@ describe('dual entry cards, metadata default video model & P2 UI regressions', (
     expect(container.textContent).toContain(`已连接并自动设为默认视频模型 ${defaultVid}`);
   });
 
+  it('auto-selects all 4 default model groups (isDefault priority + sole available fallback for llm/image/tts) on initial connect', async () => {
+    const initialCfg = makeConfig({ baseUrl: '', hasApiKey: false });
+    const savedInitial = makeConfig();
+    const expectedDefaults = {
+      llm: 'provider/llm-sole',
+      image: 'provider/img-default',
+      video: 'provider/video-default',
+      videoResolution: '720P' as const,
+      tts: 'provider/tts-default',
+    };
+    const savedWithAll = makeConfig({ defaults: expectedDefaults });
+    const catalog: GroupedModels = {
+      llm: ['provider/llm-sole'],
+      image: ['provider/img-other', 'provider/img-default'],
+      video: ['provider/video-other', 'provider/video-default'],
+      tts: ['provider/tts-default', 'provider/tts-other'],
+      all: [
+        'provider/llm-sole',
+        'provider/img-other',
+        'provider/img-default',
+        'provider/video-other',
+        'provider/video-default',
+        'provider/tts-default',
+        'provider/tts-other',
+      ],
+      meta: {
+        'provider/llm-sole': { available: true },
+        'provider/img-other': { available: true },
+        'provider/img-default': { available: true, isDefault: true },
+        'provider/video-other': { available: true },
+        'provider/video-default': { available: true, isDefault: true, supportedResolutions: ['720P', '1080P'] },
+        'provider/tts-default': { available: true, isDefault: true },
+        'provider/tts-other': { available: true },
+      },
+    };
+    const putPayloads: unknown[] = [];
+    let putCount = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === '/api/config' && init?.method === 'PUT') {
+          putPayloads.push(JSON.parse(String(init.body)));
+          putCount += 1;
+          return Response.json(putCount === 1 ? savedInitial : savedWithAll);
+        }
+        if (url === '/api/maas/models') return Response.json(catalog);
+        return Response.json({});
+      }),
+    );
+
+    const onSaved = vi.fn();
+    const onClose = vi.fn();
+    act(() =>
+      root.render(
+        createElement(SettingsDrawer, {
+          config: initialCfg,
+          models: EMPTY_MODELS,
+          onClose,
+          onSaved,
+        }),
+      ),
+    );
+    const urlInput = container.querySelector<HTMLInputElement>('#settings-base-url')!;
+    const keyInput = container.querySelector<HTMLInputElement>('#settings-api-key')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        urlInput,
+        'https://maas.example.test',
+      );
+      urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(keyInput, 'sk-new-key');
+      keyInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const saveBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '保存配置');
+    await act(async () => saveBtn!.click());
+
+    expect(putPayloads).toEqual([
+      { baseUrl: 'https://maas.example.test', apiKey: 'sk-new-key' },
+      { defaults: expectedDefaults },
+    ]);
+    expect(onSaved).toHaveBeenLastCalledWith(savedWithAll, catalog, 'connected', '');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('auto-binds platform-default video before analyze in Step1Inputs and falls back cleanly in DirectorStart', async () => {
     const defaultVid = 'provider/video-default';
     const catalog: GroupedModels = {

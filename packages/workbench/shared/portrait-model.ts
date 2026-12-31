@@ -18,6 +18,19 @@ export function defaultVideoModel(models: GroupedModels) {
   });
 }
 
+export function defaultGroupModel(
+  models: GroupedModels,
+  group: 'llm' | 'image' | 'video' | 'tts',
+): string | undefined {
+  if (group === 'video') return defaultVideoModel(models);
+  const candidates = models[group];
+  if (!candidates.length) return undefined;
+  const available = candidates.filter((id) => models.meta?.[id]?.available !== false);
+  const declared = available.find((id) => models.meta?.[id]?.isDefault === true);
+  if (declared) return declared;
+  return available.length === 1 ? available[0] : undefined;
+}
+
 export function resolveVideoModel(
   jobVideo: string | undefined,
   configDefaultVideo: string | undefined,

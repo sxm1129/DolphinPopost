@@ -1,6 +1,6 @@
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { BudgetSummary, GroupedModels, JobModels, ModelCapabilityMeta, WorkbenchPublicConfig } from '../../../shared/types.ts';
-import { defaultVideoModel, pickSupportedVideoResolution } from '../../../shared/portrait-model.ts';
+import { defaultGroupModel, defaultVideoModel, pickSupportedVideoResolution } from '../../../shared/portrait-model.ts';
 import {
   api,
   buildModelOptions,
@@ -361,7 +361,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onBudgetSumma
   const baselineDefaultsRef = useRef<JobModels>({ ...config.defaults });
   const baseUrlDirtyRef = useRef(false);
   const dirtyDefaultsRef = useRef<Set<keyof JobModels>>(new Set());
-  const videoExplicitlyClearedRef = useRef(false);
+  const explicitlyClearedRef = useRef<Set<keyof Omit<JobModels, 'videoResolution'>>>(new Set());
   const drawerRef = useRef<HTMLDivElement>(null);
   const keepEditingBtnRef = useRef<HTMLButtonElement>(null);
   const discardReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -548,7 +548,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onBudgetSumma
     try {
       const updated = await api.updateConfig({ clearApiKey: true });
       if (seq !== actionSeqRef.current) return;
-      videoExplicitlyClearedRef.current = false;
+      explicitlyClearedRef.current.clear();
       setConfirmClearKey(false);
       setConfirmDiscardClose(false);
       setApiKey('');
@@ -638,37 +638,54 @@ export function SettingsDrawer({ config, models, configLoadFailed, onBudgetSumma
             return;
           }
           if (originChanged) {
-            videoExplicitlyClearedRef.current = false;
+            explicitlyClearedRef.current.clear();
           }
-          const videoExplicitlyCleared =
-            videoExplicitlyClearedRef.current ||
-            (dirtyDefaults.video !== undefined && !dirtyDefaults.video.trim());
           let effectiveUpdated = updated;
           let autoSelectedVideo = '';
-          const allowAutoSelectVideo = configLoadFailed
+          const autoSelectedLabels: string[] = [];
+          const allowAutoSelect = configLoadFailed
             ? Boolean(patch.baseUrl || patch.apiKey)
             : !config?.baseUrl || !config?.hasApiKey || originChanged;
-          if (allowAutoSelectVideo && !videoExplicitlyCleared && !updated.defaults.video.trim()) {
-            const preferred = defaultVideoModel(nextModels);
-            if (preferred) {
-              const autoRes =
-                dirtyDefaults.videoResolution !== undefined
-                  ? updated.defaults.videoResolution
-                  : pickSupportedVideoResolution(nextModels.meta?.[preferred], updated.defaults.videoResolution);
+          if (allowAutoSelect) {
+            const autoPatch: Partial<JobModels> = {};
+            const groups: Array<{ key: keyof Omit<JobModels, 'videoResolution'>; label: string }> = [
+              { key: 'llm', label: 'LLM' },
+              { key: 'image', label: '生图' },
+              { key: 'video', label: '视频' },
+              { key: 'tts', label: 'TTS' },
+            ];
+            for (const { key, label } of groups) {
+              const explicitlyCleared =
+                explicitlyClearedRef.current.has(key) ||
+                (dirtyDefaults[key] !== undefined && !dirtyDefaults[key].trim());
+              if (explicitlyCleared || updated.defaults[key].trim()) continue;
+              const preferred = defaultGroupModel(nextModels, key);
+              if (!preferred) continue;
+              autoPatch[key] = preferred;
+              autoSelectedLabels.push(`${label} ${preferred}`);
+              if (key === 'video') {
+                autoSelectedVideo = preferred;
+                const autoRes =
+                  dirtyDefaults.videoResolution !== undefined
+                    ? updated.defaults.videoResolution
+                    : pickSupportedVideoResolution(nextModels.meta?.[preferred], updated.defaults.videoResolution);
+                if (autoRes !== updated.defaults.videoResolution) {
+                  autoPatch.videoResolution = autoRes;
+                }
+              }
+            }
+            if (Object.keys(autoPatch).length > 0) {
               const persisted = await api
-                .updateConfig({
-                  defaults: {
-                    video: preferred,
-                    ...(autoRes !== updated.defaults.videoResolution ? { videoResolution: autoRes } : {}),
-                  },
-                })
+                .updateConfig({ defaults: autoPatch })
                 .catch(() => null);
               if (seq !== actionSeqRef.current) return;
               if (persisted) {
                 effectiveUpdated = persisted;
-                autoSelectedVideo = preferred;
                 baselineDefaultsRef.current = { ...persisted.defaults };
                 setDefaults(persisted.defaults);
+              } else {
+                autoSelectedVideo = '';
+                autoSelectedLabels.length = 0;
               }
             }
           }
@@ -679,19 +696,25 @@ export function SettingsDrawer({ config, models, configLoadFailed, onBudgetSumma
             !effectiveUpdated.defaults.image.trim() ||
             !effectiveUpdated.defaults.video.trim() ||
             !effectiveUpdated.defaults.tts.trim();
+          const extraAutoLabels = autoSelectedLabels.filter((entry) => !entry.startsWith('视频 '));
+          const extraSummary = extraAutoLabels.length > 0 ? `，同时自动填入 ${extraAutoLabels.join('、')}` : '';
           if (missingDefault) {
             setNotice(
               autoSelectedVideo
-                ? `已连接并自动设为默认视频模型 ${autoSelectedVideo}，请补全其余默认模型后再保存`
-                : '已连接，请选择默认模型后再保存',
+                ? `已连接并自动设为默认视频模型 ${autoSelectedVideo}${extraSummary}，请补全其余默认模型后再保存`
+                : extraAutoLabels.length > 0
+                  ? `已连接并自动填入 ${extraAutoLabels.join('、')}，请补全其余默认模型后再保存`
+                  : '已连接，请选择默认模型后再保存',
             );
             return;
           }
           if (options.keepOpen) {
             setNotice(
               autoSelectedVideo
-                ? `已保存连接并刷新模型列表（共 ${nextModels.all.length} 个），自动设为默认视频模型 ${autoSelectedVideo}。`
-                : `已保存连接并刷新模型列表（共 ${nextModels.all.length} 个可用模型）。`,
+                ? `已保存连接并刷新模型列表（共 ${nextModels.all.length} 个），自动设为默认视频模型 ${autoSelectedVideo}${extraSummary}。`
+                : extraAutoLabels.length > 0
+                  ? `已保存连接并刷新模型列表（共 ${nextModels.all.length} 个），自动填入 ${extraAutoLabels.join('、')}。`
+                  : `已保存连接并刷新模型列表（共 ${nextModels.all.length} 个可用模型）。`,
             );
             return;
           }
@@ -809,28 +832,47 @@ export function SettingsDrawer({ config, models, configLoadFailed, onBudgetSumma
       }
       setCatalog(next);
       onSaved(effectiveCfg, next, 'connected', '');
-      const currentVideo = dirtyDefaultsRef.current.has('video')
-        ? defaults.video
-        : (effectiveCfg?.defaults.video ?? defaults.video);
-      const currentRes = dirtyDefaultsRef.current.has('videoResolution')
-        ? defaults.videoResolution
-        : (effectiveCfg?.defaults.videoResolution ?? defaults.videoResolution);
       const allowRefreshAutoSelect = Boolean(
         effectiveCfg && (!effectiveCfg.baseUrl || !effectiveCfg.hasApiKey),
       );
-      if (allowRefreshAutoSelect && !currentVideo.trim() && !dirtyDefaultsRef.current.has('video') && !videoExplicitlyClearedRef.current) {
-        const preferred = defaultVideoModel(next);
-        if (preferred) {
-          const nextRes = dirtyDefaultsRef.current.has('videoResolution')
-            ? currentRes
-            : pickSupportedVideoResolution(next.meta?.[preferred], currentRes);
-          dirtyDefaultsRef.current.add('video');
-          if (nextRes !== currentRes) {
-            dirtyDefaultsRef.current.add('videoResolution');
+      if (allowRefreshAutoSelect) {
+        const autoPatch: Partial<JobModels> = {};
+        const labels: string[] = [];
+        const groups: Array<{ key: keyof Omit<JobModels, 'videoResolution'>; label: string }> = [
+          { key: 'llm', label: 'LLM' },
+          { key: 'image', label: '生图' },
+          { key: 'video', label: '视频' },
+          { key: 'tts', label: 'TTS' },
+        ];
+        const currentRes = dirtyDefaultsRef.current.has('videoResolution')
+          ? defaults.videoResolution
+          : (effectiveCfg?.defaults.videoResolution ?? defaults.videoResolution);
+        for (const { key, label } of groups) {
+          const currentVal = dirtyDefaultsRef.current.has(key)
+            ? defaults[key]
+            : (effectiveCfg?.defaults[key] ?? defaults[key]);
+          if (currentVal.trim() || dirtyDefaultsRef.current.has(key) || explicitlyClearedRef.current.has(key)) {
+            continue;
           }
+          const preferred = defaultGroupModel(next, key);
+          if (!preferred) continue;
+          autoPatch[key] = preferred;
+          dirtyDefaultsRef.current.add(key);
+          labels.push(`${label} ${preferred}`);
+          if (key === 'video') {
+            const nextRes = dirtyDefaultsRef.current.has('videoResolution')
+              ? currentRes
+              : pickSupportedVideoResolution(next.meta?.[preferred], currentRes);
+            if (nextRes !== currentRes) {
+              autoPatch.videoResolution = nextRes;
+              dirtyDefaultsRef.current.add('videoResolution');
+            }
+          }
+        }
+        if (Object.keys(autoPatch).length > 0) {
           setDirtyDefaultsCount(dirtyDefaultsRef.current.size);
-          setDefaults((prev) => ({ ...prev, video: preferred, videoResolution: nextRes }));
-          setNotice(`已自动推荐默认视频模型 ${preferred}，点击「保存配置」后持久化生效。`);
+          setDefaults((prev) => ({ ...prev, ...autoPatch }));
+          setNotice(`已自动推荐默认模型（${labels.join('、')}），点击「保存配置」后持久化生效。`);
         }
       }
     } catch (e) {
@@ -856,8 +898,10 @@ export function SettingsDrawer({ config, models, configLoadFailed, onBudgetSumma
   };
 
   const updateDefaultField = (key: keyof Omit<JobModels, 'videoResolution'>, value: string) => {
-    if (key === 'video') {
-      videoExplicitlyClearedRef.current = !value.trim();
+    if (!value.trim()) {
+      explicitlyClearedRef.current.add(key);
+    } else {
+      explicitlyClearedRef.current.delete(key);
     }
     if (value === baselineDefaultsRef.current[key]) {
       dirtyDefaultsRef.current.delete(key);
