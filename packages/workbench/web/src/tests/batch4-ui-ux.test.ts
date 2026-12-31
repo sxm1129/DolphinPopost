@@ -1059,3 +1059,139 @@ it('[Batch 7b P1-13] Step1Inputs queues valid upload during savingRecipe, reject
     uploadSpy.mockRestore();
   }
 });
+
+it('[Batch 10b P2-12] Step1Inputs clears queued upload when job enters locked state so unlocking on failure never auto-uploads stale file', async () => {
+  const { api } = await import('../api.ts');
+  const { createRecipeForPreset } = await import('../../../shared/recipe.ts');
+  const recipe = createRecipeForPreset('overseas_dub');
+  recipe.captionErase.endCardCta = { enabled: true, title: '原标题', subtitle: '原副标', durationSec: 2 };
+  const draftJob = makeJob({
+    id: 'job-p2-12',
+    status: 'draft',
+    anchorStrategy: 'faithful_bg',
+    voiceMode: 'clone_narration',
+    recipe,
+    assets: [
+      {
+        id: 'v-existing',
+        jobId: 'job-p2-12',
+        role: 'ref_video',
+        filename: 'existing.mp4',
+        relPath: 'inputs/existing.mp4',
+        sizeBytes: 2048,
+        mime: 'video/mp4',
+        url: '/api/jobs/job-p2-12/files/inputs/existing.mp4',
+        createdAt: new Date().toISOString(),
+      },
+    ],
+  });
+
+  let currentJob = draftJob;
+  let resolvePatch!: () => void;
+  let patchCount = 0;
+  const renderStep1 = (jobProp: JobRecord) => {
+    currentJob = jobProp;
+    root.render(
+      createElement(
+        ConfirmDialogProvider,
+        null,
+        createElement(Step1Inputs, {
+          job: jobProp,
+          config: FALLBACK_CONFIG,
+          models: EMPTY_MODELS,
+          onJobUpdated: (next) => {
+            currentJob = next;
+          },
+          onError: vi.fn(),
+        }),
+      ),
+    );
+  };
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === 'PATCH') {
+        patchCount += 1;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { recipe?: typeof recipe };
+        return new Promise<Response>((resolve) => {
+          resolvePatch = () =>
+            resolve(
+              Response.json({
+                job: {
+                  ...currentJob,
+                  recipe: body.recipe ?? currentJob.recipe,
+                  updatedAt: '2026-12-31T01:00:00.000Z',
+                },
+              }),
+            );
+        });
+      }
+      return Promise.resolve(Response.json({ job: currentJob }));
+    }),
+  );
+
+  const uploadSpy = vi.spyOn(api, 'uploadAsset').mockImplementation(async (jobId, role, file) => ({
+    asset: {
+      id: `asset-${role}-${file.name}`,
+      jobId,
+      role,
+      filename: file.name,
+      relPath: `inputs/${file.name}`,
+      sizeBytes: file.size,
+      mime: file.type || 'application/octet-stream',
+      url: `/api/jobs/${jobId}/files/inputs/${file.name}`,
+      createdAt: new Date().toISOString(),
+    },
+    durationSec: null,
+    job: currentJob,
+  }));
+
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  const flushMicrotasks = async () => {
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+  };
+
+  try {
+    act(() => renderStep1(draftJob));
+    const titleInput = container.querySelector<HTMLInputElement>('input[name="endCardCtaTitle"]')!;
+    const videoInput = container.querySelector<HTMLInputElement>('#step1-upload-video')!;
+    const staleVideo = new File(['video-bytes'], 'stale-replace.mp4', { type: 'video/mp4' });
+
+    // Queue a valid video upload while savingRecipe is in flight
+    await act(async () => {
+      setter.call(titleInput, '保存中标题');
+      titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+      titleInput.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      Object.defineProperty(videoInput, 'files', { value: [staleVideo], configurable: true });
+      videoInput.dispatchEvent(new Event('change', { bubbles: true }));
+      await flushMicrotasks();
+    });
+    expect(patchCount).toBe(1);
+    expect(uploadSpy).not.toHaveBeenCalled();
+
+    // Job transitions to locked state (analyzing) before recipe save resolves
+    await act(async () => {
+      renderStep1({ ...draftJob, status: 'analyzing', stage: 'describe' });
+      await flushMicrotasks();
+    });
+    expect(uploadSpy).not.toHaveBeenCalled();
+
+    // Recipe save resolves while locked
+    await act(async () => {
+      resolvePatch();
+      await flushMicrotasks();
+    });
+    expect(uploadSpy).not.toHaveBeenCalled();
+
+    // Job fails and unlocks (isLocked: true -> false, no plan/deliverables): stale queued video must NOT auto-upload
+    await act(async () => {
+      renderStep1({ ...draftJob, status: 'failed', stage: 'describe', errorMessage: '拆解失败' });
+      await flushMicrotasks();
+    });
+    expect(uploadSpy).not.toHaveBeenCalled();
+  } finally {
+    uploadSpy.mockRestore();
+  }
+});

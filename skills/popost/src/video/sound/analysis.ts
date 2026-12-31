@@ -106,7 +106,13 @@ export const runAnalysis = async (rt: Runtime, sound: HeardSound, wallet: Wallet
     jobId = job.id;
     let done: SoundAnalysis, charged = 0, settled = true;
     if (job.state === 'ready') done = await readSoundAnalysis(rt, job.id);
-    else if (job.state === 'running') done = await untilDone(rt, { id: job.id, state: 'running', seconds: sound.seconds, chargedCredits: 0, failure: null, result: null }, remember);
+    else if (job.state === 'running') {
+      // Reusing an existing job holds no reservation: this command charges 0 credits even if polls report the original charge.
+      reportedCharged = 0;
+      done = await untilDone(rt, { id: job.id, state: 'running', seconds: sound.seconds, chargedCredits: 0, failure: null, result: null }, (j) => {
+        if (j.id) jobId = j.id;
+      });
+    }
     else {
       const reserved = await quoteSoundAnalysis(rt, sound.seconds);
       const maxCredits = wallet.left;

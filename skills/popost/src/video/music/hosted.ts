@@ -93,6 +93,8 @@ interface Receipt {
   /** The job that was paid for, once the platform has answered it. */
   id?: string;
   chargedCredits?: number;
+  /** Set when a pending/running order returned without chargedCredits (normalized to 0), so pickup reports the final charge once. */
+  chargeUnrecorded?: true;
   audioSha256?: string;
   /** Jobs of this order that failed (each refunded), in order. */
   failed: string[];
@@ -181,7 +183,7 @@ const receiptOf = async (rt: Runtime, o: MusicOrder): Promise<Receipt> => {
     const kept = JSON.parse(await rt.fs.readText(receiptFile(o.out))) as Partial<Receipt> | null;
     if (!kept || kept.operationKey !== operationKey) return fresh;
     const number = (k: 'chargedCredits' | 'ordered' | 'fileSeconds') => (typeof kept[k] === 'number' ? { [k]: kept[k] } : {});
-    return { ...fresh, ...(typeof kept.id === 'string' ? { id: kept.id } : {}), ...number('chargedCredits'), ...(typeof kept.audioSha256 === 'string' ? { audioSha256: kept.audioSha256 } : {}), ...(typeof kept.agreed === 'string' ? { agreed: kept.agreed } : {}), ...number('ordered'), ...number('fileSeconds'), failed: Array.isArray(kept.failed) ? kept.failed.filter((f): f is string => typeof f === 'string') : [] };
+    return { ...fresh, ...(typeof kept.id === 'string' ? { id: kept.id } : {}), ...number('chargedCredits'), ...(kept.chargeUnrecorded === true ? { chargeUnrecorded: true as const } : {}), ...(typeof kept.audioSha256 === 'string' ? { audioSha256: kept.audioSha256 } : {}), ...(typeof kept.agreed === 'string' ? { agreed: kept.agreed } : {}), ...number('ordered'), ...number('fileSeconds'), failed: Array.isArray(kept.failed) ? kept.failed.filter((f): f is string => typeof f === 'string') : [] };
   } catch {
     return fresh;
   }
@@ -331,7 +333,8 @@ const written = async (rt: Runtime, o: MusicOrder, receipt: Receipt, job: Music)
   const track = await fitTrack(rt, o.out, o.fit ?? o.seconds);
   const audioSha256 = track ? sha256(await rt.fs.readFile(o.out)) : downloaded;
   const length = await lengthOf(rt, o);
-  await keep(rt, o.out, { ...receipt, id: job.id, chargedCredits: job.chargedCredits, audioSha256, ...(length.seconds !== null ? { fileSeconds: length.seconds } : {}), ...(track ? { track: { ...track, sha256: downloaded } } : {}) });
+  const { chargeUnrecorded: _cleared, ...recorded } = receipt;
+  await keep(rt, o.out, { ...recorded, id: job.id, chargedCredits: job.chargedCredits, audioSha256, ...(length.seconds !== null ? { fileSeconds: length.seconds } : {}), ...(track ? { track: { ...track, sha256: downloaded } } : {}) });
   return { ...length, ...(track ? { track } : {}) };
 };
 
@@ -341,7 +344,8 @@ const ordered = async (rt: Runtime, o: MusicOrder, receipt: Receipt, wallet: Wal
   wallet.check(order.quote.credits, 'Making ' + o.seconds + ' s of music with popost.ai');
   const job = await asked(rt, o, receipt, order.seconds, wallet.left);
   if (job.state === 'failed') return { job, receipt, quoted: order.quote.credits };
-  const sent: Receipt = { ...receipt, id: job.id, ...(o.agreed ? { agreed: o.agreed } : {}), ...(order.seconds !== o.seconds ? { ordered: order.seconds } : {}) };
+  const unrecorded = (job.state === 'pending' || job.state === 'running') && job.chargedCredits === 0;
+  const sent: Receipt = { ...receipt, id: job.id, ...(unrecorded ? { chargeUnrecorded: true as const } : {}), ...(o.agreed ? { agreed: o.agreed } : {}), ...(order.seconds !== o.seconds ? { ordered: order.seconds } : {}) };
   await keep(rt, o.out, sent);
   return { job, receipt: sent, quoted: order.quote.credits };
 };
@@ -378,6 +382,6 @@ export const makeMusic = async (rt: Runtime, o: MusicOrder, wallet: Wallet): Pro
     held = job.chargedCredits;
   }
   const made = await written(rt, o, receipt, job);
-  if (paidBefore) return { ...made, chargedCredits: 0, kept: true };
+  if (paidBefore) return { ...made, chargedCredits: kept.chargeUnrecorded === true && job.state === 'ready' ? job.chargedCredits : 0, kept: true };
   return { ...made, chargedCredits: held };
 };

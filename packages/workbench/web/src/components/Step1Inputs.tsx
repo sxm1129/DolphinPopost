@@ -493,10 +493,13 @@ export function Step1Inputs({
   handleUploadLatestRef.current = handleUpload;
 
   const flushPendingUpload = useCallback(() => {
+    if (isLockedRef.current) {
+      pendingUploadRef.current = null;
+      return;
+    }
     if (
       !mountedRef.current ||
       uploadingRef.current ||
-      isLockedRef.current ||
       cloningRef.current ||
       startingRef.current ||
       switchingModeRef.current ||
@@ -946,7 +949,7 @@ export function Step1Inputs({
       } finally {
         pendingRecipeSaveCountRef.current = Math.max(0, pendingRecipeSaveCountRef.current - 1);
         savingRecipeRef.current = pendingRecipeSaveCountRef.current > 0;
-        if (!savingRecipeRef.current && !savingRecipeStateRef.current) {
+        if (isLockedRef.current || (!savingRecipeRef.current && !savingRecipeStateRef.current)) {
           flushPendingUpload();
         }
       }

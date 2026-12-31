@@ -478,4 +478,55 @@ describe('pending music jobs', () => {
     expect(failWallet.spent).toBe(0);
     expect(failCase.platform.account.charged).toBe(0);
   });
+
+  it('[Batch10b] reports final chargedCredits once on pickup when deferred-billing --no-wait omitted chargedCredits', async () => {
+    const order = { prompt: PROMPT, seconds: 30, vocals: false, out: OUT, asked: 'make me some music', agreed: 'yes, go ahead' };
+    const { rt, platform, posts } = setup({ startState: 'pending', pendingReads: 1, musicReads: 2, omitPendingCredits: true });
+    const firstWallet = new Wallet(60);
+    const first = await makeMusic(rt, { ...order, noWait: true }, firstWallet);
+    expect(first).toEqual({ seconds: null, chargedCredits: 0, pending: true, job: 'm-1' });
+    expect(firstWallet.spent).toBe(54);
+    const sentReceipt = JSON.parse(await rt.fs.readText(OUT + '.music.json')) as Record<string, unknown>;
+    expect(sentReceipt.chargeUnrecorded).toBe(true);
+    expect(sentReceipt.chargedCredits).toBeUndefined();
+
+    // Pickup while still pending does not charge Wallet(0), returns 0, and preserves chargeUnrecorded.
+    const stillWallet = new Wallet(0);
+    const still = await makeMusic(rt, { ...order, noWait: true }, stillWallet);
+    expect(still).toEqual({ seconds: null, chargedCredits: 0, pending: true, job: 'm-1' });
+    expect(stillWallet.spent).toBe(0);
+    expect((JSON.parse(await rt.fs.readText(OUT + '.music.json')) as Record<string, unknown>).chargeUnrecorded).toBe(true);
+
+    // Pickup until ready does not charge Wallet(0), returns chargedCredits: 54 with kept: true, and clears chargeUnrecorded.
+    const pickupWallet = new Wallet(0);
+    const picked = await makeMusic(rt, order, pickupWallet);
+    expect(picked).toMatchObject({ seconds: 30, chargedCredits: 54, kept: true });
+    expect(pickupWallet.spent).toBe(0);
+    const finalReceipt = JSON.parse(await rt.fs.readText(OUT + '.music.json')) as Record<string, unknown>;
+    expect(finalReceipt.chargedCredits).toBe(54);
+    expect(finalReceipt.chargeUnrecorded).toBeUndefined();
+
+    // 3rd run (file in place and re-download after removal) reports 0.
+    expect(await makeMusic(rt, order, new Wallet(0))).toMatchObject({ seconds: 30, chargedCredits: 0, kept: true });
+    await rt.fs.rm(OUT);
+    expect(await makeMusic(rt, order, new Wallet(0))).toMatchObject({ seconds: 30, chargedCredits: 0, kept: true });
+    expect(posts()).toHaveLength(1);
+    expect(platform.account.charged).toBe(54);
+
+    // Legacy receipt lacking chargeUnrecorded keeps returning 0 on pickup.
+    const legacy = setup({ startState: 'pending', pendingReads: 1, musicReads: 1, omitPendingCredits: true });
+    await makeMusic(legacy.rt, { ...order, noWait: true }, new Wallet(60));
+    const legacyReceipt = JSON.parse(await legacy.rt.fs.readText(OUT + '.music.json')) as Record<string, unknown>;
+    delete legacyReceipt.chargeUnrecorded;
+    await legacy.rt.fs.writeFile(OUT + '.music.json', JSON.stringify(legacyReceipt));
+    expect(await makeMusic(legacy.rt, order, new Wallet(0))).toMatchObject({ seconds: 30, chargedCredits: 0, kept: true });
+
+    // Failed pickup resets receipt without chargeUnrecorded.
+    const fail = setup({ startState: 'pending', pendingReads: 1, musicReads: 1, musicFailures: ['unavailable'], omitPendingCredits: true });
+    await makeMusic(fail.rt, { ...order, noWait: true }, new Wallet(60));
+    await expect(makeMusic(fail.rt, order, new Wallet(0))).rejects.toThrow(/could not make the music/);
+    const failReceipt = JSON.parse(await fail.rt.fs.readText(OUT + '.music.json')) as Record<string, unknown>;
+    expect(failReceipt.chargeUnrecorded).toBeUndefined();
+    expect(failReceipt.failed).toEqual(['m-1']);
+  });
 });

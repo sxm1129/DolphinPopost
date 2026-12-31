@@ -61,6 +61,8 @@ interface Receipt {
   /** The job that was paid for, once the platform has run it. */
   id?: string;
   chargedCredits?: number;
+  /** Set when a pending/running job returned without chargedCredits (normalized to 0), so pickup reports the final charge once. */
+  chargeUnrecorded?: true;
   videoSha256?: string;
   width?: number;
   height?: number;
@@ -115,7 +117,7 @@ const receiptOf = async (rt: Runtime, o: UpscaleOrder, source: Source): Promise<
     const kept = JSON.parse(await rt.fs.readText(receiptFile(o.out))) as Partial<Receipt> | null;
     if (!kept || kept.operationKey !== operationKey) return fresh;
     const number = (k: 'chargedCredits' | 'width' | 'height') => (isCount(kept[k]) ? { [k]: kept[k] } : {});
-    return { ...fresh, ...(typeof kept.id === 'string' ? { id: kept.id } : {}), ...number('chargedCredits'), ...number('width'), ...number('height'), ...(typeof kept.videoSha256 === 'string' ? { videoSha256: kept.videoSha256 } : {}), failed: Array.isArray(kept.failed) ? kept.failed.filter((f): f is string => typeof f === 'string') : [] };
+    return { ...fresh, ...(typeof kept.id === 'string' ? { id: kept.id } : {}), ...number('chargedCredits'), ...(kept.chargeUnrecorded === true ? { chargeUnrecorded: true as const } : {}), ...number('width'), ...number('height'), ...(typeof kept.videoSha256 === 'string' ? { videoSha256: kept.videoSha256 } : {}), failed: Array.isArray(kept.failed) ? kept.failed.filter((f): f is string => typeof f === 'string') : [] };
   } catch {
     return fresh;
   }
@@ -220,7 +222,8 @@ const written = async (rt: Runtime, o: UpscaleOrder, receipt: Receipt, job: Vide
   await rt.fs.mkdir(rt.path.dirname(o.out));
   await rt.fs.writeFile(o.out, bytes);
   const size = await probe(rt, o.out).then((p) => ({ width: p.width, height: p.height }), () => ({ width: job.width, height: job.height }));
-  await keep(rt, o.out, { ...receipt, id: job.id, chargedCredits: job.chargedCredits, videoSha256: sha256(bytes), ...(size.width && size.height ? { width: size.width, height: size.height } : {}) });
+  const { chargeUnrecorded: _cleared, ...recorded } = receipt;
+  await keep(rt, o.out, { ...recorded, id: job.id, chargedCredits: job.chargedCredits, videoSha256: sha256(bytes), ...(size.width && size.height ? { width: size.width, height: size.height } : {}) });
   return size;
 };
 
@@ -235,7 +238,8 @@ export const upscale = async (rt: Runtime, o: UpscaleOrder, source: Source, wall
   if (paidBefore && (await inPlace(rt, o.out, kept))) return { width: kept.width ?? null, height: kept.height ?? null, chargedCredits: 0, kept: true };
   const sent = kept.id !== undefined ? { job: await readVideoEnhancement(rt, kept.id), quoted: 0 } : await ordered(rt, o, source, kept, wallet);
   const first = sent.job;
-  const receipt: Receipt = { ...kept, id: first.id, ...(first.chargedCredits > 0 ? { chargedCredits: first.chargedCredits } : {}) };
+  const unrecorded = !paidBefore && (first.state === 'pending' || first.state === 'running') && first.chargedCredits === 0;
+  const receipt: Receipt = { ...kept, id: first.id, ...(first.chargedCredits > 0 ? { chargedCredits: first.chargedCredits } : {}), ...(unrecorded ? { chargeUnrecorded: true as const } : {}) };
   let held = 0;
   if (!paidBefore && first.state !== 'failed') {
     // Deferred-billing jobs may omit chargedCredits while pending/running; hold the quote in the wallet so sibling
@@ -254,5 +258,6 @@ export const upscale = async (rt: Runtime, o: UpscaleOrder, source: Source, wall
     wallet.settle(held, job.chargedCredits);
     held = job.chargedCredits;
   }
-  return { ...(await written(rt, o, receipt, job)), chargedCredits: paidBefore ? 0 : held, ...(paidBefore ? { kept: true as const } : {}) };
+  const reportCharged = paidBefore ? (kept.chargeUnrecorded === true && job.state === 'ready' ? job.chargedCredits : 0) : held;
+  return { ...(await written(rt, o, receipt, job)), chargedCredits: reportCharged, ...(paidBefore ? { kept: true as const } : {}) };
 };

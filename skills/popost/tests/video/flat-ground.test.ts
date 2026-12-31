@@ -83,6 +83,17 @@ describe.skipIf(!ready)('the ground of a clip', () => {
     }
   });
 
+  it('enforces gain bounds on flat clips even when channel distance is within REACH', async () => {
+    await draw('flat-mid.mp4', 'color=c=0x5a5a5a', '0x909090');
+    await draw('flat-dark.mp4', 'color=c=0x3c3c3c', '0x909090');
+    for (const [file, to] of [['flat-mid.mp4', '#2d2d2d'], ['flat-dark.mp4', '#646464']] as const) {
+      const r = await runCli(rt, ['video', 'ground', 'clip', file, '--to', to, '--out', 'no-flat.mp4']);
+      expect(r.code, file + ': ' + r.stdout + r.stderr).toBe(2);
+      expect(r.stdout + r.stderr).toContain('too far');
+      await expect(stat(at('no-flat.mp4'))).rejects.toThrow();
+    }
+  });
+
   it('folds tint gain into gbrp blend before clamping so warm-to-white grounds do not clip cyan', async () => {
     await draw('soft-warm.mp4', 'gradients=c0=0xf2cac0:c1=0xeec6bc:x0=0:y0=0:x1=319:y1=567:nb_colors=2:seed=1');
     const r = await runCli(rt, ['video', 'ground', 'clip', 'soft-warm.mp4', '--to', '#ffffff', '--out', 'soft-warm.page.mp4']);

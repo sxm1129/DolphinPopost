@@ -116,13 +116,14 @@ export const flattenGround = async (rt: Runtime, o: { clip: string; out: string;
     if (spread > FLAT && !even) throw new RangeError('The ground of this clip is not flat: around its edge it varies by ' + spread + ' levels of 255 (hard light, a horizon or a shadow), so it cannot be set to one colour. Make the clip again from a picture of the empty page: popost video ground picture, named as "firstFrame" in the request.');
     const brightnessRatio = brightness(o.to) / Math.max(1, brightness(color));
     const own = matchBrightness(color, o.to);
-    const tintOutOfRange = even ? even.tint.some((v) => v < GAIN.min || v > GAIN.max) : false;
+    const rawGain = even ? even.tint : color.map((v, i) => (o.to[i] as number) / Math.max(1, v));
+    const tintOutOfRange = rawGain.some((v) => v < GAIN.min || v > GAIN.max);
     const tooFar = tintOutOfRange || (distance(color, o.to) > REACH
       && (!even || brightnessRatio > GAIN.max || brightnessRatio < GAIN.min || distance(own, o.to) > REACH));
     if (tooFar) {
       throw new RangeError('The ground of this clip is ' + toHex(color) + ', too far from ' + toHex(o.to) + ' to be corrected without changing the colours of what stands on it. Make the clip from a picture of the empty page in that colour (popost video ground picture), or give the page the clip\'s colour.');
     }
-    const gain = (even ? even.tint : color.map((v, i) => (o.to[i] as number) / Math.max(1, v))).map(clampGain) as unknown as Rgb;
+    const gain = rawGain.map(clampGain) as unknown as Rgb;
     // Apply per-channel tint inside gbrp blend (c0=G, c1=B, c2=R) before the single [0, 255] clamp so bright channels do not clip early.
     const gainExpr = (g: number): string => "'clip(A*B/" + ONE + '*' + g.toFixed(4) + ",0,255)'";
     const chain = '[0:v]scale=in_color_matrix=' + colour.matrix + ':in_range=' + colour.range + ':flags=accurate_rnd+full_chroma_int,format=gbrp,'

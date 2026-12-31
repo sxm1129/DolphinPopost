@@ -294,6 +294,8 @@ interface Sent {
   readonly paid?: number;
   /** Set when a task was created with an invalid credit count so payment is recorded once a retry observes a valid count. */
   readonly paidUnrecorded?: true;
+  /** Who authorized the charge when paidUnrecorded was saved, so a retry without approval flags still records it. */
+  readonly paidBy?: 'plan' | 'user';
   /** The task whose failure (or expiry) a call has already reported: the next call makes a new attempt. */
   readonly told?: string;
 }
@@ -307,8 +309,12 @@ const readRecord = async (rt: Runtime, file: string, key: string): Promise<Sent>
   try {
     const data: unknown = JSON.parse(text);
     if (!(isRecord(data) && data.key === key && isCount(data.attempt) && data.attempt >= 1 && isRecord(data.uploads))) return fresh;
-    const { paidUnrecorded, ...rest } = data;
-    return { ...(rest as unknown as Sent), ...(paidUnrecorded === true ? { paidUnrecorded: true as const } : {}) };
+    const { paidUnrecorded, paidBy, ...rest } = data;
+    return {
+      ...(rest as unknown as Sent),
+      ...(paidUnrecorded === true ? { paidUnrecorded: true as const } : {}),
+      ...(paidBy === 'plan' || paidBy === 'user' ? { paidBy } : {}),
+    };
   } catch {
     return fresh;
   }
@@ -451,6 +457,8 @@ interface Job {
   readonly silent: boolean;
   /** Set when the clip is not one the user agreed to: it is asked about, whatever the budget. */
   readonly unplanned?: UnplannedClip;
+  /** Authorization source for this task, persisted if createTask returns an invalid credit count. */
+  readonly paidBy?: 'plan' | 'user';
   /** Called once the task is made, with the price it was made at. */
   readonly onPaid: (credits: number) => Promise<void>;
 }
@@ -468,11 +476,11 @@ const submit = async (rt: Runtime, client: PopostClient, s: CloudSettings, job: 
     try {
       const task = await createTask(rt, client, { ...body, prompt: job.request.prompt, quoteId: quote.quoteId, idempotencyKey: keyOf(sent) });
       if (!isOptionalCount(task.credits)) {
-        await save(rt, job.file, { ...sent, taskId: task.id, paidUnrecorded: true });
+        await save(rt, job.file, { ...sent, taskId: task.id, paidUnrecorded: true, ...(job.paidBy ? { paidBy: job.paidBy } : {}) });
         throw new GenerateError('popost.ai answered task ' + task.id + ' with an invalid credit charge (' + String(task.credits) + '). Run the same command again to check task ' + task.id + ' without paying twice.');
       }
       const paid = task.credits ?? quote.price.credits;
-      const { paidUnrecorded: _cleared, ...recorded } = sent;
+      const { paidUnrecorded: _cleared, paidBy: _clearedBy, ...recorded } = sent;
       await save(rt, job.file, { ...recorded, taskId: task.id, paid });
       await job.onPaid(paid);
       return task;
@@ -710,18 +718,20 @@ export const makeClip = async (rt: Runtime, client: PopostClient, s: CloudSettin
   const needPayment = !task || sent.paidUnrecorded === true;
   const gate = needPayment ? await gateOf(rt, s, out) : undefined;
   const standing = gate ? await clipStanding(rt, gate, key) : undefined;
+  const paidBy = standing === 'plan' || standing === 'user' ? standing : undefined;
+  const effectiveBy = paidBy ?? (task && sent.paidUnrecorded === true ? sent.paidBy : undefined);
   const what = shortWhat(s.what ?? request.prompt);
   const onPaid = async (credits: number): Promise<void> => {
     charged = credits;
-    if (gate && (standing === 'plan' || standing === 'user')) await recordClip(rt, gate, { key, ...(gate.file ? { file: gate.file } : {}), what, seconds, credits, by: standing });
+    if (gate && effectiveBy) await recordClip(rt, gate, { key, ...(gate.file ? { file: gate.file } : {}), what, seconds, credits, by: effectiveBy });
   };
   if (!task) {
     // A new task is paid for: within a project's agreement only when the clip is one of the agreed clips.
     const unplanned = standing === 'unplanned' ? { key, ...(gate?.file ? { file: gate.file } : {}), what, seconds, ...(request.aspect ? { aspect: request.aspect } : {}) } : undefined;
-    task = await submit(rt, client, s, { request, seconds, refs, limits, file, silent, onPaid, ...(unplanned ? { unplanned } : {}) }, sent);
+    task = await submit(rt, client, s, { request, seconds, refs, limits, file, silent, onPaid, ...(paidBy ? { paidBy } : {}), ...(unplanned ? { unplanned } : {}) }, sent);
   } else if (sent.paidUnrecorded === true && isCount(task.credits)) {
     await onPaid(task.credits);
-    const { paidUnrecorded: _cleared, ...recorded } = sent;
+    const { paidUnrecorded: _cleared, paidBy: _clearedBy, ...recorded } = sent;
     sent = await save(rt, file, { ...recorded, paid: task.credits });
   }
   // Sent and paid for, and not done yet: told as pending, and picked up by the same call later.
@@ -739,7 +749,7 @@ export const makeClip = async (rt: Runtime, client: PopostClient, s: CloudSettin
     const paid = isCount(done.credits) ? done.credits : isCount(sent.quote?.price.credits) ? sent.quote.price.credits : undefined;
     if (paid !== undefined) {
       await onPaid(paid);
-      const { paidUnrecorded: _cleared, ...recorded } = await readRecord(rt, file, sent.key);
+      const { paidUnrecorded: _cleared, paidBy: _clearedBy, ...recorded } = await readRecord(rt, file, sent.key);
       sent = await save(rt, file, { ...recorded, plan: sent.plan, paid });
     }
   }

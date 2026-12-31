@@ -196,6 +196,43 @@ describe('the hosted sound analysis', () => {
     expect([pendingWallet.spent, pendingWallet.left]).toEqual([6, 0]);
   });
 
+  it('reports chargedCredits 0 when polling a reused running job times out after seeing the original charge', async () => {
+    const reuseBase = fakePlatform({ balance: 100, soundAnalysis: RESULT });
+    const clock = { t: 0 };
+    let pollCalls = 0;
+    const rt = createTestRuntime({
+      env: ENV,
+      now: () => new Date(clock.t),
+      sleep: async () => { clock.t += 6 * 60_000; },
+      fetchHandler: async (request) => {
+        const pathname = new URL(request.url).pathname;
+        if (request.method === 'POST' && pathname.endsWith('/sound-analyses')) {
+          return Response.json({
+            success: true,
+            data: { id: 'sa-1', state: 'running', uploadUrl: null },
+            error: null,
+          });
+        }
+        if (request.method === 'GET' && pathname.endsWith('/sound-analyses/sa-1')) {
+          pollCalls += 1;
+          return Response.json({
+            success: true,
+            data: { id: 'sa-1', state: 'running', seconds: 30, chargedCredits: 6, failure: null, result: null },
+            error: null,
+          });
+        }
+        return reuseBase.handler(request);
+      },
+    });
+    const wallet = new Wallet(6);
+    const timedOut = await runAnalysis(rt, sound(30), wallet);
+    expect(pollCalls).toBe(1);
+    expect(timedOut).toMatchObject({ status: 'failed', id: 'sa-1', chargedCredits: 0 });
+    expect(timedOut.why).toContain('still running after 5 min');
+    expect([wallet.spent, wallet.left]).toEqual([0, 6]);
+    expect(reuseBase.puts).toHaveLength(0);
+  });
+
   it('releases the wallet reservation on an explicit 4xx run refusal and after a failed upload', async () => {
     let failFirstRun = true;
     let failFirstUpload = true;

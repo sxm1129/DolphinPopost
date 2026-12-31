@@ -265,4 +265,58 @@ describe('popost video upscale', () => {
     expect(wallet.spent).toBe(0);
     expect(account.charged).toBe(0);
   });
+
+  it('[Batch10b] reports final chargedCredits once on pickup when deferred-billing --no-wait omitted chargedCredits', async () => {
+    const order = { file: VIDEO, to: '1080p' as const, out: OUT };
+    const { rt, fs, account, runs } = await setup({ startState: 'pending', pendingReads: 1, reads: 1, omitPendingCredits: true });
+    const source = await readSource(rt, order);
+    const firstWallet = new Wallet(100);
+    const first = await upscale(rt, { ...order, noWait: true }, source, firstWallet);
+    expect(first).toEqual({ width: null, height: null, chargedCredits: 0, pending: true, job: 'e-1' });
+    expect(firstWallet.spent).toBe(60);
+    const sentReceipt = JSON.parse(await fs.readText(OUT + '.upscale.json')) as Record<string, unknown>;
+    expect(sentReceipt.chargeUnrecorded).toBe(true);
+    expect(sentReceipt.chargedCredits).toBeUndefined();
+
+    // Pickup while still pending does not charge Wallet(0), returns 0, and preserves chargeUnrecorded.
+    const stillWallet = new Wallet(0);
+    const still = await upscale(rt, { ...order, noWait: true }, source, stillWallet);
+    expect(still).toEqual({ width: null, height: null, chargedCredits: 0, pending: true, job: 'e-1' });
+    expect(stillWallet.spent).toBe(0);
+    expect((JSON.parse(await fs.readText(OUT + '.upscale.json')) as Record<string, unknown>).chargeUnrecorded).toBe(true);
+
+    // Pickup until ready does not charge Wallet(0), returns chargedCredits: 60 with kept: true, and clears chargeUnrecorded.
+    const pickupWallet = new Wallet(0);
+    const picked = await upscale(rt, order, source, pickupWallet);
+    expect(picked).toMatchObject({ width: 1080, height: 1920, chargedCredits: 60, kept: true });
+    expect(pickupWallet.spent).toBe(0);
+    const finalReceipt = JSON.parse(await fs.readText(OUT + '.upscale.json')) as Record<string, unknown>;
+    expect(finalReceipt.chargedCredits).toBe(60);
+    expect(finalReceipt.chargeUnrecorded).toBeUndefined();
+
+    // 3rd run (file in place and re-download after removal) reports 0.
+    expect(await upscale(rt, order, source, new Wallet(0))).toMatchObject({ width: 1080, height: 1920, chargedCredits: 0, kept: true });
+    await fs.rm(OUT);
+    expect(await upscale(rt, order, source, new Wallet(0))).toMatchObject({ width: 1080, height: 1920, chargedCredits: 0, kept: true });
+    expect(runs()).toHaveLength(1);
+    expect(account.charged).toBe(60);
+
+    // Legacy receipt lacking chargeUnrecorded keeps returning 0 on pickup.
+    const legacy = await setup({ startState: 'pending', pendingReads: 1, reads: 1, omitPendingCredits: true });
+    const legacySource = await readSource(legacy.rt, order);
+    await upscale(legacy.rt, { ...order, noWait: true }, legacySource, new Wallet(100));
+    const legacyReceipt = JSON.parse(await legacy.fs.readText(OUT + '.upscale.json')) as Record<string, unknown>;
+    delete legacyReceipt.chargeUnrecorded;
+    await legacy.fs.writeFile(OUT + '.upscale.json', JSON.stringify(legacyReceipt));
+    expect(await upscale(legacy.rt, order, legacySource, new Wallet(0))).toMatchObject({ width: 1080, height: 1920, chargedCredits: 0, kept: true });
+
+    // Failed pickup resets receipt without chargeUnrecorded.
+    const fail = await setup({ startState: 'pending', pendingReads: 1, fail: true, omitPendingCredits: true });
+    const failSource = await readSource(fail.rt, order);
+    await upscale(fail.rt, { ...order, noWait: true }, failSource, new Wallet(100));
+    await expect(upscale(fail.rt, order, failSource, new Wallet(0))).rejects.toThrow(/nothing was charged/);
+    const failReceipt = JSON.parse(await fail.fs.readText(OUT + '.upscale.json')) as Record<string, unknown>;
+    expect(failReceipt.chargeUnrecorded).toBeUndefined();
+    expect(failReceipt.failed).toEqual(['e-1']);
+  });
 });
