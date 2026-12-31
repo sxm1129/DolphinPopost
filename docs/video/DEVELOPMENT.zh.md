@@ -1,6 +1,6 @@
 # 视频引擎：开发规范
 
-写给所有要改视频引擎的人和 Agent：引擎在 `skills/popost/src/video/`（下文写作 `src/`），测试在 `skills/popost/tests/video/`（下文写作 `tests/`）。英文版：`DEVELOPMENT.md`（部分条目如分支、Node 双矩阵、环境变量及云端同步 / PaidGate 待同步，以本文件与实时代码为准）。
+写给所有要改视频引擎的人和 Agent：引擎在 `skills/popost/src/video/`（下文写作 `src/`），测试在 `skills/popost/tests/video/`（下文写作 `tests/`）。英文版：`DEVELOPMENT.md`（已与本文件同步）。
 进度记录、真实数据集和台账由维护者放在本仓库之外；评测代码位于 `skills/popost/src/video/eval/`。
 
 ## 1. 这个包是什么
@@ -13,7 +13,7 @@
 | 读取 | 任意视频文件 -> 一份测量结果（切点、转场、运镜、动效事件、颜色）-> 和另一份测量结果比出分数 | `src/media` `src/measure` `src/score` |
 | 循环 | 带真值的随机工程、不用模型的草稿、评测运行及其台账 | `src/synth` `src/draft` `src/eval` |
 
-它需要 ffmpeg 和 Chromium（读 `video.json` 还用到 zod）。它属于 popost Skill：命令是 `popost video …`（`src/commands/`），Agent 按 `skills/popost/references/video.md` 使用它。当前已合入 `refact_main` 分支（包基线 `4.6.35`），还没有进入已发布的 `popost` 版本。
+它需要 ffmpeg 和 Chromium（读 `video.json` 还用到 zod）。它属于 popost Skill：命令是 `popost video …`（`src/commands/`，含 `popost video draft targets | export` 经由 `src/video/draft/` 检测并导出剪映专业版 / CapCut 原生桌面草稿），Agent 按 `skills/popost/references/video.md` 使用它。当前已合入 `refact_main` 分支（包基线 `4.6.35`），还没有进入已发布的 `popost` 版本。
 
 ## 2. 约定
 
@@ -36,7 +36,7 @@
 - **改编其他项目的代码**，只在许可证允许时进行，并在 `NOTICE` 和每个改编文件的开头写明项目、版权和许可证。
 - **不加新依赖**，除非提交说明里写了理由；如果它会进入构建产物，还要在 `NOTICE` 里加一行。不允许：Remotion（许可证原因），以及在这个包里做任何模型推理。GSAP 只作为不打包的 npm 依赖使用：`popost video scene library` 把它未经修改的文件复制进工程，`NOTICE` 写明它的许可证。
 - 代码、测试、样例和日志里**不出现密钥、供应商名字和私有地址**。外部服务通过接口访问，接口的实现放在服务端。
-- **Runtime**：`src/` 下的代码不导入 `node:fs`、`node:child_process`、`node:http`、`node:net`、`node:os`，也不读 `process`；读写文件、运行程序、打开浏览器或读环境变量的函数，第一个参数是 `Runtime`（`skills/popost/src/runtime.ts`）。ESLint 会检查。命令只打印一份 JSON；可预期的失败是 `{ "ok": false, "error" }`，退出码 2。
+- **Runtime**：`src/` 下的代码不导入 `node:fs`、`node:child_process`、`node:http`、`node:net`、`node:os`，也不读 `process`；读写文件、运行程序、打开浏览器或读环境变量的函数，第一个参数是 `Runtime`（`skills/popost/src/runtime.ts`）。`FileSystem` 另提供可选的 `lstat?`（不跟随末级符号链接，用于识别悬空符号链接）和 `readRange?`（按偏移读取片段，避免整文件载入），经由 `src/core/util.ts` 的 `canonicalPath` 与 `readRangeOrSlice` 调用。ESLint 会检查导入规则。命令只打印一份 JSON；可预期的失败是 `{ "ok": false, "error" }`，退出码 2。
 - **Skill 的 TypeScript**：本地导入不写扩展名；不用 enum、namespace 和构造函数参数属性；只导入类型时用 `import type`。
 - **风格**：严格类型，不用 `any`；用 `const` 箭头函数；文件最多约 400 行，函数约 50 行以内，嵌套最多 4 层。注释只写代码表达不了的东西：单位、约定、某个阈值为什么是这个值。
 - **错误信息**要写明位置、允许的取值和一个修法（`Problem` 类型）。它们是写给弱模型看的，弱模型会读了再试。

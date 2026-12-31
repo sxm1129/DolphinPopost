@@ -15,8 +15,9 @@ The engine behind video re-creation and template-based video generation. It has 
 | Loop | Random projects with known truth, the model-free draft, evaluation runs and their ledger | `src/synth` `src/draft` `src/eval` `eval/` |
 
 It needs ffmpeg and Chromium (and zod, which reads `video.json`). It is part of the popost Skill: its commands are
-`popost video …` (`src/commands/`), and an agent uses them as `skills/popost/references/video.md` says. It is
-developed on the branch `feat/video` and is not in a published `popost` release yet.
+`popost video …` (`src/commands/`, including `popost video draft targets | export` for Jianying Pro / CapCut native
+desktop drafts via `src/video/draft/`), and an agent uses them as `skills/popost/references/video.md` says. It is on
+branch `refact_main` (package baseline `4.6.35`) and is not in a published `popost` release yet.
 
 ## 2. The contract
 
@@ -59,8 +60,10 @@ and say so in the commit message.
   an interface whose implementation lives on the server.
 - **The Runtime**: code under `src/` never imports `node:fs`, `node:child_process`, `node:http`, `node:net` or
   `node:os` and never reads `process`; a function that touches files, programs, the browser or the environment takes
-  the `Runtime` (`skills/popost/src/runtime.ts`) as its first parameter. ESLint enforces it. A command prints one
-  JSON document; an expected failure is `{ "ok": false, "error" }` with exit code 2.
+  the `Runtime` (`skills/popost/src/runtime.ts`) as its first parameter. `FileSystem` also provides optional `lstat?`
+  (to inspect symlinks, including dangling links, without following the final link) and `readRange?` (byte-slice reads
+  without loading whole files), used via `canonicalPath` and `readRangeOrSlice` in `src/core/util.ts`. ESLint enforces
+  the import rule. A command prints one JSON document; an expected failure is `{ "ok": false, "error" }` with exit code 2.
 - **TypeScript of the Skill**: local imports have no extension; no enums, namespaces or constructor parameter
   properties; type-only imports use `import type`.
 - **Style**: strict types and no `any`; `const` arrow functions; files of at most about 400 lines, functions under
@@ -81,7 +84,11 @@ library that sized its threads that way froze a machine twice). One number, the 
   `src/cpu-budget.ts`; `src/node-runtime.ts` reads the files once and reports the budget as
   `LocalPrograms.parallelism`; engine code asks `cpuBudgetOf(rt)` (`src/video/host.ts`). Node's
   `availableParallelism()` counts the affinity; Node 24 (libuv 1.52) also applies a cgroup v2 quota but rounds it
-  down (1.5 processors gives 1); Node 20 and 22 were not checked here. So the runtime reads both itself.
+  down (1.5 processors gives 1). Dual Node matrix: root `package.json` requires **Node `>=22.13.0`**
+  (`@popost/workbench` needs `node:sqlite` and `--experimental-strip-types`), while standalone
+  `skills/popost/package.json` stays compatible with **Node `^20.19.0 || >=22.12.0`** (CI job `skill-node20` checks
+  Node `20.19`). Because cgroup quota handling under Node 20/22 still needs its own guarantee, the runtime reads both
+  via `src/cpu-budget.ts`.
   `popost video doctor` prints `cpus: { budget, from }`.
 - **What derives from it**: every ffmpeg gets `-threads` (each input and the output) and `-filter_threads` /
   `-filter_complex_threads` from `withThreads` in `media/ffmpeg.ts`, the one place ffmpeg starts. A render draws
@@ -191,10 +198,22 @@ later picks the file up without paying again (`src/video/generate/cloud.ts`, `cl
 task endpoint, `src/providers/popost-async.ts`). Every Open API request made in a project carries the
 project's task (`x-popost-task`, `x-popost-task-title`, `x-popost-agent-session`; `src/providers/task.ts`), and
 `popost usage --dir P` reads what the platform booked under it (`--title TEXT` names the task first). Environment variables, all optional: `POPOST_FFMPEG`,
-`POPOST_CHROME`; `POPOST_OCR_CMD`, `POPOST_ASR_CMD`, `POPOST_TTS_CMD`, `POPOST_TTS_MODEL` (the local readers and a speaker
+`POPOST_CHROME`, `PLAYWRIGHT_CHROMIUM`, `POPOST_HOME` (overrides `~/.popost` credentials and local cache directory);
+`POPOST_OCR_CMD`, `POPOST_ASR_CMD`, `POPOST_TTS_CMD`, `POPOST_TTS_MODEL` (the local readers and a speaker
 of your own, see `tools/`; when set, the transcriber and the speaker go before the account's); `POPOST_LLM_URL`,
 `POPOST_LLM_MODEL`, `POPOST_LLM_KEY`, `POPOST_LLM_JSON` (the model of the plan step, see `src/plan/model.ts`; a key
-is never written to a file, a log or a test); `POPOST_RENDER_PAGES`; `POPOST_VIDEO_DATA`, `POPOST_VIDEO_WORK`.
+is never written to a file, a log or a test); `POPOST_RENDER_PAGES`, `POPOST_VIDEO_CACHE` (`off` disables the cache),
+`POPOST_VIDEO_CACHE_MAX_MB`; `POPOST_VIDEO_DATA`, `POPOST_VIDEO_WORK`, `POPOST_VIDEO_LEDGER`. When using the local
+`@popost/workbench`, `POPOST_AUDIO_PYTHON`, `POPOST_AUDIO_SEP_CMD`, `POPOST_VISION_PYTHON`, and `POPOST_VISION_MODEL`
+also apply (see `packages/workbench/README.md`).
+
+Account-level CloudSync and PaidGate (since 2026-12-02): when connected to a popost.ai account, the Skill and Studio
+read `cloudSync.enabled` from public `GET /me` (treated as enabled when absent on older servers; read at most once
+every 30 s per service). When off, sync mode is `paused` and `POST /projects/sync` is rejected with `CLOUD_SYNC_OFF`
+(409); `--cloud off` disables cloud sync and `/me` checks entirely. Local paid export options (above 1×, SVG / PSD /
+PDF in the image canvas; `2K` / `4K` in video Studio) read only `plan.premiumExport` from `GET /me` (any tier other
+than `free` when absent on older servers), backed locally by `skills/popost/src/cloud/entitlement.ts`
+(`GET /api/export-options`, `POST /api/open-pricing`) and shared UI state machine `skills/popost/src/cloud/paid-gate.ts`.
 
 Speech and sound follow what the reference has, and what was not asked for is refused, as an error with its fix:
 
@@ -358,8 +377,8 @@ Where things go:
 
 ## 7. Git
 
-- Branch `feat/video-skill`. Commit in small steps that pass the type check, eslint and the video tests; push after each
-  milestone so that others can continue.
+- Branch `refact_main` (package baseline `4.6.35`). Commit in small steps that pass the type check, eslint and the video
+  tests; CI also checks `.node-version` (Node `>=22.13.0`), `skill-node20` (Node `20.19`), and `SOURCE-MANIFEST.sha256`.
 - Commit messages follow the repository: `feat(video): …`, `fix(video): …`, `test(video): …`, `docs(video): …`, in
   English, saying what changed and why.
 - At a milestone, say in the commit message what works with its numbers, what does not, what is next.
