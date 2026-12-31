@@ -15,6 +15,8 @@ export class RecipeValidationError extends Error {
 }
 
 export const MULTI_SLOT_UPLOAD_ROLES = new Set<string>(['layer_ref_image', 'broll_video', 'bgm_audio']);
+export const CTA_IMAGE_ROLES = new Set<string>(['cta_image', 'person_image', 'layer_ref_image', 'anchor_image']);
+export const DELETABLE_ASSET_ROLES = new Set<string>([...MULTI_SLOT_UPLOAD_ROLES, 'cta_image']);
 
 export function resolveUploadRelPath(role: string, ext: string, layerIdRaw?: string | null): string {
   if (!MULTI_SLOT_UPLOAD_ROLES.has(role)) {
@@ -73,6 +75,12 @@ export function validateRecipeForJob(
     const bgmAsset = knownAssets.get(normalized.audioMix.customBgmAssetId);
     if (!bgmAsset || bgmAsset.role !== 'bgm_audio') {
       throw new RecipeValidationError('背景音乐引用不存在或资产类型不匹配。');
+    }
+  }
+  if (!options.allowUnuploaded && normalized.captionErase.endCardCta?.imageAssetId) {
+    const ctaAsset = knownAssets.get(normalized.captionErase.endCardCta.imageAssetId);
+    if (!ctaAsset || !CTA_IMAGE_ROLES.has(ctaAsset.role)) {
+      throw new RecipeValidationError('片尾 CTA 配图引用不存在或资产类型不匹配。');
     }
   }
   const validatedLayers = normalized.layers.map((layer) => {
@@ -156,6 +164,23 @@ export function attachUploadedLayerAsset(
   return recipe;
 }
 
+export function attachUploadedCtaImageAsset(
+  job: JobRecord,
+  asset: JobAsset,
+): ReplicationRecipe | null {
+  if (asset.role !== 'cta_image') return null;
+  const recipe = structuredClone(deriveRecipeFromLegacyJob(job));
+  const prevCta = recipe.captionErase.endCardCta;
+  recipe.captionErase.endCardCta = {
+    enabled: prevCta?.enabled ?? true,
+    title: prevCta?.title ?? '',
+    subtitle: prevCta?.subtitle ?? '',
+    durationSec: prevCta?.durationSec ?? 2,
+    imageAssetId: asset.id,
+  };
+  return recipe;
+}
+
 export function detachDeletedAssetFromRecipe(job: JobRecord, assetId: string): ReplicationRecipe | null {
   if (!job.recipe) return null;
   let changed = false;
@@ -169,6 +194,10 @@ export function detachDeletedAssetFromRecipe(job: JobRecord, assetId: string): R
   }
   if (next.audioMix.customBgmAssetId === assetId) {
     delete next.audioMix.customBgmAssetId;
+    changed = true;
+  }
+  if (next.captionErase.endCardCta?.imageAssetId === assetId) {
+    delete next.captionErase.endCardCta.imageAssetId;
     changed = true;
   }
   if (next.shotPolicies?.length) {

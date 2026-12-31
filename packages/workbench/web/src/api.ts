@@ -1,3 +1,4 @@
+import type { ConsentManifest, ConsentManifestEntry } from '../../shared/compliance.ts';
 import type { ReplicationRecipe, ScenarioPreset } from '../../shared/recipe.ts';
 import type {
   AnchorStrategy,
@@ -482,4 +483,19 @@ export const api = {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     }),
+
+  getConsentManifest: (jobId: string) =>
+    requestJson<{ manifest: ConsentManifest; path: string }>(
+      `/api/jobs/${encodeURIComponent(jobId)}/consent-manifest`,
+    ),
+
+  saveConsentManifest: (jobId: string, entries: ConsentManifestEntry[]) =>
+    requestJson<{ manifest: ConsentManifest; path: string }>(
+      `/api/jobs/${encodeURIComponent(jobId)}/consent-manifest`,
+      {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ entries }),
+      },
+    ),
 };

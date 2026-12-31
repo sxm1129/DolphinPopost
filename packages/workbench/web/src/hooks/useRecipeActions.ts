@@ -69,6 +69,7 @@ export function useRecipeActions({
 }: UseRecipeActionsParams) {
   const [uploadingLayerId, setUploadingLayerId] = useState<string | null>(null);
   const [uploadingBgm, setUploadingBgm] = useState(false);
+  const [uploadingCtaImage, setUploadingCtaImage] = useState(false);
   const [savingRecipe, setSavingRecipe] = useState(false);
 
   const jobRef = useRef(job);
@@ -95,13 +96,13 @@ export function useRecipeActions({
   const enqueue = useCallback(async <T,>(
     actionLabel: string,
     fn: (current: JobRecord, context: string) => Promise<T>,
-    options?: { includeRecipe?: boolean },
+    options?: { includeRecipe?: boolean; skipDestructiveConfirm?: boolean },
   ): Promise<T | null> => {
     const includeRecipe = options?.includeRecipe ?? true;
     const current = jobRef.current;
     const contextBeforeConfirm = selectionContext(current);
     const expectedStructural = structuralSelectionKey(current, includeRecipe);
-    if (needsDestructiveConfirm(current) && confirmSwitch) {
+    if (!options?.skipDestructiveConfirm && needsDestructiveConfirm(current) && confirmSwitch) {
       const ok = await confirmSwitch(
         `${actionLabel}会清空当前已有分析计划、成片或定妆照（并关闭已打开的 Studio），确定继续吗？`,
       );
@@ -336,16 +337,79 @@ export function useRecipeActions({
     [disabled, enqueue],
   );
 
+  const uploadCtaImage = useCallback(
+    async (file: File): Promise<void> => {
+      if (disabled) return;
+      const preflight = computeUploadPreflight('person_image', file);
+      if (preflight.error) {
+        onErrorRef.current(preflight.error);
+        return;
+      }
+      await enqueue('上传片尾 CTA 配图', async (current) => {
+        const jobIdAtStart = current.id;
+        const ac = new AbortController();
+        uploadAbortRef.current?.abort();
+        uploadAbortRef.current = ac;
+        setUploadingCtaImage(true);
+        onErrorRef.current('');
+        try {
+          const { job: updated } = await api.uploadAsset(jobIdAtStart, 'cta_image', file, {
+            revision: current.updatedAt,
+            signal: ac.signal,
+          });
+          if (!mountedRef.current || ac.signal.aborted || jobRef.current.id !== jobIdAtStart) return;
+          jobRef.current = updated;
+          onJobUpdatedRef.current(updated);
+        } catch (err) {
+          if (!ac.signal.aborted && mountedRef.current && jobRef.current.id === jobIdAtStart) {
+            onErrorRef.current(err instanceof Error ? err.message : String(err));
+          }
+        } finally {
+          if (uploadAbortRef.current === ac) uploadAbortRef.current = null;
+          if (mountedRef.current) setUploadingCtaImage(false);
+        }
+      }, { includeRecipe: false, skipDestructiveConfirm: true });
+    },
+    [disabled, enqueue],
+  );
+
+  const deleteCtaImage = useCallback(
+    async (assetId: string): Promise<void> => {
+      if (disabled) return;
+      await enqueue('移除片尾 CTA 配图', async (current) => {
+        const jobIdAtStart = current.id;
+        setSavingRecipe(true);
+        onErrorRef.current('');
+        try {
+          const { job: updated } = await api.deleteAsset(jobIdAtStart, assetId);
+          if (!mountedRef.current || jobRef.current.id !== jobIdAtStart) return;
+          jobRef.current = updated;
+          onJobUpdatedRef.current(updated);
+        } catch (err) {
+          if (mountedRef.current && jobRef.current.id === jobIdAtStart) {
+            onErrorRef.current(err instanceof Error ? err.message : String(err));
+          }
+        } finally {
+          if (mountedRef.current) setSavingRecipe(false);
+        }
+      }, { includeRecipe: false, skipDestructiveConfirm: true });
+    },
+    [disabled, enqueue],
+  );
+
   return {
     activeRecipe,
     uploadingLayerId,
     uploadingBgm,
+    uploadingCtaImage,
     savingRecipe,
-    isRecipeBusy: savingRecipe || Boolean(uploadingLayerId) || uploadingBgm,
+    isRecipeBusy: savingRecipe || Boolean(uploadingLayerId) || uploadingBgm || uploadingCtaImage,
     persistRecipe,
     selectScenarioPreset,
     uploadLayerImage,
     uploadCustomBgm,
+    uploadCtaImage,
+    deleteCtaImage,
     deleteLayerAsset,
     saveLayerBox,
   };

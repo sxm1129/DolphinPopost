@@ -46,6 +46,7 @@ import { parseLastJsonObject, stripApiSecrets } from './child-output.ts';
 import { addSingleShotCues, mapReferenceShots } from './reference-shots.ts';
 import { selectSourceFrame, type WindowMeasure } from './shot-window.ts';
 import { appendWave2CtaPostQc, detectShotSpeakingOnCamera, mixWave2AudioPostRender, prepareWave2AnalyzeAssets, processReviewedDelivery } from './wave2-stage-hooks.ts';
+import { applyAigcBadgeOverlay } from './compliance.ts';
 import { artifactHash, assessQuality, CUT_ANALYSIS_PREFIX } from './quality.ts';
 import { sha256File } from './file-hash.ts';
 import { checkEditInputs, effectiveSourceClipRel, reusablePortrait, sourceEditPlan, sourceEditRequest, validateSourceEditInputBinding } from './source-edit.ts';
@@ -2754,9 +2755,11 @@ export class ReplicationPipeline {
       const reviewed = await this.reviewOutput(job, signal, { render: parsedRender ?? undefined, speechShare, portraitFrames });
       let wave2AudioReport: JobResult['audioMixReport'];
       let ctaTailSec = 0;
+      let aigcBadgeApplied: JobResult['aigcBadgeApplied'];
       const mayMix = Boolean(producedNarration && job.recipe && job.recipe.audioMix.mode !== 'keep_original');
       const shouldAppendCta = Boolean(job.recipe?.captionErase.endCardCta?.enabled);
-      if (mayMix || shouldAppendCta) {
+      const shouldApplyAigcBadge = Boolean(job.recipe?.aigcBadge?.enabled);
+      if (mayMix || shouldAppendCta || shouldApplyAigcBadge) {
         const quality = reviewed.quality;
         const mainArtifactHash = quality?.artifactHash;
         const replayed = await this.replayWave2PostProcessing({
@@ -2766,12 +2769,14 @@ export class ReplicationPipeline {
           voiceAbs: producedNarration ? join(job.workDir, producedNarration.relPath) : null,
           mayMix,
           shouldAppendCta,
+          shouldApplyAigcBadge,
           signal,
           baseArtifactHash: mainArtifactHash,
           reviewedDurationSec: reviewed.durationSec,
         });
         wave2AudioReport = replayed.audioMixReport;
         ctaTailSec = replayed.ctaTailSec;
+        aigcBadgeApplied = replayed.aigcBadgeApplied;
         for (const msg of replayed.warnings) {
           runLimitations.push(msg);
           this.log(jobId, 'warn', 'render', msg);
@@ -2815,6 +2820,7 @@ export class ReplicationPipeline {
       const prevResult: JobResult = { ...(latest.result ?? {}) };
       delete prevResult.ctaTailSec;
       delete prevResult.audioMixReport;
+      delete prevResult.aigcBadgeApplied;
       delete prevResult.reviewSheetUrl;
       delete prevResult.limitations;
       delete prevResult.speechShare;
@@ -2833,6 +2839,7 @@ export class ReplicationPipeline {
         ...(multiLayerArtifacts ? { layerArtifacts: multiLayerArtifacts } : {}),
         ...(wave2AudioReport ? { audioMixReport: wave2AudioReport } : {}),
         ...(ctaTailSec > 0 ? { ctaTailSec } : {}),
+        ...(aigcBadgeApplied ? { aigcBadgeApplied } : {}),
         ...reviewed,
         ...(speechShare !== undefined ? { speechShare } : {}),
         ...(runLimitations.length > 0 ? { limitations: runLimitations } : {}),
@@ -2862,11 +2869,13 @@ export class ReplicationPipeline {
     voiceAbs: string | null;
     mayMix: boolean;
     shouldAppendCta: boolean;
+    shouldApplyAigcBadge?: boolean;
     signal: AbortSignal;
     baseArtifactHash?: string;
     reviewedDurationSec?: number;
   }): Promise<{
     audioMixReport?: JobResult['audioMixReport'];
+    aigcBadgeApplied?: JobResult['aigcBadgeApplied'];
     ctaTailSec: number;
     mainArtifactHash?: string;
     finalDurationSec?: number;
@@ -2874,14 +2883,26 @@ export class ReplicationPipeline {
     artifactHash?: string;
     warnings: string[];
   }> {
-    const { job, plan, finalAbs, voiceAbs, mayMix, shouldAppendCta, signal, reviewedDurationSec } = params;
-    if (!mayMix && !shouldAppendCta) {
+    const {
+      job,
+      plan,
+      finalAbs,
+      voiceAbs,
+      mayMix,
+      shouldAppendCta,
+      shouldApplyAigcBadge = false,
+      signal,
+      reviewedDurationSec,
+    } = params;
+    if (!mayMix && !shouldAppendCta && !shouldApplyAigcBadge) {
       return { ctaTailSec: 0, warnings: [] };
     }
     const resolved = this.configStore.getResolved();
     const ffmpegEnv = stripApiSecrets(process.env);
     const warnings: string[] = [];
     let wave2AudioReport: JobResult['audioMixReport'];
+    let aigcBadgeApplied: JobResult['aigcBadgeApplied'];
+    let badgeModified = false;
     const mainArtifactHash = params.baseArtifactHash ?? (await artifactHash(finalAbs, signal));
     const effectivePlan = plan ?? ({ canvasWidth: 1280, canvasHeight: 720 } as JobPlan);
     const mainAbs = join(job.workDir, 'project/out/main.mp4');
@@ -2890,9 +2911,11 @@ export class ReplicationPipeline {
     let delivery;
     try {
       delivery = await processReviewedDelivery(finalAbs, mainArtifactHash, signal, async (staged) => {
+        // Backup un-postprocessed main.mp4 once upfront so fallback/skip inside any stage never deletes it
+        // before downstream stages (like AIGC badge overlay) complete hash verification.
+        copyFileSync(staged, mainAbs);
+        createdMainBackup = true;
         if (mayMix) {
-          copyFileSync(staged, mainAbs);
-          createdMainBackup = true;
           wave2AudioReport = await mixWave2AudioPostRender({
             job,
             recipe: job.recipe,
@@ -2916,7 +2939,7 @@ export class ReplicationPipeline {
         }
         const ctaOut = shouldAppendCta
           ? await appendWave2CtaPostQc({
-              preserveMain: mixed,
+              preserveMain: true,
               job,
               plan: effectivePlan,
               recipe: job.recipe,
@@ -2927,11 +2950,32 @@ export class ReplicationPipeline {
               onLog: (level, stage, message) => this.log(job.id, level, stage, message),
             })
           : { ctaTailSec: 0 };
-        if ((mixed || ctaOut.ctaTailSec > 0) && mainArtifactHash && (await artifactHash(mainAbs, signal)) !== mainArtifactHash) {
+        if (shouldApplyAigcBadge) {
+          const badgeRes = await applyAigcBadgeOverlay({
+            finalMp4Abs: staged,
+            workDir: job.workDir,
+            badge: job.recipe?.aigcBadge,
+            width: effectivePlan.canvasWidth,
+            height: effectivePlan.canvasHeight,
+            tools: resolved.tools,
+            runner: this.runner,
+            options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: resolved.apiKey },
+          });
+          aigcBadgeApplied = badgeRes.report;
+          badgeModified = badgeRes.ok;
+          if (!badgeRes.ok && badgeRes.report.fallbackReason) {
+            warnings.push(badgeRes.report.fallbackReason);
+          } else if (badgeRes.ok) {
+            this.log(job.id, 'info', 'render', `已叠加本地 AIGC 显式角标「${badgeRes.report.label}」。`);
+          }
+        }
+        const anyModified = mixed || ctaOut.ctaTailSec > 0 || badgeModified;
+        if (anyModified && mainArtifactHash && (await artifactHash(mainAbs, signal)) !== mainArtifactHash) {
           throw new Error('交付处理期间主片已更改，请重新生成。');
         }
-        if (!mixed && ctaOut.ctaTailSec === 0 && createdMainBackup) {
+        if (!anyModified && createdMainBackup) {
           rmSync(mainAbs, { force: true });
+          createdMainBackup = false;
         }
         return ctaOut;
       });
@@ -2941,9 +2985,10 @@ export class ReplicationPipeline {
       }
       throw err;
     }
-    const modified = mixed || delivery.result.ctaTailSec > 0;
+    const modified = mixed || delivery.result.ctaTailSec > 0 || badgeModified;
     return {
       audioMixReport: wave2AudioReport,
+      ...(aigcBadgeApplied ? { aigcBadgeApplied } : {}),
       ctaTailSec: delivery.result.ctaTailSec,
       ...(modified && mainArtifactHash ? { mainArtifactHash } : {}),
       ...(delivery.result.finalDurationSec !== undefined ? { finalDurationSec: delivery.result.finalDurationSec } : {}),

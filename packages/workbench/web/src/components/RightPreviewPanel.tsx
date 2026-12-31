@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { inferCanvasSize, type SafeAreaPresetId } from '../../../shared/safe-area.ts';
 import type { JobEvent, JobRecord } from '../../../shared/types.ts';
 import { deliveryPreviewUrls, withCacheBuster } from '../api.ts';
+import { SafeAreaFrame, SafeAreaToolbar } from './SafeAreaOverlay.tsx';
 
 interface Props {
   job: JobRecord | null;
@@ -46,6 +48,7 @@ export function RightPreviewPanel({ job, events, trimming, step, collapsed = fal
   const [logsOpen, setLogsOpen] = useState(true);
   const [logFilter, setLogFilter] = useState<LogFilter>('all');
   const [mediaTab, setMediaTab] = useState<'anchor' | 'ref'>('anchor');
+  const [safeAreaPreset, setSafeAreaPreset] = useState<SafeAreaPresetId>('off');
   const [failedUrls, setFailedUrls] = useState<Record<string, true>>({});
   const logsBodyRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
@@ -190,6 +193,7 @@ export function RightPreviewPanel({ job, events, trimming, step, collapsed = fal
   const modeBadgeLabel =
     (job.recipe?.preset && presetLabelMap[job.recipe.preset]) ||
     (job.anchorStrategy === 'source_edit' ? '原视频编辑' : '按镜头复刻');
+  const previewCanvas = inferCanvasSize(job.plan);
 
   return (
     <aside className="wb-right" aria-label="预览与执行日志">
@@ -268,66 +272,78 @@ export function RightPreviewPanel({ job, events, trimming, step, collapsed = fal
 
           {outputUrl && (
             <div className="wb-field">
-              <span className="wb-label">最新成片 MP4</span>
+              <div className="wb-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                <span className="wb-label">最新成片 MP4</span>
+                <SafeAreaToolbar value={safeAreaPreset} onChange={setSafeAreaPreset} compact />
+              </div>
               {failedUrls[outputUrl] ? (
                 renderMediaError(outputUrl, '成片预览')
               ) : (
-                <video
-                  className="wb-media-frame"
-                  controls
-                  src={outputUrl}
-                  onError={() => markMediaFailed(outputUrl)}
-                />
+                <SafeAreaFrame preset={safeAreaPreset} canvas={previewCanvas}>
+                  <video
+                    className="wb-media-frame"
+                    controls
+                    src={outputUrl}
+                    onError={() => markMediaFailed(outputUrl)}
+                  />
+                </SafeAreaFrame>
               )}
             </div>
           )}
 
           {showRefAndAnchorTabs ? (
             <div className="wb-field">
-              <div className="wb-media-tabs" role="tablist" aria-label="预览素材切换">
-                {anchorUrl && (
+              <div className="wb-row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                <div className="wb-media-tabs" role="tablist" aria-label="预览素材切换">
+                  {anchorUrl && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === 'anchor'}
+                      className={`wb-media-tab ${activeTab === 'anchor' ? 'active' : ''}`}
+                      onClick={() => setMediaTab('anchor')}
+                    >
+                      定妆首帧
+                    </button>
+                  )}
                   <button
                     type="button"
                     role="tab"
-                    aria-selected={activeTab === 'anchor'}
-                    className={`wb-media-tab ${activeTab === 'anchor' ? 'active' : ''}`}
-                    onClick={() => setMediaTab('anchor')}
+                    aria-selected={activeTab === 'ref'}
+                    className={`wb-media-tab ${activeTab === 'ref' ? 'active' : ''}`}
+                    onClick={() => setMediaTab('ref')}
                   >
-                    定妆首帧
+                    参考视频
                   </button>
-                )}
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === 'ref'}
-                  className={`wb-media-tab ${activeTab === 'ref' ? 'active' : ''}`}
-                  onClick={() => setMediaTab('ref')}
-                >
-                  参考视频
-                </button>
+                </div>
+                {!outputUrl && <SafeAreaToolbar value={safeAreaPreset} onChange={setSafeAreaPreset} compact />}
               </div>
               {activeTab === 'anchor' && anchorUrl && (
                 failedUrls[anchorUrl] ? (
                   renderMediaError(anchorUrl, '定妆首帧')
                 ) : (
-                  <img
-                    className="wb-media-frame"
-                    src={anchorUrl}
-                    alt="人物定妆照"
-                    onError={() => markMediaFailed(anchorUrl)}
-                  />
+                  <SafeAreaFrame preset={safeAreaPreset} canvas={previewCanvas}>
+                    <img
+                      className="wb-media-frame"
+                      src={anchorUrl}
+                      alt="人物定妆照"
+                      onError={() => markMediaFailed(anchorUrl)}
+                    />
+                  </SafeAreaFrame>
                 )
               )}
               {activeTab === 'ref' && refVideoUrl && (
                 failedUrls[refVideoUrl] ? (
                   renderMediaError(refVideoUrl, '参考视频')
                 ) : (
-                  <video
-                    className="wb-media-frame"
-                    controls
-                    src={refVideoUrl}
-                    onError={() => markMediaFailed(refVideoUrl)}
-                  />
+                  <SafeAreaFrame preset={safeAreaPreset} canvas={previewCanvas}>
+                    <video
+                      className="wb-media-frame"
+                      controls
+                      src={refVideoUrl}
+                      onError={() => markMediaFailed(refVideoUrl)}
+                    />
+                  </SafeAreaFrame>
                 )
               )}
             </div>
@@ -335,32 +351,42 @@ export function RightPreviewPanel({ job, events, trimming, step, collapsed = fal
             <>
               {anchorUrl && (
                 <div className="wb-field">
-                  <span className="wb-label">当前人物定妆首帧</span>
+                  <div className="wb-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span className="wb-label">当前人物定妆首帧</span>
+                    {!outputUrl && <SafeAreaToolbar value={safeAreaPreset} onChange={setSafeAreaPreset} compact />}
+                  </div>
                   {failedUrls[anchorUrl] ? (
                     renderMediaError(anchorUrl, '定妆首帧')
                   ) : (
-                    <img
-                      className="wb-media-frame"
-                      src={anchorUrl}
-                      alt="人物定妆照"
-                      onError={() => markMediaFailed(anchorUrl)}
-                    />
+                    <SafeAreaFrame preset={safeAreaPreset} canvas={previewCanvas}>
+                      <img
+                        className="wb-media-frame"
+                        src={anchorUrl}
+                        alt="人物定妆照"
+                        onError={() => markMediaFailed(anchorUrl)}
+                      />
+                    </SafeAreaFrame>
                   )}
                 </div>
               )}
 
               {!outputUrl && !anchorUrl && refVideoUrl && (
                 <div className="wb-field">
-                  <span className="wb-label">已上传参考视频</span>
+                  <div className="wb-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span className="wb-label">已上传参考视频</span>
+                    <SafeAreaToolbar value={safeAreaPreset} onChange={setSafeAreaPreset} compact />
+                  </div>
                   {failedUrls[refVideoUrl] ? (
                     renderMediaError(refVideoUrl, '参考视频')
                   ) : (
-                    <video
-                      className="wb-media-frame"
-                      controls
-                      src={refVideoUrl}
-                      onError={() => markMediaFailed(refVideoUrl)}
-                    />
+                    <SafeAreaFrame preset={safeAreaPreset} canvas={previewCanvas}>
+                      <video
+                        className="wb-media-frame"
+                        controls
+                        src={refVideoUrl}
+                        onError={() => markMediaFailed(refVideoUrl)}
+                      />
+                    </SafeAreaFrame>
                   )}
                 </div>
               )}

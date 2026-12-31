@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { ReplicationRecipe } from '../shared/recipe.ts';
 import type { JobPlan, JobRecord, JobResult } from '../shared/types.ts';
 import {
@@ -15,8 +15,9 @@ import type { ResolvedToolPaths } from './config.ts';
 import { appendEndCardCtaTail, loadTextCuesAsEraseBoxes, runHardCaptionErase } from './hard-caption-erase.ts';
 import type { ChildRunOptions, ChildRunner } from './pipeline.ts';
 import { artifactHash } from './quality.ts';
+import { CTA_IMAGE_ROLES } from './replacement-slots.ts';
 
-const CTA_IMAGE_ROLES = new Set(['person_image', 'layer_ref_image', 'anchor_image']);
+const ALLOWED_CTA_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 
 export function readSpeechSegments(workDir: string): Array<{ start: number; end: number }> {
   const path = join(workDir, 'ref/transcript.json');
@@ -259,6 +260,7 @@ export async function mixWave2AudioPostRender(params: {
 
 function resolveCtaImageInside(workDir: string, relPath: string): string | undefined {
   if (!relPath || isAbsolute(relPath)) return undefined;
+  if (!ALLOWED_CTA_IMAGE_EXTS.has(extname(relPath).toLowerCase())) return undefined;
   const root = resolve(workDir);
   const abs = resolve(root, relPath);
   const rel = relative(root, abs);

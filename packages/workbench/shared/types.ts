@@ -109,6 +109,7 @@ export type AssetRole =
   | 'layer_ref_image'
   | 'broll_video'
   | 'bgm_audio'
+  | 'cta_image'
   | 'layer_edited_clip'
   | 'window_edited_clip'
   | 'separated_vocals'
@@ -507,6 +508,13 @@ export interface JobResult {
     fallbackReason?: string;
   };
   ctaTailSec?: number;
+  aigcBadgeApplied?: {
+    enabled: boolean;
+    label: string;
+    position: 'top_left' | 'top_right' | 'bottom_left' | 'bottom_right';
+    method: 'pillow_overlay' | 'drawtext' | 'none';
+    fallbackReason?: string;
+  };
   orphanedBudgetCount?: number;
 }
 

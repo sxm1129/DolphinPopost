@@ -51,8 +51,10 @@ import { buildHybridEstimateOptions } from './hybrid-window-orchestrator.ts';
 import { deriveRecipeFromLegacyJob, hasStructuralRecipeChange, isPersonLayerKind, isSourceDub, requiresNarration } from '../shared/recipe.ts';
 import {
   assertLayerRefCapacity,
+  attachUploadedCtaImageAsset,
   attachUploadedLayerAsset,
   clearRecipeBoxes,
+  DELETABLE_ASSET_ROLES,
   detachDeletedAssetFromRecipe,
   MULTI_SLOT_UPLOAD_ROLES,
   RecipeValidationError,
@@ -60,6 +62,12 @@ import {
   syncLegacyFromRecipe,
   validateRecipeForJob,
 } from './replacement-slots.ts';
+import {
+  CONSENT_MANIFEST_FILENAME,
+  ConsentValidationError,
+  readConsentManifest,
+  writeConsentManifest,
+} from './compliance.ts';
 import { editConflict } from './edit-intent.ts';
 import { deriveJobFromOutput, JobRelayError } from './job-relay.ts';
 import { selectedBox } from './instance-track.ts';
@@ -1219,7 +1227,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             checkRevision(requireLiveEditableJob(jobId, op));
             const roleParam = url.searchParams.get('role');
             if (!isUploadRole(roleParam)) {
-              sendJson(res, 400, { error: 'Invalid upload role (ref_video | person_image | ref_audio | layer_ref_image | broll_video | bgm_audio)' });
+              sendJson(res, 400, { error: 'Invalid upload role (ref_video | person_image | ref_audio | layer_ref_image | broll_video | bgm_audio | cta_image)' });
               return;
             }
             const role: UploadRole = roleParam;
@@ -1369,6 +1377,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                   }
                 }
                 if (recipePatched) deps.db.updateJob(jobId, { recipe: nextRecipe });
+              } else if (role === 'cta_image') {
+                const updatedRecipe = attachUploadedCtaImageAsset(currentJob, asset);
+                if (updatedRecipe) deps.db.updateJob(jobId, { recipe: updatedRecipe });
               }
             } else if (role === 'layer_ref_image') {
               try {
@@ -1406,7 +1417,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             let currentJob = requireLiveEditableJob(jobId, op);
             const assetId = safeDecode(sub.slice('assets/'.length));
             const target = currentJob.assets?.find((a) => a.id === assetId);
-            if (!target || !MULTI_SLOT_UPLOAD_ROLES.has(target.role)) {
+            if (!target || !DELETABLE_ASSET_ROLES.has(target.role)) {
               throw new HttpError(404, '未找到可删除的槽位素材。');
             }
             if (target.role === 'layer_ref_image' && currentJob.anchorStrategy === 'source_edit') {
@@ -2331,6 +2342,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             };
             delete nextResult.ctaTailSec;
             delete nextResult.audioMixReport;
+            delete nextResult.aigcBadgeApplied;
             delete nextResult.reviewSheetUrl;
             delete nextResult.speechShare;
             delete nextResult.limitations;
@@ -2360,8 +2372,12 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               reapplyPostProcessing &&
               updated?.recipe?.captionErase.endCardCta?.enabled,
             );
+            const shouldApplyAigcBadge = Boolean(
+              reapplyPostProcessing &&
+              updated?.recipe?.aigcBadge?.enabled,
+            );
             let postProcessingReapplied = false;
-            if (updated && (mayMix || shouldAppendCta)) {
+            if (updated && (mayMix || shouldAppendCta || shouldApplyAigcBadge)) {
               const voiceAbs = voiceTrackAsset ? resolveInside(updated.workDir, voiceTrackAsset.relPath) : null;
               const replayed = await deps.pipeline.replayWave2PostProcessing({
                 job: updated,
@@ -2370,6 +2386,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                 voiceAbs: voiceAbs && existsSync(voiceAbs) ? voiceAbs : null,
                 mayMix,
                 shouldAppendCta,
+                shouldApplyAigcBadge,
                 signal: op.signal,
                 baseArtifactHash: nextResult.quality?.artifactHash,
                 reviewedDurationSec: nextResult.durationSec,
@@ -2379,6 +2396,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               const nextMerged: JobResult = { ...nextResult };
               if (replayed.audioMixReport) {
                 nextMerged.audioMixReport = replayed.audioMixReport;
+              }
+              if (replayed.aigcBadgeApplied) {
+                nextMerged.aigcBadgeApplied = replayed.aigcBadgeApplied;
               }
               if (replayed.ctaTailSec > 0) {
                 nextMerged.ctaTailSec = replayed.ctaTailSec;
@@ -2421,7 +2441,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                 nextMerged.outputMp4Url = `${refreshedAsset.url}?v=${Date.now()}`;
               }
               postProcessingReapplied = Boolean(
-                (replayed.audioMixReport && replayed.audioMixReport.engine !== 'off') || replayed.ctaTailSec > 0,
+                (replayed.audioMixReport && replayed.audioMixReport.engine !== 'off') ||
+                replayed.ctaTailSec > 0 ||
+                (replayed.aigcBadgeApplied?.enabled && replayed.aigcBadgeApplied.method !== 'none'),
               );
               updated = deps.db.updateJob(jobId, { result: applyQualityDeliveryGate(nextMerged) });
             }
@@ -2438,6 +2460,37 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               reapplyPostProcessing,
               postProcessingReapplied,
             });
+          });
+          return;
+        }
+
+        if (method === 'GET' && sub === 'consent-manifest') {
+          try {
+            const manifest = readConsentManifest(job);
+            sendJson(res, 200, { manifest, path: CONSENT_MANIFEST_FILENAME });
+          } catch (err) {
+            if (err instanceof ConsentValidationError) {
+              throw new HttpError(err.status, err.message);
+            }
+            throw err;
+          }
+          return;
+        }
+
+        if (method === 'PUT' && sub === 'consent-manifest') {
+          await withJobOp(jobId, async (op) => {
+            requireLiveEditableJob(jobId, op);
+            const body = await readJsonBody<unknown>(req, undefined, op.signal);
+            const latestJob = requireLiveEditableJob(jobId, op);
+            try {
+              const manifest = writeConsentManifest(latestJob, body);
+              sendJson(res, 200, { manifest, path: CONSENT_MANIFEST_FILENAME });
+            } catch (err) {
+              if (err instanceof ConsentValidationError) {
+                throw new HttpError(err.status, err.message);
+              }
+              throw err;
+            }
           });
           return;
         }

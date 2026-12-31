@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  chmodSync,
   createReadStream,
   existsSync,
   lstatSync,
@@ -14,7 +15,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { HttpError, sendJson } from './router-http.ts';
 
-export type UploadRole = 'ref_video' | 'person_image' | 'ref_audio' | 'layer_ref_image' | 'broll_video' | 'bgm_audio';
+export type UploadRole = 'ref_video' | 'person_image' | 'ref_audio' | 'layer_ref_image' | 'broll_video' | 'bgm_audio' | 'cta_image';
 
 export const STATIC_MIME_MAP: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -73,6 +74,7 @@ export const ALLOWED_UPLOAD_EXTS: Record<UploadRole, ReadonlySet<string>> = {
   layer_ref_image: new Set(['.png', '.jpg', '.jpeg', '.webp']),
   broll_video: new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']),
   bgm_audio: new Set(['.wav', '.mp3', '.m4a', '.ogg', '.flac', '.aac']),
+  cta_image: new Set(['.png', '.jpg', '.jpeg', '.webp']),
 };
 
 export const DEFAULT_UPLOAD_EXT: Record<UploadRole, string> = {
@@ -82,6 +84,7 @@ export const DEFAULT_UPLOAD_EXT: Record<UploadRole, string> = {
   layer_ref_image: '.png',
   broll_video: '.mp4',
   bgm_audio: '.mp3',
+  cta_image: '.png',
 };
 
 export const VALID_UPLOAD_ROLES = new Set<string>([
@@ -91,6 +94,7 @@ export const VALID_UPLOAD_ROLES = new Set<string>([
   'layer_ref_image',
   'broll_video',
   'bgm_audio',
+  'cta_image',
 ]);
 
 export const MAX_STUDIO_SOURCE_BYTES = 16 * 1024 * 1024;
@@ -309,13 +313,20 @@ export function isRegularNonSymlinkFile(absPath: string | null): boolean {
   }
 }
 
-export function writeFileAtomicNoSymlink(destAbs: string, content: string | Buffer): void {
+export function writeFileAtomicNoSymlink(destAbs: string, content: string | Buffer, mode?: number): void {
   if (existsSync(destAbs) && lstatSync(destAbs).isSymbolicLink()) {
     throw new Error('refusing to overwrite symlink');
   }
   const tmpAbs = `${destAbs}.${randomUUID().slice(0, 8)}.tmp`;
   try {
-    writeFileSync(tmpAbs, content);
+    writeFileSync(tmpAbs, content, mode !== undefined ? { mode } : undefined);
+    if (mode !== undefined) {
+      try {
+        chmodSync(tmpAbs, mode);
+      } catch {
+        // ignore chmod failures on non-POSIX filesystems
+      }
+    }
     renameSync(tmpAbs, destAbs);
   } catch (err) {
     safeRmPath(tmpAbs);

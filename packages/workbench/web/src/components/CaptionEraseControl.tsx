@@ -1,13 +1,18 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { ReplicationRecipe } from '../../../shared/recipe.ts';
-import type { WorkbenchPublicConfig } from '../../../shared/types.ts';
+import type { JobAsset, WorkbenchPublicConfig } from '../../../shared/types.ts';
+import { withCacheBuster } from '../api.ts';
 import './ScenarioLauncher.css';
 
 interface Props {
   recipe: ReplicationRecipe;
+  assets?: JobAsset[];
   config: WorkbenchPublicConfig | null;
   disabled?: boolean;
+  uploadingCtaImage?: boolean;
   onChange: (next: ReplicationRecipe) => void;
+  onUploadCtaImage?: (file: File) => void;
+  onDeleteAsset?: (assetId: string) => void;
 }
 
 const ROLE_LABELS: Record<string, string> = {
@@ -18,10 +23,22 @@ const ROLE_LABELS: Record<string, string> = {
   'in-picture': '画面内原字',
 };
 
-export function CaptionEraseControl({ recipe, config, disabled = false, onChange }: Props) {
+export function CaptionEraseControl({
+  recipe,
+  assets = [],
+  config,
+  disabled = false,
+  uploadingCtaImage = false,
+  onChange,
+  onUploadCtaImage,
+  onDeleteAsset,
+}: Props) {
   const baseId = useId();
   const { captionErase } = recipe;
   const cta = captionErase.endCardCta ?? { enabled: false, title: '', subtitle: '', durationSec: 2 };
+  const ctaFileRef = useRef<HTMLInputElement>(null);
+  const ctaImageAsset = cta.imageAssetId ? assets.find((a) => a.id === cta.imageAssetId) : undefined;
+  const ctaImageSrc = ctaImageAsset ? withCacheBuster(ctaImageAsset.url, ctaImageAsset.createdAt) : undefined;
   const [titleDraft, setTitleDraft] = useState(cta.title);
   const [subDraft, setSubDraft] = useState(cta.subtitle);
   const skipBlurTitleRef = useRef<string | null>(null);
@@ -247,6 +264,81 @@ export function CaptionEraseControl({ recipe, config, disabled = false, onChange
               disabled={disabled}
               onChange={(e) => updateCta({ durationSec: Number(e.target.value) })}
             />
+          </div>
+
+          <div className="wb-field" style={{ gridColumn: '1 / -1' }}>
+            <span className="wb-label">CTA 品牌 / 商品配图（可选，PNG/JPG/WebP）</span>
+            <input
+              id={`${baseId}-cta-image`}
+              name="endCardCtaImageFile"
+              ref={ctaFileRef}
+              type="file"
+              accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
+              disabled={disabled || uploadingCtaImage || !onUploadCtaImage}
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file && onUploadCtaImage) onUploadCtaImage(file);
+                e.target.value = '';
+              }}
+            />
+            <div className="wb-cta-image-row">
+              {ctaImageAsset && ctaImageSrc && (
+                <img
+                  src={ctaImageSrc}
+                  alt={ctaImageAsset.filename}
+                  className="wb-cta-image-thumb"
+                />
+              )}
+              <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                {onUploadCtaImage && (
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-sm"
+                    disabled={disabled || uploadingCtaImage}
+                    onClick={() => ctaFileRef.current?.click()}
+                  >
+                    {uploadingCtaImage
+                      ? '上传中…'
+                      : ctaImageAsset
+                        ? '更换 CTA 配图'
+                        : '上传 CTA 配图'}
+                  </button>
+                )}
+                {ctaImageAsset && (
+                  <span className="wb-muted" style={{ fontSize: 12 }}>
+                    {ctaImageAsset.filename}
+                  </span>
+                )}
+                {cta.imageAssetId && !ctaImageAsset && (
+                  <span className="wb-badge wb-badge-warn">
+                    配图资产已缺失，请重新上传或移除
+                  </span>
+                )}
+                {cta.imageAssetId && (
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-sm"
+                    disabled={disabled || uploadingCtaImage}
+                    onClick={() => {
+                      if (ctaImageAsset && ctaImageAsset.role === 'cta_image' && onDeleteAsset) {
+                        onDeleteAsset(ctaImageAsset.id);
+                      } else {
+                        const nextCta = {
+                          enabled: cta.enabled,
+                          title: titleDraft,
+                          subtitle: subDraft,
+                          durationSec: cta.durationSec,
+                        };
+                        updateCaption({ endCardCta: nextCta });
+                      }
+                    }}
+                  >
+                    移除配图
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
           {!titleDraft.trim() && (
             <span className="wb-muted" style={{ fontSize: 12, gridColumn: '1 / -1' }}>

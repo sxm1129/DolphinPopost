@@ -1,3 +1,9 @@
+import {
+  type AigcBadgeConfig,
+  type AigcBadgePosition,
+  sanitizeAigcBadgeLabel,
+  VALID_AIGC_BADGE_POSITIONS,
+} from './compliance.ts';
 import type { AnchorStrategy, EditBox, EditRect, EditTarget, JobAsset, JobRecord } from './types.ts';
 
 export type ScenarioPreset =
@@ -94,6 +100,7 @@ export interface ReplicationRecipe {
     activeLayerIds?: string[];
     brollAssetId?: string;
   }>;
+  aigcBadge?: AigcBadgeConfig;
 }
 
 export interface ScenarioPresetMeta {
@@ -567,6 +574,21 @@ export function normalizeRecipe(raw: unknown): ReplicationRecipe | null {
         })
     : undefined;
 
+  const rawBadge =
+    obj.aigcBadge && typeof obj.aigcBadge === 'object' && !Array.isArray(obj.aigcBadge)
+      ? (obj.aigcBadge as Record<string, unknown>)
+      : null;
+  const aigcBadge: AigcBadgeConfig | undefined = rawBadge
+    ? {
+        enabled: rawBadge.enabled === true,
+        label: sanitizeAigcBadgeLabel(rawBadge.label),
+        position:
+          typeof rawBadge.position === 'string' && VALID_AIGC_BADGE_POSITIONS.has(rawBadge.position)
+            ? (rawBadge.position as AigcBadgePosition)
+            : 'top_left',
+      }
+    : undefined;
+
   return {
     version: 1,
     preset,
@@ -586,6 +608,7 @@ export function normalizeRecipe(raw: unknown): ReplicationRecipe | null {
       ...(endCardCta ? { endCardCta } : {}),
     },
     ...(shotPolicies && shotPolicies.length > 0 ? { shotPolicies } : {}),
+    ...(aigcBadge ? { aigcBadge } : {}),
   };
 }
 

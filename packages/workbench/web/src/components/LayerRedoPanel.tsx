@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { isHybridWindowJob } from '../../../shared/hybrid-plan.ts';
+import {
+  buildHybridBillableUnits,
+  buildHybridWindowPlan,
+  isHybridWindowJob,
+  resolveHybridShotSpans,
+} from '../../../shared/hybrid-plan.ts';
 import { LAYER_COLORS, LAYER_KIND_LABELS } from '../../../shared/recipe.ts';
 import { productionQuoteKey, type JobRecord, type WorkbenchPublicConfig } from '../../../shared/types.ts';
 import { api, type EditConfirmation, type TicketedEdit } from '../api.ts';
@@ -25,6 +30,7 @@ export function LayerRedoPanel({
   onError,
 }: Props) {
   const [redoLayerId, setRedoLayerId] = useState<string | null>(null);
+  const [redoHybridUnitId, setRedoHybridUnitId] = useState<string | null>(null);
   const [redoAttempt, setRedoAttempt] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [preflightBusy, setPreflightBusy] = useState(false);
@@ -49,7 +55,26 @@ export function LayerRedoPanel({
     redoLayerId && recipe ? (recipe.layers.find((l) => l.id === redoLayerId) ?? null) : null;
   const hybrid = job.plan ? isHybridWindowJob(job, job.plan) : false;
   const isLayered = Boolean(job.plan && !hybrid && job.plan.layerStrategyResolved === 'layered_mux');
-  const modalLayerKey = isLayered && activeLayer ? activeLayer.id : null;
+  const hybridPlan =
+    hybrid && job.plan && recipe
+      ? buildHybridWindowPlan(resolveHybridShotSpans(job.plan), recipe.shotPolicies, job.plan.referenceDurationSec)
+      : null;
+  const hybridUnits = hybridPlan ? buildHybridBillableUnits(hybridPlan) : [];
+  const activeHybridUnit =
+    hybrid && redoHybridUnitId ? (hybridUnits.find((u) => u.id === redoHybridUnitId) ?? null) : null;
+  const isActiveHybridPortraitHeadOnly = (() => {
+    if (!activeHybridUnit || activeHybridUnit.kind !== 'local_edit' || !recipe) return false;
+    const group = hybridPlan?.windowGroups.find((g) => g.id === activeHybridUnit.id);
+    const activeIds = group
+      ? new Set(
+          group.shotIndices.flatMap((idx) => recipe.shotPolicies?.find((p) => p.shotIndex === idx)?.activeLayerIds ?? []),
+        )
+      : new Set<string>();
+    const effectiveLayers =
+      activeIds.size > 0 ? recipe.layers.filter((l) => activeIds.has(l.id)) : recipe.layers;
+    return effectiveLayers.length > 0 && effectiveLayers.every((l) => l.kind === 'person_head');
+  })();
+  const modalLayerKey = isLayered && activeLayer ? `layer:${activeLayer.id}` : activeHybridUnit ? `hybrid:${activeHybridUnit.id}` : null;
 
   useEffect(() => {
     if (redoLayerId && !isLayered) {
@@ -57,6 +82,13 @@ export function LayerRedoPanel({
       setSubmitError('');
     }
   }, [redoLayerId, isLayered]);
+
+  useEffect(() => {
+    if (redoHybridUnitId && (!hybrid || !activeHybridUnit)) {
+      setRedoHybridUnitId(null);
+      setSubmitError('');
+    }
+  }, [redoHybridUnitId, hybrid, activeHybridUnit]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -83,7 +115,7 @@ export function LayerRedoPanel({
     }
   }, [modalLayerKey]);
 
-  if (job.anchorStrategy !== 'source_edit' || !recipe || recipe.layers.length < 2 || !job.plan) {
+  if (job.anchorStrategy !== 'source_edit' || !recipe || (recipe.layers.length < 2 && !hybrid) || !job.plan) {
     return null;
   }
 
@@ -93,28 +125,47 @@ export function LayerRedoPanel({
   const closeModal = () => {
     if (submitting) return;
     setRedoLayerId(null);
+    setRedoHybridUnitId(null);
     setSubmitError('');
+  };
+
+  const confirmStudioOverwrite = async (): Promise<boolean> => {
+    if (!job.result?.studioModifiedAt) return true;
+    const ok = await confirmDialog({
+      title: '覆盖 Studio 精修内容？',
+      message: '当前成片包含 Studio 手动精修记录。重新生成并合成将覆盖既有精修，确定继续吗？',
+      confirmLabel: '继续局部重跑',
+      cancelLabel: '取消',
+      danger: true,
+    });
+    return ok && mountedRef.current && jobIdRef.current === job.id;
   };
 
   const openLayerRedo = async (layerId: string) => {
     if (disabled || submitting || !config || !isLayered || hybrid) return;
     if (job.result?.studioModifiedAt) {
-      const ok = await confirmDialog({
-        title: '覆盖 Studio 精修内容？',
-        message: '当前成片包含 Studio 手动精修记录。重新生成图层并合成将覆盖既有精修，确定继续吗？',
-        confirmLabel: '继续局部重跑',
-        cancelLabel: '取消',
-        danger: true,
-      });
-      if (!ok || !mountedRef.current || jobIdRef.current !== job.id) return;
+      if (!(await confirmStudioOverwrite())) return;
     }
     setSubmitError('');
+    setRedoHybridUnitId(null);
     setRedoAttempt((n) => n + 1);
     setRedoLayerId(layerId);
   };
 
+  const openHybridUnitRedo = async (unitId: string) => {
+    if (disabled || submitting || !config || !hybrid) return;
+    if (job.result?.studioModifiedAt) {
+      if (!(await confirmStudioOverwrite())) return;
+    }
+    setSubmitError('');
+    setRedoLayerId(null);
+    setRedoAttempt((n) => n + 1);
+    setRedoHybridUnitId(unitId);
+  };
+
   const prepareLayerRedo = async (): Promise<EditConfirmation | null> => {
-    if (!job.plan || !activeLayer || !config) return null;
+    const targetRedoId = isLayered ? activeLayer?.id : activeHybridUnit?.id;
+    if (!job.plan || !targetRedoId || !config) return null;
     setSubmitError('');
     return {
       planVersion: job.plan.planVersion,
@@ -122,7 +173,7 @@ export function LayerRedoPanel({
       confirmedPlan: job.plan,
       confirmedQuote: productionQuoteKey(job, config),
       confirmSourceEdit: true,
-      redoLayerIds: [activeLayer.id],
+      redoLayerIds: [targetRedoId],
     };
   };
 
@@ -135,6 +186,7 @@ export function LayerRedoPanel({
       const res = await api.startProduce(startJobId, confirmation);
       if (!mountedRef.current || jobIdRef.current !== startJobId) return;
       setRedoLayerId(null);
+      setRedoHybridUnitId(null);
       onJobUpdated?.(res.job);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -181,9 +233,11 @@ export function LayerRedoPanel({
                   </span>
                 </div>
                 <div className="wb-row">
-                  <span className={`wb-badge ${info?.status === 'failed' ? 'wb-badge-err' : 'wb-badge-ok'}`}>
-                    {statusLabel}
-                  </span>
+                  {!hybrid && (
+                    <span className={`wb-badge ${info?.status === 'failed' ? 'wb-badge-err' : 'wb-badge-ok'}`}>
+                      {statusLabel}
+                    </span>
+                  )}
                   {isLayered && (
                     <button
                       type="button"
@@ -203,12 +257,56 @@ export function LayerRedoPanel({
       </div>
 
       {hybrid && (
-        <div className="wb-alert-warn" role="status">
-          <div>当前任务为按镜头混合窗口编排，不支持独立分层单层重跑。如需重做特定分段，请调整镜头策略后重新生成。</div>
-          <details className="wb-tech-details">
-            <summary>技术详情</summary>
-            <code>当前编排：hybrid_windows · 单层重跑仅支持 layered_mux</code>
-          </details>
+        <div className="wb-field" style={{ gap: 8 }}>
+          {hybridUnits.length === 0 ? (
+            <span className="wb-muted">当前全部镜头为原样保留或实拍替换，无待重跑的付费分段。</span>
+          ) : (
+            <div className="wb-slot-layer-list">
+              {hybridUnits.map((unit, idx) => (
+                <div
+                  key={unit.id}
+                  className="wb-slot-layer"
+                  style={{ ['--layer-color' as string]: LAYER_COLORS[idx % LAYER_COLORS.length]! }}
+                >
+                  <div className="wb-slot-layer-head">
+                    <div className="wb-slot-layer-title">
+                      <span className="wb-layer-dot">#{idx + 1}</span>
+                      <span>{unit.label}</span>
+                      <span className="wb-muted" style={{ fontSize: 12 }}>
+                        {unit.kind === 'local_edit' ? '局部替换窗口' : 'AI 重拍镜'} · {unit.seconds}s
+                      </span>
+                      {unit.oversize && <span className="wb-badge wb-badge-warn">超 15s</span>}
+                    </div>
+                    <div className="wb-row">
+                      {artifacts[unit.id] && (
+                        <span className={`wb-badge ${artifacts[unit.id]!.status === 'failed' ? 'wb-badge-err' : 'wb-badge-ok'}`}>
+                          {artifacts[unit.id]!.status === 'done'
+                            ? '已完成（可复用缓存）'
+                            : '生成失败'}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="wb-btn wb-btn-sm"
+                        disabled={disabled || submitting || !config}
+                        title={!config ? '正在加载服务配置…' : undefined}
+                        onClick={() => void openHybridUnitRedo(unit.id)}
+                      >
+                        重跑此分段
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="wb-alert-warn" role="status">
+            <div>当前任务为按镜头混合窗口编排，可逐段重跑上述付费窗口或重拍镜（其余分段复用缓存）。</div>
+            <details className="wb-tech-details">
+              <summary>技术详情</summary>
+              <code>当前编排：hybrid_windows · 独立分层单层重跑仅支持 layered_mux</code>
+            </details>
+          </div>
         </div>
       )}
 
@@ -225,7 +323,13 @@ export function LayerRedoPanel({
         ref={dialogRef}
         className="wb-modal"
         aria-modal="true"
-        aria-label={activeLayer ? `单层局部重跑：${activeLayer.label}` : '单层局部重跑'}
+        aria-label={
+          activeLayer
+            ? `单层局部重跑：${activeLayer.label}`
+            : activeHybridUnit
+              ? `分段局部重跑：${activeHybridUnit.label}`
+              : '局部重跑'
+        }
         onCancel={(e) => {
           e.preventDefault();
           if (!submitting && !preflightBusy) closeModal();
@@ -240,10 +344,14 @@ export function LayerRedoPanel({
           backdropDownRef.current = false;
         }}
       >
-        {activeLayer && !hybrid && isLayered && (
+        {((activeLayer && !hybrid && isLayered) || (activeHybridUnit && hybrid)) && (
           <>
             <div className="wb-modal-head">
-              <strong>仅重跑图层「{activeLayer.label}」并重新本地合成</strong>
+              <strong>
+                {activeLayer
+                  ? `仅重跑图层「${activeLayer.label}」并重新本地合成`
+                  : `重跑分段「${activeHybridUnit!.label}」并重新拼装`}
+              </strong>
               <button
                 type="button"
                 className="wb-btn wb-btn-sm"
@@ -255,9 +363,9 @@ export function LayerRedoPanel({
               </button>
             </div>
             <EditPreflightReview
-              key={JSON.stringify([job.id, activeLayer.id, quoteKey, redoAttempt])}
+              key={JSON.stringify([job.id, activeLayer?.id ?? activeHybridUnit?.id, quoteKey, redoAttempt])}
               jobId={job.id}
-              portrait={activeLayer.kind === 'person_head'}
+              portrait={activeLayer ? activeLayer.kind === 'person_head' : isActiveHybridPortraitHeadOnly}
               disabled={disabled || submitting || !config}
               onBusyChange={setPreflightBusy}
               topNotices={
@@ -273,7 +381,9 @@ export function LayerRedoPanel({
             >
               <div className="wb-field">
                 <span className="wb-muted">
-                  将重跑「{activeLayer.label}」。其余图层优先复用缓存或已有任务，无法复用时也会产生新请求。请在预检后核对本次费用。
+                  {activeLayer
+                    ? `将重跑「${activeLayer.label}」。其余图层优先复用缓存或已有任务，无法复用时也会产生新请求。请在预检后核对本次费用。`
+                    : `将重跑「${activeHybridUnit!.label}」。其余分段优先复用缓存，请在预检后核对本次费用。`}
                 </span>
               </div>
             </EditPreflightReview>

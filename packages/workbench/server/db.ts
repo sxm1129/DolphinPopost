@@ -178,6 +178,7 @@ const SINGLE_SLOT_ROLES = new Set<AssetRole>([
   'cloned_preview',
   'voice_track',
   'anchor_image',
+  'cta_image',
   'final_mp4',
   'separated_vocals',
   'separated_bgm',

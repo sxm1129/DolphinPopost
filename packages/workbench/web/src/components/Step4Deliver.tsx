@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import { isHybridWindowJob } from '../../../shared/hybrid-plan.ts';
+import { inferCanvasSize, type SafeAreaPresetId } from '../../../shared/safe-area.ts';
 import type {
   BudgetSummary,
   DraftExportResult,
@@ -15,6 +17,8 @@ import { DirectorDelivery } from './DirectorDelivery.tsx';
 import { JobRelayBar } from './JobRelayBar.tsx';
 import { LayerRedoPanel } from './LayerRedoPanel.tsx';
 import { QualityReview } from './QualityReview.tsx';
+import { ConsentManifestCard } from './CompliancePanel.tsx';
+import { SafeAreaFrame, SafeAreaToolbar } from './SafeAreaOverlay.tsx';
 import { useConfirmDialog } from './ConfirmDialog.tsx';
 
 let globalStudioOpenToken = 0;
@@ -164,6 +168,7 @@ export function Step4Deliver({
   const [syncNotice, setSyncNotice] = useState('');
   const [embedStudio, setEmbedStudio] = useState(false);
   const [studioReloadKey, setStudioReloadKey] = useState(0);
+  const [safeAreaPreset, setSafeAreaPreset] = useState<SafeAreaPresetId>('off');
   const [failedMedia, setFailedMedia] = useState<Record<string, true>>({});
   const [draftTargets, setDraftTargets] = useState<DraftTargetInfo[] | null>(null);
   const [checkingDraftTargets, setCheckingDraftTargets] = useState(false);
@@ -562,7 +567,10 @@ export function Step4Deliver({
         ((job.recipe.audioMix.mode === 'full_narration_replace' || job.recipe.audioMix.mode === 'custom_bgm') &&
           Boolean(job.recipe.audioMix.customBgmAssetId))),
   );
-  const hasPostProcessing = Boolean(hasEffectiveAudioMix || job.recipe?.captionErase.endCardCta?.enabled);
+  const hasPostProcessing = Boolean(
+    hasEffectiveAudioMix || job.recipe?.captionErase.endCardCta?.enabled || job.recipe?.aigcBadge?.enabled,
+  );
+  const compareCanvas = inferCanvasSize(job.plan);
   const orphanedBudgetCount = job.result?.orphanedBudgetCount ?? 0;
   const safeStudioUrl = studio && isSafeHttpUrl(studio.url) ? studio.url : null;
   const safeBlockedStudioUrl = blockedStudioUrl && isSafeHttpUrl(blockedStudioUrl) ? blockedStudioUrl : null;
@@ -716,7 +724,9 @@ export function Step4Deliver({
       onStudioExportSynced?.(syncedEventSnapshot);
       setSyncNotice(
         res.postProcessingReapplied
-          ? '已同步 Studio 最新导出并自动重放后处理（混音 / 片尾 CTA），请核对质检结果。'
+          ? job.recipe?.aigcBadge?.enabled
+            ? '已同步 Studio 最新导出并自动重放后处理（混音 / 片尾 CTA / AIGC 角标），请核对质检结果。'
+            : '已同步 Studio 最新导出并自动重放后处理（混音 / 片尾 CTA），请核对质检结果。'
           : '已同步 Studio 最新导出，请核对本次成片的质检结果。',
       );
     } catch (e) {
@@ -1078,6 +1088,9 @@ export function Step4Deliver({
             <button type="button" className="wb-btn wb-btn-sm" title="快捷键 , 或 [" onClick={() => stepFrame(-1)}>上一帧</button>
             <button type="button" className="wb-btn wb-btn-sm" title="快捷键 . 或 ]" onClick={() => stepFrame(1)}>下一帧</button>
           </>}
+          {hasAnyVideo && (
+            <SafeAreaToolbar value={safeAreaPreset} onChange={setSafeAreaPreset} compact />
+          )}
         </div>
       </div>
       {!director && hasOutput && showStudioNotice && studioNotice}
@@ -1117,22 +1130,24 @@ export function Step4Deliver({
                 </button>
               </div>
             ) : (
-              <video
-                ref={refVideoEl}
-                controls
-                src={refClipSrc}
-                muted={audioSource !== 'ref'}
-                onPlay={() => {
-                  setIsPlayingPair(true);
-                  mirror(refVideoEl.current, outVideoEl.current, 'play');
-                }}
-                onPause={() => {
-                  setIsPlayingPair(false);
-                  mirror(refVideoEl.current, outVideoEl.current, 'pause');
-                }}
-                onSeeked={() => mirror(refVideoEl.current, outVideoEl.current, 'seek')}
-                onError={() => markMediaFailed(refClipSrc)}
-              />
+              <SafeAreaFrame preset={safeAreaPreset} canvas={compareCanvas}>
+                <video
+                  ref={refVideoEl}
+                  controls
+                  src={refClipSrc}
+                  muted={audioSource !== 'ref'}
+                  onPlay={() => {
+                    setIsPlayingPair(true);
+                    mirror(refVideoEl.current, outVideoEl.current, 'play');
+                  }}
+                  onPause={() => {
+                    setIsPlayingPair(false);
+                    mirror(refVideoEl.current, outVideoEl.current, 'pause');
+                  }}
+                  onSeeked={() => mirror(refVideoEl.current, outVideoEl.current, 'seek')}
+                  onError={() => markMediaFailed(refClipSrc)}
+                />
+              </SafeAreaFrame>
             )
           ) : (
             <div className="wb-muted">无参考片段</div>
@@ -1149,28 +1164,30 @@ export function Step4Deliver({
                 </button>
               </div>
             ) : (
-              <video
-                ref={outVideoEl}
-                controls
-                src={outputSrc}
-                muted={audioSource !== 'out'}
-                onPlay={() => {
-                  setIsPlayingPair(true);
-                  mirror(outVideoEl.current, refVideoEl.current, 'play');
-                }}
-                onPause={() => {
-                  setIsPlayingPair(false);
-                  mirror(outVideoEl.current, refVideoEl.current, 'pause');
-                }}
-                onSeeked={() => {
-                  if (rafSeekPendingRef.current) {
-                    rafSeekPendingRef.current = false;
-                    return;
-                  }
-                  mirror(outVideoEl.current, refVideoEl.current, 'seek');
-                }}
-                onError={() => markMediaFailed(outputSrc)}
-              />
+              <SafeAreaFrame preset={safeAreaPreset} canvas={compareCanvas}>
+                <video
+                  ref={outVideoEl}
+                  controls
+                  src={outputSrc}
+                  muted={audioSource !== 'out'}
+                  onPlay={() => {
+                    setIsPlayingPair(true);
+                    mirror(outVideoEl.current, refVideoEl.current, 'play');
+                  }}
+                  onPause={() => {
+                    setIsPlayingPair(false);
+                    mirror(outVideoEl.current, refVideoEl.current, 'pause');
+                  }}
+                  onSeeked={() => {
+                    if (rafSeekPendingRef.current) {
+                      rafSeekPendingRef.current = false;
+                      return;
+                    }
+                    mirror(outVideoEl.current, refVideoEl.current, 'seek');
+                  }}
+                  onError={() => markMediaFailed(outputSrc)}
+                />
+              </SafeAreaFrame>
             )
           ) : (
             <div className="wb-muted">尚未生成成片</div>
@@ -1473,15 +1490,23 @@ export function Step4Deliver({
         </section>
       )}
 
-      {hasOutput && job.anchorStrategy === 'source_edit' && job.recipe && job.recipe.layers.length > 1 && (
-        <LayerRedoPanel
-          job={job}
-          config={config}
-          disabled={opBusy}
-          onJobUpdated={onJobUpdated}
-          onGoStep={onGoStep}
-          onError={onError}
-        />
+      {hasOutput &&
+        job.anchorStrategy === 'source_edit' &&
+        job.recipe &&
+        job.plan &&
+        (job.recipe.layers.length > 1 || isHybridWindowJob(job, job.plan)) && (
+          <LayerRedoPanel
+            job={job}
+            config={config}
+            disabled={opBusy}
+            onJobUpdated={onJobUpdated}
+            onGoStep={onGoStep}
+            onError={onError}
+          />
+        )}
+
+      {hasOutput && (
+        <ConsentManifestCard job={job} disabled={opBusy} onError={onError} />
       )}
 
       {reviewSheetSrc && (
@@ -1623,7 +1648,11 @@ export function Step4Deliver({
                 disabled={opBusy}
                 onChange={(e) => setSkipPostProcessing(e.target.checked)}
               />
-              <span>仅使用 Studio 原始音画、不叠加片尾 CTA</span>
+              <span>
+                {job.recipe?.aigcBadge?.enabled
+                  ? '仅使用 Studio 原始音画、不叠加片尾 CTA / AIGC 角标'
+                  : '仅使用 Studio 原始音画、不叠加片尾 CTA'}
+              </span>
             </label>
           )}
         </div>

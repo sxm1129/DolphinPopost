@@ -1,7 +1,10 @@
+import { useState } from 'react';
+import { inferCanvasSize, type SafeAreaPresetId } from '../../../shared/safe-area.ts';
 import type { CostEstimate, JobAsset, JobPlan, JobRecord, PlannedShot, QualityReport } from '../../../shared/types.ts';
 import { formatEstimatePrice, withCacheBuster } from '../api.ts';
 import { isPersonLayerKind } from '../../../shared/recipe.ts';
 import { EDIT_LABEL, sourceEditLayers, sourceEditPrompt } from '../../../shared/types.ts';
+import { SafeAreaFrame, SafeAreaToolbar } from './SafeAreaOverlay.tsx';
 
 export function isActiveClip(plan: JobPlan, clip: PlannedShot): boolean {
   return clip.kind !== 'broll' || plan.hasSplitScreen || clip.mode !== undefined;
@@ -127,7 +130,9 @@ function resolveEditTargetAssets(job: Pick<JobRecord, 'assets' | 'recipe'>): Job
 }
 
 export function SourceEditCostReview({ job, plan, model, resolution }: { job: JobRecord; plan: JobPlan; model: string; resolution?: JobRecord['models']['videoResolution'] }) {
+  const [safeAreaPreset, setSafeAreaPreset] = useState<SafeAreaPresetId>('off');
   const source = job.assets?.find(a => a.role === 'ref_clip');
+  const canvas = inferCanvasSize(plan);
   const targets = resolveEditTargetAssets(job);
   const layers = job.recipe?.layers ?? [];
   const labelForTarget = (asset: JobAsset) => {
@@ -148,9 +153,14 @@ export function SourceEditCostReview({ job, plan, model, resolution }: { job: Jo
       <div className="wb-grid-2">
         <div className="wb-field">
           {plan.editReference && <strong>发送适配版 {plan.editReference.width}×{plan.editReference.height}，下方预览为本地原片</strong>}
-          <span>裁切原片（含原声） · {source?.filename}</span>
-          <video className="wb-thumb-preview" controls preload="metadata"
-            src={withCacheBuster(source?.url ?? job.result?.refClipMp4Url, source?.createdAt)} />
+          <div className="wb-row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+            <span>裁切原片（含原声） · {source?.filename}</span>
+            <SafeAreaToolbar value={safeAreaPreset} onChange={setSafeAreaPreset} compact />
+          </div>
+          <SafeAreaFrame preset={safeAreaPreset} canvas={canvas}>
+            <video className="wb-thumb-preview" controls preload="metadata"
+              src={withCacheBuster(source?.url ?? job.result?.refClipMp4Url, source?.createdAt)} />
+          </SafeAreaFrame>
           <span className="wb-muted">{seconds(job.trimStartSec)} – {seconds(job.trimEndSec)}</span>
         </div>
         <div className="wb-field">

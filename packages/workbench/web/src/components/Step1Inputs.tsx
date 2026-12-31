@@ -30,6 +30,7 @@ import { ReplacementSlotChecklist } from './ReplacementSlotChecklist.tsx';
 import { MultiTargetSelection } from './MultiTargetSelection.tsx';
 import { AudioMixCard } from './AudioMixCard.tsx';
 import { CaptionEraseControl } from './CaptionEraseControl.tsx';
+import { AigcBadgeControl, ConsentManifestCard } from './CompliancePanel.tsx';
 import { useRecipeActions } from '../hooks/useRecipeActions.ts';
 import {
   AUDIO_ACCEPT,
@@ -80,6 +81,7 @@ export function Step1Inputs({
   const uploadingRef = useRef<string | null>(null);
   const uploadingLayerIdRef = useRef<string | null>(null);
   const uploadingBgmRef = useRef(false);
+  const uploadingCtaImageRef = useRef(false);
   const pendingRecipeSaveCountRef = useRef(0);
   const savingRecipeStateRef = useRef(false);
   const savingRecipeRef = useRef(false);
@@ -96,6 +98,7 @@ export function Step1Inputs({
       uploadingRef.current ||
         uploadingLayerIdRef.current ||
         uploadingBgmRef.current ||
+        uploadingCtaImageRef.current ||
         savingRecipeRef.current ||
         cloningRef.current ||
         startingRef.current ||
@@ -103,7 +106,9 @@ export function Step1Inputs({
     );
   const getActionBusyMessage = () =>
     getStep1ActionBusyMessage({
-      uploading: Boolean(uploadingRef.current || uploadingLayerIdRef.current || uploadingBgmRef.current),
+      uploading: Boolean(
+        uploadingRef.current || uploadingLayerIdRef.current || uploadingBgmRef.current || uploadingCtaImageRef.current,
+      ),
       cloning: cloningRef.current,
       savingRecipe: savingRecipeRef.current,
       switchingMode: switchingModeRef.current,
@@ -337,11 +342,14 @@ export function Step1Inputs({
     activeRecipe,
     uploadingLayerId,
     uploadingBgm,
+    uploadingCtaImage,
     savingRecipe,
     persistRecipe,
     selectScenarioPreset,
     uploadLayerImage,
     uploadCustomBgm,
+    uploadCtaImage,
+    deleteCtaImage,
     deleteLayerAsset,
     saveLayerBox,
   } = useRecipeActions({
@@ -361,6 +369,7 @@ export function Step1Inputs({
   });
   uploadingLayerIdRef.current = uploadingLayerId;
   uploadingBgmRef.current = uploadingBgm;
+  uploadingCtaImageRef.current = uploadingCtaImage;
   savingRecipeStateRef.current = savingRecipe;
   savingRecipeRef.current = savingRecipeStateRef.current || pendingRecipeSaveCountRef.current > 0;
   useEffect(() => {
@@ -374,6 +383,7 @@ export function Step1Inputs({
     savingRecipe,
     uploadingLayerId,
     uploadingBgm,
+    uploadingCtaImage,
     flushPendingUpload,
   ]);
   const trackRecipeSave = useCallback(
@@ -439,7 +449,7 @@ export function Step1Inputs({
         : null;
   editErrorRef.current = editError;
   const analyzeBlocked = preflightErrors.length > 0 || !refVideo || missingCloneAudio ||
-    exceedsMaxClip || controlsDisabled || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm || Boolean(editError);
+    exceedsMaxClip || controlsDisabled || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm || uploadingCtaImage || Boolean(editError);
   const recommendedVideo = defaultVideoModel(models);
   const effectiveVideo = resolveVideoModel(draft.models.video, config?.defaults.video, models);
   const canPortrait =
@@ -471,6 +481,7 @@ export function Step1Inputs({
   const hasPostProcessEnabled =
     activeRecipe.captionErase.enabled === true ||
     activeRecipe.captionErase.endCardCta?.enabled === true ||
+    activeRecipe.aigcBadge?.enabled === true ||
     activeRecipe.audioMix.mode !== 'keep_original';
   const shouldForcePostProcessOpen =
     hasPostProcessEnabled || activeRecipe.preset === 'overseas_dub';
@@ -798,7 +809,7 @@ export function Step1Inputs({
             recipe={activeRecipe}
             assets={job.assets ?? []}
             config={config ?? null}
-            disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm}
+            disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm || uploadingCtaImage}
             uploadingBgm={uploadingBgm}
             onChange={(next) => void handlePersistRecipe(next)}
             onUploadBgm={(file) => void uploadCustomBgm(file)}
@@ -807,10 +818,27 @@ export function Step1Inputs({
 
           <CaptionEraseControl
             recipe={activeRecipe}
+            assets={job.assets ?? []}
             config={config ?? null}
-            disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm}
+            disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm || uploadingCtaImage}
+            uploadingCtaImage={uploadingCtaImage}
+            onChange={(next) => void handlePersistRecipe(next)}
+            onUploadCtaImage={(file) => void uploadCtaImage(file)}
+            onDeleteAsset={(assetId) => void deleteCtaImage(assetId)}
+          />
+
+          <AigcBadgeControl
+            recipe={activeRecipe}
+            disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm || uploadingCtaImage}
             onChange={(next) => void handlePersistRecipe(next)}
           />
+
+          <details className="wb-tech-details">
+            <summary>事前登记肖像 / 声音授权声明（consent-manifest.json，可选）</summary>
+            <div style={{ marginTop: 8 }}>
+              <ConsentManifestCard job={job} disabled={controlsDisabled} onError={onError} />
+            </div>
+          </details>
         </div>
       </details>
 

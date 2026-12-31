@@ -11,10 +11,12 @@ import type {
   WorkbenchPublicConfig,
 } from '../../../shared/types.ts';
 import {
+  api,
   formatEstimatePrice,
   type PlanWithMeta,
   withCacheBuster,
 } from '../api.ts';
+import { computeUploadPreflight } from '../hooks/useJobDraft.ts';
 import { PortraitModel, portraitChoice } from './PortraitModel.tsx';
 import { ModelPicker } from './SettingsDrawer.tsx';
 import { ClipCostReview, ClipReference, LayerInstructions, SourceEditCostReview, isActiveClip } from './ClipReview.tsx';
@@ -96,6 +98,7 @@ export function Step2ReviewPlan({
   const [rewriteWarningAcked, setRewriteWarningAcked] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savingCaptions, setSavingCaptions] = useState(false);
+  const [uploadingCtaImage, setUploadingCtaImage] = useState(false);
   const [regenLoading, setRegenLoading] = useState(false);
   const [producing, setProducing] = useState(false);
   const [showCostConfirm, setShowCostConfirm] = useState(false);
@@ -108,7 +111,7 @@ export function Step2ReviewPlan({
   const confirmDialog = useConfirmDialog();
 
   const isLocked = ['queued', 'analyzing', 'generating', 'rendering'].includes(job.status);
-  const editDisabled = isLocked || savingCaptions || producing || showCostConfirm || (sourceEdit && saving);
+  const editDisabled = isLocked || savingCaptions || uploadingCtaImage || producing || showCostConfirm || (sourceEdit && saving);
   const hasPersonImage = Boolean(job.assets?.some((a) => a.role === 'person_image'));
   const liveRefIds = new Set(
     (job.assets ?? [])
@@ -159,8 +162,18 @@ export function Step2ReviewPlan({
   const jobRef = useRef(job);
   const jobIdRef = useRef(job.id);
   const mountedRef = useRef(true);
+  const ctaAbortRef = useRef<AbortController | null>(null);
   const onJobUpdatedRef = useRef(onJobUpdated);
   const onErrorRef = useRef(onError);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      ctaAbortRef.current?.abort();
+      ctaAbortRef.current = null;
+    };
+  }, []);
 
   planRef.current = plan;
   isDirtyRef.current = isDirty;
@@ -552,7 +565,87 @@ export function Step2ReviewPlan({
     </div>
   );
   const confirmBlockedTitle = gate.blockers[0];
-  const reviewDisabled = producing || saving || regenLoading || isLocked || confirmBlocked || (gaps.length > 0 && !gapsAccepted);
+  const reviewDisabled = producing || saving || uploadingCtaImage || regenLoading || isLocked || confirmBlocked || (gaps.length > 0 && !gapsAccepted);
+  const handleUploadCtaImage = (file: File) => {
+    if (editDisabled || saving || pendingDraft || uploadingCtaImage) return;
+    const preflight = computeUploadPreflight('person_image', file);
+    if (preflight.error) {
+      onErrorRef.current(preflight.error);
+      return;
+    }
+    const startJobId = jobRef.current.id;
+    const run = inFlightRef.current.then(async () => {
+      if (!mountedRef.current || jobIdRef.current !== startJobId || isLockedRef.current || producingRef.current) return false;
+      const ac = new AbortController();
+      ctaAbortRef.current?.abort();
+      ctaAbortRef.current = ac;
+      pendingSaveCountRef.current += 1;
+      setUploadingCtaImage(true);
+      onErrorRef.current('');
+      try {
+        const { job: updated } = await api.uploadAsset(startJobId, 'cta_image', file, {
+          revision: jobRef.current.updatedAt,
+          signal: ac.signal,
+        });
+        if (!mountedRef.current || ac.signal.aborted || jobIdRef.current !== startJobId) return false;
+        jobRef.current = updated;
+        onJobUpdatedRef.current(updated);
+        return true;
+      } catch (err) {
+        if (!ac.signal.aborted && mountedRef.current && jobIdRef.current === startJobId) {
+          onErrorRef.current(err instanceof Error ? err.message : String(err));
+        }
+        return false;
+      } finally {
+        pendingSaveCountRef.current = Math.max(0, pendingSaveCountRef.current - 1);
+        if (ctaAbortRef.current === ac) ctaAbortRef.current = null;
+        if (mountedRef.current && jobIdRef.current === startJobId) {
+          setUploadingCtaImage(false);
+        }
+      }
+    });
+    inFlightRef.current = run.then(
+      (ok) => ok,
+      () => false,
+    );
+  };
+
+  const handleDeleteCtaImage = (assetId: string) => {
+    if (editDisabled || saving || pendingDraft || uploadingCtaImage) return;
+    const startJobId = jobRef.current.id;
+    const run = inFlightRef.current.then(async () => {
+      if (!mountedRef.current || jobIdRef.current !== startJobId || isLockedRef.current || producingRef.current) return false;
+      const ac = new AbortController();
+      ctaAbortRef.current?.abort();
+      ctaAbortRef.current = ac;
+      pendingSaveCountRef.current += 1;
+      setUploadingCtaImage(true);
+      onErrorRef.current('');
+      try {
+        const { job: updated } = await api.deleteAsset(startJobId, assetId);
+        if (!mountedRef.current || ac.signal.aborted || jobIdRef.current !== startJobId) return false;
+        jobRef.current = updated;
+        onJobUpdatedRef.current(updated);
+        return true;
+      } catch (err) {
+        if (!ac.signal.aborted && mountedRef.current && jobIdRef.current === startJobId) {
+          onErrorRef.current(err instanceof Error ? err.message : String(err));
+        }
+        return false;
+      } finally {
+        pendingSaveCountRef.current = Math.max(0, pendingSaveCountRef.current - 1);
+        if (ctaAbortRef.current === ac) ctaAbortRef.current = null;
+        if (mountedRef.current && jobIdRef.current === startJobId) {
+          setUploadingCtaImage(false);
+        }
+      }
+    });
+    inFlightRef.current = run.then(
+      (ok) => ok,
+      () => false,
+    );
+  };
+
   const editableShots = plan.shots;
 
   return (
@@ -699,9 +792,13 @@ export function Step2ReviewPlan({
           {pendingDraft && <div role="status" className="wb-muted">请先保存计划修改，再调整字幕和片尾设置。</div>}
           <CaptionEraseControl
             recipe={job.recipe}
+            assets={job.assets ?? []}
             config={config ?? null}
-            disabled={editDisabled || saving || pendingDraft}
+            disabled={editDisabled || saving || pendingDraft || uploadingCtaImage}
+            uploadingCtaImage={uploadingCtaImage}
             onChange={handleCaptionEraseChange}
+            onUploadCtaImage={(file) => handleUploadCtaImage(file)}
+            onDeleteAsset={(assetId) => handleDeleteCtaImage(assetId)}
           />
           </>
         )}
