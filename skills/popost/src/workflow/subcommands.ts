@@ -21,7 +21,7 @@ export const runSubcommand = async (
     rt.stdout(`${usage}\ncommands:\n${names.map((n) => `  ${n}  ${table[n]!.spec.description ?? ''}`).join('\n')}\n`);
     return 0;
   }
-  const command = name === undefined ? undefined : table[name];
+  const command = name !== undefined && Object.hasOwn(table, name) ? table[name] : undefined;
   if (!command) {
     const problem = name === undefined ? 'the following arguments are required: cmd' : `argument cmd: invalid choice: '${name}' (choose from ${names.map((n) => `'${n}'`).join(', ')})`;
     rt.stderr(`${usage}${prog}: error: ${problem}\n`);

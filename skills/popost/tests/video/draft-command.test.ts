@@ -262,4 +262,67 @@ describe('popost video draft CLI', () => {
     expect(openThrew.json?.open).toMatchObject({ ok: false, restarted: false });
     expect(String((openThrew.json?.open as { message?: string })?.message)).toContain('running');
   });
+
+  it('ignores prototype-inherited subcommand names cleanly with exit code 2', async () => {
+    const rt = createTestRuntime({ platform: 'linux', homeDir: '/home/example' });
+    const draftCtor = await runCli(rt, ['draft', 'constructor', '--out', '/tmp/draft-out']);
+    expect(draftCtor.code).toBe(2);
+    expect(draftCtor.json?.ok).toBe(false);
+
+    const draftCtorNoOut = await runCli(rt, ['draft', 'constructor']);
+    expect(draftCtorNoOut.code).toBe(2);
+    expect(draftCtorNoOut.stderr).toContain('--out');
+
+    const measureToString = await runCli(rt, ['measure', 'toString']);
+    expect(measureToString.code).toBe(2);
+    expect(measureToString.json?.ok).toBe(false);
+
+    for (const argv of [['valueOf'], ['constructor'], ['voice', 'valueOf']]) {
+      const res = await runCli(rt, argv);
+      expect(res.code).toBe(2);
+      expect(res.stderr).toContain('invalid choice');
+    }
+  });
+
+  it('hashes ..-prefixed local assets and skips malformed percent or null-byte links in scenes', async () => {
+    const rt = createTestRuntime({ platform: 'linux', homeDir: '/home/example' });
+    const baseStat = rt.fs.stat.bind(rt.fs);
+    const statPaths: string[] = [];
+    const trackedRt = {
+      ...rt,
+      fs: {
+        ...rt.fs,
+        stat: async (p: string) => {
+          statPaths.push(p);
+          return baseStat(p);
+        },
+      },
+    };
+    const project: Project = {
+      ...BASE_PROJECT,
+      segments: [{ id: 'a', frames: 30, base: { scene: 'scenes/intro.html' } }],
+    };
+    await rt.fs.writeFile('/outside.png', new Uint8Array([9, 9, 9]));
+    await rt.fs.writeFile('/proj/..draft.png', new Uint8Array([1, 2, 3]));
+    await rt.fs.writeFile(
+      '/proj/scenes/intro.html',
+      [
+        '<img src="100%.svg">',
+        '<img src="bad%00.png">',
+        '<img src="../..draft.png">',
+        '<img src="../../outside.png">',
+      ].join('\n'),
+    );
+
+    const first = await draftSourceHash(trackedRt, '/proj', project);
+    expect(statPaths.some((p) => p.includes('\0'))).toBe(false);
+
+    await rt.fs.writeFile('/proj/..draft.png', new Uint8Array([1, 2, 4]));
+    const afterPrefixedChange = await draftSourceHash(trackedRt, '/proj', project);
+    expect(afterPrefixedChange).not.toBe(first);
+
+    await rt.fs.writeFile('/outside.png', new Uint8Array([8, 8, 8]));
+    const afterOutsideChange = await draftSourceHash(trackedRt, '/proj', project);
+    expect(afterOutsideChange).toBe(afterPrefixedChange);
+  });
 });

@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import path from 'node:path';
-const mocks = vi.hoisted(() => ({ launch: vi.fn(), launchServer: vi.fn(), connect: vi.fn(), paths: new Set<string>(), unreadableRoots: new Set<string>(), readDirs: [] as string[] }));
+const mocks = vi.hoisted(() => ({ launch: vi.fn(), launchServer: vi.fn(), connect: vi.fn(), paths: new Set<string>(), unreadableRoots: new Set<string>(), readDirs: [] as string[], homedirThrows: false }));
 vi.mock('node:fs', async importOriginal => ({
   ...await importOriginal<typeof import('node:fs')>(),
   existsSync: (p: string) => mocks.paths.has(p),
@@ -11,7 +11,13 @@ vi.mock('node:fs', async importOriginal => ({
     return ['chromium-9999'];
   },
 }));
-vi.mock('node:os', async importOriginal => ({ ...await importOriginal<typeof import('node:os')>(), homedir: () => '/test-home' }));
+vi.mock('node:os', async importOriginal => ({
+  ...await importOriginal<typeof import('node:os')>(),
+  homedir: () => {
+    if (mocks.homedirThrows) throw new Error('homedir unavailable');
+    return '/test-home';
+  },
+}));
 vi.mock('playwright-core', () => ({ chromium: { launch: mocks.launch, launchServer: mocks.launchServer, connect: mocks.connect } }));
 import { chromiumCandidates, closeOwnedBrowser, launchChromium } from '../src/render/browser';
 const system = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
@@ -26,7 +32,7 @@ const makeProc = (pid = 4242) => {
     kill: vi.fn(() => true),
   });
 };
-beforeEach(() => { vi.resetAllMocks(); mocks.paths.clear(); mocks.unreadableRoots.clear(); mocks.readDirs.length = 0; for (const p of [system, root, cached]) mocks.paths.add(p); });
+beforeEach(() => { vi.resetAllMocks(); mocks.paths.clear(); mocks.unreadableRoots.clear(); mocks.readDirs.length = 0; mocks.homedirThrows = false; for (const p of [system, root, cached]) mocks.paths.add(p); });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 describe('installed renderer recovery', () => {
   it('uses another installed browser after a broken system browser without changing the pipeline', async () => {
@@ -76,6 +82,24 @@ describe('installed renderer recovery', () => {
     expect(mocks.readDirs.filter((d) => d === homeWinRoot)).toHaveLength(1);
     mocks.unreadableRoots.add(homeWinRoot);
     expect(chromiumCandidates({ LOCALAPPDATA: localAppData })).toEqual([winCached]);
+  });
+  it('handles homedir() failures and ignores relative LOCALAPPDATA values', () => {
+    const localAppData = '/win-local-app-data';
+    const winRoot = path.join(localAppData, 'ms-playwright');
+    const winCached = path.join(winRoot, 'chromium-9999', 'chrome-win64', 'chrome.exe');
+    const relRoot = path.join('relative-cache', 'ms-playwright');
+    const relCached = path.join(relRoot, 'chromium-9999', 'chrome-win64', 'chrome.exe');
+    mocks.paths.clear();
+    mocks.paths.add(system);
+    mocks.paths.add(winRoot);
+    mocks.paths.add(winCached);
+    mocks.paths.add(relRoot);
+    mocks.paths.add(relCached);
+    mocks.homedirThrows = true;
+
+    expect(chromiumCandidates({ LOCALAPPDATA: 'relative-cache' })).toEqual([system]);
+    expect(chromiumCandidates({ LOCALAPPDATA: localAppData })).toEqual([system, winCached]);
+    expect(mocks.readDirs).not.toContain(relRoot);
   });
   it('kills an owned frame browser when connecting fails before trying the next installed candidate', async () => {
     const first = { wsEndpoint: () => 'ws://first', kill: vi.fn().mockResolvedValue(undefined) };

@@ -2,7 +2,7 @@ import * as fsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { canonicalPath, readRangeOrSlice } from '../src/core/util';
+import { canonicalPath, isInside, readRangeOrSlice } from '../src/core/util';
 import { nodeFileSystem } from '../src/node-runtime';
 import { validateRequest } from '../src/providers/popost-validate';
 import { createTestRuntime } from '../src/testing/memory';
@@ -97,6 +97,13 @@ describe('nodeFileSystem.lstat and readRange', () => {
       fs: { ...createTestRuntime().fs, readFile },
     });
     expect(await readRangeOrSlice(rtFallback, '/a.bin', 1, 3)).toEqual(new Uint8Array([11, 12, 13]));
+    expect(readFile).toHaveBeenCalledTimes(1);
+
+    await expect(readRangeOrSlice(rtFallback, '/a.bin', -1, 2)).rejects.toThrow(RangeError);
+    await expect(readRangeOrSlice(rtFallback, '/a.bin', 0, -1)).rejects.toThrow(RangeError);
+    await expect(readRangeOrSlice(rtFallback, '/a.bin', 0.5, 2)).rejects.toThrow(RangeError);
+    await expect(readRangeOrSlice(rtFallback, '/a.bin', 0, Number.POSITIVE_INFINITY)).rejects.toThrow(RangeError);
+    await expect(readRangeOrSlice(rtFallback, '/a.bin', Number.MAX_SAFE_INTEGER + 1, 1)).rejects.toThrow(RangeError);
     expect(readFile).toHaveBeenCalledTimes(1);
   });
 
@@ -209,5 +216,37 @@ describe('canonicalPath with lstat and readdir fallback', () => {
     } finally {
       readdirFallbackBoundary.mockRestore();
     }
+
+    // Readdir fallback matches dangling symlinks case-insensitively on darwin/win32 and case-sensitively on linux.
+    const makeCaseRt = (platform: 'darwin' | 'win32' | 'linux') => {
+      const enoent = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return createTestRuntime({
+        platform,
+        path: path.posix,
+        fs: {
+          ...createTestRuntime().fs,
+          realpath: async (p: string) => {
+            if (p === '/root') return '/root';
+            throw enoent();
+          },
+          readdir: async (p: string) => (p === '/root' ? ['DanglingLink.wav'] : []),
+        },
+      });
+    };
+    expect(await canonicalPath(makeCaseRt('darwin'), '/root/danglinglink.wav')).toBeUndefined();
+    expect(await canonicalPath(makeCaseRt('win32'), '/root/DANGLINGLINK.WAV')).toBeUndefined();
+    expect(await canonicalPath(makeCaseRt('linux'), '/root/danglinglink.wav')).toBe('/root/danglinglink.wav');
+  });
+});
+
+describe('isInside', () => {
+  it('accepts ..-prefixed names inside root while rejecting parent traversal', () => {
+    const rt = createTestRuntime({ platform: 'linux', path: path.posix, cwd: '/proj' });
+    expect(isInside(rt, '/proj', '/proj')).toBe(true);
+    expect(isInside(rt, '/proj', '/proj/..draft.png')).toBe(true);
+    expect(isInside(rt, '/proj', '..draft.png')).toBe(true);
+    expect(isInside(rt, '/proj', '..')).toBe(false);
+    expect(isInside(rt, '/proj', '../secret.png')).toBe(false);
+    expect(isInside(rt, '/proj', '/proj-other/file.png')).toBe(false);
   });
 });

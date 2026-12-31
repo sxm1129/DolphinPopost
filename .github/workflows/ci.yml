@@ -97,8 +97,10 @@ jobs:
             tests/editor-entitlement.test.ts \
             tests/paid-gate.test.ts \
             tests/render-browser-fallback.test.ts \
+            tests/runtime-fs-ext.test.ts \
             tests/security-boundaries.test.ts \
             tests/video/describe-text-kept.test.ts \
+            tests/video/draft-command.test.ts \
             tests/video/fit-tempo.test.ts \
             tests/video/free-voice-first.test.ts \
             tests/video/generate-failure.test.ts \

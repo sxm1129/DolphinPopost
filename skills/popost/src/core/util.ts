@@ -51,7 +51,12 @@ export const canonicalPath = async (rt: Runtime, target: string, boundary?: stri
     // A dangling symlink fails realpath with ENOENT while still appearing in its parent directory.
     const entries = await rt.fs.readdir(dir).catch((re: unknown) => (isEnoent(re) ? undefined : null));
     if (entries === null) return 'error';
-    return entries !== undefined && entries.includes(name);
+    if (entries === undefined) return false;
+    if (rt.platform === 'darwin' || rt.platform === 'win32') {
+      const lower = name.toLowerCase();
+      return entries.some((entry) => entry.toLowerCase() === lower);
+    }
+    return entries.includes(name);
   };
   const missing: string[] = [];
   let cur = target;
@@ -93,8 +98,12 @@ export const canonicalPath = async (rt: Runtime, target: string, boundary?: stri
 };
 
 /** Reads up to `length` bytes from `offset`, using `rt.fs.readRange` when provided. */
-export const readRangeOrSlice = async (rt: Runtime, path: string, offset: number, length: number): Promise<Uint8Array> =>
-  rt.fs.readRange ? rt.fs.readRange(path, offset, length) : (await rt.fs.readFile(path)).subarray(offset, offset + length);
+export const readRangeOrSlice = async (rt: Runtime, path: string, offset: number, length: number): Promise<Uint8Array> => {
+  if (rt.fs.readRange) return rt.fs.readRange(path, offset, length);
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new RangeError(`readRange offset must be a non-negative integer, got ${offset}`);
+  if (!Number.isSafeInteger(length) || length < 0) throw new RangeError(`readRange length must be a non-negative integer, got ${length}`);
+  return (await rt.fs.readFile(path)).subarray(offset, offset + length);
+};
 
 const pad = (n: number) => String(n).padStart(2, '0');
 
@@ -152,7 +161,7 @@ export const relPosix = (rt: Runtime, root: string, path: string): string =>
 /** True when `path` is `root` or inside it, after resolving `..`. */
 export const isInside = (rt: Runtime, root: string, path: string): boolean => {
   const rel = rt.path.relative(rt.path.resolve(root), rt.path.resolve(root, path));
-  return rel === '' || (!rel.startsWith('..') && !rt.path.isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${rt.path.sep}`) && !rt.path.isAbsolute(rel));
 };
 
 /** Python `html.escape(text, quote=True)`. */

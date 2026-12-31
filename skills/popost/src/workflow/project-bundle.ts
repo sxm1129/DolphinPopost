@@ -253,7 +253,8 @@ const verifyUnpacked = async (project: Project): Promise<void> => {
  */
 export const importProject = async (rt: Runtime, data: Uint8Array, destination: string): Promise<Project> => {
   const dest = fromCwd(rt, destination);
-  if (await rt.fs.stat(dest)) throw new ValueError(msg('destination already exists; choose a new project directory', '目标目录已存在；请选择一个新的工程目录'));
+  const existing = rt.fs.lstat ? await rt.fs.lstat(dest) : await rt.fs.stat(dest);
+  if (existing) throw new ValueError(msg('destination already exists; choose a new project directory', '目标目录已存在；请选择一个新的工程目录'));
   assertSafeArchive(data, MANIFEST_NAME);
   const files = unzipSync(data, { filter: (file) => !file.name.endsWith('/') });
   // The sizes in the directory are the archive's own claim; check what actually came out as well.

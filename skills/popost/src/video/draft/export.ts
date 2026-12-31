@@ -29,7 +29,7 @@ export const draftSourceHash = async (rt: Runtime, dir: string, source: Project)
   const found = new Map<string, string>();
   while (pending.length) {
     const name = pending.pop()!, file = rt.path.resolve(dir, name), relative = rt.path.relative(rt.path.resolve(dir), file);
-    if (relative.startsWith('..') || rt.path.isAbsolute(relative) || found.has(relative)) continue;
+    if (relative === '..' || relative.startsWith(`..${rt.path.sep}`) || rt.path.isAbsolute(relative) || found.has(relative)) continue;
     const bytes = await rt.fs.readFile(file); found.set(relative, sha256(bytes));
     if (!/\.(?:html?|css|svg|m?js)$/i.test(file)) continue;
     const content = new TextDecoder().decode(bytes);
@@ -37,13 +37,23 @@ export const draftSourceHash = async (rt: Runtime, dir: string, source: Project)
     for (const match of links) {
       const raw = (match[1] ?? match[2] ?? match[3] ?? '').split(/[?#]/)[0]!;
       if (!raw || /^(?:[a-z]+:|\/)/i.test(raw)) continue;
-      const dependency = rt.path.resolve(rt.path.dirname(file), decodeURIComponent(raw));
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(raw);
+      } catch {
+        continue;
+      }
+      if (decoded.includes('\0')) continue;
+      const dependency = rt.path.resolve(rt.path.dirname(file), decoded);
       if ((await rt.fs.stat(dependency))?.isFile) pending.push(rt.path.relative(dir, dependency));
     }
   }
   return sha256(JSON.stringify({ source, assets: [...found].sort(([a], [b]) => a.localeCompare(b)), renderer: 'draft-visual-4' }));
 };
-const tempo = (speed: number): string => {
+export const tempo = (speed: number): string => {
+  if (!Number.isFinite(speed) || speed <= 0) {
+    throw new RangeError(`Invalid audio speed (${speed}): expected a finite positive number.`);
+  }
   const factors: number[] = []; let left = speed;
   while (left > 2) { factors.push(2); left /= 2; }
   while (left < .5) { factors.push(.5); left *= 2; }

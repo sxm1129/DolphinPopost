@@ -56,6 +56,12 @@ it('refuses same-path input/output aliases including relative paths, symlinks, a
   await expect(assertDistinctVideoPaths(rt, src, rt.path.join(linkDir, 'source.mp4'))).rejects.toThrow(RangeError);
   await expect(assertDistinctVideoPaths(rt, rt.path.join(realDir, 'missing.mp4'), rt.path.join(linkDir, 'missing.mp4'))).rejects.toThrow(RangeError);
   await expect(assertDistinctVideoPaths(rt, src, rt.path.join(linkDir, 'other.mp4'))).resolves.toBeUndefined();
+  const danglingA = rt.path.join(realDir, 'dangling-a.mp4');
+  const danglingB = rt.path.join(realDir, 'dangling-b.mp4');
+  await fsp.symlink(rt.path.join(realDir, 'absent-a.mp4'), danglingA);
+  await fsp.symlink(rt.path.join(realDir, 'absent-b.mp4'), danglingB);
+  await expect(assertDistinctVideoPaths(rt, danglingA, danglingA)).rejects.toThrow(RangeError);
+  await expect(assertDistinctVideoPaths(rt, danglingA, danglingB)).resolves.toBeUndefined();
 });
 
 describe.skipIf(!(await hasFfmpeg(rt)))('popost video motion-guide (ffmpeg)', () => {

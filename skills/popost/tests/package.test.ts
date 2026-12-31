@@ -485,4 +485,20 @@ describe('package symlink containment (real disk)', () => {
       await rt.cleanup();
     }
   });
+
+  it('rejects a dangling symlink destination in importProject via lstat without dereferencing', async () => {
+    const rt = await createDiskRuntime();
+    try {
+      const outsideMissing = nodePath.join(rt.dir, 'outside-new-dir');
+      const danglingDest = nodePath.join(rt.dir, 'dangling-dest');
+      await fsp.symlink(outsideMissing, danglingDest);
+      const archive = zipSync({
+        'social-studio-project.json': encode(JSON.stringify({ version: 2, pages: [] })),
+      });
+      await expect(importProject(rt, archive, danglingDest)).rejects.toThrow('destination already exists');
+      await expect(fsp.stat(outsideMissing)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await rt.cleanup();
+    }
+  });
 });

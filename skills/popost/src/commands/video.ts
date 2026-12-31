@@ -48,12 +48,12 @@ const groupEntry = (commands: Commands): Subcommand => ({
 
 export const main: CommandMain = (argv, rt) => {
   const [name, ...rest] = argv;
-  const group = name === undefined ? undefined : GROUPS[name];
+  const group = name !== undefined && Object.hasOwn(GROUPS, name) ? GROUPS[name] : undefined;
   if (group) return runSubcommand(PROG + ' ' + name, group, rest, rt);
   // `measure <video>` measures a whole video; `measure curve <video>` one moving thing of it.
-  if (name === 'measure' && rest[0] !== undefined && rest[0] in measureGroup) return runSubcommand(PROG + ' measure', measureGroup, rest, rt);
+  if (name === 'measure' && rest[0] !== undefined && Object.hasOwn(measureGroup, rest[0])) return runSubcommand(PROG + ' measure', measureGroup, rest, rt);
   // `draft <video>` builds a first project from a measurement; `draft targets|export` writes Jianying/CapCut drafts.
-  if (name === 'draft' && rest[0] !== undefined && rest[0] in draftCommands) return runSubcommand(PROG + ' draft', draftCommands, rest, rt);
+  if (name === 'draft' && rest[0] !== undefined && Object.hasOwn(draftCommands, rest[0])) return runSubcommand(PROG + ' draft', draftCommands, rest, rt);
   const table = { ...COMMANDS, ...Object.fromEntries(Object.entries(GROUPS).map(([n, c]) => [n, groupEntry(c)])) };
   return runSubcommand(PROG, table, argv, rt);
 };

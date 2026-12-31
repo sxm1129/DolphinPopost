@@ -97,6 +97,14 @@ describe('word times of a voice that gives none', () => {
     expect(quoted).toEqual([]);
   });
 
+  it('voice list notes local ffmpeg speed adjustment for speedControl: false voices', async () => {
+    const { rt } = setup();
+    expect((await runCli(rt, ['video', 'voice', 'list'])).code).toBe(0);
+    const listed = rt.json() as { ok: boolean; notes?: string[] };
+    expect(listed.ok).toBe(true);
+    expect(listed.notes?.[0]).toMatch(/no speed setting of its own.*0\.5 and 2.*ffmpeg \(pitch kept\).*paid-male/);
+  });
+
   it('voice quote says the voice is free, what timing its words costs and what to recommend for another speed', async () => {
     const { rt } = setup({ balance: 50 });
     expect((await runCli(rt, ['video', 'voice', 'quote', '--voice', 'default-male', '--text', lines.join('')])).code).toBe(0);
@@ -104,7 +112,7 @@ describe('word times of a voice that gives none', () => {
     expect(free).toMatchObject({ ok: true, voice: twin.id, credits: 0, free: true });
     expect(free.wordTimes.credits).toBeGreaterThan(0);
     expect(free.wordTimes.by).toMatch(/popost\.ai transcription.*show the user this price/);
-    expect(free.speed).toMatch(/no speed setting.*paid-male/);
+    expect(free.speed).toMatch(/no speed setting.*0\.5 and 2.*paid-male/);
     expect((await runCli(rt, ['video', 'voice', 'quote', '--voice', 'paid-male', '--text', 'Hello'])).code).toBe(0);
     const paid = rt.json() as Record<string, unknown>;
     expect(paid).toMatchObject({ ok: true, voice: male.id, credits: 3 });
@@ -136,5 +144,9 @@ describe('word times of a voice that gives none', () => {
     expect((await runCli(rt, ['video', 'voice', 'quote', '--voice', 'paid-male', '--text', '   '])).code).toBe(2);
     expect((await runCli(rt, ['video', 'voice', 'quote', '--voice', 'paid-male', '--text', 'Hi', '--speed', '0'])).code).toBe(2);
     expect((await runCli(rt, ['video', 'voice', 'quote', '--voice', 'paid-male', '--text', 'Hi', '--speed', '-1'])).code).toBe(2);
+    expect((await runCli(rt, ['video', 'voice', 'quote', '--voice', 'paid-male', '--text', 'Hi', '--speed', '1e-10'])).code).toBe(2);
+    expect((await runCli(rt, ['video', 'voice', 'quote', '--voice', 'paid-male', '--text', 'Hi', '--speed', '0.49'])).code).toBe(2);
+    expect((await runCli(rt, ['video', 'voice', 'quote', '--voice', 'paid-male', '--text', 'Hi', '--speed', '2.01'])).code).toBe(2);
+    expect((await runCli(rt, ['video', 'voice', 'quote', '--voice', 'paid-male', '--text', 'Hi', '--speed', '2'])).code).toBe(0);
   });
 });

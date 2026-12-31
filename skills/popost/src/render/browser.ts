@@ -15,11 +15,21 @@ export class BrowserUnavailableError extends Error {
 
 const playwrightCaches = (env: Readonly<Record<string, string | undefined>>): string[] => {
   const localAppData = env.LOCALAPPDATA?.trim();
+  let home: string | undefined;
+  try {
+    home = homedir() || undefined;
+  } catch {
+    home = undefined;
+  }
   const roots = [
-    path.join(homedir(), '.cache', 'ms-playwright'),
-    path.join(homedir(), 'Library', 'Caches', 'ms-playwright'),
-    path.join(homedir(), 'AppData', 'Local', 'ms-playwright'),
-    ...(localAppData ? [path.join(localAppData, 'ms-playwright')] : []),
+    ...(home
+      ? [
+          path.join(home, '.cache', 'ms-playwright'),
+          path.join(home, 'Library', 'Caches', 'ms-playwright'),
+          path.join(home, 'AppData', 'Local', 'ms-playwright'),
+        ]
+      : []),
+    ...(localAppData && path.isAbsolute(localAppData) ? [path.join(localAppData, 'ms-playwright')] : []),
   ];
   const tails = [
     ['chrome-linux', 'chrome'],

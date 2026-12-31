@@ -8,7 +8,7 @@
  * The receipt beside the file (its hash) is what lets a request with a new cast name it in "videos": a clip without
  * one is taken for the reference itself and refused (generate/index.ts).
  */
-import { sha256, sha256File } from '../../core/util';
+import { canonicalPath, sha256, sha256File } from '../../core/util';
 import type { Runtime } from '../../runtime';
 import { error } from '../project/check-common';
 import { pl } from '../prompt-lang';
@@ -53,29 +53,13 @@ export const guideFilter = (width: number, height: number, page?: readonly [numb
     "lutyuv=y='min(floor(val/" + step + ')*' + step + '+' + Math.floor(step / 2) + ",255)'", 'scale=' + out.join(':') + ':flags=bilinear', 'setsar=1', 'format=yuv420p'].join(',');
 };
 
-const canonicalPath = async (rt: Runtime, file: string): Promise<string> => {
-  const abs = rt.path.resolve(rt.cwd, file);
-  const realpath = rt.fs.realpath?.bind(rt.fs);
-  if (!realpath) return abs;
-  const missing: string[] = [];
-  let cur = abs;
-  for (;;) {
-    try {
-      const real = await realpath(cur);
-      return missing.length ? rt.path.join(real, ...missing) : real;
-    } catch {
-      const parent = rt.path.dirname(cur);
-      if (parent === cur) return abs;
-      missing.unshift(rt.path.basename(cur));
-      cur = parent;
-    }
-  }
-};
-
 /** Rejects writing a derived clip over its own source video, including relative and symlink aliases. */
 export const assertDistinctVideoPaths = async (rt: Runtime, input: string, output: string): Promise<void> => {
   const resolvedIn = rt.path.resolve(rt.cwd, input), resolvedOut = rt.path.resolve(rt.cwd, output);
-  if (resolvedIn === resolvedOut || (await canonicalPath(rt, resolvedIn)) === (await canonicalPath(rt, resolvedOut)))
+  if (resolvedIn === resolvedOut)
+    throw new RangeError('--out is another .mp4 file than the video; it is ' + output + '.');
+  const [canonIn, canonOut] = await Promise.all([canonicalPath(rt, resolvedIn), canonicalPath(rt, resolvedOut)]);
+  if (canonIn !== undefined && canonIn === canonOut)
     throw new RangeError('--out is another .mp4 file than the video; it is ' + output + '.');
 };
 

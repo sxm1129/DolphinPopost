@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { createDiskRuntime } from '../../src/testing/disk';
+import { tempo } from '../../src/video/draft/export';
 import { draftContent } from '../../src/video/draft/schema';
 const rt=await createDiskRuntime();afterAll(()=>rt.cleanup());
 describe('native editable draft schema',()=>{
@@ -16,4 +17,19 @@ describe('native editable draft schema',()=>{
   const content=JSON.parse(d.materials.texts[0]!.content) as {text:string;styles:{range:number[]}[]};
   expect(content.text).toBe('你好 👋');expect(content.styles[0]?.range).toEqual([0,4]);
  });
+});
+
+describe('draft export tempo guard', () => {
+  it('chains atempo factors for positive finite speeds', () => {
+    expect(tempo(1)).toBe('atempo=1');
+    expect(tempo(4)).toBe('atempo=2,atempo=2');
+    expect(tempo(0.25)).toBe('atempo=0.5,atempo=0.5');
+  });
+
+  it.each([0, -0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+    'rejects non-positive or non-finite speed %s',
+    (bad) => {
+      expect(() => tempo(bad)).toThrow(RangeError);
+    },
+  );
 });
