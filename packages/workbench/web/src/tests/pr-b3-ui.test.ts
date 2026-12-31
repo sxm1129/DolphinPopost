@@ -380,4 +380,89 @@ describe('PR-B3 UI: CTA image upload, hybrid unit redo, safeArea masks & complia
     expect(savedBodies).toHaveLength(1);
     expect(savedBodies[0]!.entries).toHaveLength(1);
   });
+
+  it('renders composite window::layer redo buttons and highlights flagged cross-window units in LayerRedoPanel', async () => {
+    const recipe = createRecipeForPreset('portrait_and_product');
+    const pId = recipe.layers[0]!.id;
+    const gId = recipe.layers[1]!.id;
+    const pts = Array.from({ length: 16 }, (_, i) => ({
+      t: i,
+      box: [0.1, 0.1, 0.3, 0.6] as [number, number, number, number],
+      others: [],
+    }));
+    const job = makeJob({
+      trimEndSec: 16,
+      refVideoDurationSec: 16,
+      recipe: {
+        ...recipe,
+        multiLayerStrategy: 'layered_mux',
+        shotPolicies: [
+          { shotIndex: 0, policy: 'local_edit' },
+          { shotIndex: 1, policy: 'local_edit' },
+        ],
+      },
+      plan: {
+        planVersion: 'v1',
+        referenceDurationSec: 16,
+        shotCount: 2,
+        hasSplitScreen: false,
+        beats: [],
+        anchorPrompt: '',
+        layerStrategyResolved: 'layered_mux',
+        editShotSpans: [
+          { shotIndex: 0, fromSec: 0, toSec: 8 },
+          { shotIndex: 1, fromSec: 8.1, toSec: 16 },
+        ],
+        layerTracks: {
+          [pId]: { label: 0, fps: 1, points: pts },
+          [gId]: { label: 39, fps: 1, points: pts.map((p) => ({ ...p, box: p.t < 8 ? p.box : null })) },
+        },
+        shots: [{ id: 'source-edit', kind: 'host_talk', seconds: 16, aspect: '9:16', prompt: 'edit' }],
+      },
+      result: {
+        outputMp4Url: '/out.mp4',
+        quality: {
+          status: 'needs_review',
+          checkedAt: '',
+          reasons: [],
+          issues: [],
+          basis: {
+            shotCount: 2,
+            referenceDurationSec: 16,
+            spoken: false,
+            strict: false,
+            portraitFrames: {
+              adapted: 16,
+              total: 16,
+              crossWindowIdentity: {
+                status: 'needs_review',
+                sfaceAvailable: true,
+                clipAvailable: true,
+                segments: [],
+                flaggedUnitIds: [`win-2::${pId}`],
+              },
+            },
+          },
+        },
+      },
+    });
+    await act(async () => {
+      root.render(
+        createElement(
+          ConfirmDialogProvider,
+          null,
+          createElement(LayerRedoPanel, { job, config: cfg, onError: vi.fn() }),
+        ),
+      );
+    });
+    expect(container.textContent).toContain('局部编辑 第 1 镜 · 主角人物');
+    expect(container.textContent).toContain('局部编辑 第 1 镜 · 手持商品');
+    expect(container.textContent).toContain('局部编辑 第 2 镜 · 主角人物');
+    expect(container.textContent).toContain('跨镜异常 · 建议重跑');
+    const unitButtons = Array.from(container.querySelectorAll('button')).filter((b) =>
+      b.textContent?.includes('重跑此分段'),
+    );
+    // win-1 has 2 layers + win-2 has 1 visible layer (person only) = 3 composite buttons
+    expect(unitButtons).toHaveLength(3);
+  });
 });

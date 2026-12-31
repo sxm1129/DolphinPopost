@@ -74,16 +74,21 @@ export async function clipWindowRange(params: {
   fromSec: number;
   toSec: number;
   fps: number;
+  targetFrames?: number;
   ffmpegBin: string;
   runner: ChildRunner;
   options: ChildRunOptions;
 }): Promise<{ ok: boolean; error?: string }> {
-  const { srcClipAbs, outAbs, fromSec, toSec, fps, ffmpegBin, runner, options } = params;
+  const { srcClipAbs, outAbs, fromSec, toSec, fps, targetFrames, ffmpegBin, runner, options } = params;
   const duration = Math.max(0.04, toSec - fromSec);
   if (!existsSync(srcClipAbs)) return { ok: false, error: '原片文件缺失' };
   if (!Number.isFinite(fps) || fps < 1 || fps > 120) {
     return { ok: false, error: '无效的帧率参数 (fps)' };
   }
+  const hasExactFrames = typeof targetFrames === 'number' && Number.isSafeInteger(targetFrames) && targetFrames >= 1;
+  const vf = hasExactFrames
+    ? `fps=${fps},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=1,trim=end_frame=${targetFrames}`
+    : `fps=${fps},setpts=PTS-STARTPTS`;
   mkdirSync(dirname(outAbs), { recursive: true });
   const tmpOut = `${outAbs}.${randomUUID().slice(0, 8)}.tmp.mp4`;
   try {
@@ -100,7 +105,7 @@ export async function clipWindowRange(params: {
         '-i',
         srcClipAbs,
         '-vf',
-        `fps=${fps},setpts=PTS-STARTPTS`,
+        vf,
         '-map',
         '0:v:0',
         '-map',

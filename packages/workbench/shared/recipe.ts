@@ -388,7 +388,7 @@ export function evaluateSlotCompatibility(
     } else if (durationSec > 15) {
       warnings.push(
         recipe.layers.length > 1 && resolvedStrategy !== 'joint_single_call'
-          ? '当前选段超过 15 秒（支持 4–60 秒）：多主体超 15 秒分段编排暂不支持独立分层，请在步骤②调整策略或选择「单次多图联合编辑」。'
+          ? '当前选段超过 15 秒（支持 4–60 秒）：提交分析后将按切点自动分段并执行多窗分层编辑（也可在步骤②切换为「单次多图联合编辑」）。'
           : '当前选段超过 15 秒（支持 4–60 秒）：提交分析后将在步骤②按切点自动分段混合编排。',
       );
     }

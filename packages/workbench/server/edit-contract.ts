@@ -406,6 +406,15 @@ export class EditTickets {
         options: { cwd: job.workDir, env: stripApiSecrets(process.env, { includePopostHome: true }), signal, redact: config.apiKey },
       });
 
+      if (execPlan.units.length === 0) {
+        return issue({
+          mode: 'cached',
+          strategy: 'hybrid_windows',
+          layers: zeroFeeItems,
+          warning: '全部窗口无可见替换图层或均为保留/实拍，本次不发起付费视频生成。',
+        });
+      }
+
       const needsLocalEditGen = execPlan.units.some((u) => u.kind === 'local_edit_window' && u.cacheState === 'generate');
       if (needsLocalEditGen && assessment.status === 'blocked') throw new Error(assessment.reason);
       if (needsLocalEditGen && !profile && hasLocalEdit && assessment.direct) {

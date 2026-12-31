@@ -443,6 +443,26 @@ export interface PortraitRisk {
   layerLabel?: string;
 }
 
+export interface CrossWindowIdentitySegment {
+  id: string;
+  redoUnitId: string;
+  fromSec: number;
+  toSec: number;
+  sfaceScore?: number;
+  clipScore?: number;
+  status: 'matched' | 'uncertain' | 'needs_review';
+  reason?: string;
+}
+
+export interface CrossWindowIdentityReport {
+  status: 'ok' | 'needs_review' | 'skipped';
+  sfaceAvailable: boolean;
+  clipAvailable: boolean;
+  segments: CrossWindowIdentitySegment[];
+  flaggedUnitIds: string[];
+  reason?: string;
+}
+
 export interface QualityReport {
   policyVersion?: number;
   motionEvents?: EventCounts;
@@ -454,7 +474,14 @@ export interface QualityReport {
     strict: boolean;
     ctaTailSec?: number;
     mainArtifactHash?: string;
-    portraitFrames?: { adapted: number; total: number; fps?: number; artifactHash?: string; risks?: PortraitRisk[] };
+    portraitFrames?: {
+      adapted: number;
+      total: number;
+      fps?: number;
+      artifactHash?: string;
+      risks?: PortraitRisk[];
+      crossWindowIdentity?: CrossWindowIdentityReport;
+    };
   };
   source?: 'render' | 'studio';
   fileStamp?: string;
@@ -471,6 +498,7 @@ export interface QualityReport {
     provenance?: 'rim' | 'occlusion' | 'face' | 'sample' | 'product';
     layerId?: string;
     layerLabel?: string;
+    suggestedRedoUnitId?: string;
     shot: number; fromSec: number; toSec: number; atSec?: number; outputAtSec?: number;
     reason: string; score?: number; repairs?: Record<string, string>;
   }>;

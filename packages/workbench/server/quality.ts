@@ -164,6 +164,40 @@ export async function assessQuality(input: Input): Promise<{ quality: QualityRep
   else missing.push(remeasure ? '旧版分镜与当前测量未能对齐，请重新拆解参考片后再验收。'
     : '未取得完整的逐镜对比结果，请检查参考片测量文件后重新验收。');
 
+  const crossWindow = coverage?.crossWindowIdentity;
+  if (crossWindow?.status === 'needs_review' && crossWindow.flaggedUnitIds.length > 0) {
+    const spans = compared?.shots ?? [];
+    for (const seg of crossWindow.segments) {
+      if (seg.status !== 'needs_review') continue;
+      const overlappingIndices = spans
+        .map((s, i) => (seg.fromSec < s.reference.to - 1e-6 && seg.toSec > s.reference.from + 1e-6 ? i : -1))
+        .filter((i) => i >= 0);
+      const firstIdx = overlappingIndices[0] ?? -1;
+      const firstShot = firstIdx >= 0 ? quality.shots?.[firstIdx] : undefined;
+      const metrics = [
+        seg.sfaceScore !== undefined ? `SFace ${seg.sfaceScore.toFixed(2)}` : '',
+        seg.clipScore !== undefined ? `CLIP ${seg.clipScore.toFixed(2)}` : '',
+      ].filter(Boolean).join(' / ');
+      quality.issues.push({
+        shot: firstShot?.shot ?? Math.max(1, firstIdx + 1),
+        fromSec: seg.fromSec,
+        toSec: seg.toSec,
+        atSec: seg.fromSec,
+        outputAtSec: seg.fromSec,
+        provenance: 'face',
+        suggestedRedoUnitId: seg.redoUnitId,
+        reason: `跨镜身份或外观一致性异常${metrics ? `（${metrics}）` : ''}，建议重跑分段：${seg.redoUnitId}`,
+      });
+      for (const idx of overlappingIndices) {
+        const shotRow = quality.shots?.[idx];
+        if (shotRow && shotRow.status === 'accepted') {
+          Object.assign(shotRow, { status: 'needs_review' });
+        }
+      }
+    }
+    review.push(`跨镜身份/外观一致性异常，建议重跑分段：${crossWindow.flaggedUnitIds.join('、')}。`);
+  }
+
   // Always keep the overview. Ask the CLI for extra samples only when the overview missed a required unit.
   const look = await run<Verdict & { pictures?: unknown[] }>('look', outputRel, '--out', 'review/shots');
   let last: Verdict | null = look.ok ? look.body : null;

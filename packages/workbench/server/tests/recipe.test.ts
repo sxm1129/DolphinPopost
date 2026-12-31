@@ -352,7 +352,7 @@ describe('S01 ReplicationRecipe contract & SQLite v4 migration', () => {
     const fb = evaluateSlotCompatibility(dualJointFallback, 24, 2);
     expect(fb.resolvedStrategy).toBe('layered_mux');
     expect(fb.warnings.some((w) => w.includes('已自动回退为「独立分层并行合成」'))).toBe(true);
-    expect(fb.warnings.some((w) => w.includes('暂不支持独立分层'))).toBe(true);
+    expect(fb.warnings.some((w) => w.includes('自动分段并执行多窗分层编辑'))).toBe(true);
     expect(fb.warnings.some((w) => w.includes('将在步骤②按切点自动分段混合编排'))).toBe(false);
   });
 });

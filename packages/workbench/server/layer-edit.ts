@@ -10,7 +10,7 @@ import { parseLastJsonObject } from './child-output.ts';
 import { detectTools } from './config.ts';
 import { sha256File } from './file-hash.ts';
 import { muxEdit } from './instance-guard.ts';
-import { selectedBox, validTrack } from './instance-track.ts';
+import { selectedBox, validTrack, validWindowTrack } from './instance-track.ts';
 import { defaultChildRunner } from './pipeline.ts';
 
 type Mark = Omit<EditBox, 'assetId' | 'additional'> & { assetId?: string };
@@ -18,15 +18,16 @@ interface Layer {
   id: string;
   edited: string;
   sourceSha256: string;
-  box: Mark & { additional?: Mark[] };
+  box?: Mark & { additional?: Mark[] };
   track: EditTrack;
   zOrder?: number;
   portraitEdit?: boolean;
 }
-type Request = Omit<Parameters<typeof muxEdit>[0], 'edited' | 'track' | 'onLayer' | 'onLayerDetail' | 'portraitEdit'> & {
+type Request = Omit<Parameters<typeof muxEdit>[0], 'edited' | 'track' | 'onLayer' | 'onLayerDetail' | 'portraitEdit' | 'allowZeroAdapted'> & {
   width: number; height: number; layers: Layer[];
   conflictPolicy?: ConflictPolicy;
   softMatte?: boolean;
+  prevalidatedWindow?: boolean;
 };
 
 export async function verifyClock(
@@ -265,27 +266,46 @@ export async function muxLayers(req: Request) {
       if (layer?.sourceSha256 !== sourceSha256) throw new Error('图层对应的裁切原片不同。');
       if (typeof layer.id !== 'string' || !layer.id.trim() || seen.has(layer.id)) throw new Error('图层标识缺失或重复。');
       seen.add(layer.id);
-      // Track validation normally reads an absolute upload time. This input is already trimmed.
-      const { additional, assetId = sourceSha256 } = layer.box;
-      if (additional !== undefined && (!Array.isArray(additional) || !additional.length))
-        throw new Error('附加框选轨迹格式错误。');
-      const marks = additional?.map(mark => ({...mark, assetId:mark?.assetId ?? assetId}));
-      const editBox: EditBox = { ...layer.box, assetId, ...{additional: marks} };
-      const job = { trimStartSec:0, trimEndSec:frames/fps, anchorStrategy:'source_edit',
-        assets:[{id:assetId,role:'ref_video'}], editTarget:layer.track?.label === 0 ? 'person' : 'object',
-        editBox } as JobRecord;
-      // Older validators strip unknown fields. Never silently drop an extra manual constraint.
-      const normalized = selectedBox(editBox,job);
-      if (!normalized || (additional && !('additional' in normalized)) ||
-          layer.track?.fps !== fps || !validTrack(layer.track,job) ||
-          new Set(layer.track.points.map(p => Math.round(p.t*fps))).size !== layer.track.points.length ||
-          layer.track.points.some(p => (!additional && 'manual' in p) || Math.round(p.t*fps) >= frames || Math.abs(Math.round(p.t*fps)/fps-p.t) > 1e-6))
-        throw new Error('框选轨迹与原片或选择时刻不符。');
+      if (req.prevalidatedWindow) {
+        if (layer.track?.fps !== fps || !validWindowTrack(layer.track, { frames, fps })) {
+          throw new Error('框选轨迹与原片或选择时刻不符。');
+        }
+      } else {
+        // Track validation normally reads an absolute upload time. This input is already trimmed.
+        if (!layer.box) throw new Error('框选轨迹与原片或选择时刻不符。');
+        const { additional, assetId = sourceSha256 } = layer.box;
+        if (additional !== undefined && (!Array.isArray(additional) || !additional.length))
+          throw new Error('附加框选轨迹格式错误。');
+        const marks = additional?.map(mark => ({...mark, assetId:mark?.assetId ?? assetId}));
+        const editBox: EditBox = { ...layer.box, assetId, ...{additional: marks} };
+        const job = { trimStartSec:0, trimEndSec:frames/fps, anchorStrategy:'source_edit',
+          assets:[{id:assetId,role:'ref_video'}], editTarget:layer.track?.label === 0 ? 'person' : 'object',
+          editBox } as JobRecord;
+        // Older validators strip unknown fields. Never silently drop an extra manual constraint.
+        const normalized = selectedBox(editBox,job);
+        if (!normalized || (additional && !('additional' in normalized)) ||
+            layer.track?.fps !== fps || !validTrack(layer.track,job) ||
+            new Set(layer.track.points.map(p => Math.round(p.t*fps))).size !== layer.track.points.length ||
+            layer.track.points.some(p => (!additional && 'manual' in p) || Math.round(p.t*fps) >= frames || Math.abs(Math.round(p.t*fps)/fps-p.t) > 1e-6))
+          throw new Error('框选轨迹与原片或选择时刻不符。');
+      }
     }
     await verifyClock(req,input);
     const conflictPolicy: ConflictPolicy = req.conflictPolicy ?? 'source_wins';
     const useSoftMatte = Boolean(req.softMatte || layers.some((l) => l.portraitEdit));
     const planes = [];
+    const skippedLayers: Array<{
+      id: string;
+      label: number;
+      editedSha256: string;
+      trackSha256: string;
+      zOrder: number;
+      adapted: number;
+      visibleFrames: number;
+      visiblePixels: number;
+      coverageSha256: string;
+      risks?: PortraitRisk[];
+    }> = [];
     for (const [i,layer] of layers.entries()) {
       options.signal?.throwIfAborted();
       const edited = join(dir,`return-${i}.mp4`), file = join(dir,`layer-${i}.mp4`), mask = join(dir,`${i}.gray`);
@@ -297,6 +317,7 @@ export async function muxLayers(req: Request) {
         cwd: dir, input, edited, out: file, width, height, fps, frames, runner,
         options: { ...options, cwd: dir }, tools, ffmpeg, track: layer.track,
         portraitEdit: layer.portraitEdit,
+        allowZeroAdapted: Boolean(req.prevalidatedWindow),
         ...(useSoftMatte
           ? {
               onLayerDetail: async (payload) => {
@@ -308,7 +329,23 @@ export async function muxLayers(req: Request) {
             }
           : { onLayer: (path) => copyFile(path, mask) }),
       });
-      const trackSha256 = createHash('sha256').update(JSON.stringify([layer.box,layer.track])).digest('hex');
+      const trackSha256 = createHash('sha256').update(JSON.stringify([layer.box ?? null,layer.track])).digest('hex');
+      if (req.prevalidatedWindow && layer.portraitEdit && !stats?.adapted) {
+        // Excluded from separate()/overlay so turned-back portrait never steals ownership
+        // from sibling edited layers or throws visiblePixels === 0.
+        skippedLayers.push({
+          id: layer.id,
+          label: layer.track.label,
+          editedSha256,
+          trackSha256,
+          zOrder: typeof layer.zOrder === 'number' && Number.isFinite(layer.zOrder) ? layer.zOrder : 0,
+          adapted: 0,
+          visibleFrames: 0,
+          visiblePixels: 0,
+          coverageSha256: sourceSha256,
+        });
+        continue;
+      }
       planes.push({
         file, mask,
         ...(hasMatte ? { matte: mattePath } : {}),
@@ -319,7 +356,46 @@ export async function muxLayers(req: Request) {
         adapted: stats?.adapted ?? 0, visibleFrames: 0, visiblePixels: 0,
       });
     }
-    const conflicts = await separate(planes, frames, conflictPolicy, options.signal);
+    if (planes.length === 0) {
+      // Every layer fell back to original source on this window; emit original input verbatim.
+      await verifyClock(req, input);
+      const receipt = {
+        status: 'needs_review' as const,
+        conflictPolicy,
+        sourceSha256,
+        outputSha256: sourceSha256,
+        conflictFrames: 0,
+        conflictPixels: 0,
+        layers: skippedLayers,
+      };
+      options.signal?.throwIfAborted();
+      await link(input, out);
+      return receipt;
+    }
+    const conflicts = planes.length >= 2
+      ? await separate(planes, frames, conflictPolicy, options.signal)
+      : { conflictFrames: 0, conflictPixels: 0 };
+    if (planes.length === 1) {
+      // Single surviving active plane (other portrait layer(s) fell back to original source).
+      const onlyPlane = planes[0]!;
+      onlyPlane.visibleFrames = frames;
+      onlyPlane.visiblePixels = W * H;
+      await verifyClock(req, onlyPlane.file);
+      const receipt = {
+        status: 'needs_review' as const,
+        conflictPolicy,
+        sourceSha256,
+        outputSha256: sha256File(onlyPlane.file),
+        ...conflicts,
+        layers: [
+          ...planes.map(({ file: _file, mask, matte: _matte, ...info }) => ({ ...info, coverageSha256: sha256File(mask) })),
+          ...skippedLayers,
+        ],
+      };
+      options.signal?.throwIfAborted();
+      await link(onlyPlane.file, out);
+      return receipt;
+    }
     // Composite in ascending zOrder so higher-z foreground layers naturally paint over lower-z layers.
     const orderedPlanes = conflictPolicy === 'z_order'
       ? [...planes].sort((a, b) => a.zOrder - b.zOrder)
@@ -368,7 +444,10 @@ export async function muxLayers(req: Request) {
     if (result.code !== 0) throw new Error('独立图层合成失败。');
     await verifyClock(req,resultPath);
     const receipt = {status:'needs_review' as const, conflictPolicy, sourceSha256, outputSha256:sha256File(resultPath), ...conflicts,
-      layers:planes.map(({file: _file, mask, matte: _matte, ...info}) => ({...info,coverageSha256:sha256File(mask)}))};
+      layers:[
+        ...planes.map(({file: _file, mask, matte: _matte, ...info}) => ({...info,coverageSha256:sha256File(mask)})),
+        ...skippedLayers,
+      ]};
     options.signal?.throwIfAborted();
     await link(resultPath,out); // Atomic, and never clobbers an existing export.
     return receipt;

@@ -1,9 +1,26 @@
-import type { ReplicationRecipe, ShotPolicy } from './recipe.ts';
-import type { JobPlan, JobRecord } from './types.ts';
+import type { ReplacementLayerSpec, ReplicationRecipe, ShotPolicy } from './recipe.ts';
+import { MASK_HEIGHT, MASK_WIDTH, pixelMaskAt } from './subject-mask.ts';
+import { trackAt, type EditTrack, type JobPlan, type JobRecord } from './types.ts';
 
 export const MIN_EDIT_WINDOW_SEC = 4;
 export const MAX_EDIT_WINDOW_SEC = 15;
 export const MAX_HYBRID_TOTAL_SEC = 60;
+
+export function hybridUnitFileSlug(unitId: string): string {
+  return unitId.replaceAll('::', '__');
+}
+
+export function isHybridLayeredMux(
+  job: Pick<JobRecord, 'anchorStrategy' | 'recipe'>,
+  plan: Pick<JobPlan, 'layerStrategyResolved'>,
+): boolean {
+  return Boolean(
+    job.anchorStrategy === 'source_edit' &&
+      job.recipe &&
+      job.recipe.layers.length > 1 &&
+      plan.layerStrategyResolved === 'layered_mux',
+  );
+}
 
 export function hasNonDefaultShotPolicies(recipe?: Pick<ReplicationRecipe, 'shotPolicies'> | null): boolean {
   return Boolean(recipe?.shotPolicies?.some((p) => p && p.policy !== 'local_edit'));
@@ -56,10 +73,81 @@ export interface HybridBillableUnit {
   label: string;
   kind: 'local_edit' | 'ai_reshoot';
   seconds: number;
+  windowId?: string;
+  layerId?: string;
   oversize?: boolean;
 }
 
-export function buildHybridBillableUnits(plan: HybridWindowPlan): HybridBillableUnit[] {
+export interface HybridUnitLayerContext {
+  layers: ReadonlyArray<Pick<ReplacementLayerSpec, 'id' | 'label' | 'kind'>>;
+  visibleLayerIdsByWindow?: Record<string, string[]>;
+}
+
+function hasContentEditablePixels(track: EditTrack, contentFromSec: number, contentToSec: number): boolean {
+  const fps = track.fps ?? 8;
+  if (!Number.isFinite(fps) || fps < 1 || fps > 120) return false;
+  const start = Math.max(0, Math.floor(contentFromSec * fps));
+  const end = Math.ceil(contentToSec * fps);
+  for (let i = start; i < end; i++) {
+    const t = i / fps;
+    if (track.segmentation) {
+      const mask = pixelMaskAt(track, t);
+      if (mask?.some((b) => b !== 0)) return true;
+      continue;
+    }
+    const point = trackAt(track, t);
+    if (!point?.box) continue;
+    const [x, y, w, h] = point.box;
+    const l = Math.ceil(x * MASK_WIDTH);
+    const r = Math.floor((x + w) * MASK_WIDTH);
+    const top = Math.ceil(y * MASK_HEIGHT);
+    const b = Math.floor((y + h) * MASK_HEIGHT);
+    if (r <= l || b <= top) continue;
+    if (point.others.some(([u, v, a, d]) => u * MASK_WIDTH <= l && (u + a) * MASK_WIDTH >= r && v * MASK_HEIGHT <= top && (v + d) * MASK_HEIGHT >= b)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves active & tracked visible layers inside a WindowGroup's content span.
+ * Restricts by activeLayerIds only when every shot in the merged window sets it;
+ * if any constituent shot is unrestricted, all layers remain candidates.
+ */
+export function resolveHybridWindowLayerIds(
+  group: HybridWindowGroup,
+  entries: ReadonlyArray<HybridTimelineEntry>,
+  layers: ReadonlyArray<Pick<ReplacementLayerSpec, 'id' | 'label' | 'kind'>>,
+  layerTracks?: Record<string, EditTrack>,
+): string[] {
+  const groupEntries = entries.filter((e) => e.windowGroupId === group.id);
+  const allRestricted =
+    groupEntries.length > 0 && groupEntries.every((e) => (e.activeLayerIds?.length ?? 0) > 0);
+  const explicitIds = allRestricted
+    ? new Set(groupEntries.flatMap((e) => e.activeLayerIds ?? []))
+    : null;
+  const candidateLayers = explicitIds
+    ? layers.filter((l) => explicitIds.has(l.id))
+    : layers;
+  if (!layerTracks) return candidateLayers.map((l) => l.id);
+  return candidateLayers
+    .filter((layer) => {
+      const track = layerTracks[layer.id];
+      if (!track) return false;
+      const contentBoxes = track.points.filter(
+        (p) => p.box !== null && p.t >= group.contentFromSec - 1e-6 && p.t <= group.contentToSec + 1e-6,
+      );
+      return contentBoxes.length >= 3 && hasContentEditablePixels(track, group.contentFromSec, group.contentToSec);
+    })
+    .map((l) => l.id);
+}
+
+export function buildHybridBillableUnits(
+  plan: HybridWindowPlan,
+  layerContext?: HybridUnitLayerContext,
+): HybridBillableUnit[] {
   const units: HybridBillableUnit[] = [];
   for (const group of plan.windowGroups) {
     const label =
@@ -67,11 +155,33 @@ export function buildHybridBillableUnits(plan: HybridWindowPlan): HybridBillable
         ? `局部编辑 第 ${group.shotIndices[0]! + 1} 镜`
         : `局部编辑 ${group.id}（第 ${group.shotIndices.map((i) => i + 1).join('、')} 镜）`;
     const rawSec = Math.ceil(group.editDurationSec);
+    const seconds = Math.max(MIN_EDIT_WINDOW_SEC, Math.min(MAX_EDIT_WINDOW_SEC, rawSec));
+    if (layerContext && layerContext.layers.length > 1) {
+      const visibleIds =
+        layerContext.visibleLayerIdsByWindow?.[group.id] ??
+        layerContext.layers.map((l) => l.id);
+      const layerById = new Map(layerContext.layers.map((l) => [l.id, l]));
+      for (const layerId of visibleIds) {
+        const layer = layerById.get(layerId);
+        if (!layer) continue;
+        units.push({
+          id: `${group.id}::${layer.id}`,
+          label: `${label} · ${layer.label}`,
+          kind: 'local_edit',
+          seconds,
+          windowId: group.id,
+          layerId: layer.id,
+          ...(group.oversize ? { oversize: true } : {}),
+        });
+      }
+      continue;
+    }
     units.push({
       id: group.id,
       label,
       kind: 'local_edit',
-      seconds: Math.max(MIN_EDIT_WINDOW_SEC, Math.min(MAX_EDIT_WINDOW_SEC, rawSec)),
+      seconds,
+      windowId: group.id,
       ...(group.oversize ? { oversize: true } : {}),
     });
   }

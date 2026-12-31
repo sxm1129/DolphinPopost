@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import {
   buildHybridBillableUnits,
   buildHybridWindowPlan,
+  isHybridLayeredMux,
   isHybridWindowJob,
   resolveHybridShotSpans,
+  resolveHybridWindowLayerIds,
 } from '../../../shared/hybrid-plan.ts';
 import { LAYER_COLORS, LAYER_KIND_LABELS } from '../../../shared/recipe.ts';
 import { productionQuoteKey, type JobRecord, type WorkbenchPublicConfig } from '../../../shared/types.ts';
@@ -59,11 +61,36 @@ export function LayerRedoPanel({
     hybrid && job.plan && recipe
       ? buildHybridWindowPlan(resolveHybridShotSpans(job.plan), recipe.shotPolicies, job.plan.referenceDurationSec)
       : null;
-  const hybridUnits = hybridPlan ? buildHybridBillableUnits(hybridPlan) : [];
+  const hybridUnits = (() => {
+    if (!hybridPlan) return [];
+    if (recipe && job.plan && isHybridLayeredMux(job, job.plan)) {
+      const visibleLayerIdsByWindow: Record<string, string[]> = {};
+      for (const group of hybridPlan.windowGroups) {
+        visibleLayerIdsByWindow[group.id] = resolveHybridWindowLayerIds(
+          group,
+          hybridPlan.entries,
+          recipe.layers,
+          job.plan.layerTracks,
+        );
+      }
+      return buildHybridBillableUnits(hybridPlan, { layers: recipe.layers, visibleLayerIdsByWindow });
+    }
+    return buildHybridBillableUnits(hybridPlan);
+  })();
+  const flaggedRedoUnitIds = new Set<string>([
+    ...(job.result?.quality?.basis?.portraitFrames?.crossWindowIdentity?.flaggedUnitIds ?? []),
+    ...(job.result?.quality?.issues ?? [])
+      .map((i) => i.suggestedRedoUnitId)
+      .filter((id): id is string => Boolean(id)),
+  ]);
   const activeHybridUnit =
     hybrid && redoHybridUnitId ? (hybridUnits.find((u) => u.id === redoHybridUnitId) ?? null) : null;
   const isActiveHybridPortraitHeadOnly = (() => {
     if (!activeHybridUnit || activeHybridUnit.kind !== 'local_edit' || !recipe) return false;
+    if (activeHybridUnit.layerId) {
+      const targetLayer = recipe.layers.find((l) => l.id === activeHybridUnit.layerId);
+      return targetLayer?.kind === 'person_head';
+    }
     const group = hybridPlan?.windowGroups.find((g) => g.id === activeHybridUnit.id);
     const activeIds = group
       ? new Set(
@@ -262,11 +289,16 @@ export function LayerRedoPanel({
             <span className="wb-muted">当前全部镜头为原样保留或实拍替换，无待重跑的付费分段。</span>
           ) : (
             <div className="wb-slot-layer-list">
-              {hybridUnits.map((unit, idx) => (
+              {hybridUnits.map((unit, idx) => {
+                const flagged = flaggedRedoUnitIds.has(unit.id);
+                return (
                 <div
                   key={unit.id}
                   className="wb-slot-layer"
-                  style={{ ['--layer-color' as string]: LAYER_COLORS[idx % LAYER_COLORS.length]! }}
+                  style={{
+                    ['--layer-color' as string]: flagged ? '#d97706' : LAYER_COLORS[idx % LAYER_COLORS.length]!,
+                    ...(flagged ? { borderColor: '#d97706' } : {}),
+                  }}
                 >
                   <div className="wb-slot-layer-head">
                     <div className="wb-slot-layer-title">
@@ -276,6 +308,7 @@ export function LayerRedoPanel({
                         {unit.kind === 'local_edit' ? '局部替换窗口' : 'AI 重拍镜'} · {unit.seconds}s
                       </span>
                       {unit.oversize && <span className="wb-badge wb-badge-warn">超 15s</span>}
+                      {flagged && <span className="wb-badge wb-badge-warn">跨镜异常 · 建议重跑</span>}
                     </div>
                     <div className="wb-row">
                       {artifacts[unit.id] && (
@@ -297,14 +330,15 @@ export function LayerRedoPanel({
                     </div>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
           <div className="wb-alert-warn" role="status">
-            <div>当前任务为按镜头混合窗口编排，可逐段重跑上述付费窗口或重拍镜（其余分段复用缓存）。</div>
+            <div>当前任务为按镜头混合窗口编排，可逐段（或逐窗逐层）重跑上述付费单元，其余单元自动复用缓存。</div>
             <details className="wb-tech-details">
               <summary>技术详情</summary>
-              <code>当前编排：hybrid_windows · 独立分层单层重跑仅支持 layered_mux</code>
+              <code>当前编排：hybrid_windows · 多主体窗口采用 window::layer 复合单元 ID</code>
             </details>
           </div>
         </div>

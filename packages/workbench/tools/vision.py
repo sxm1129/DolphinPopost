@@ -437,6 +437,238 @@ def inspect(request):
     return results
 
 
+def _safe_inside_cwd(rel_path):
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise ValueError("invalid path")
+    root = Path.cwd().resolve()
+    resolved = (root / rel_path).resolve(strict=True)
+    if not resolved.is_relative_to(root):
+        raise ValueError("path outside cwd")
+    return resolved
+
+
+def _sample_segment_frames(video_path, count=3):
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        return []
+    try:
+        total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        rate = float(capture.get(cv2.CAP_PROP_FPS) or 0)
+        duration = total / rate if total > 0 and rate > 0 else 0
+        frames = []
+        if total >= count:
+            indices = [min(total - 1, max(0, int(total * p))) for p in (0.25, 0.5, 0.75)[:count]]
+            for idx in indices:
+                capture.set(cv2.CAP_PROP_POS_FRAMES, idx)
+                ok, frame = capture.read()
+                if ok and frame is not None and frame.size > 0:
+                    frames.append(frame)
+        elif duration > 0:
+            for p in (0.25, 0.5, 0.75)[:count]:
+                capture.set(cv2.CAP_PROP_POS_MSEC, duration * p * 1000)
+                ok, frame = capture.read()
+                if ok and frame is not None and frame.size > 0:
+                    frames.append(frame)
+        else:
+            ok, frame = capture.read()
+            if ok and frame is not None and frame.size > 0:
+                frames.append(frame)
+        return frames
+    finally:
+        capture.release()
+
+
+def _crop_box(frame, box):
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        return foreground(frame)
+    x, y, w, h = box
+    if not all(isinstance(v, (int, float)) and np.isfinite(v) for v in (x, y, w, h)):
+        return foreground(frame)
+    fh, fw = frame.shape[:2]
+    x0 = max(0, min(fw - 1, int(round(x * fw))))
+    y0 = max(0, min(fh - 1, int(round(y * fh))))
+    x1 = max(x0 + 1, min(fw, int(round((x + w) * fw))))
+    y1 = max(y0 + 1, min(fh, int(round((y + h) * fh))))
+    crop = frame[y0:y1, x0:x1]
+    return crop if crop.size > 0 else foreground(frame)
+
+
+@torch.inference_mode()
+def cross_window_lock(request):
+    """Cross-window scalar cosine identity lock using PortraitCheck (SFace) and CLIP.
+    Never serializes raw embeddings, vectors, or face crops."""
+    torch.set_num_threads(2)
+    cv2.setNumThreads(1)
+    raw_segments = request.get("segments")
+    if not isinstance(raw_segments, list) or len(raw_segments) < 2:
+        return dict(available=False, sfaceAvailable=False, clipAvailable=False,
+                    status="skipped", segments=[], flaggedUnitIds=[], reason="insufficient_segments")
+
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from portrait_check import (
+        PortraitCheck,
+        SFACE_CONFLICT_THRESHOLD,
+        SFACE_MATCH_THRESHOLD,
+        classify_face_similarity,
+        compare_face_feature,
+    )
+
+    clip_model = clip_processor = None
+    try:
+        clip_model, clip_processor = local_model()
+    except Exception:
+        clip_model = clip_processor = None
+
+    def encode_clip(frames):
+        if clip_model is None or clip_processor is None or not frames:
+            return None
+        images = [ImageOps.pad(Image.fromarray(cv2.cvtColor(f, cv2.COLOR_BGR2RGB)), (224, 224),
+                               color=(123, 117, 104)) for f in frames]
+        inputs = clip_processor(images=images, return_tensors="pt")
+        vecs = embed(clip_model.get_image_features(**inputs))
+        mean = vecs.mean(axis=0)
+        norm = float(np.linalg.norm(mean))
+        return mean / norm if norm > 0 and np.isfinite(norm) else None
+
+    anchor_image = None
+    anchor_path_raw = request.get("anchor")
+    if anchor_path_raw:
+        try:
+            anchor_path = _safe_inside_cwd(anchor_path_raw)
+            decoded = cv2.imdecode(np.frombuffer(anchor_path.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+            if decoded is not None and decoded.size > 0:
+                anchor_image = decoded
+        except (OSError, ValueError):
+            anchor_image = None
+
+    portrait_checker = None
+    anchor_face = None
+    if anchor_image is not None:
+        checker = PortraitCheck(anchor_image)
+        if getattr(checker, "detector", None) is not None and getattr(checker, "net", None) is not None:
+            portrait_checker = checker
+            anchor_face = checker.target
+    if portrait_checker is None:
+        dummy = np.zeros((64, 64, 3), dtype=np.uint8)
+        checker = PortraitCheck(dummy)
+        if getattr(checker, "detector", None) is not None and getattr(checker, "net", None) is not None:
+            portrait_checker = checker
+
+    anchor_clip = encode_clip([foreground(anchor_image)]) if anchor_image is not None and clip_model is not None else None
+    sface_available = portrait_checker is not None
+    clip_available = clip_model is not None
+    if not sface_available and not clip_available:
+        return dict(available=False, sfaceAvailable=False, clipAvailable=False,
+                    status="skipped", segments=[], flaggedUnitIds=[], reason="models_unavailable")
+
+    extracted = []
+    for seg in raw_segments:
+        if not isinstance(seg, dict):
+            continue
+        seg_id = str(seg.get("id") or "")
+        redo_id = str(seg.get("redoUnitId") or seg_id)
+        try:
+            vid_path = _safe_inside_cwd(seg.get("path"))
+            frames = _sample_segment_frames(vid_path)
+        except (OSError, ValueError):
+            frames = []
+        has_person = bool(seg.get("hasPerson", True))
+        if not frames:
+            extracted.append(dict(id=seg_id, redoUnitId=redo_id, hasPerson=has_person, face=None, clip=None, missing=True))
+            continue
+        crops = [_crop_box(f, seg.get("box")) for f in frames]
+        clip_vec = encode_clip(crops) if clip_available else None
+        face_vec = None
+        if sface_available and has_person:
+            for frame in frames:
+                try:
+                    feat = portrait_checker.feature(frame)
+                except cv2.error:
+                    feat = None
+                if feat is not None:
+                    face_vec = feat
+                    break
+        extracted.append(dict(id=seg_id, redoUnitId=redo_id, hasPerson=has_person, face=face_vec, clip=clip_vec, missing=False))
+
+    person_items = [e for e in extracted if not e["missing"] and e["hasPerson"]]
+    object_items = [e for e in extracted if not e["missing"] and not e["hasPerson"]]
+    baseline_face = anchor_face if anchor_face is not None else next((e["face"] for e in person_items if e["face"] is not None), None)
+    # Keep person and object CLIP baselines strictly separated so product-only
+    # windows are never compared against a person anchor image or person window.
+    baseline_person_clip = anchor_clip if anchor_clip is not None else next((e["clip"] for e in person_items if e["clip"] is not None), None)
+    baseline_object_clip = next((e["clip"] for e in object_items if e["clip"] is not None), None)
+
+    out_segments = []
+    flagged_unit_ids = []
+    face_pairs_compared = 0
+    clip_pairs_compared = 0
+    for item in extracted:
+        if item["missing"]:
+            out_segments.append(dict(id=item["id"], redoUnitId=item["redoUnitId"], status="uncertain", reason="unreadable"))
+            continue
+        sface_scores = []
+        if item["hasPerson"] and item["face"] is not None:
+            if anchor_face is not None:
+                sface_scores.append(compare_face_feature(anchor_face, item["face"]))
+            elif baseline_face is not None and item["face"] is not baseline_face:
+                sface_scores.append(compare_face_feature(baseline_face, item["face"]))
+        clip_scores = []
+        if item["clip"] is not None:
+            if item["hasPerson"]:
+                if anchor_clip is not None:
+                    clip_scores.append(float(np.clip(anchor_clip @ item["clip"], -1., 1.)))
+                elif baseline_person_clip is not None and item["clip"] is not baseline_person_clip:
+                    clip_scores.append(float(np.clip(baseline_person_clip @ item["clip"], -1., 1.)))
+            else:
+                if baseline_object_clip is not None and item["clip"] is not baseline_object_clip:
+                    clip_scores.append(float(np.clip(baseline_object_clip @ item["clip"], -1., 1.)))
+
+        if sface_scores:
+            face_pairs_compared += 1
+        if clip_scores:
+            clip_pairs_compared += 1
+        sface_scalar = round(min(sface_scores), 4) if sface_scores else None
+        clip_scalar = round(min(clip_scores), 4) if clip_scores else None
+        status = "matched" if (sface_scalar is not None or clip_scalar is not None) else "uncertain"
+        reason = "no_comparable_pair" if status == "uncertain" else None
+        if sface_scalar is not None:
+            tier = classify_face_similarity(sface_scalar)
+            if tier == "conflict":
+                status, reason = "needs_review", f"sface_below_{SFACE_CONFLICT_THRESHOLD}"
+            elif tier == "uncertain":
+                status, reason = "uncertain", f"sface_below_{SFACE_MATCH_THRESHOLD}"
+        if status != "needs_review" and clip_scalar is not None and clip_scalar < 0.72:
+            if sface_scalar is None or sface_scalar < SFACE_MATCH_THRESHOLD:
+                status, reason = "needs_review", "clip_below_0.72"
+        if status == "needs_review" and item["redoUnitId"] and item["redoUnitId"] not in flagged_unit_ids:
+            flagged_unit_ids.append(item["redoUnitId"])
+        entry = dict(id=item["id"], redoUnitId=item["redoUnitId"], status=status)
+        if sface_scalar is not None:
+            entry["sfaceScore"] = sface_scalar
+        if clip_scalar is not None:
+            entry["clipScore"] = clip_scalar
+        if reason is not None:
+            entry["reason"] = reason
+        out_segments.append(entry)
+
+    # Drop all in-memory vectors explicitly before returning scalar summary.
+    extracted.clear()
+    person_items.clear()
+    object_items.clear()
+    del baseline_face, baseline_person_clip, baseline_object_clip, anchor_face, anchor_clip
+    overall = "needs_review" if flagged_unit_ids else ("ok" if (face_pairs_compared > 0 or clip_pairs_compared > 0) else "skipped")
+    return dict(
+        available=bool(face_pairs_compared > 0 or clip_pairs_compared > 0),
+        sfaceAvailable=bool(sface_available and face_pairs_compared > 0),
+        clipAvailable=bool(clip_available and clip_pairs_compared > 0),
+        status=overall,
+        segments=out_segments,
+        flaggedUnitIds=flagged_unit_ids,
+    )
+
+
 if __name__ == "__main__":
     request = json.load(sys.stdin) if sys.argv[1] == "-" else json.loads(sys.argv[1])
-    print(json.dumps(inspect(request), allow_nan=False))
+    result = cross_window_lock(request) if request.get("mode") == "cross_window_lock" else inspect(request)
+    print(json.dumps(result, allow_nan=False))

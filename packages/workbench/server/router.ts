@@ -46,8 +46,8 @@ import { parseLastJsonObject } from './child-output.ts';
 import { countTtsChars, estimateProductionCost, listGroupedModels, redactSecret } from './maas-client.ts';
 import { refreshCaptionInput } from './caption-update.ts';
 import { effectiveSourceClipRel } from './source-edit.ts';
-import { buildHybridBillableUnits, buildHybridWindowPlan, isHybridWindowJob, resolveHybridShotSpans } from '../shared/hybrid-plan.ts';
-import { buildHybridEstimateOptions } from './hybrid-window-orchestrator.ts';
+import { isHybridWindowJob } from '../shared/hybrid-plan.ts';
+import { buildHybridEstimateOptions, resolveHybridBillableUnits } from './hybrid-window-orchestrator.ts';
 import { deriveRecipeFromLegacyJob, hasStructuralRecipeChange, isPersonLayerKind, isSourceDub, requiresNarration } from '../shared/recipe.ts';
 import {
   assertLayerRefCapacity,
@@ -1745,11 +1745,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             }
             const redoLayers = body.redoLayerIds === undefined ? [] : body.redoLayerIds;
             const validRedoIds = isHybridWindowJob(currentJob, plan)
-              ? new Set(
-                  buildHybridBillableUnits(
-                    buildHybridWindowPlan(resolveHybridShotSpans(plan), currentJob.recipe?.shotPolicies, plan.referenceDurationSec),
-                  ).map((u) => u.id),
-                )
+              ? new Set(resolveHybridBillableUnits(currentJob, plan).map((u) => u.id))
               : new Set((currentJob.recipe?.layers ?? []).map((l) => l.id));
             if (
               !Array.isArray(redoLayers) ||
@@ -1850,9 +1846,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                 }
               } else if (approval.mode === 'legacy') {
                 if (isHybridWindowJob(currentJob, plan)) {
-                  const units = buildHybridBillableUnits(
-                    buildHybridWindowPlan(resolveHybridShotSpans(plan), currentJob.recipe?.shotPolicies, plan.referenceDurationSec),
-                  );
+                  const units = resolveHybridBillableUnits(currentJob, plan);
                   const selectedUnits = redoLayers.length > 0 ? units.filter((u) => redoLayers.includes(u.id)) : units;
                   for (const u of selectedUnits) {
                     preReserveItems.push({ jobId, unitId: `hybrid:${u.id}`, billableUnits: 1 });

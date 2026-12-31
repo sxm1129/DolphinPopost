@@ -14,6 +14,8 @@ import { dirname, extname, isAbsolute, join, relative } from 'node:path';
 import {
   buildHybridBillableUnits,
   buildHybridWindowPlan,
+  hybridUnitFileSlug,
+  isHybridLayeredMux,
   MAX_EDIT_WINDOW_SEC,
   MAX_HYBRID_TOTAL_SEC,
   MIN_EDIT_WINDOW_SEC,
@@ -22,7 +24,17 @@ import {
   type HybridWindowGroup,
   type HybridWindowPlan,
 } from '../shared/hybrid-plan.ts';
-import { sourceEditPrompt, type BudgetLimits, type EditTrack, type JobPlan, type JobRecord, type JobResult } from '../shared/types.ts';
+import { isPersonLayerKind, type ReplacementLayerSpec } from '../shared/recipe.ts';
+import {
+  sourceEditPrompt,
+  type BudgetLimits,
+  type CrossWindowIdentityReport,
+  type EditTrack,
+  type JobPlan,
+  type JobRecord,
+  type JobResult,
+  type PortraitRisk,
+} from '../shared/types.ts';
 import { atomicWriteFsync, type ResolvedWorkbenchConfig } from './config.ts';
 import type { WorkbenchDb } from './db.ts';
 import {
@@ -34,7 +46,15 @@ import {
   type EditPayload,
 } from './edit-contract.ts';
 import { sha256File } from './file-hash.ts';
+import { runCrossWindowIdentityLock, type CrossWindowSegmentProbe } from './hybrid-identity-lock.ts';
+import {
+  compositeHybridWindow,
+  resolveWindowVisibleLayers,
+  sliceEditTrackForWindow,
+  type WindowLayerInput,
+} from './hybrid-window-mux.ts';
 import { normalizeMaasBaseUrl } from './maas-client.ts';
+import { resolveLayerImagePaths } from './multi-layer-orchestrator.ts';
 import type { ChildRunner } from './pipeline.ts';
 import { safeFpsFromProbe } from './pipeline-media-probe.ts';
 import { prepareLayerReferenceImages } from './product-edit.ts';
@@ -50,6 +70,8 @@ import {
   resolveEditTargetAssets,
   validateSourceEditInputBinding,
 } from './source-edit.ts';
+
+export { sliceEditTrackForWindow };
 
 const MAX_HYBRID_CONCURRENCY = 2;
 
@@ -165,6 +187,10 @@ export interface HybridExecutionUnit {
   cacheState: 'disk' | 'resumable_sidecar' | 'generate';
   staleNotice?: string;
   windowGroup?: HybridWindowGroup;
+  windowId?: string;
+  layerId?: string;
+  layerSpec?: ReplacementLayerSpec;
+  slicedTrack?: EditTrack;
   entry?: HybridTimelineEntry;
   srcWindowPath?: string;
   edit?: EditPayload;
@@ -181,8 +207,10 @@ export interface HybridExecutionPlan {
   hybridPlan: HybridWindowPlan;
   refClipAbs: string;
   units: HybridExecutionUnit[];
+  srcWindowPathByGroupId: Record<string, string>;
   brollPathByShot: Record<number, string>;
   maxGatewayImages: number | null;
+  isLayeredMultiWindow: boolean;
 }
 
 export function buildHybridUnitWireBody(model: string, resolution: string, unit: HybridExecutionUnit): Record<string, unknown> {
@@ -214,17 +242,42 @@ export function buildHybridUnitPreviewShape(model: string, resolution: string, u
   throw new Error(`未知混合编辑单元: ${unit.id}`);
 }
 
+export function resolveHybridBillableUnits(
+  job: Pick<JobRecord, 'anchorStrategy' | 'recipe' | 'workDir'>,
+  plan: Pick<JobPlan, 'editShotSpans' | 'referenceShots' | 'director' | 'referenceDurationSec' | 'shots' | 'layerStrategyResolved' | 'layerTracks'>,
+  fps?: number,
+) {
+  const spans = resolveHybridShotSpans(plan);
+  const hybridPlan = buildHybridWindowPlan(spans, job.recipe?.shotPolicies, plan.referenceDurationSec);
+  if (!isHybridLayeredMux(job, plan) || !job.recipe) {
+    return buildHybridBillableUnits(hybridPlan);
+  }
+  const clipFps = safeFpsFromProbe(fps ?? resolveHybridTemplateFps(job.workDir));
+  const visibleLayerIdsByWindow: Record<string, string[]> = {};
+  for (const group of hybridPlan.windowGroups) {
+    visibleLayerIdsByWindow[group.id] = resolveWindowVisibleLayers({
+      group,
+      entries: hybridPlan.entries,
+      layers: job.recipe.layers,
+      layerTracks: plan.layerTracks,
+      fps: clipFps,
+    }).map((l) => l.id);
+  }
+  return buildHybridBillableUnits(hybridPlan, {
+    layers: job.recipe.layers,
+    visibleLayerIdsByWindow,
+  });
+}
+
 export function buildHybridEstimateOptions(job: JobRecord, plan: JobPlan): {
   sourceEdit: true;
   editNarration: true;
   editWindows: ReturnType<typeof buildHybridBillableUnits>;
 } {
-  const spans = resolveHybridShotSpans(plan);
-  const hybridPlan = buildHybridWindowPlan(spans, job.recipe?.shotPolicies, plan.referenceDurationSec);
   return {
     sourceEdit: true,
     editNarration: true,
-    editWindows: buildHybridBillableUnits(hybridPlan),
+    editWindows: resolveHybridBillableUnits(job, plan),
   };
 }
 
@@ -256,10 +309,19 @@ function buildReshootPrompt(
 export function validateHybridPlanConstraints(
   job: JobRecord,
   plan: JobPlan,
+  fps?: number,
 ): { hybridPlan: HybridWindowPlan; refClipAbs: string; brollPathByShot: Record<number, string> } {
   validateSourceEditInputBinding(job, plan, { allowHybridDuration: true });
-  if (job.recipe && job.recipe.layers.length > 1 && plan.layerStrategyResolved === 'layered_mux') {
-    throw new Error('多窗口混合编排暂不支持独立分层合成（layered_mux），请改选「单次多图联合编辑」或缩短至 15s 以内。');
+  if (isHybridLayeredMux(job, plan) && job.recipe) {
+    const clipFps = safeFpsFromProbe(fps ?? resolveHybridTemplateFps(job.workDir));
+    const missingTrack = job.recipe.layers.find((l) => !plan.layerTracks?.[l.id]);
+    if (missingTrack) {
+      throw new Error(`图层「${missingTrack.label}」缺少跟踪轨迹，请返回步骤①框选并重新分析（或切换为「单次多图联合编辑」）。`);
+    }
+    const fpsMismatch = job.recipe.layers.find((l) => plan.layerTracks?.[l.id]?.fps !== clipFps);
+    if (fpsMismatch) {
+      throw new Error(`图层「${fpsMismatch.label}」跟踪帧率与成片帧率（${clipFps}fps）不一致，请返回步骤①重新分析。`);
+    }
   }
   const refClipAbs = resolveValidatedFileInside(job.workDir, effectiveSourceClipRel(job));
   if (!refClipAbs) {
@@ -366,6 +428,7 @@ async function ensureWindowClip(params: {
   fromSec: number;
   toSec: number;
   fps: number;
+  targetFrames: number;
   ffmpegBin: string;
   runner: ChildRunner;
   options: Parameters<typeof clipWindowRange>[0]['options'];
@@ -376,7 +439,8 @@ async function ensureWindowClip(params: {
     fromSec: params.fromSec,
     toSec: params.toSec,
     fps: params.fps,
-    spec: 'hybrid-win-v2',
+    targetFrames: params.targetFrames,
+    spec: 'hybrid-win-v3',
   });
   if (
     existsSync(params.outAbs) &&
@@ -392,6 +456,7 @@ async function ensureWindowClip(params: {
     fromSec: params.fromSec,
     toSec: params.toSec,
     fps: params.fps,
+    targetFrames: params.targetFrames,
     ffmpegBin: params.ffmpegBin,
     runner: params.runner,
     options: params.options,
@@ -402,17 +467,6 @@ async function ensureWindowClip(params: {
   mkdirSync(dirname(keyFile), { recursive: true });
   writeFileSync(keyFile, key, { mode: 0o600 });
   return params.outAbs;
-}
-
-function sliceEditTrackForWindow(track: EditTrack | undefined, group: HybridWindowGroup): EditTrack | undefined {
-  if (!track) return undefined;
-  const shifted = track.points
-    .filter((p) => p.t >= group.editFromSec - 1e-6 && p.t <= group.editToSec + 1e-6)
-    .map((p) => ({
-      ...p,
-      t: Number(Math.max(0, p.t - group.editFromSec).toFixed(6)),
-    }));
-  return shifted.length > 0 ? { ...track, points: shifted } : undefined;
 }
 
 export async function buildHybridExecutionPlan(params: {
@@ -430,7 +484,7 @@ export async function buildHybridExecutionPlan(params: {
   const clipFps = safeFpsFromProbe(params.fps ?? resolveHybridTemplateFps(job.workDir));
   const maxGatewayImages = params.maxGatewayImages ?? null;
   const redoIds = new Set(params.redoUnitIds ?? []);
-  const { hybridPlan, refClipAbs, brollPathByShot } = validateHybridPlanConstraints(job, plan);
+  const { hybridPlan, refClipAbs, brollPathByShot } = validateHybridPlanConstraints(job, plan, clipFps);
   const refClipSha256 = sha256File(refClipAbs);
   const basePrompt = plan.shots[0]?.prompt?.trim() || job.topic.trim();
   const aspect = plan.aspect || plan.shots[0]?.aspect || '9:16';
@@ -449,15 +503,18 @@ export async function buildHybridExecutionPlan(params: {
   const isJointMultiLayer = Boolean(
     job.recipe && job.recipe.layers.length > 1 && plan.layerStrategyResolved === 'joint_single_call',
   );
-  const preparedImages = await prepareLayerReferenceImages({
-    imagePaths: rawImagePaths,
-    maxGatewayImages: isJointMultiLayer ? null : maxGatewayImages,
-    ...(isJointMultiLayer ? { maxImages: rawImagePaths.length } : {}),
-    workDir: job.workDir,
-    ffmpeg: ffmpegBin,
-    runner,
-    options,
-  });
+  const isLayeredMultiWindow = isHybridLayeredMux(job, plan);
+  const preparedImages = !isLayeredMultiWindow
+    ? await prepareLayerReferenceImages({
+        imagePaths: rawImagePaths,
+        maxGatewayImages: isJointMultiLayer ? null : maxGatewayImages,
+        ...(isJointMultiLayer ? { maxImages: rawImagePaths.length } : {}),
+        workDir: job.workDir,
+        ffmpeg: ffmpegBin,
+        runner,
+        options,
+      })
+    : { images: [rawImagePaths[0]!], stitched: false };
 
   const billableTotal =
     hybridPlan.windowGroups.length + hybridPlan.entries.filter((e) => e.policy === 'ai_reshoot').length;
@@ -467,7 +524,29 @@ export async function buildHybridExecutionPlan(params: {
   }
 
   const units: HybridExecutionUnit[] = [];
+  const srcWindowPathByGroupId: Record<string, string> = {};
+  const preparedByLayerId = new Map<string, string[]>();
+  if (isLayeredMultiWindow && job.recipe) {
+    for (const layer of job.recipe.layers) {
+      const layerRaw = resolveLayerImagePaths(job, layer);
+      const validRaw = layerRaw.filter((p) => existsSync(p));
+      if (validRaw.length === 0) {
+        throw new Error(`图层「${layer.label}」参考图缺失或非法，请重新上传。`);
+      }
+      const prep = await prepareLayerReferenceImages({
+        imagePaths: validRaw,
+        maxGatewayImages,
+        workDir: job.workDir,
+        ffmpeg: ffmpegBin,
+        runner,
+        options,
+      });
+      preparedByLayerId.set(layer.id, prep.images);
+    }
+  }
+
   for (const group of hybridPlan.windowGroups) {
+    const windowFrames = Math.max(3, Math.round(group.editDurationSec * clipFps));
     const srcWindowPath = await ensureWindowClip({
       refClipAbs,
       refClipSha256,
@@ -475,15 +554,96 @@ export async function buildHybridExecutionPlan(params: {
       fromSec: group.editFromSec,
       toSec: group.editToSec,
       fps: clipFps,
+      targetFrames: windowFrames,
       ffmpegBin,
       runner,
       options,
     });
+    srcWindowPathByGroupId[group.id] = srcWindowPath;
+    const seconds = Math.max(MIN_EDIT_WINDOW_SEC, Math.min(MAX_EDIT_WINDOW_SEC, Math.ceil(group.editDurationSec)));
+    const groupLabel =
+      group.shotIndices.length === 1
+        ? `局部编辑 第 ${group.shotIndices[0]! + 1} 镜`
+        : `局部编辑 ${group.id}（第 ${group.shotIndices.map((i) => i + 1).join('、')} 镜）`;
+
+    if (isLayeredMultiWindow && job.recipe) {
+      const visibleLayers = resolveWindowVisibleLayers({
+        group,
+        entries: hybridPlan.entries,
+        layers: job.recipe.layers,
+        layerTracks: plan.layerTracks,
+        fps: clipFps,
+      });
+      // 0 visible layers -> straight original window passthrough (no paid unit emitted).
+      for (const layer of visibleLayers) {
+        const unitId = `${group.id}::${layer.id}`;
+        const fileSlug = hybridUnitFileSlug(unitId);
+        const promptTrack = sliceEditTrackForWindow(plan.layerTracks?.[layer.id], group);
+        const slicedTrack = sliceEditTrackForWindow(plan.layerTracks?.[layer.id], group, {
+          stripSeedFlags: true,
+          maxFrames: windowFrames,
+        });
+        const layerBase = plan.layerPrompts?.[layer.id] ?? basePrompt;
+        const targetKind = isPersonLayerKind(layer.kind) ? 'person' : 'object';
+        const windowPromptBase = sourceEditPrompt(targetKind, layerBase, promptTrack);
+        const prompt = applyCrossWindowConsistencyPrompt(windowPromptBase, group, billableTotal);
+        const layerImages = preparedByLayerId.get(layer.id) ?? preparedImages.images;
+        const edit: EditPayload = {
+          prompt,
+          seconds,
+          aspect,
+          audio: false,
+          videos: [srcWindowPath],
+          images: layerImages,
+        };
+        const outPath = join(hybridDir, `out-${fileSlug}.mp4`);
+        const fpFile = `${outPath}.workbench-req.sha256`;
+        const reqPath = join(inputsDir, `req-hybrid-${fileSlug}.json`);
+        const fp = sha256Json({
+          baseUrl: config.baseUrl,
+          model,
+          resolution,
+          voiceMode: job.voiceMode,
+          kind: 'local_edit_window',
+          layerId: layer.id,
+          editInputKey: plan.editInputKey,
+          srcWindowSha256: sha256File(srcWindowPath),
+          images: edit.images.map(fingerprintMedia),
+          prompt: edit.prompt,
+          seconds: edit.seconds,
+          aspect: edit.aspect,
+          audio: false,
+        }).slice(0, 16);
+        const reqHash = editGeneratorReqHash(model, resolution, edit, config);
+        const cache = classifyUnitCache({ outPath, fpFile, fp, reqHash, redoIds, unitId });
+        units.push({
+          id: unitId,
+          windowId: group.id,
+          layerId: layer.id,
+          layerSpec: layer,
+          ...(slicedTrack ? { slicedTrack } : {}),
+          label: `${groupLabel} · ${layer.label}`,
+          kind: 'local_edit_window',
+          outPath,
+          reqPath,
+          fpFile,
+          fp,
+          ...cache,
+          windowGroup: group,
+          srcWindowPath,
+          edit,
+        });
+      }
+      continue;
+    }
+
     const windowPromptBase = isJointMultiLayer
       ? basePrompt
       : sourceEditPrompt(job.editTarget, basePrompt, sliceEditTrackForWindow(plan.editTrack, group));
     const prompt = applyCrossWindowConsistencyPrompt(windowPromptBase, group, billableTotal);
-    const seconds = Math.max(MIN_EDIT_WINDOW_SEC, Math.min(MAX_EDIT_WINDOW_SEC, Math.ceil(group.editDurationSec)));
+    const slicedTrack = !isJointMultiLayer
+      ? sliceEditTrackForWindow(plan.editTrack, group, { stripSeedFlags: true, maxFrames: windowFrames })
+      : undefined;
     const edit: EditPayload = {
       prompt,
       seconds,
@@ -511,13 +671,11 @@ export async function buildHybridExecutionPlan(params: {
     }).slice(0, 16);
     const reqHash = editGeneratorReqHash(model, resolution, edit, config);
     const cache = classifyUnitCache({ outPath, fpFile, fp, reqHash, redoIds, unitId: group.id });
-    const label =
-      group.shotIndices.length === 1
-        ? `局部编辑 第 ${group.shotIndices[0]! + 1} 镜`
-        : `局部编辑 ${group.id}（第 ${group.shotIndices.map((i) => i + 1).join('、')} 镜）`;
     units.push({
       id: group.id,
-      label,
+      windowId: group.id,
+      ...(slicedTrack ? { slicedTrack } : {}),
+      label: groupLabel,
       kind: 'local_edit_window',
       outPath,
       reqPath,
@@ -579,7 +737,7 @@ export async function buildHybridExecutionPlan(params: {
     });
   }
 
-  return { hybridPlan, refClipAbs, units, brollPathByShot, maxGatewayImages };
+  return { hybridPlan, refClipAbs, units, srcWindowPathByGroupId, brollPathByShot, maxGatewayImages, isLayeredMultiWindow };
 }
 
 async function runWithConcurrency<T>(
@@ -632,6 +790,13 @@ export async function executeHybridWindows(params: {
   zeroFeeCount: number;
   deletedMidGen: boolean;
   artifacts: NonNullable<JobResult['layerArtifacts']>;
+  portraitFrames?: {
+    adapted: number;
+    total: number;
+    fps: number;
+    risks?: PortraitRisk[];
+    crossWindowIdentity?: CrossWindowIdentityReport;
+  };
 }> {
   const { job, plan, config, approval, redoUnitIds, outAbs, width, height, fps, ffmpegBin, runner, genEnv, ffmpegEnv, signal, checkJobAlive, onRenderStart, onLog, db, budgetLimits } = params;
   const clipFps = safeFpsFromProbe(fps);
@@ -646,10 +811,6 @@ export async function executeHybridWindows(params: {
     runner,
     options: { cwd: job.workDir, env: ffmpegEnv, signal, redact: config.apiKey },
   });
-
-  if (plan.portraitEdit && execPlan.hybridPlan.windowGroups.length > 0) {
-    onLog?.('warn', 'video_gen', '混合多窗口模式已保留原声与编辑轨迹提示，逐窗人像轮廓重合成（muxEdit）暂未启用，请在成片中重点核对人物边缘。');
-  }
 
   const artifacts: NonNullable<JobResult['layerArtifacts']> = {};
   const toRun = execPlan.units.filter((u) => u.cacheState !== 'disk');
@@ -810,8 +971,147 @@ export async function executeHybridWindows(params: {
   const ffmpegOpts = { cwd: job.workDir, env: ffmpegEnv, signal, redact: config.apiKey };
   const segments: HybridSegmentInput[] = [];
   const tempFiles: string[] = [];
+  const windowOutputByGroupId = new Map<string, string>();
+  const allRisks: PortraitRisk[] = [];
+  let totalPortraitAdapted = 0;
+  let totalPortraitFrames = 0;
+  let sawPortraitWindow = false;
+  const identityProbes: CrossWindowSegmentProbe[] = [];
+  const windowProbeMetaByGroupId = new Map<string, { redoUnitId: string; hasPerson: boolean }>();
 
   try {
+    // 1. Per-window local compositing (0 layers passthrough / 1 layer muxEdit / >=2 layers muxLayers)
+    for (const group of execPlan.hybridPlan.windowGroups) {
+      signal.throwIfAborted();
+      const srcWindowAbs = execPlan.srcWindowPathByGroupId[group.id];
+      if (!srcWindowAbs || !existsSync(srcWindowAbs)) {
+        throw new Error(`局部编辑窗口 ${group.id} 原片缺失。`);
+      }
+      const groupUnits = execPlan.units.filter((u) => u.kind === 'local_edit_window' && u.windowId === group.id);
+      const muxOutAbs = join(hybridDir, `mux-${group.id}-${randomUUID().slice(0, 8)}.mp4`);
+
+      if (execPlan.isLayeredMultiWindow) {
+        const presentUnits = groupUnits.filter((u) => u.layerId && u.layerSpec && u.slicedTrack && existsSync(u.outPath));
+        const layerInputs: WindowLayerInput[] = presentUnits.map((u) => ({
+          unitId: u.id,
+          layerId: u.layerId!,
+          label: u.layerSpec!.label,
+          editedAbs: u.outPath,
+          track: u.slicedTrack!,
+          zOrder: u.layerSpec!.zOrder,
+          portraitEdit: Boolean(
+            u.layerSpec!.kind === 'person_head' &&
+              config.tools.vision &&
+              u.slicedTrack?.segmentation &&
+              u.slicedTrack.label === 0,
+          ),
+        }));
+        if (layerInputs.length > 0) tempFiles.push(muxOutAbs);
+        const muxRes = await compositeHybridWindow({
+          group,
+          srcWindowAbs,
+          outAbs: muxOutAbs,
+          width,
+          height,
+          fps: clipFps,
+          conflictPolicy: job.recipe?.conflictPolicy ?? 'source_wins',
+          tools: config.tools,
+          ffmpegBin,
+          runner,
+          options: ffmpegOpts,
+          layers: layerInputs,
+          onLog,
+        });
+        windowOutputByGroupId.set(group.id, muxRes.windowPath);
+        for (const [uId, adapted] of Object.entries(muxRes.adaptedByUnitId)) {
+          if (artifacts[uId]) artifacts[uId]!.adapted = adapted;
+        }
+        allRisks.push(...muxRes.risks);
+        const portraitMuxLayers = layerInputs.filter((l) => l.portraitEdit);
+        if (portraitMuxLayers.length > 0) {
+          sawPortraitWindow = true;
+          for (const pl of portraitMuxLayers) {
+            totalPortraitAdapted += muxRes.adaptedByUnitId[pl.unitId] ?? 0;
+            totalPortraitFrames += muxRes.windowFrames;
+          }
+        }
+        if (muxRes.windowPath !== srcWindowAbs) {
+          const identityPersonUnit = presentUnits.find((u) => isPersonLayerKind(u.layerSpec!.kind));
+          const probeUnit = identityPersonUnit ?? presentUnits[0]!;
+          windowProbeMetaByGroupId.set(group.id, {
+            redoUnitId: probeUnit.id,
+            hasPerson: Boolean(identityPersonUnit),
+          });
+        }
+      } else {
+        const unit = groupUnits[0];
+        if (!unit || !existsSync(unit.outPath)) {
+          windowOutputByGroupId.set(group.id, srcWindowAbs);
+          continue;
+        }
+        const isJointMulti = Boolean(
+          job.recipe && job.recipe.layers.length > 1 && plan.layerStrategyResolved === 'joint_single_call',
+        );
+        const wantsPortraitMux = Boolean(
+          plan.portraitEdit &&
+            !isJointMulti &&
+            unit.slicedTrack &&
+            config.tools.vision &&
+            unit.slicedTrack.segmentation &&
+            unit.slicedTrack.label === 0,
+        );
+        if (wantsPortraitMux && unit.slicedTrack) {
+          tempFiles.push(muxOutAbs);
+          const muxRes = await compositeHybridWindow({
+            group,
+            srcWindowAbs,
+            outAbs: muxOutAbs,
+            width,
+            height,
+            fps: clipFps,
+            conflictPolicy: 'source_wins',
+            tools: config.tools,
+            ffmpegBin,
+            runner,
+            options: ffmpegOpts,
+            layers: [
+              {
+                unitId: unit.id,
+                layerId: unit.id,
+                label: unit.label,
+                editedAbs: unit.outPath,
+                track: unit.slicedTrack,
+                zOrder: 20,
+                portraitEdit: true,
+              },
+            ],
+            onLog,
+          });
+          windowOutputByGroupId.set(group.id, muxRes.windowPath);
+          if (artifacts[unit.id]) artifacts[unit.id]!.adapted = muxRes.adaptedFrames;
+          sawPortraitWindow = true;
+          totalPortraitAdapted += muxRes.adaptedFrames;
+          totalPortraitFrames += muxRes.windowFrames;
+          allRisks.push(...muxRes.risks);
+          windowProbeMetaByGroupId.set(group.id, {
+            redoUnitId: unit.id,
+            hasPerson: true,
+          });
+        } else {
+          windowOutputByGroupId.set(group.id, unit.outPath);
+          const hasAnyPerson = job.recipe?.layers.length
+            ? job.recipe.layers.some((l) => isPersonLayerKind(l.kind))
+            : job.editTarget === 'person';
+          windowProbeMetaByGroupId.set(group.id, {
+            redoUnitId: unit.id,
+            hasPerson: hasAnyPerson,
+          });
+        }
+      }
+    }
+
+    // 2. Build timeline segments (trimming padded windows back to content span)
+    const groupById = new Map(execPlan.hybridPlan.windowGroups.map((g) => [g.id, g]));
     for (const entry of execPlan.hybridPlan.entries) {
       signal.throwIfAborted();
       if (entry.policy === 'keep_original') {
@@ -837,17 +1137,27 @@ export async function executeHybridWindows(params: {
         const unit = unitById.get(`reshoot-${entry.shotIndex}`);
         if (!unit || !existsSync(unit.outPath)) throw new Error(`第 ${entry.shotIndex + 1} 镜 AI 重拍结果缺失`);
         segments.push({ shotIndex: entry.shotIndex, policy: 'ai_reshoot', path: unit.outPath, targetDurationSec: entry.durationSec });
+        identityProbes.push({
+          id: unit.id,
+          redoUnitId: unit.id,
+          pathAbs: unit.outPath,
+          fromSec: entry.fromSec,
+          toSec: entry.toSec,
+          hasPerson: job.recipe?.layers.length
+            ? job.recipe.layers.some((l) => isPersonLayerKind(l.kind))
+            : job.editTarget === 'person',
+        });
       } else {
-        const unit = entry.windowGroupId ? unitById.get(entry.windowGroupId) : undefined;
-        const group = unit?.windowGroup;
-        if (!unit || !group || !existsSync(unit.outPath)) {
+        const group = entry.windowGroupId ? groupById.get(entry.windowGroupId) : undefined;
+        const windowOutPath = group ? windowOutputByGroupId.get(group.id) : undefined;
+        if (!group || !windowOutPath || !existsSync(windowOutPath)) {
           throw new Error(`第 ${entry.shotIndex + 1} 镜局部编辑结果缺失`);
         }
         const offsetSec = group.padBeforeSec + Math.max(0, entry.fromSec - group.contentFromSec);
         const trimmedPath = join(hybridDir, `seg-${entry.shotIndex}-${randomUUID().slice(0, 8)}.mp4`);
         tempFiles.push(trimmedPath);
         const trimmed = await trimWindowBackToContent({
-          editedAbs: unit.outPath,
+          editedAbs: windowOutPath,
           outAbs: trimmedPath,
           offsetSec,
           durationSec: entry.durationSec,
@@ -863,7 +1173,45 @@ export async function executeHybridWindows(params: {
         });
         if (!trimmed.ok) throw new Error(`裁剪第 ${entry.shotIndex + 1} 镜回片失败: ${trimmed.error || '未知错误'}`);
         segments.push({ shotIndex: entry.shotIndex, policy: 'local_edit', path: trimmedPath, targetDurationSec: entry.durationSec });
+        // Probe the trimmed content clip (never padded neighbor frames!).
+        const meta = windowProbeMetaByGroupId.get(group.id);
+        if (meta) {
+          identityProbes.push({
+            id: `${group.id}-s${entry.shotIndex}`,
+            redoUnitId: meta.redoUnitId,
+            pathAbs: trimmedPath,
+            fromSec: entry.fromSec,
+            toSec: entry.toSec,
+            hasPerson: meta.hasPerson,
+          });
+        }
       }
+    }
+
+    // 3. Cross-window scalar cosine identity lock (SFace + CLIP; never writes embeddings or crops).
+    const personLayerSpec = job.recipe?.layers.find((l) => isPersonLayerKind(l.kind));
+    const assetById = new Map((job.assets ?? []).map((a) => [a.id, a]));
+    const personAssetRel = personLayerSpec
+      ? personLayerSpec.refAssetIds.map((id) => assetById.get(id)?.relPath).find(Boolean)
+        ?? job.assets?.find((a) => a.role === 'person_image')?.relPath
+      : resolveEditTargetAssets(job)[0]?.relPath;
+    const personAnchor = personAssetRel
+      ? resolveValidatedFileInside(job.workDir, personAssetRel) ?? undefined
+      : undefined;
+    const crossWindowIdentity = await runCrossWindowIdentityLock({
+      workDir: job.workDir,
+      anchorAbs: personAnchor ?? null,
+      probes: identityProbes,
+      tools: config.tools,
+      runner,
+      signal,
+    });
+    if (crossWindowIdentity.status === 'needs_review' && crossWindowIdentity.flaggedUnitIds.length > 0) {
+      onLog?.(
+        'warn',
+        'render',
+        `跨镜身份/外观一致性异常，已标记需复核，建议重跑分段：${crossWindowIdentity.flaggedUnitIds.join('、')}。`,
+      );
     }
 
     const assembled = await assembleHybridTimeline({
@@ -883,6 +1231,8 @@ export async function executeHybridWindows(params: {
       'render',
       `混合多窗口合成完成（局部编辑 ${execPlan.hybridPlan.windowGroups.length} 段 · AI 重拍 ${execPlan.hybridPlan.aiReshootShotCount} 镜 · 零费镜头 ${execPlan.hybridPlan.zeroFeeShotCount} 镜 · 共 ${totalDurationSec.toFixed(2)}s）。`,
     );
+    const shouldEmitPortraitFrames =
+      sawPortraitWindow || allRisks.length > 0 || crossWindowIdentity.status === 'needs_review' || crossWindowIdentity.status === 'ok';
     return {
       totalDurationSec,
       windowCount: execPlan.hybridPlan.windowGroups.length,
@@ -890,6 +1240,17 @@ export async function executeHybridWindows(params: {
       zeroFeeCount: execPlan.hybridPlan.zeroFeeShotCount,
       deletedMidGen: false,
       artifacts,
+      ...(shouldEmitPortraitFrames
+        ? {
+            portraitFrames: {
+              adapted: sawPortraitWindow ? totalPortraitAdapted : Math.round(totalDurationSec * clipFps),
+              total: sawPortraitWindow ? totalPortraitFrames : Math.round(totalDurationSec * clipFps),
+              fps: clipFps,
+              ...(allRisks.length > 0 ? { risks: allRisks } : {}),
+              crossWindowIdentity,
+            },
+          }
+        : {}),
     };
   } finally {
     for (const file of tempFiles) rmSync(file, { force: true });

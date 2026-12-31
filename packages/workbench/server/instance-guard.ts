@@ -53,6 +53,8 @@ interface MuxRequest {
   track?: EditTrack; width?: number; height?: number; runner: ChildRunner; options: ChildRunOptions;
   tools?: ResolvedToolPaths;
   portraitEdit?: boolean;
+  /** When true (e.g. turned-back hybrid window), adapted === 0 falls back to original source pixels instead of throwing. */
+  allowZeroAdapted?: boolean;
   /** A temporary raw mask. Consume it before the callback resolves. */
   onLayer?: (coverage: string) => Promise<void>;
   /** Temporary coverage + soft feathered matte planes. Consume before callback resolves. */
@@ -316,28 +318,36 @@ export async function muxEdit(req: MuxRequest) {
       // Legacy binary layer export uses fixed WxH; onLayerDetail preserves 2x portrait detail alpha.
       const detailAlpha = !!req.portraitEdit && (!req.onLayer || Boolean(req.onLayerDetail));
       stats = await pairedMasks(req, detailAlpha, dir, clock, reference, boundaries);
-      if (req.portraitEdit && !stats?.adapted) throw new Error('回片未匹配到人物轮廓，请检查画面和选人。');
-      const detail = req.portraitEdit ? ',unsharp=5:5:0.42:3:3:0' : '';
-      const align = stats?.motion ? await registration(folder,stats.motion,width,height,fps) : '';
-      const raw = (format: string, file: string, factor = 1) => ['-f','rawvideo','-pixel_format',format,
-        '-video_size',`${W*factor}x${H*factor}`,'-framerate',String(fps),'-i',join(folder,file)];
-      // A bilinear repair alpha would spill across a hard veto. Retain
-      // smooth colour scaling but project the authorised cells exactly.
-      const patch = req.portraitEdit ? [
-        '[3:v]split[repair][coverage]',
-        `[repair]${scale},format=yuv420p[paint]`,
-        `[coverage]alphaextract,scale=${size}:flags=neighbor,setsar=1[allowed]`,
-        '[paint][allowed]alphamerge[patch]',
-      ] : [`[3:v]${scale},format=yuva420p[patch]`];
-      video = [...raw('gray',stats?'blend.gray':'source.gray',detailAlpha ? 2 : 1), ...(stats ? raw('bgra','repair.bgra') : []),
-        '-filter_complex', [
-          `[0:v]${clock},${scale}${detail},format=yuv420p${align}[edit]`,
-          `[1:v]${reference},${scale},format=yuv420p[${stats?'original':'ref'}]`,
-          ...(stats ? [...patch, '[original][patch]overlay=shortest=1[ref]'] : []),
-          `[2:v]${scale},format=gray[alpha]`,
-          '[edit][alpha]alphamerge=shortest=1[top]',
-          '[ref][top]overlay=shortest=1[v]',
-        ].join(';'), '-map','[v]','-map','1:a:0?'];
+      const zeroAdaptedFallback = Boolean(req.portraitEdit && !stats?.adapted);
+      if (zeroAdaptedFallback && !req.allowZeroAdapted) {
+        throw new Error('回片未匹配到人物轮廓，请检查画面和选人。');
+      }
+      if (zeroAdaptedFallback) {
+        // Graceful fallback for turned-back/occluded window: protect original source pixels at matching scale.
+        video = ['-map', '1:v:0', '-map', '1:a:0?', '-vf', `${reference},${scale},format=yuv420p,tpad=stop_mode=clone:stop=${Math.max(1, Math.round(fps*.125))},trim=end_frame=${frames}`];
+      } else {
+        const detail = req.portraitEdit ? ',unsharp=5:5:0.42:3:3:0' : '';
+        const align = stats?.motion ? await registration(folder,stats.motion,width,height,fps) : '';
+        const raw = (format: string, file: string, factor = 1) => ['-f','rawvideo','-pixel_format',format,
+          '-video_size',`${W*factor}x${H*factor}`,'-framerate',String(fps),'-i',join(folder,file)];
+        // A bilinear repair alpha would spill across a hard veto. Retain
+        // smooth colour scaling but project the authorised cells exactly.
+        const patch = req.portraitEdit ? [
+          '[3:v]split[repair][coverage]',
+          `[repair]${scale},format=yuv420p[paint]`,
+          `[coverage]alphaextract,scale=${size}:flags=neighbor,setsar=1[allowed]`,
+          '[paint][allowed]alphamerge[patch]',
+        ] : [`[3:v]${scale},format=yuva420p[patch]`];
+        video = [...raw('gray',stats?'blend.gray':'source.gray',stats && detailAlpha ? 2 : 1), ...(stats ? raw('bgra','repair.bgra') : []),
+          '-filter_complex', [
+            `[0:v]${clock},${scale}${detail},format=yuv420p${align}[edit]`,
+            `[1:v]${reference},${scale},format=yuv420p[${stats?'original':'ref'}]`,
+            ...(stats ? [...patch, '[original][patch]overlay=shortest=1[ref]'] : []),
+            `[2:v]${scale},format=gray[alpha]`,
+            '[edit][alpha]alphamerge=shortest=1[top]',
+            '[ref][top]overlay=shortest=1[v]',
+          ].join(';'), '-map','[v]','-map','1:a:0?'];
+      }
     }
     const mux = await runner(ffmpeg, [
       '-y', '-v', 'error', '-progress', 'pipe:1', '-i', edited, '-i', input, ...video,
@@ -349,7 +359,7 @@ export async function muxEdit(req: MuxRequest) {
     if (written !== undefined && Number(written) < frames) {
       throw new Error(`原视频编辑回片过短，补尾后仅 ${written}/${frames} 帧，无法保持原切点和时长。`);
     }
-    if ((req.onLayer || req.onLayerDetail) && dir) {
+    if ((req.onLayer || req.onLayerDetail) && dir && !(req.portraitEdit && !stats?.adapted && req.allowZeroAdapted)) {
       const matteFactor: 1 | 2 = stats && req.portraitEdit && (!req.onLayer || Boolean(req.onLayerDetail)) ? 2 : 1;
       const coverage = await layerCoverage(dir, !!stats, frames, options.signal, matteFactor === 2);
       if (req.onLayer) {

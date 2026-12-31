@@ -386,7 +386,24 @@ describe('hybrid window orchestration (S09-S12)', () => {
     layered.job.recipe = twoLayerRecipe;
     layered.plan.layerStrategyResolved = 'layered_mux';
     layered.plan.editInputKey = editInputKey(layered.job);
-    expect(() => validateHybridPlanConstraints(layered.job, layered.plan)).toThrow(/layered_mux/);
+    // Without layerTracks, multi-window layered_mux still fails closed asking for tracks.
+    expect(() => validateHybridPlanConstraints(layered.job, layered.plan)).toThrow(/缺少跟踪轨迹/);
+    // Once layerTracks (matching template fps) are present, multi-window layered_mux is unlocked.
+    mkdirSync(join(layered.workDir, 'template'), { recursive: true });
+    writeFileSync(join(layered.workDir, 'template/template.json'), JSON.stringify({ canvas: { fps: 8, width: 320, height: 180 } }));
+    const fullPts = Array.from({ length: 160 }, (_, i) => ({
+      t: i / 8,
+      box: [0.1, 0.1, 0.3, 0.6] as [number, number, number, number],
+      others: [],
+    }));
+    layered.plan.layerTracks = {
+      [twoLayerRecipe.layers[0]!.id]: { label: 0, fps: 8, points: fullPts },
+      [twoLayerRecipe.layers[1]!.id]: { label: 39, fps: 8, points: fullPts },
+    };
+    expect(() => validateHybridPlanConstraints(layered.job, layered.plan)).not.toThrow();
+    // joint_single_call fallback stays intact.
+    layered.plan.layerStrategyResolved = 'joint_single_call';
+    expect(() => validateHybridPlanConstraints(layered.job, layered.plan)).not.toThrow();
 
     // detachDeletedAssetFromRecipe clears dangling brollAssetId
     const detachCase = createFixtureJob({

@@ -33,6 +33,60 @@ export function selectedBox(raw: unknown, job: Pick<JobRecord, 'assets' | 'trimS
   return packMarks(marks);
 }
 
+function validTrackPointMeta(p: EditTrack['points'][number], track: EditTrack): boolean {
+  if ((p.box !== null && !validRect(p.box)) ||
+      !validPlanes(p, !!track.segmentation) || (p.cut !== undefined && typeof p.cut !== 'boolean') ||
+      (p.reidentified !== undefined && (!p.box || !Number.isFinite(p.reidentified) || p.reidentified < 0 || p.reidentified > 1)) ||
+      !Array.isArray(p.others) || p.others.length > 12 || !p.others.every(validRect)) return false;
+  for (const list of [p.embedded, p.contested, p.parts]) {
+    if (list !== undefined && (!track.segmentation || !p.box || !Array.isArray(list) ||
+        list.length > p.others.length || new Set(list).size !== list.length ||
+        !list.every(i => Number.isInteger(i) && i >= 0 && i < p.others.length))) return false;
+  }
+  if ((p.temporal !== undefined || p.contested || p.parts) && (track.segmentation !== 'sam2' || !p.box)) return false;
+  if (p.temporal !== undefined && p.temporal !== true) return false;
+  if (p.recovered !== undefined && (p.recovered !== true || !track.segmentation || !p.box)) return false;
+  if (p.parts && (!p.temporal || !p.protected ||
+      !p.parts.every(i => p.embedded?.includes(i) && p.contested?.includes(i)))) return false;
+  return true;
+}
+
+/**
+ * Validates a sliced window track whose full-clip ancestor already passed validTrack().
+ * Verifies monotonic frame-aligned sampling (t === i/fps), valid boxes/segmentation planes,
+ * tail coverage, and editable pixels without requiring each sub-window to carry a manual
+ * atSec seed or global manual/automatic seed counts.
+ */
+export function validWindowTrack(data: unknown, opts: { frames: number; fps: number }): data is EditTrack {
+  const { frames, fps } = opts;
+  if (!data || typeof data !== 'object') return false;
+  if (!Number.isFinite(fps) || fps < 1 || fps > 120) return false;
+  if (!Number.isSafeInteger(frames) || frames < 3 || frames > 60 * fps + 1) return false;
+  const track = data as EditTrack;
+  if (track.segmentation !== undefined && track.segmentation !== 'sam2' && track.segmentation !== 'grabcut') return false;
+  if (track.fps !== undefined && track.fps !== fps) return false;
+  if (!Number.isInteger(track.label) || track.label < -1 || track.label > 79) return false;
+  const { points } = track;
+  if (!Array.isArray(points) || points.length < 3 || points.length > frames) return false;
+  const gap = Math.max(.26, 1 / fps + 1e-6);
+  let previous = -1;
+  let prevFrame = -1;
+  for (const p of points) {
+    if (!p || !Number.isFinite(p.t) || p.t < 0 || p.t <= previous) return false;
+    const frameIdx = Math.round(p.t * fps);
+    if (frameIdx < 0 || frameIdx >= frames || frameIdx <= prevFrame || Math.abs(p.t - frameIdx / fps) > 1e-6) return false;
+    if (previous < 0 ? frameIdx !== 0 : p.t - previous > gap) return false;
+    if (!validTrackPointMeta(p, track)) return false;
+    previous = p.t;
+    prevFrame = frameIdx;
+  }
+  if (points.some((p, i) => p.temporal && (p.cut || points[i + 1]?.cut || !points[i - 1]?.box || !points[i + 1]?.box))) return false;
+  const lastFrame = frames - 1;
+  const droppedLast = lastFrame >= 1 && prevFrame === lastFrame - 1;
+  return (droppedLast || (frames / fps) - previous <= Math.max(.26, 1.5 / fps + 1e-6)) &&
+    points.filter(p => p.box).length >= 3 && hasEditablePixels(track, fps, frames);
+}
+
 export function validTrack(data: unknown, job: JobRecord): data is EditTrack {
   const selection = selectedBox(job.editBox, job);
   if (!selection || !data || typeof data !== 'object') return false;
@@ -51,20 +105,7 @@ export function validTrack(data: unknown, job: JobRecord): data is EditTrack {
   for (const p of points) {
     if (!p || !Number.isFinite(p.t) || p.t < 0 || p.t <= previous ||
         (previous < 0 ? p.t !== 0 : p.t - previous > gap) || p.t >= span + .05 ||
-        (p.box !== null && !validRect(p.box)) ||
-        !validPlanes(p, !!track.segmentation) || (p.cut !== undefined && typeof p.cut !== 'boolean') ||
-        (p.reidentified !== undefined && (!p.box || !Number.isFinite(p.reidentified) || p.reidentified < 0 || p.reidentified > 1)) ||
-        !Array.isArray(p.others) || p.others.length > 12 || !p.others.every(validRect)) return false;
-    for (const list of [p.embedded, p.contested, p.parts]) {
-      if (list !== undefined && (!track.segmentation || !p.box || !Array.isArray(list) ||
-          list.length > p.others.length || new Set(list).size !== list.length ||
-          !list.every(i => Number.isInteger(i) && i >= 0 && i < p.others.length))) return false;
-    }
-    if ((p.temporal !== undefined || p.contested || p.parts) && (track.segmentation !== 'sam2' || !p.box)) return false;
-    if (p.temporal !== undefined && p.temporal !== true) return false;
-    if (p.recovered !== undefined && (p.recovered !== true || !track.segmentation || !p.box)) return false;
-    if (p.parts && (!p.temporal || !p.protected ||
-        !p.parts.every(i => p.embedded?.includes(i) && p.contested?.includes(i)))) return false;
+        !validTrackPointMeta(p, track)) return false;
     previous = p.t;
   }
   if (points.some((p,i) => p.temporal && (p.cut || points[i+1]?.cut || !points[i-1]?.box || !points[i+1]?.box))) return false;

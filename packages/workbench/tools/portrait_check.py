@@ -18,17 +18,35 @@ def face_in_scope(point, u, v):
     return plane[pos] and not (point.get("protected") and decode(point["protected"])[pos])
 
 
+SFACE_MATCH_THRESHOLD = .38
+SFACE_CONFLICT_THRESHOLD = .23
+
+
+def compare_face_feature(a, b):
+    """Scalar cosine similarity in [-1, 1] between two unit-normalized face vectors."""
+    return float(np.clip(a @ b, -1., 1.))
+
+
+def classify_face_similarity(score):
+    """Operating-margin tier matching summary() thresholds."""
+    if score >= SFACE_MATCH_THRESHOLD:
+        return "matched"
+    if score < SFACE_CONFLICT_THRESHOLD:
+        return "conflict"
+    return "uncertain"
+
+
 def summary(pairs, available, times, reference_times=None):
     # Conservative operating margins on raw cosine, never a probability.
     before, after = np.median(pairs, axis=0) if pairs else (0., 0.)
-    conflicts = [i for i,(a,b) in enumerate(pairs) if b < .23 or b-a <= .01]
+    conflicts = [i for i,(a,b) in enumerate(pairs) if b < SFACE_CONFLICT_THRESHOLD or b-a <= .01]
     first = {}
     if conflicts:
         first["firstConflictSec"] = times[conflicts[0]]
         if reference_times is not None:
             first["firstConflictRefSec"] = reference_times[conflicts[0]]
     return dict(available=available, before=round(float(before), 4), after=round(float(after), 4),
-                comparable=len(pairs), matched=sum(b >= .38 and b-a >= .08 for a,b in pairs),
+                comparable=len(pairs), matched=sum(b >= SFACE_MATCH_THRESHOLD and b-a >= .08 for a,b in pairs),
                 conflicts=len(conflicts), **first)
 
 
@@ -78,7 +96,7 @@ class PortraitCheck:
             return None
         values = self.net.feature(self.net.alignCrop(image, face)).flatten()
         norm = np.linalg.norm(values)
-        return values/norm if norm > 0 else None
+        return values/norm if norm > 0 and np.isfinite(norm) else None
 
     def sample(self, key, t, frame, point):
         if self.target is None or not point.get("box"):
@@ -86,7 +104,7 @@ class PortraitCheck:
         try:
             face = self.feature(frame, point)
             if face is not None:
-                self.samples[key,t] = float(np.clip(self.target @ face, -1, 1))
+                self.samples[key,t] = compare_face_feature(self.target, face)
         except cv.error:
             self.target = None
             self.samples.clear()

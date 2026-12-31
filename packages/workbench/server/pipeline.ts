@@ -1174,7 +1174,7 @@ export class ReplicationPipeline {
             `已拆解 ${plan.shotCount} 镜（混合多窗口：局部编辑 ${winCount} 段、AI 重拍 ${reshootCount} 镜）。请在步骤②核对逐镜策略与预估费用。`,
           );
           if (jobForPlan.recipe && jobForPlan.recipe.layers.length > 1 && plan.layerStrategyResolved === 'layered_mux') {
-            this.log(jobId, 'warn', 'plan', '混合多窗口暂不支持独立分层合成（layered_mux）；请改选「单次多图联合编辑」或缩短至 15s 以内。');
+            this.log(jobId, 'info', 'plan', '已启用多窗口独立分层编辑（layered_mux）：窗内 ≥2 可见层自动走分层合成，单层退回单层精修，0 层直通原窗。');
           }
           if (hybridEstOpts.editWindows.some((w) => w.oversize)) {
             this.log(jobId, 'warn', 'plan', '存在超过 15s 的连续镜头；请在步骤②调整为「AI 重拍」或先拆分片段后再提交。');
@@ -2126,6 +2126,9 @@ export class ReplicationPipeline {
         });
         if (hybridRes.deletedMidGen) return;
         multiLayerArtifacts = hybridRes.artifacts;
+        if (hybridRes.portraitFrames) {
+          portraitFrames = hybridRes.portraitFrames;
+        }
       } else if (edit && multiLayered && job.recipe) {
         if (approval) {
           if (approval.expires <= Date.now()) throw new Error('报价已过期，请重新预检。');
