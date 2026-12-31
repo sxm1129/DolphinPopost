@@ -253,7 +253,16 @@ function AppContent() {
   }, []);
 
   const handleBudgetSummaryUpdated = useCallback((summary: BudgetSummary) => {
-    setConfig((prev) => (prev ? { ...prev, budgetSummary: summary } : prev));
+    const {
+      jobOrphanedCount: _jobOrphaned,
+      jobBillableUnitsUsed: _jobUnitsUsed,
+      jobBillableUnitsLimit: _jobUnitsLimit,
+      ...globalSummary
+    } = summary;
+    void _jobOrphaned;
+    void _jobUnitsUsed;
+    void _jobUnitsLimit;
+    setConfig((prev) => (prev ? { ...prev, budgetSummary: globalSummary } : prev));
   }, []);
 
   const applyServerJob = useCallback((updated: JobRecord) => {
@@ -1238,6 +1247,7 @@ function AppContent() {
           config={config ?? FALLBACK_CONFIG}
           models={models}
           configLoadFailed={configLoadFailed}
+          onBudgetSummaryUpdated={handleBudgetSummaryUpdated}
           onClose={() => setSettingsOpen(false)}
           onSaved={(nextCfg, nextModels, connectionState, errDetail) => {
             maasFetchSeqRef.current += 1;

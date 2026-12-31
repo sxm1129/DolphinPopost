@@ -76,7 +76,9 @@ export function useRecipeActions({
   jobRef.current = job;
   const mountedRef = useRef(true);
   const inFlightRef = useRef<Promise<unknown>>(Promise.resolve());
-  const uploadAbortRef = useRef<AbortController | null>(null);
+  const layerUploadAbortRef = useRef<AbortController | null>(null);
+  const bgmUploadAbortRef = useRef<AbortController | null>(null);
+  const ctaUploadAbortRef = useRef<AbortController | null>(null);
   const onJobUpdatedRef = useRef(onJobUpdated);
   onJobUpdatedRef.current = onJobUpdated;
   const onErrorRef = useRef(onError);
@@ -86,8 +88,12 @@ export function useRecipeActions({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      uploadAbortRef.current?.abort();
-      uploadAbortRef.current = null;
+      layerUploadAbortRef.current?.abort();
+      layerUploadAbortRef.current = null;
+      bgmUploadAbortRef.current?.abort();
+      bgmUploadAbortRef.current = null;
+      ctaUploadAbortRef.current?.abort();
+      ctaUploadAbortRef.current = null;
     };
   }, []);
 
@@ -218,8 +224,8 @@ export function useRecipeActions({
       await enqueue('上传图层参考图', async (current) => {
         const jobIdAtStart = current.id;
         const ac = new AbortController();
-        uploadAbortRef.current?.abort();
-        uploadAbortRef.current = ac;
+        layerUploadAbortRef.current?.abort();
+        layerUploadAbortRef.current = ac;
         setUploadingLayerId(layerId);
         onErrorRef.current('');
         try {
@@ -236,7 +242,7 @@ export function useRecipeActions({
             onErrorRef.current(err instanceof Error ? err.message : String(err));
           }
         } finally {
-          if (uploadAbortRef.current === ac) uploadAbortRef.current = null;
+          if (layerUploadAbortRef.current === ac) layerUploadAbortRef.current = null;
           if (mountedRef.current) setUploadingLayerId(null);
         }
       });
@@ -294,8 +300,8 @@ export function useRecipeActions({
       await enqueue('上传自定义 BGM', async (current) => {
         const jobIdAtStart = current.id;
         const ac = new AbortController();
-        uploadAbortRef.current?.abort();
-        uploadAbortRef.current = ac;
+        bgmUploadAbortRef.current?.abort();
+        bgmUploadAbortRef.current = ac;
         setUploadingBgm(true);
         onErrorRef.current('');
         let uploadedAssetId: string | null = null;
@@ -329,7 +335,7 @@ export function useRecipeActions({
             onErrorRef.current(err instanceof Error ? err.message : String(err));
           }
         } finally {
-          if (uploadAbortRef.current === ac) uploadAbortRef.current = null;
+          if (bgmUploadAbortRef.current === ac) bgmUploadAbortRef.current = null;
           if (mountedRef.current) setUploadingBgm(false);
         }
       });
@@ -348,8 +354,8 @@ export function useRecipeActions({
       await enqueue('上传片尾 CTA 配图', async (current) => {
         const jobIdAtStart = current.id;
         const ac = new AbortController();
-        uploadAbortRef.current?.abort();
-        uploadAbortRef.current = ac;
+        ctaUploadAbortRef.current?.abort();
+        ctaUploadAbortRef.current = ac;
         setUploadingCtaImage(true);
         onErrorRef.current('');
         try {
@@ -365,7 +371,7 @@ export function useRecipeActions({
             onErrorRef.current(err instanceof Error ? err.message : String(err));
           }
         } finally {
-          if (uploadAbortRef.current === ac) uploadAbortRef.current = null;
+          if (ctaUploadAbortRef.current === ac) ctaUploadAbortRef.current = null;
           if (mountedRef.current) setUploadingCtaImage(false);
         }
       }, { includeRecipe: false, skipDestructiveConfirm: true });

@@ -122,7 +122,8 @@ describe('PR-B2 UI: Studio export notification banner & dual-track budget fuse',
 
     expect(container.textContent).toContain('检测到 Studio 新导出成片');
     expect(container.textContent).toContain('仅使用 Studio 原始音画、不叠加片尾 CTA');
-    expect(container.textContent).toContain('orphaned_unknown');
+    expect(container.textContent).toContain('待核销未决预留');
+    expect(container.textContent).not.toContain('orphaned_unknown');
 
     const checkbox = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
     expect(checkbox.checked).toBe(false);
@@ -174,7 +175,8 @@ describe('PR-B2 UI: Studio export notification banner & dual-track budget fuse',
       );
     });
 
-    expect(container.textContent).toContain('orphaned_unknown');
+    expect(container.textContent).toContain('待核销未决预留');
+    expect(container.textContent).not.toContain('orphaned_unknown');
     const releaseBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('确认未扣费并释放额度'),
     )!;

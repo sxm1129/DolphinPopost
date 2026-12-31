@@ -699,6 +699,64 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
         return;
       }
 
+      // --- Global Budget Orphan Inspection & Resolution (works even after job deletion) ---
+      if (method === 'GET' && pathname === '/api/budget/orphaned') {
+        const pubBudget = deps.configStore.getResolved().budget;
+        const items = deps.db.listOrphanedBudgetReservationsWithJobStatus();
+        sendJson(res, 200, {
+          ok: true,
+          items,
+          budgetSummary: deps.db.getBudgetSummary(pubBudget),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/budget/resolve') {
+        const body = await readJsonBody<Record<string, unknown>>(req);
+        const resolution = body.resolution;
+        if (resolution !== 'released' && resolution !== 'committed') {
+          throw new HttpError(400, 'Invalid resolution (released | committed)');
+        }
+        let reservationId: string | undefined;
+        if (body.reservationId !== undefined && body.reservationId !== null) {
+          if (typeof body.reservationId !== 'string' || !body.reservationId.trim() || body.reservationId.trim().length > 128) {
+            throw new HttpError(400, 'Invalid reservationId');
+          }
+          reservationId = body.reservationId.trim();
+        }
+        let targetJobId: string | undefined;
+        if (body.jobId !== undefined && body.jobId !== null) {
+          if (typeof body.jobId !== 'string' || !body.jobId.trim() || body.jobId.trim().length > 128) {
+            throw new HttpError(400, 'Invalid jobId');
+          }
+          targetJobId = body.jobId.trim();
+        }
+        if (body.scope !== undefined && body.scope !== null && body.scope !== 'all') {
+          throw new HttpError(400, 'Invalid scope (all)');
+        }
+        if (body.scope === 'all' && (reservationId || targetJobId)) {
+          throw new HttpError(400, "scope 'all' cannot be combined with reservationId or jobId");
+        }
+        const { resolvedCount, affectedJobIds } = deps.db.resolveOrphanedBudgetReservationsGlobal(resolution, {
+          ...(reservationId ? { reservationId } : {}),
+          ...(targetJobId ? { jobId: targetJobId } : {}),
+        });
+        for (const affectedId of affectedJobIds) {
+          if (deletingJobs.has(affectedId)) continue;
+          const existingJob = deps.db.getJob(affectedId);
+          if (!existingJob) continue;
+          const enrichedJob = enrichJobWithStudioState(existingJob, deps.db, () => deps.configStore.getResolved().defaults.image);
+          deps.hub.emit(affectedId, 'job', enrichedJob);
+        }
+        const pubBudget = deps.configStore.getResolved().budget;
+        sendJson(res, 200, {
+          ok: true,
+          resolvedCount,
+          budgetSummary: deps.db.getBudgetSummary(pubBudget),
+        });
+        return;
+      }
+
       // --- Optional Popost Link Parse Bridge (public OpenAPI, zero secret exposure) ---
       if (method === 'GET' && pathname === '/api/popost-link/status') {
         const resolved = deps.configStore.getResolved();
@@ -769,7 +827,23 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           sendJson(res, 200, { llm: [], image: [], video: [], tts: [], all: [], unconfigured: true });
           return;
         }
-        const grouped = await listGroupedModels(resolved.baseUrl, resolved.apiKey, deps.fetchImpl);
+        const reqController = new AbortController();
+        const onClose = () => {
+          if (!res.writableEnded) reqController.abort();
+        };
+        req.once('close', onClose);
+        res.once('close', onClose);
+        let grouped;
+        try {
+          grouped = await listGroupedModels(resolved.baseUrl, resolved.apiKey, deps.fetchImpl, reqController.signal);
+        } catch (err) {
+          if (reqController.signal.aborted) return;
+          throw err;
+        } finally {
+          req.removeListener('close', onClose);
+          res.removeListener('close', onClose);
+        }
+        if (reqController.signal.aborted || res.destroyed || res.writableEnded) return;
         const preferredVideo = defaultVideoModel(grouped) ?? '';
         const scope = directorScope(resolved);
         if (preferredVideo) {
@@ -1356,6 +1430,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               if (
                 role === 'ref_video' ||
                 role === 'person_image' ||
+                role === 'cta_image' ||
                 (role === 'layer_ref_image' && currentJob.anchorStrategy === 'source_edit') ||
                 (role === 'ref_audio' &&
                   (currentJob.status === 'completed' || Boolean(projectVideoJson && existsSync(projectVideoJson))))
@@ -1505,10 +1580,30 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             if (!target || !DELETABLE_ASSET_ROLES.has(target.role)) {
               throw new HttpError(404, '未找到可删除的槽位素材。');
             }
-            if (target.role === 'layer_ref_image' && currentJob.anchorStrategy === 'source_edit') {
+            const isReferencedMediaAsset = (j: JobRecord, id: string, role: string): boolean => {
+              if (role === 'cta_image') {
+                return j.recipe?.captionErase.endCardCta?.imageAssetId === id || !j.recipe;
+              }
+              if (role === 'broll_video') {
+                return Boolean(j.recipe?.shotPolicies?.some((sp) => sp.brollAssetId === id));
+              }
+              if (role === 'bgm_audio') {
+                return j.recipe?.audioMix.customBgmAssetId === id;
+              }
+              return false;
+            };
+            const shouldCloseStudio =
+              (target.role === 'layer_ref_image' && currentJob.anchorStrategy === 'source_edit') ||
+              isReferencedMediaAsset(currentJob, assetId, target.role);
+            if (shouldCloseStudio) {
               await deps.studioPool.closeJobAndWait(jobId);
               currentJob = requireLiveEditableJob(jobId, op);
             }
+            const liveTarget = currentJob.assets?.find((a) => a.id === assetId);
+            if (!liveTarget || !DELETABLE_ASSET_ROLES.has(liveTarget.role)) {
+              throw new HttpError(404, '素材已不存在。');
+            }
+            const wasReferencedMedia = isReferencedMediaAsset(currentJob, assetId, liveTarget.role);
             const removed = deps.db.deleteAssetById(jobId, assetId);
             if (!removed) throw new HttpError(404, '素材已不存在。');
             const abs = resolveInside(currentJob.workDir, removed.relPath);
@@ -1517,6 +1612,11 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             if (nextRecipe) deps.db.updateJob(jobId, { recipe: nextRecipe });
             if (removed.role === 'layer_ref_image' && currentJob.anchorStrategy === 'source_edit') {
               invalidateJobArtifacts(currentJob, 'layer_ref_image', deps.db);
+            } else if (
+              wasReferencedMedia &&
+              (removed.role === 'cta_image' || removed.role === 'broll_video' || removed.role === 'bgm_audio')
+            ) {
+              invalidateJobArtifacts(currentJob, removed.role, deps.db);
             }
             const latest = deps.db.getJob(jobId);
             if (!latest || deletingJobs.has(jobId)) {
@@ -1998,7 +2098,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
                   sendJson(res, 200, { preflight });
                   return;
                 }
-                approval = editTickets.take(currentJob, resolved, redo, body.editTicket, redoLayers);
+                approval = editTickets.peek(currentJob, resolved, redo, body.editTicket, redoLayers);
               } catch (error) {
                 throw new HttpError(409, error instanceof Error && !(error instanceof SyntaxError)
                   ? redactSecret(error.message, resolved.apiKey).slice(0,240) : '预检服务返回无效响应，请重新预检。');
@@ -2056,6 +2156,19 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             const reservedUnitIds = reserved.map((r) => r.unitId);
             let queued: { accepted: boolean; position: number };
             try {
+              if (sourceEdit) {
+                const liveBeforeEnqueue = requireLiveEditableJob(jobId, op);
+                const latestConfig = deps.configStore.getResolved();
+                if (!stillConfirmed(liveBeforeEnqueue, latestConfig)) {
+                  throw new HttpError(409, '模型、配置或素材发生变化，请重新预检。');
+                }
+                try {
+                  approval = editTickets.take(liveBeforeEnqueue, latestConfig, redo, body.editTicket, redoLayers);
+                } catch (error) {
+                  throw new HttpError(409, error instanceof Error && !(error instanceof SyntaxError)
+                    ? redactSecret(error.message, latestConfig.apiKey).slice(0, 240) : '预检服务返回无效响应，请重新预检。');
+                }
+              }
               deps.db.updateJob(jobId, { status: 'queued', stage: 'video_gen', errorMessage: null });
               queued = deps.queue.enqueue({
                 jobId,
@@ -2110,6 +2223,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               resolvedCount,
               job: enriched,
               budgetSummary: deps.db.getBudgetSummary(pubBudget, { jobId }),
+              globalBudgetSummary: deps.db.getBudgetSummary(pubBudget),
             });
           });
           return;
@@ -2874,11 +2988,7 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               let hadExistingDest = false;
               try {
                 copyFileSync(videoFile.absPath, tmpDestAbs);
-                const durationSec = await probeMediaDuration(
-                  tmpDestAbs,
-                  createBoundedProbeRunner(op.signal, PROBE_TIMEOUT_MS),
-                  resolved.tools.ffmpegBin,
-                );
+                const durationSec = await validateVideoUpload(tmpDestAbs, resolved.tools, op.signal);
                 if (op.signal.aborted) {
                   throw new HttpError(409, '任务操作已取消');
                 }
@@ -3064,6 +3174,14 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
       }
       if (keysForRedaction.size === 0) {
         safeMessage = redactSecret(safeMessage, '');
+      }
+      if (err instanceof BudgetLimitError) {
+        sendJson(res, status, {
+          error: safeMessage,
+          code: err.code,
+          details: err.details,
+        });
+        return;
       }
       sendJson(res, status, { error: safeMessage });
     }

@@ -789,15 +789,17 @@ export class WorkbenchDb {
         if (existing) {
           const sameDay = existing.created_at.slice(0, 10) === dayUtc;
           const sameCurrency = (existing.currency ? existing.currency.toUpperCase() : null) === item.currency;
+          const sameQuote = (existing.quote_id ?? null) === item.quoteId;
+          const sameAmount =
+            item.amount === null
+              ? existing.amount === null
+              : existing.amount !== null && Math.abs(Number(existing.amount) - item.amount) <= (item.amount === 0 ? 0 : 1e-9);
           const enoughUnits = Number(existing.billable_units) >= item.billableUnits;
-          const enoughAmount =
-            item.amount === null ||
-            (existing.amount !== null && item.amount <= Number(existing.amount) + (item.amount === 0 ? 0 : 1e-9));
-          if (sameDay && sameCurrency && enoughUnits && enoughAmount) {
+          if (sameDay && sameCurrency && sameQuote && sameAmount && enoughUnits) {
             result.push(rowToBudgetReservation(existing));
             continue;
           }
-          // Release stale/under-sized reservation before re-evaluating caps with the fresh item.
+          // Release stale/mismatched reservation before re-evaluating caps with the fresh item.
           releaseStmt.run(nowIso, existing.id);
         }
         toInsert.push(item);
@@ -974,6 +976,76 @@ export class WorkbenchDb {
       .prepare("UPDATE budget_reservations SET status = ?, updated_at = ? WHERE job_id = ? AND status = 'orphaned_unknown'")
       .run(resolution, nowIso, jobId);
     return Number(info.changes ?? 0);
+  }
+
+  listOrphanedBudgetReservationsWithJobStatus(): Array<{
+    id: string;
+    jobId: string;
+    unitId: string;
+    quoteId: string | null;
+    amount: number | null;
+    currency: string | null;
+    billableUnits: number;
+    createdAt: string;
+    updatedAt: string;
+    jobExists: boolean;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT b.*, CASE WHEN j.id IS NOT NULL THEN 1 ELSE 0 END AS job_exists
+         FROM budget_reservations b
+         LEFT JOIN jobs j ON j.id = b.job_id
+         WHERE b.status = 'orphaned_unknown'
+         ORDER BY b.created_at DESC, b.id DESC`,
+      )
+      .all() as unknown as Array<RawBudgetReservationRow & { job_exists?: number }>;
+    return rows.map((row) => ({
+      id: row.id,
+      jobId: row.job_id,
+      unitId: row.unit_id,
+      quoteId: row.quote_id ?? null,
+      amount: row.amount === null || row.amount === undefined ? null : Number(row.amount),
+      currency: row.currency ?? null,
+      billableUnits: Number(row.billable_units),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      jobExists: Number(row.job_exists ?? 0) === 1,
+    }));
+  }
+
+  resolveOrphanedBudgetReservationsGlobal(
+    resolution: 'released' | 'committed',
+    filter?: { reservationId?: string; jobId?: string },
+  ): { resolvedCount: number; affectedJobIds: string[] } {
+    const nowIso = new Date().toISOString();
+    const clauses: string[] = ["status = 'orphaned_unknown'"];
+    const whereParams: string[] = [];
+    if (filter?.reservationId) {
+      clauses.push('id = ?');
+      whereParams.push(filter.reservationId);
+    }
+    if (filter?.jobId) {
+      clauses.push('job_id = ?');
+      whereParams.push(filter.jobId);
+    }
+    const whereSql = clauses.join(' AND ');
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const affectedRows = this.db
+        .prepare(`SELECT DISTINCT job_id FROM budget_reservations WHERE ${whereSql}`)
+        .all(...whereParams) as Array<{ job_id?: string }>;
+      const info = this.db
+        .prepare(`UPDATE budget_reservations SET status = ?, updated_at = ? WHERE ${whereSql}`)
+        .run(resolution, nowIso, ...whereParams);
+      this.db.exec('COMMIT;');
+      return {
+        resolvedCount: Number(info.changes ?? 0),
+        affectedJobIds: affectedRows.map((r) => r.job_id).filter((id): id is string => typeof id === 'string' && id.length > 0),
+      };
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
   }
 
   countOrphanedBudgetReservations(jobId?: string): number {

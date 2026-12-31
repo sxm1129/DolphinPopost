@@ -533,6 +533,7 @@ export class ReplicationPipeline {
       job.workDir,
     );
     const cleanupFiles: string[] = [];
+    let promoted = false;
     const synthOne = async (unitId: string, text: string, targetWav: string, targetTxt: string, allowReuse: boolean) => {
       const targetSidecar = `${targetWav}.maas-job.json`;
       const existingSt = lstatSync(targetWav, { throwIfNoEntry: false });
@@ -639,6 +640,7 @@ export class ReplicationPipeline {
       // Drop stale cache key before atomic rename so an interrupted swap never serves new bytes under an old key.
       rmSync(keyAbs, { force: true });
       renameSync(stagingAbs, outAbs);
+      promoted = true;
       atomicWriteFsync(keyAbs, cacheKey, 0o600);
       if (!this.db.getJob(job.id)) throw new Error('Job not found');
       const verified = resolveInsideRegularFile(job.workDir, DUB_TARGET_REL);
@@ -670,6 +672,7 @@ export class ReplicationPipeline {
         cached: false,
       };
     } finally {
+      if (!promoted && stagingAbs !== outAbs) rmSync(stagingAbs, { force: true });
       for (const f of cleanupFiles) rmSync(f, { force: true });
     }
   }

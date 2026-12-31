@@ -1,5 +1,5 @@
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { GroupedModels, JobModels, ModelCapabilityMeta, WorkbenchPublicConfig } from '../../../shared/types.ts';
+import type { BudgetSummary, GroupedModels, JobModels, ModelCapabilityMeta, WorkbenchPublicConfig } from '../../../shared/types.ts';
 import { defaultVideoModel, pickSupportedVideoResolution } from '../../../shared/portrait-model.ts';
 import {
   api,
@@ -9,6 +9,7 @@ import {
   extractOrigin,
   normalizeModelPickerState,
   type MaaSConnectionState,
+  type OrphanedBudgetItem,
 } from '../api.ts';
 
 export interface ModelPickerProps {
@@ -234,6 +235,7 @@ interface Props {
   config: WorkbenchPublicConfig;
   models: GroupedModels;
   configLoadFailed?: boolean;
+  onBudgetSummaryUpdated?: (summary: BudgetSummary) => void;
   onClose: () => void;
   onSaved: (
     next: WorkbenchPublicConfig | null,
@@ -311,7 +313,7 @@ function parseBudgetPatchFromInputs(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSaved }: Props) {
+export function SettingsDrawer({ config, models, configLoadFailed, onBudgetSummaryUpdated, onClose, onSaved }: Props) {
   const [baseUrl, setBaseUrl] = useState(config.baseUrl);
   const [apiKey, setApiKey] = useState('');
   const [defaults, setDefaults] = useState<JobModels>(config.defaults);
@@ -330,6 +332,16 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
     Object.keys(config.budget?.maxDailyAmountByCurrency ?? {}),
   );
   const budgetDirty = dirtyBudgetCount > 0;
+  const [budgetSummary, setBudgetSummary] = useState<BudgetSummary | undefined>(config.budgetSummary);
+  const [orphanedItems, setOrphanedItems] = useState<OrphanedBudgetItem[]>([]);
+  const [loadingOrphaned, setLoadingOrphaned] = useState(false);
+  const [resolvingOrphanKey, setResolvingOrphanKey] = useState<string | null>(null);
+  const [orphanErr, setOrphanErr] = useState('');
+  const mountedRef = useRef(true);
+  const orphanSeqRef = useRef(0);
+  const resolvingOrphanRef = useRef(false);
+  const onBudgetSummaryUpdatedRef = useRef(onBudgetSummaryUpdated);
+  onBudgetSummaryUpdatedRef.current = onBudgetSummaryUpdated;
   const [catalog, setCatalog] = useState<GroupedModels>(models);
   const [saving, setSaving] = useState(false);
   const [clearingKey, setClearingKey] = useState(false);
@@ -378,10 +390,73 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
   }, [closeLocked, isDirty, onClose]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       actionSeqRef.current += 1;
+      orphanSeqRef.current += 1;
     };
   }, []);
+
+  const refreshOrphanedBudget = useCallback(async () => {
+    const seq = ++orphanSeqRef.current;
+    if (mountedRef.current) setLoadingOrphaned(true);
+    try {
+      const res = await api.listOrphanedBudget();
+      if (!mountedRef.current || seq !== orphanSeqRef.current) return;
+      if (res && res.ok === true && res.budgetSummary && Array.isArray(res.budgetSummary.dailyByCurrency)) {
+        setBudgetSummary(res.budgetSummary);
+        setOrphanedItems(Array.isArray(res.items) ? res.items : []);
+        setOrphanErr('');
+        onBudgetSummaryUpdatedRef.current?.(res.budgetSummary);
+      }
+    } catch (e) {
+      if (!mountedRef.current || seq !== orphanSeqRef.current) return;
+      setOrphanErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (mountedRef.current && seq === orphanSeqRef.current) setLoadingOrphaned(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshOrphanedBudget();
+  }, [refreshOrphanedBudget]);
+
+  useEffect(() => {
+    if (config.budgetSummary && Array.isArray(config.budgetSummary.dailyByCurrency)) {
+      setBudgetSummary((prev) => prev ?? config.budgetSummary);
+    }
+  }, [config.budgetSummary]);
+
+  const handleResolveGlobalOrphan = async (
+    resolution: 'released' | 'committed',
+    reservationId?: string,
+  ) => {
+    if (busy || resolvingOrphanRef.current) return;
+    const key = reservationId ? `${reservationId}:${resolution}` : `all:${resolution}`;
+    resolvingOrphanRef.current = true;
+    setResolvingOrphanKey(key);
+    setOrphanErr('');
+    try {
+      const res = await api.resolveGlobalOrphanedBudget({
+        resolution,
+        ...(reservationId ? { reservationId } : {}),
+      });
+      if (!mountedRef.current) return;
+      if (res?.budgetSummary && Array.isArray(res.budgetSummary.dailyByCurrency)) {
+        setBudgetSummary(res.budgetSummary);
+        onBudgetSummaryUpdatedRef.current?.(res.budgetSummary);
+      }
+      await refreshOrphanedBudget();
+    } catch (e) {
+      if (mountedRef.current) {
+        setOrphanErr(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      resolvingOrphanRef.current = false;
+      if (mountedRef.current) setResolvingOrphanKey(null);
+    }
+  };
 
   // Body scroll-lock + focus-in / restore focus on close
   useEffect(() => {
@@ -547,6 +622,9 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
       baselineBudgetCurrencyKeysRef.current = Object.keys(updated.budget?.maxDailyAmountByCurrency ?? {});
       dirtyBudgetRef.current.clear();
       setDirtyBudgetCount(0);
+      if (updated.budgetSummary && Array.isArray(updated.budgetSummary.dailyByCurrency)) {
+        setBudgetSummary(updated.budgetSummary);
+      }
       setApiKey('');
 
       if (updated.baseUrl && updated.hasApiKey) {
@@ -1073,26 +1151,112 @@ export function SettingsDrawer({ config, models, configLoadFailed, onClose, onSa
             {renderSelect('声音克隆 / TTS 模型', 'tts', catalog.tts)}
 
             <div className="wb-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div className="wb-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
-                <div className="wb-label" style={{ fontWeight: 600 }}>本地预算保险丝（双轨上限）</div>
-                {(config.budgetSummary?.orphanedCount ?? 0) > 0 && (
-                  <span className="wb-badge wb-badge-warn">
-                    待核对中断预留 {config.budgetSummary!.orphanedCount} 条
-                  </span>
-                )}
-              </div>
-              {config.budgetSummary && (
-                <div className="wb-muted" style={{ fontSize: 11 }}>
-                  今日（{config.budgetSummary.dayUtc} UTC）已占用计费单元：{config.budgetSummary.dailyBillableUnitsUsed}
-                  {config.budgetSummary.dailyBillableUnitsLimit !== null
-                    ? ` / ${config.budgetSummary.dailyBillableUnitsLimit}`
-                    : '（不限）'}
-                  {config.budgetSummary.dailyByCurrency.length > 0 &&
-                    ` · 金额：${config.budgetSummary.dailyByCurrency
-                      .map((c) => `${c.currency} ${c.used.toFixed(2)}${c.limit !== null ? `/${c.limit}` : ''}`)
-                      .join('，')}`}
-                </div>
-              )}
+              {(() => {
+                const activeBudgetSummary = budgetSummary ?? config.budgetSummary;
+                const activeOrphanCount = activeBudgetSummary?.orphanedCount ?? orphanedItems.length;
+                const orphanBusy = busy || resolvingOrphanKey !== null;
+                return (
+                  <>
+                    <div className="wb-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                      <div className="wb-label" style={{ fontWeight: 600 }}>本地预算保险丝（双轨上限）</div>
+                      <div className="wb-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                        {loadingOrphaned && (
+                          <span className="wb-muted" style={{ fontSize: 11 }}>刷新中…</span>
+                        )}
+                        {activeOrphanCount > 0 && (
+                          <span className="wb-badge wb-badge-warn">
+                            待核对中断预留 {activeOrphanCount} 条
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {activeBudgetSummary && (
+                      <div className="wb-muted" style={{ fontSize: 11 }}>
+                        今日（{activeBudgetSummary.dayUtc} UTC）已占用计费单元：{activeBudgetSummary.dailyBillableUnitsUsed}
+                        {activeBudgetSummary.dailyBillableUnitsLimit !== null
+                          ? ` / ${activeBudgetSummary.dailyBillableUnitsLimit}`
+                          : '（不限）'}
+                        {activeBudgetSummary.dailyByCurrency.length > 0 &&
+                          ` · 金额：${activeBudgetSummary.dailyByCurrency
+                            .map((c) => {
+                              const orphanNote =
+                                c.orphanedUnknown > 0 ? `（含待核对 ${c.orphanedUnknown.toFixed(2)}）` : '';
+                              return `${c.currency} ${c.used.toFixed(2)}${c.limit !== null ? `/${c.limit}` : ''}${orphanNote}`;
+                            })
+                            .join('，')}`}
+                      </div>
+                    )}
+                    {orphanErr && (
+                      <div className="wb-alert-err" role="alert" style={{ fontSize: 11 }}>
+                        {orphanErr}
+                      </div>
+                    )}
+                    {(activeOrphanCount > 0 || orphanedItems.length > 0) && (
+                      <div className="wb-alert-warn" role="status" style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 11 }}>
+                        <div className="wb-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                          <span>全局待核对预留（含已删除任务），请核对平台账单后处理：</span>
+                          <div className="wb-row" style={{ gap: 6 }}>
+                            <button
+                              type="button"
+                              className="wb-btn wb-btn-sm"
+                              disabled={orphanBusy}
+                              onClick={() => void handleResolveGlobalOrphan('released')}
+                            >
+                              {resolvingOrphanKey === 'all:released' ? '处理中…' : '释放全部'}
+                            </button>
+                            <button
+                              type="button"
+                              className="wb-btn wb-btn-sm"
+                              disabled={orphanBusy}
+                              onClick={() => void handleResolveGlobalOrphan('committed')}
+                            >
+                              {resolvingOrphanKey === 'all:committed' ? '处理中…' : '全部记已消耗'}
+                            </button>
+                          </div>
+                        </div>
+                        {orphanedItems.length > 0 && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            {orphanedItems.map((item) => (
+                              <div
+                                key={item.id}
+                                className="wb-row"
+                                style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}
+                              >
+                                <span style={{ fontFamily: 'var(--font-mono)' }}>
+                                  {item.unitId} · {item.jobId}
+                                  {!item.jobExists ? '（任务已删除）' : ''}
+                                  {' · '}
+                                  {item.amount !== null && item.currency
+                                    ? `${item.currency} ${item.amount.toFixed(2)}`
+                                    : `${item.billableUnits} 单元`}
+                                </span>
+                                <div className="wb-row" style={{ gap: 4 }}>
+                                  <button
+                                    type="button"
+                                    className="wb-btn wb-btn-sm"
+                                    disabled={orphanBusy}
+                                    onClick={() => void handleResolveGlobalOrphan('released', item.id)}
+                                  >
+                                    {resolvingOrphanKey === `${item.id}:released` ? '处理中…' : '释放'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="wb-btn wb-btn-sm"
+                                    disabled={orphanBusy}
+                                    onClick={() => void handleResolveGlobalOrphan('committed', item.id)}
+                                  >
+                                    {resolvingOrphanKey === `${item.id}:committed` ? '处理中…' : '记已消耗'}
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
               <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
                 <div className="wb-field" style={{ flex: 1, minWidth: 130 }}>
                   <label className="wb-label" htmlFor="settings-budget-job-units">

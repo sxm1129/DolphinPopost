@@ -352,4 +352,82 @@ describe('Step4Deliver direct Jianying / CapCut draft export', () => {
     });
     expect(container.textContent).not.toContain('Receipt R1');
   });
+
+  it('copies draft directory with inline feedback and falls back gracefully when clipboard API is unavailable or rejects', async () => {
+    const savedResult: DraftExportResult = {
+      version: 1,
+      receiptId: '44444444-4444-4444-8444-444444444444',
+      target: 'jianying',
+      directory: '/Users/demo/Movies/JianyingPro/Popost-copy',
+      root: '/Users/demo/Movies/JianyingPro',
+      name: 'Copy Draft',
+      sourceHash: 'h1',
+      clips: 1,
+      audio: 0,
+      captions: 0,
+      productLabel: '剪映专业版',
+      productRunning: false,
+      canOpen: false,
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(JSON.stringify(savedResult), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      ),
+    );
+
+    const writeText = vi.fn(async () => undefined);
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    try {
+      act(() => {
+        root.render(
+          createElement(ConfirmDialogProvider, null, createElement(Step4Deliver, { job: makeJob(), onError: vi.fn() })),
+        );
+      });
+      await act(async () => {
+        findBtn('导出至剪映草稿')?.click();
+      });
+      expect(findBtn('复制路径')).toBeTruthy();
+
+      await act(async () => {
+        findBtn('复制路径')?.click();
+      });
+      expect(writeText).toHaveBeenCalledWith(savedResult.directory);
+      expect(findBtn('已复制')).toBeTruthy();
+
+      // Unavailable clipboard API falls back gracefully without throwing
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: undefined,
+      });
+      await act(async () => {
+        findBtn('已复制')?.click();
+      });
+      expect(findBtn('请手动复制')).toBeTruthy();
+
+      // Rejected clipboard write also falls back gracefully
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: vi.fn(async () => { throw new Error('denied'); }) },
+      });
+      await act(async () => {
+        findBtn('请手动复制')?.click();
+      });
+      expect(findBtn('请手动复制')).toBeTruthy();
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+    }
+  });
 });

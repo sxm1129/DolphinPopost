@@ -513,6 +513,9 @@ it.each([
 ])('distinguishes the full layered output subtotal from a partial or legacy quote ($prices)', async ({ prices, expected }) => {
   trackedJob();
   job.recipe = createRecipeForPreset('portrait_and_product');
+  job.assets!.push({ ...job.assets![1]!, id: 'd', role: 'layer_ref_image', url: '/prod.png' });
+  job.recipe.layers[0]!.refAssetIds = ['b'];
+  job.recipe.layers[1]!.refAssetIds = ['d'];
   job.plan!.layerStrategyResolved = 'layered_mux';
   job.estimate = { currency: 'CNY', totalCny: null, omittedCosts: ['原视频输入'],
     items: prices.map(estimatedCny => ({ clipId: 'source-edit', label: '输出单项', model: 'v', detail: '6s', estimatedCny })) };
@@ -529,6 +532,9 @@ it.each([
 it('shows the actual read-only layer prompts in review and confirmation only for layered mux', async () => {
   trackedJob();
   job.recipe = createRecipeForPreset('portrait_and_product');
+  job.assets!.push({ ...job.assets![1]!, id: 'd', role: 'layer_ref_image', url: '/prod.png' });
+  job.recipe.layers[0]!.refAssetIds = ['b'];
+  job.recipe.layers[1]!.refAssetIds = ['d'];
   const plan = job.plan!;
   plan.layerStrategyResolved = 'layered_mux';
   plan.layerPrompts = { 'layer-person-1': '保持姿势', 'layer-product-1': '保留瓶盖' };

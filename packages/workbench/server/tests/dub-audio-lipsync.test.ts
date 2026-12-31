@@ -9,7 +9,7 @@ import type { EditTrack, JobPlan, JobRecord } from '../../shared/types.ts';
 import { mixVideoAudioWithBgm } from '../audio-separation.ts';
 import { detectTools, type ResolvedWorkbenchConfig } from '../config.ts';
 import { WorkbenchDb } from '../db.ts';
-import { computeDubTargetCacheKey, DUB_TARGET_KEY_REL, DUB_TARGET_REL } from '../dub-audio.ts';
+import { computeDubTargetCacheKey, DUB_TARGET_KEY_REL, DUB_TARGET_REL, resolveInsideRegularFile } from '../dub-audio.ts';
 import { EditTickets, checkEditProfile, editGeneratorReqHash, editWireBody } from '../edit-contract.ts';
 import { sha256File } from '../file-hash.ts';
 import {
@@ -972,5 +972,21 @@ describe('PR-C2: POST /api/jobs/:id/prepare-dub-audio route integration', () => 
       server.close();
       db.close();
     }
+  });
+
+  it('allows ..-prefixed regular filenames inside workDir while rejecting parent traversal', () => {
+    const root = makeTmpDir('wb-dub-rel-');
+    const workDir = join(root, 'job');
+    mkdirSync(join(workDir, 'inputs'), { recursive: true });
+    writeFileSync(join(root, 'outside.wav'), 'outside');
+    const dotDotPrefixed = join(workDir, 'inputs/..dub.wav');
+    const rootDotDotPrefixed = join(workDir, '..dub.wav');
+    writeFileSync(dotDotPrefixed, 'inside-inputs');
+    writeFileSync(rootDotDotPrefixed, 'inside-root');
+
+    expect(resolveInsideRegularFile(workDir, 'inputs/..dub.wav')?.absPath).toBe(realpathSync(dotDotPrefixed));
+    expect(resolveInsideRegularFile(workDir, '..dub.wav')?.absPath).toBe(realpathSync(rootDotDotPrefixed));
+    expect(resolveInsideRegularFile(workDir, '../outside.wav')).toBeNull();
+    expect(resolveInsideRegularFile(workDir, '..')).toBeNull();
   });
 });

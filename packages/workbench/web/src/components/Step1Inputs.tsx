@@ -194,6 +194,7 @@ export function Step1Inputs({
     uploadingRef,
     uploadingLayerIdRef,
     uploadingBgmRef,
+    uploadingCtaImageRef,
     savingRecipeRef,
     cloningRef,
     startingRef,
@@ -421,6 +422,22 @@ export function Step1Inputs({
     (...args: Parameters<typeof saveLayerBox>) => trackRecipeSave(() => saveLayerBox(...args)),
     [saveLayerBox, trackRecipeSave],
   );
+  const handleUploadLayerImage = useCallback(
+    (...args: Parameters<typeof uploadLayerImage>) => trackRecipeSave(() => uploadLayerImage(...args)),
+    [uploadLayerImage, trackRecipeSave],
+  );
+  const handleUploadCustomBgm = useCallback(
+    (...args: Parameters<typeof uploadCustomBgm>) => trackRecipeSave(() => uploadCustomBgm(...args)),
+    [uploadCustomBgm, trackRecipeSave],
+  );
+  const handleUploadCtaImage = useCallback(
+    (...args: Parameters<typeof uploadCtaImage>) => trackRecipeSave(() => uploadCtaImage(...args)),
+    [uploadCtaImage, trackRecipeSave],
+  );
+  const handleDeleteCtaImage = useCallback(
+    (...args: Parameters<typeof deleteCtaImage>) => trackRecipeSave(() => deleteCtaImage(...args)),
+    [deleteCtaImage, trackRecipeSave],
+  );
   const liveRefAssetIds = new Set(
     (job.assets ?? [])
       .filter((a) => a.role === 'layer_ref_image' || a.role === 'person_image')
@@ -431,7 +448,7 @@ export function Step1Inputs({
       ? activeRecipe.layers.filter(
           (l) =>
             !l.refAssetIds.some((id) => liveRefAssetIds.has(id)) &&
-            !(activeRecipe.layers.length === 1 && personImage),
+            !(activeRecipe.layers.length === 1 && l.refAssetIds.length === 0 && personImage),
         )
       : [];
   const hasAnyEditRef =
@@ -507,9 +524,10 @@ export function Step1Inputs({
       }
     }
   }, [resolutionMismatch, portraitAttention]);
-  const videoUploadDisabled = controlsDisabled || linkBusy;
-  const personUploadDisabled = controlsDisabled || linkBusy;
-  const audioUploadDisabled = controlsDisabled || linkBusy || Boolean(uploadingLayerId) || uploadingBgm;
+  const recipeUploadBusy = Boolean(uploadingLayerId) || uploadingBgm || uploadingCtaImage;
+  const videoUploadDisabled = controlsDisabled || linkBusy || recipeUploadBusy;
+  const personUploadDisabled = controlsDisabled || linkBusy || recipeUploadBusy;
+  const audioUploadDisabled = controlsDisabled || linkBusy || recipeUploadBusy;
   const personThumbSrc = personImage ? withCacheBuster(personImage.url, personImage.createdAt) : undefined;
   const refAudioSrc = refAudio ? withCacheBuster(refAudio.url, refAudio.createdAt) : undefined;
   const trimPendingConfirm = trimDirty && hasExistingPlanOrResult;
@@ -528,7 +546,7 @@ export function Step1Inputs({
       variant="selector"
       activePreset={activeScenarioPreset}
       freeEditActive={freeEditActive}
-      disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm}
+      disabled={controlsDisabled || savingDraft || savingRecipe || recipeUploadBusy}
       onSelect={(preset) => {
         if (preset === 'viral_remake') {
           void selectEntryMode('remake');
@@ -753,9 +771,9 @@ export function Step1Inputs({
             const msg = buildAssetReplaceConfirmMessage(cur, 'ref_video', trimDirtyRef.current);
             if (msg) {
               const ok = await confirmDialog({
-                title: '确认替换参考视频？',
-                message: msg,
-                confirmLabel: '确认导入并替换',
+                title: '若链接含视频，将替换当前参考视频',
+                message: `解析前无法预知链接是否包含视频。${msg}（若链接仅含图文或未取回视频，将保留当前视频与产物不变。）`,
+                confirmLabel: '继续解析',
                 cancelLabel: '取消',
                 danger: Boolean(cur.plan || hasJobDeliverables(cur)),
               });
@@ -779,11 +797,11 @@ export function Step1Inputs({
             recipe={activeRecipe}
             assets={job.assets ?? []}
             durationSec={clipSec}
-            disabled={controlsDisabled || savingDraft || uploadingBgm}
+            disabled={controlsDisabled || savingDraft || uploadingBgm || uploadingCtaImage}
             saving={savingRecipe}
             uploadingLayerId={uploadingLayerId}
             onChange={(next) => void handlePersistRecipe(next)}
-            onUploadLayerImage={(layerId, file) => void uploadLayerImage(layerId, file)}
+            onUploadLayerImage={(layerId, file) => void handleUploadLayerImage(layerId, file)}
             onDeleteAsset={(assetId) => void handleDeleteLayerAsset(assetId)}
           />
           {refVideo && activeRecipe.layers.length > 1 && (
@@ -793,7 +811,7 @@ export function Step1Inputs({
               layers={activeRecipe.layers}
               start={job.trimStartSec}
               end={job.trimEndSec}
-              disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm}
+              disabled={controlsDisabled || savingDraft || savingRecipe || recipeUploadBusy}
               isLocked={isLocked}
               trimDirty={trimDirty}
               rangeInvalid={editRangeInvalid}
@@ -843,7 +861,7 @@ export function Step1Inputs({
             disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm || uploadingCtaImage}
             uploadingBgm={uploadingBgm}
             onChange={(next) => void handlePersistRecipe(next)}
-            onUploadBgm={(file) => void uploadCustomBgm(file)}
+            onUploadBgm={(file) => void handleUploadCustomBgm(file)}
             onDeleteAsset={(assetId) => void handleDeleteLayerAsset(assetId)}
           />
 
@@ -854,8 +872,8 @@ export function Step1Inputs({
             disabled={controlsDisabled || savingDraft || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm || uploadingCtaImage}
             uploadingCtaImage={uploadingCtaImage}
             onChange={(next) => void handlePersistRecipe(next)}
-            onUploadCtaImage={(file) => void uploadCtaImage(file)}
-            onDeleteAsset={(assetId) => void deleteCtaImage(assetId)}
+            onUploadCtaImage={(file) => void handleUploadCtaImage(file)}
+            onDeleteAsset={(assetId) => void handleDeleteCtaImage(assetId)}
           />
 
           <AigcBadgeControl

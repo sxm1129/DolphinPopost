@@ -178,6 +178,7 @@ export function Step4Deliver({
   const [draftExportAction, setDraftExportAction] = useState<'export' | 'open' | null>(null);
   const [draftExportResult, setDraftExportResult] = useState<DraftExportResult | null>(null);
   const [draftExportError, setDraftExportError] = useState('');
+  const [draftPathCopyStatus, setDraftPathCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const mountedRef = useRef(true);
   const jobIdRef = useRef(job.id);
   const latestJobRef = useRef(job);
@@ -194,6 +195,8 @@ export function Step4Deliver({
   const openSeqRef = useRef(0);
   const draftTargetsSeqRef = useRef(0);
   const draftExportSeqRef = useRef(0);
+  const draftPathCopySeqRef = useRef(0);
+  const draftPathCopyTimerRef = useRef<number | null>(null);
   const checkingDraftTargetsRef = useRef(false);
   const exportingDraftRef = useRef(false);
   const externalTabOpenedRef = useRef(false);
@@ -226,6 +229,11 @@ export function Step4Deliver({
       if (syncTimerRef.current !== null) {
         window.clearTimeout(syncTimerRef.current);
       }
+      if (draftPathCopyTimerRef.current !== null) {
+        window.clearTimeout(draftPathCopyTimerRef.current);
+        draftPathCopyTimerRef.current = null;
+      }
+      draftPathCopySeqRef.current += 1;
     };
   }, []);
 
@@ -236,6 +244,11 @@ export function Step4Deliver({
     approveSeqRef.current += 1;
     draftTargetsSeqRef.current += 1;
     draftExportSeqRef.current += 1;
+    draftPathCopySeqRef.current += 1;
+    if (draftPathCopyTimerRef.current !== null) {
+      window.clearTimeout(draftPathCopyTimerRef.current);
+      draftPathCopyTimerRef.current = null;
+    }
     openingStudioRef.current = false;
     syncingStudioRef.current = false;
     resolvingBudgetRef.current = false;
@@ -262,13 +275,42 @@ export function Step4Deliver({
     setDraftExportAction(null);
     setDraftExportResult(null);
     setDraftExportError('');
+    setDraftPathCopyStatus('idle');
   }, [job.id]);
+
+  const deliveryOutputUrl = job.result?.outputMp4Url ?? '';
+  const deliveryArtifactHash = job.result?.quality?.artifactHash ?? '';
+  const prevDeliveryKeyRef = useRef(`${job.id}::${deliveryOutputUrl}::${deliveryArtifactHash}`);
+
+  useEffect(() => {
+    const nextKey = `${job.id}::${deliveryOutputUrl}::${deliveryArtifactHash}`;
+    if (prevDeliveryKeyRef.current !== nextKey) {
+      prevDeliveryKeyRef.current = nextKey;
+      draftExportSeqRef.current += 1;
+      draftPathCopySeqRef.current += 1;
+      if (draftPathCopyTimerRef.current !== null) {
+        window.clearTimeout(draftPathCopyTimerRef.current);
+        draftPathCopyTimerRef.current = null;
+      }
+      exportingDraftRef.current = false;
+      setExportingDraftTarget(null);
+      setDraftExportAction(null);
+      setDraftExportResult(null);
+      setDraftExportError('');
+      setDraftPathCopyStatus('idle');
+    }
+  }, [job.id, deliveryOutputUrl, deliveryArtifactHash]);
 
   useEffect(() => {
     if (isLocked) {
       openSeqRef.current += 1;
       draftTargetsSeqRef.current += 1;
       draftExportSeqRef.current += 1;
+      draftPathCopySeqRef.current += 1;
+      if (draftPathCopyTimerRef.current !== null) {
+        window.clearTimeout(draftPathCopyTimerRef.current);
+        draftPathCopyTimerRef.current = null;
+      }
       openingStudioRef.current = false;
       checkingDraftTargetsRef.current = false;
       exportingDraftRef.current = false;
@@ -278,6 +320,7 @@ export function Step4Deliver({
       setDraftExportAction(null);
       setDraftExportResult(null);
       setDraftExportError('');
+      setDraftPathCopyStatus('idle');
       externalTabOpenedRef.current = false;
       studioSessionActiveRef.current = false;
       studioRef.current = null;
@@ -561,10 +604,12 @@ export function Step4Deliver({
       : null;
   const studioExportAvailable = Boolean(job.result?.studioExportAvailable);
   const hasStudioExportNotice = Boolean(studioExportAvailable || studioExportReady);
-  const hasVoiceTrack = Boolean(job.assets?.some((a) => a.role === 'voice_track'));
+  const hasAudioMixAsset = Boolean(
+    job.assets?.some((a) => a.role === 'voice_track' || a.role === 'dub_target'),
+  );
   const hasEffectiveAudioMix = Boolean(
     job.recipe &&
-      hasVoiceTrack &&
+      hasAudioMixAsset &&
       ((job.recipe.audioMix.mode === 'replace_voice_keep_bgm' && job.recipe.audioMix.separationEngine !== 'off') ||
         ((job.recipe.audioMix.mode === 'full_narration_replace' || job.recipe.audioMix.mode === 'custom_bgm') &&
           Boolean(job.recipe.audioMix.customBgmAssetId))),
@@ -572,6 +617,14 @@ export function Step4Deliver({
   const hasPostProcessing = Boolean(
     hasEffectiveAudioMix || job.recipe?.captionErase.endCardCta?.enabled || job.recipe?.aigcBadge?.enabled,
   );
+  const skipPostProcessingParts: string[] = [];
+  if (job.recipe?.captionErase.endCardCta?.enabled) skipPostProcessingParts.push('片尾 CTA');
+  if (job.recipe?.aigcBadge?.enabled) skipPostProcessingParts.push('AIGC 角标');
+  if (hasEffectiveAudioMix) skipPostProcessingParts.push('音频混音');
+  const skipPostProcessingLabel =
+    skipPostProcessingParts.length > 0
+      ? `仅使用 Studio 原始音画、不叠加${skipPostProcessingParts.join(' / ')}`
+      : '仅使用 Studio 原始音画、不叠加片尾 CTA / 音频混音';
   const compareCanvas = inferCanvasSize(job.plan);
   const orphanedBudgetCount = job.result?.orphanedBudgetCount ?? 0;
   const safeStudioUrl = studio && isSafeHttpUrl(studio.url) ? studio.url : null;
@@ -762,7 +815,8 @@ export function Step4Deliver({
     try {
       const res = await api.resolveOrphanedBudget(targetJobId, resolution);
       if (!mountedRef.current || jobIdRef.current !== targetJobId) return;
-      if (res.budgetSummary) onBudgetSummaryUpdatedRef.current?.(res.budgetSummary);
+      const nextSummary = res.globalBudgetSummary ?? res.budgetSummary;
+      if (nextSummary) onBudgetSummaryUpdatedRef.current?.(nextSummary);
       if (res.job) onJobUpdatedRef.current?.(res.job);
     } catch (e) {
       if (mountedRef.current && jobIdRef.current === targetJobId) {
@@ -835,6 +889,12 @@ export function Step4Deliver({
         ...(options?.open ? { open: true } : {}),
       });
       if (!mountedRef.current || jobIdRef.current !== targetJobId || seq !== draftExportSeqRef.current) return;
+      draftPathCopySeqRef.current += 1;
+      if (draftPathCopyTimerRef.current !== null) {
+        window.clearTimeout(draftPathCopyTimerRef.current);
+        draftPathCopyTimerRef.current = null;
+      }
+      setDraftPathCopyStatus('idle');
       setDraftExportResult(res);
     } catch (e) {
       if (!mountedRef.current || jobIdRef.current !== targetJobId || seq !== draftExportSeqRef.current) return;
@@ -849,6 +909,39 @@ export function Step4Deliver({
         setExportingDraftTarget(null);
         setDraftExportAction(null);
       }
+    }
+  };
+
+  const handleCopyDraftPath = async (dirPath: string) => {
+    const seq = ++draftPathCopySeqRef.current;
+    const targetJobId = jobIdRef.current;
+    if (draftPathCopyTimerRef.current !== null) {
+      window.clearTimeout(draftPathCopyTimerRef.current);
+      draftPathCopyTimerRef.current = null;
+    }
+    const scheduleReset = () => {
+      draftPathCopyTimerRef.current = window.setTimeout(() => {
+        draftPathCopyTimerRef.current = null;
+        if (mountedRef.current && jobIdRef.current === targetJobId && draftPathCopySeqRef.current === seq) {
+          setDraftPathCopyStatus('idle');
+        }
+      }, 2000);
+    };
+    const writeText = navigator?.clipboard?.writeText;
+    if (typeof writeText !== 'function') {
+      setDraftPathCopyStatus('failed');
+      scheduleReset();
+      return;
+    }
+    try {
+      await writeText.call(navigator.clipboard, dirPath);
+      if (!mountedRef.current || jobIdRef.current !== targetJobId || draftPathCopySeqRef.current !== seq) return;
+      setDraftPathCopyStatus('copied');
+      scheduleReset();
+    } catch {
+      if (!mountedRef.current || jobIdRef.current !== targetJobId || draftPathCopySeqRef.current !== seq) return;
+      setDraftPathCopyStatus('failed');
+      scheduleReset();
     }
   };
 
@@ -1324,9 +1417,9 @@ export function Step4Deliver({
           <div className="wb-row">
             <button
               type="button"
-              className={`wb-btn ${studioExportAvailable ? 'wb-btn-primary' : ''}`}
+              className={`wb-btn ${hasStudioExportNotice ? 'wb-btn-primary' : ''}`}
               onClick={() => void handleSyncStudioExport()}
-              disabled={opBusy || !hasOutput || (!studioExportAvailable && !hasStudioSession)}
+              disabled={opBusy || !hasOutput || (!hasStudioExportNotice && !hasStudioSession)}
               title={
                 isLocked
                   ? '任务运行中，暂不可同步 Studio 导出'
@@ -1334,14 +1427,14 @@ export function Step4Deliver({
                     ? '草稿导出进行中，请稍候'
                     : !hasOutput
                       ? '请先完成成片渲染'
-                      : !studioExportAvailable && !hasStudioSession
+                      : !hasStudioExportNotice && !hasStudioSession
                         ? '请先打开 Popost Studio 并完成一次导出后再同步'
                         : '将 Popost Studio 最新导出的 MP4 同步为当前交付成片'
               }
             >
               {syncingStudio
                 ? '同步中...'
-                : studioExportAvailable
+                : hasStudioExportNotice
                   ? '同步 Studio 最新导出为成片（有新导出）'
                   : '同步 Studio 最新导出为成片'}
             </button>
@@ -1467,7 +1560,23 @@ export function Step4Deliver({
                 片段 {draftExportResult.clips} · 音轨 {draftExportResult.audio} · 字幕 {draftExportResult.captions}
                 {draftExportResult.productRunning && !draftExportResult.open ? '（目标软件当前运行中，重启后可在草稿列表看到新草稿）' : ''}
               </div>
-              <code className="wb-draft-path">{draftExportResult.directory}</code>
+              <div className="wb-row" style={{ gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <code className="wb-draft-path" style={{ flex: '1 1 auto', minWidth: 0 }}>
+                  {draftExportResult.directory}
+                </code>
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-sm"
+                  style={{ flexShrink: 0 }}
+                  onClick={() => void handleCopyDraftPath(draftExportResult.directory)}
+                >
+                  {draftPathCopyStatus === 'copied'
+                    ? '已复制'
+                    : draftPathCopyStatus === 'failed'
+                      ? '请手动复制'
+                      : '复制路径'}
+                </button>
+              </div>
               {draftExportResult.open && (
                 <div className={draftExportResult.open.ok ? 'wb-muted' : 'wb-alert-warn'} style={{ fontSize: 12 }}>
                   {draftExportResult.open.ok
@@ -1557,16 +1666,16 @@ export function Step4Deliver({
       >
         {openingStudio ? '启动 Studio...' : '在 Studio 精修 ↗'}
       </button>
-      {(studioExportAvailable || hasStudioSession) && (
+      {(hasStudioExportNotice || hasStudioSession) && (
         <button
           type="button"
-          className={`wb-btn wb-btn-sm${studioExportAvailable ? ' wb-btn-primary' : ''}`}
+          className={`wb-btn wb-btn-sm${hasStudioExportNotice ? ' wb-btn-primary' : ''}`}
           disabled={opBusy || !hasOutput}
           onClick={() => void handleSyncStudioExport()}
         >
           {syncingStudio
             ? '同步中...'
-            : studioExportAvailable
+            : hasStudioExportNotice
               ? '同步 Studio 最新导出（有新导出）'
               : '同步 Studio 最新导出'}
         </button>
@@ -1600,7 +1709,7 @@ export function Step4Deliver({
       {orphanedBudgetCount > 0 && (
         <div className="wb-alert-warn" role="status" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <span>
-            检测到 <strong>{orphanedBudgetCount}</strong> 条中断待核对的计费预留（<code>orphaned_unknown</code>）。请先核对平台账单后手动解锁额度：
+            检测到 <strong>{orphanedBudgetCount}</strong> 条中断待核对的计费预留（状态：待核销未决预留）。请先核对平台账单后手动解锁额度：
           </span>
           <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
             <button
@@ -1650,11 +1759,7 @@ export function Step4Deliver({
                 disabled={opBusy}
                 onChange={(e) => setSkipPostProcessing(e.target.checked)}
               />
-              <span>
-                {job.recipe?.aigcBadge?.enabled
-                  ? '仅使用 Studio 原始音画、不叠加片尾 CTA / AIGC 角标'
-                  : '仅使用 Studio 原始音画、不叠加片尾 CTA'}
-              </span>
+              <span>{skipPostProcessingLabel}</span>
             </label>
           )}
         </div>

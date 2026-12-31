@@ -269,6 +269,8 @@ describe('PR-B3 UI: CTA image upload, hybrid unit redo, safeArea masks & complia
     expect(box.style.top).toBe('8.00%');
     expect(box.style.width).toBe('82.00%');
     expect(box.style.height).toBe('72.00%');
+    expect(box.style.boxShadow).toContain('inset 0 0 0 1px');
+    expect(box.style.boxShadow).toContain('0 0 0 1px');
 
     await act(async () => {
       select.value = 'tiktok';

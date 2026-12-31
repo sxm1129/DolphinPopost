@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import type { JobPlan, JobRecord } from '../shared/types.ts';
 import { probeMediaSummary } from './audio-separation.ts';
 import { sha256File } from './file-hash.ts';
@@ -58,7 +58,7 @@ export function resolveInsideRegularFile(workDir: string, relPath: string): { ab
     const realRoot = realpathSync(workDir);
     const realTarget = realpathSync(candidate);
     const rel = relative(realRoot, realTarget);
-    if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null;
+    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
     return { absPath: realTarget, sizeBytes: lst.size };
   } catch {
     return null;

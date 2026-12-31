@@ -217,7 +217,7 @@ export function JobRelayBar({ jobId, disabled = false, onDerivedJob, onDerivedVa
           <div className="wb-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
             <strong style={{ fontSize: 13 }}>1 母版 × N 前 {hookEndSec.toFixed(1)}s 钩子批量 A/B 裂变</strong>
             <span className="wb-badge wb-badge-ok">
-              固定 {hookEndSec.toFixed(1)}s 后核心演示段（缓存复用或 keep_original · 0 额外扣费）
+              固定 {hookEndSec.toFixed(1)}s 后核心演示段（缓存复用或保留原片段 · 0 额外扣费）
             </span>
           </div>
           <div className="wb-row" style={{ gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -345,7 +345,7 @@ export function JobRelayBar({ jobId, disabled = false, onDerivedJob, onDerivedVa
                     className="wb-btn wb-btn-sm"
                     onClick={() => onDerivedJob(v.job)}
                   >
-                    {v.label} · {v.tailMode === 'cached_hybrid' ? `命中后段缓存 ${v.cachedTailUnits} 段` : '后段 keep_original（0 费）'}
+                    {v.label} · {v.tailMode === 'cached_hybrid' ? `命中后段缓存 ${v.cachedTailUnits} 段` : '后段保留原片段（0 费）'}
                   </button>
                 ))}
               </div>

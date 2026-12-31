@@ -363,7 +363,7 @@ export class EditTickets {
       (process.env.MAAS_VIDEO_REF_AUDIOS_FIELD || 'reference_audios').trim()]);
   }
 
-  take(job: JobRecord, config: Config, redo: readonly string[], ticket: unknown, redoLayers: readonly string[] = []) {
+  private validate(job: JobRecord, config: Config, redo: readonly string[], ticket: unknown, redoLayers: readonly string[] = []) {
     const saved = this.active.get(job.id);
     if (!saved || saved.approval.expires <= Date.now()) {
       throw new Error('预检已过期或请求发生变化，请重新预检并确认。');
@@ -390,8 +390,17 @@ export class EditTickets {
     } else {
       sourceEditRequest(job, job.plan!);
     }
-    this.active.delete(job.id);
     return saved.approval;
+  }
+
+  peek(job: JobRecord, config: Config, redo: readonly string[], ticket: unknown, redoLayers: readonly string[] = []) {
+    return this.validate(job, config, redo, ticket, redoLayers);
+  }
+
+  take(job: JobRecord, config: Config, redo: readonly string[], ticket: unknown, redoLayers: readonly string[] = []) {
+    const approval = this.validate(job, config, redo, ticket, redoLayers);
+    this.active.delete(job.id);
+    return approval;
   }
 
   async prepare(
@@ -451,10 +460,10 @@ export class EditTickets {
         ),
       );
       const audioBytes = metas.map((m) => m.bytes);
-      const audioSeconds = metas.map((m) => m.durationSec).filter((d): d is number => typeof d === 'number');
+      const audioSeconds = metas.map((m) => m.durationSec).filter((d): d is number => typeof d === 'number' && Number.isFinite(d));
       return {
         audioBytes,
-        ...(audioSeconds.length > 0 ? { audioSeconds } : {}),
+        ...(audioSeconds.length === audios.length ? { audioSeconds } : {}),
       };
     };
 

@@ -324,6 +324,7 @@ it('prevents Enter in ModelPicker search from submitting SettingsDrawer form and
     search.dispatchEvent(new Event('input', { bubbles: true }));
     search.dispatchEvent(new Event('change', { bubbles: true }));
   });
+  fetchMock.mockClear();
   const enterEvt = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
   act(() => search.dispatchEvent(enterEvt));
   expect(enterEvt.defaultPrevented).toBe(true);

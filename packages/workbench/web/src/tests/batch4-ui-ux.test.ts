@@ -129,8 +129,12 @@ it('SettingsDrawer renders supportedResolutions capability pill, saves+refreshes
     await Promise.resolve();
   });
 
-  // Saves gateway first, fetches models, stays open (keepOpen), and renders supportedResolutions pill
-  expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(['PUT /api/config', 'GET /api/maas/models']);
+  // Refreshes global orphaned budget on open, saves gateway first, fetches models, stays open (keepOpen), and renders supportedResolutions pill
+  expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+    'GET /api/budget/orphaned',
+    'PUT /api/config',
+    'GET /api/maas/models',
+  ]);
   expect(onClose).not.toHaveBeenCalled();
   expect(container.textContent).toContain('档位: 720P/1080P');
 

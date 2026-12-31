@@ -135,7 +135,7 @@ export function SafeAreaFrame({ preset, canvas, children, className }: FrameProp
       }
       ro?.disconnect();
     };
-  }, [preset, canvas.width, canvas.height, children]);
+  }, [preset, canvas.width, canvas.height]);
 
   const effectiveCanvas = measuredMedia ?? canvas;
   const box = resolveSafeArea(effectiveCanvas, preset);
@@ -166,6 +166,8 @@ export function SafeAreaFrame({ preset, canvas, children, className }: FrameProp
             top: `${(y * 100).toFixed(2)}%`,
             width: `${(w * 100).toFixed(2)}%`,
             height: `${(h * 100).toFixed(2)}%`,
+            boxShadow:
+              'inset 0 0 0 1px rgba(255, 255, 255, 0.42), 0 0 0 1px rgba(15, 23, 42, 0.5), 0 0 0 9999px rgba(0, 0, 0, 0.34)',
           }}
         >
           <span className="wb-safe-label">

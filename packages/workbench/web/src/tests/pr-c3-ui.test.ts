@@ -130,7 +130,8 @@ describe('PR-C3 UI: Hook A/B panel, ShotStrategyMatrix override preservation & S
     });
     expect(onDerivedVariants).toHaveBeenCalledWith([childA, childB]);
     expect(container.textContent).toContain('命中后段缓存 1 段');
-    expect(container.textContent).toContain('后段 keep_original（0 费）');
+    expect(container.textContent).toContain('后段保留原片段（0 费）');
+    expect(container.textContent).not.toContain('keep_original');
   });
 
   it('displays hook override badge in ShotStrategyMatrix and preserves promptOverride/hookText on policy change', async () => {

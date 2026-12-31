@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import type { ReplicationRecipe } from '../shared/recipe.ts';
 import type { EditRect, JobResult } from '../shared/types.ts';
 import type { ResolvedToolPaths } from './config.ts';
-import { probeMediaSummary } from './audio-separation.ts';
+import { probeMediaDetails, probeMediaSummary } from './audio-separation.ts';
 import { parseLastJsonObject } from './child-output.ts';
 import { sha256File } from './file-hash.ts';
 import type { ChildRunOptions, ChildRunner } from './pipeline.ts';
@@ -367,11 +367,13 @@ export async function appendEndCardCtaTail(params: {
   const { mainMp4Abs, finalMp4Abs, workDir, width, height, fps, cta, imageAbs, tools, runner, options } = params;
   if (!cta.enabled || !existsSync(mainMp4Abs)) return { ok: false, ctaTailSec: 0 };
   const durationSec = Math.max(1, Math.min(5, Number.isFinite(cta.durationSec) ? cta.durationSec : 2));
-  const safeW = Math.max(320, Math.round(width / 2) * 2);
-  const safeH = Math.max(240, Math.round(height / 2) * 2);
   const probeRunner: ChildRunner = (cmd, args, opts) =>
     runWithTimeout(runner, cmd, args, opts, 15_000).then((r) => ({ code: r.code, stdout: r.stdout, stderr: r.stderr }));
-  const probe = await probeMediaSummary(mainMp4Abs, tools.ffmpegBin, probeRunner, options);
+  const probe = await probeMediaDetails(mainMp4Abs, tools.ffmpegBin, probeRunner, options);
+  const resolvedW = probe.ok && probe.width ? probe.width : width;
+  const resolvedH = probe.ok && probe.height ? probe.height : height;
+  const safeW = Math.max(320, Math.round(resolvedW / 2) * 2);
+  const safeH = Math.max(240, Math.round(resolvedH / 2) * 2);
   const probedFps = probe.ok && probe.fps ? probe.fps : fps;
   const mainHasAudio = probe.ok ? probe.hasAudio : true;
   const mainDuration = probe.ok && probe.durationSec ? probe.durationSec : 0;

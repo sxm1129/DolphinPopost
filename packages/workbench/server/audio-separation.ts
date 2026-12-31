@@ -5,6 +5,7 @@ import type { ReplicationRecipe } from '../shared/recipe.ts';
 import type { JobRecord, JobResult } from '../shared/types.ts';
 import type { ResolvedToolPaths } from './config.ts';
 import { parseLastJsonObject } from './child-output.ts';
+import { resolveInsideRegularFile } from './dub-audio.ts';
 import type { ChildRunOptions, ChildRunner } from './pipeline.ts';
 
 export type ResolvedAudioEngine = NonNullable<JobResult['audioMixReport']>['engine'];
@@ -44,9 +45,9 @@ export function resolveEffectiveAudioMix(
     if (recipe.audioMix.customBgmAssetId) {
       const asset = (job.assets ?? []).find((a) => a.id === recipe.audioMix.customBgmAssetId && a.role === 'bgm_audio');
       if (asset) {
-        const fullPath = join(job.workDir, asset.relPath);
-        if (existsSync(fullPath)) {
-          return { enabled: true, engine: 'custom_bgm', bgmGainDb, customBgmPath: fullPath };
+        const safe = resolveInsideRegularFile(job.workDir, asset.relPath);
+        if (safe) {
+          return { enabled: true, engine: 'custom_bgm', bgmGainDb, customBgmPath: safe.absPath };
         }
       }
       return {
@@ -144,16 +145,23 @@ function splitCommandString(cmd: string): string[] {
   return parts;
 }
 
-export async function probeMediaSummary(
+export async function probeMediaDetails(
   inputPath: string,
   ffmpegBin: string,
   runner: ChildRunner,
   options: ChildRunOptions,
-): Promise<{ ok: boolean; hasAudio: boolean; durationSec: number | null; fps: number | null }> {
+): Promise<{
+  ok: boolean;
+  hasAudio: boolean;
+  durationSec: number | null;
+  fps: number | null;
+  width: number | null;
+  height: number | null;
+}> {
   const res = await runWithBoundedTimeout(runner, ffmpegBin, ['-hide_banner', '-i', inputPath], options, AUDIO_PROBE_TIMEOUT_MS);
   const info = `${res.stderr}\n${res.stdout}`;
   if (!/Input #0/i.test(info)) {
-    return { ok: false, hasAudio: false, durationSec: null, fps: null };
+    return { ok: false, hasAudio: false, durationSec: null, fps: null, width: null, height: null };
   }
   const hasAudio = /Stream #\d+:\d+[^\n]*Audio:/i.test(info);
   let durationSec: number | null = null;
@@ -163,13 +171,35 @@ export async function probeMediaSummary(
     if (Number.isFinite(secs) && secs > 0) durationSec = secs;
   }
   let fps: number | null = null;
-  const videoLine = /Stream #\d+:\d+[^\n]*Video:[^\n]*/i.exec(info)?.[0] ?? '';
+  let width: number | null = null;
+  let height: number | null = null;
+  const videoLines = info.match(/Stream #\d+:\d+[^\n]*Video:[^\n]*/gi) ?? [];
+  const videoLine = videoLines.find((line) => !/\(attached pic\)/i.test(line)) ?? videoLines[0] ?? '';
+  const dimMatch = /\b(\d{2,5})x(\d{2,5})\b/.exec(videoLine);
+  if (dimMatch) {
+    const parsedW = Number(dimMatch[1]);
+    const parsedH = Number(dimMatch[2]);
+    if (Number.isFinite(parsedW) && parsedW > 0 && Number.isFinite(parsedH) && parsedH > 0) {
+      width = parsedW;
+      height = parsedH;
+    }
+  }
   const fpsMatch = /(\d+(?:\.\d+)?)\s*fps\b/i.exec(videoLine) ?? /(\d+(?:\.\d+)?)\s*tbr\b/i.exec(videoLine);
   if (fpsMatch) {
     const parsedFps = Number(fpsMatch[1]);
     if (Number.isFinite(parsedFps) && parsedFps > 0) fps = parsedFps;
   }
-  return { ok: true, hasAudio, durationSec, fps };
+  return { ok: true, hasAudio, durationSec, fps, width, height };
+}
+
+export async function probeMediaSummary(
+  inputPath: string,
+  ffmpegBin: string,
+  runner: ChildRunner,
+  options: ChildRunOptions,
+): Promise<{ ok: boolean; hasAudio: boolean; durationSec: number | null; fps: number | null }> {
+  const { ok, hasAudio, durationSec, fps } = await probeMediaDetails(inputPath, ffmpegBin, runner, options);
+  return { ok, hasAudio, durationSec, fps };
 }
 
 async function hasAudioStream(

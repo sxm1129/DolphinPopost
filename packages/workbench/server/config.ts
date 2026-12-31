@@ -844,9 +844,9 @@ export function detectTools(
 
   const ffmpegBin = asTrimmedString(env.POPOST_FFMPEG) || 'ffmpeg';
   const model = asTrimmedString(env.POPOST_VISION_MODEL) || '';
-  const cache = env.HF_HUB_CACHE || join(env.HF_HOME || join(home, '.cache/huggingface'), 'hub');
+  const cache = asTrimmedString(env.HF_HUB_CACHE) || join(asTrimmedString(env.HF_HOME) || join(home, '.cache/huggingface'), 'hub');
   const cached = existsSync(join(cache, 'models--sentence-transformers--clip-ViT-B-32/refs/main'));
-  const conda = join(env.CONDA_PREFIX || join(home, 'miniconda3'), process.platform === 'win32' ? 'python.exe' : 'bin/python');
+  const conda = join(asTrimmedString(env.CONDA_PREFIX) || join(home, 'miniconda3'), process.platform === 'win32' ? 'python.exe' : 'bin/python');
   const python = asTrimmedString(env.POPOST_VISION_PYTHON) || findVenvPython(home, 'popost-vision') ||
     ((model || cached) && existsSync(conda) ? conda : null);
   const ffmpegAvailable = detectCommand(ffmpegBin, ['-version']);

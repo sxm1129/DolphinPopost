@@ -124,14 +124,6 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
     const proc = opts.stdinText === undefined
       ? spawn(cmd, [...args], { ...options, stdio: ['ignore', 'pipe', 'pipe'] })
       : spawn(cmd, [...args], { ...options, stdio: 'pipe' });
-    if (proc.stdin) {
-      // A child that exits early can close the pipe during cancellation.
-      proc.stdin.on('error', err => {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== 'EPIPE' && code !== 'ECONNRESET' && code !== 'EOF') reject(err);
-      });
-      proc.stdin.end(opts.stdinText);
-    }
     const activeEntry: ActivePipelineProcess = { proc, useGroup };
     activePipelineProcesses.add(activeEntry);
     const unregisterActive = () => {
@@ -140,6 +132,7 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
     if (!useGroup && process.platform !== 'win32') {
       proc.once('exit', unregisterActive);
     }
+    let settled = false;
     let stdout = '';
     let stderr = '';
     let stderrPending = '';
@@ -224,6 +217,31 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
       }
     };
 
+    const settleResolve = (value: { code: number; stdout: string; stderr: string }) => {
+      if (settled) return;
+      settled = true;
+      unregisterActive();
+      clearAbort();
+      resolve(value);
+    };
+
+    const settleReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      unregisterActive();
+      clearAbort();
+      reject(err);
+    };
+
+    if (proc.stdin) {
+      // A child that exits early can close the pipe during cancellation.
+      proc.stdin.on('error', err => {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'EPIPE' && code !== 'ECONNRESET' && code !== 'EOF') settleReject(err);
+      });
+      proc.stdin.end(opts.stdinText);
+    }
+
     proc.stdout.setEncoding('utf8');
     proc.stdout.on('data', (chunk: string) => {
       stdout += chunk;
@@ -250,9 +268,7 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
     });
 
     proc.on('error', (err) => {
-      unregisterActive();
-      clearAbort();
-      reject(new Error(redact(err.message, opts.redact)));
+      settleReject(new Error(redact(err.message, opts.redact)));
     });
 
     const isGroupAlive = (pid: number): boolean => {
@@ -292,14 +308,14 @@ export const defaultChildRunner: ChildRunner = (cmd, args, opts = {}) =>
       const finalize = () => {
         // Preserve exit code 0 even if abort fired right as the child exited so callers persist request fingerprints.
         if (exitCode === 0) {
-          resolve({ code: 0, stdout: finalStdout, stderr });
+          settleResolve({ code: 0, stdout: finalStdout, stderr });
           return;
         }
         if (opts.signal?.aborted) {
-          reject(createCancelledError());
+          settleReject(createCancelledError());
           return;
         }
-        resolve({ code: exitCode, stdout: finalStdout, stderr });
+        settleResolve({ code: exitCode, stdout: finalStdout, stderr });
       };
       if (opts.signal?.aborted && useGroup && proc.pid && isGroupAlive(proc.pid)) {
         void ensureAbortedGroupReaped().finally(finalize);

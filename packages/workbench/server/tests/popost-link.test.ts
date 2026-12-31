@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -25,10 +26,11 @@ afterEach(() => {
 });
 
 function writeFakeLinkCli(repoRoot: string, opts: {
-  mode: 'ok_video' | 'ok_cover_only' | 'leak_error' | 'symlink_video';
+  mode: 'ok_video' | 'ok_cover_only' | 'leak_error' | 'symlink_video' | 'corrupt_video';
   secret: string;
   maasSecret: string;
   logPath: string;
+  sampleVideoPath?: string;
 }): string {
   const cliDir = join(repoRoot, 'skills/popost/dist');
   mkdirSync(cliDir, { recursive: true });
@@ -88,7 +90,12 @@ if (argv[0] === 'link' && argv[1] === 'parse') {
     process.exit(0);
   }
   const videoPath = path.join(outDir, 'video.mp4');
-  fs.writeFileSync(videoPath, 'fake-downloaded-mp4-bytes');
+  const sampleVideoPath = ${JSON.stringify(opts.sampleVideoPath ?? null)};
+  if (mode === 'ok_video' && sampleVideoPath) {
+    fs.copyFileSync(sampleVideoPath, videoPath);
+  } else {
+    fs.writeFileSync(videoPath, 'fake-downloaded-mp4-bytes');
+  }
   console.log(JSON.stringify({
     ok: true,
     task: { id: 'task-vid-1', status: 'succeeded', chargedCredits: 2 },
@@ -248,11 +255,18 @@ describe('PR-C3 optional POPOST_API_KEY / popost auth link parse bridge', () => 
     }
 
     // 2. Connected server (ok_video)
-    const runConnected = async (mode: 'ok_video' | 'ok_cover_only' | 'leak_error' | 'symlink_video') => {
+    const sampleVideoPath = join(root, 'sample-valid.mp4');
+    execFileSync('ffmpeg', [
+      '-y', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'color=c=black:s=64x64:d=0.5:r=10',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+      sampleVideoPath,
+    ]);
+    const runConnected = async (mode: 'ok_video' | 'ok_cover_only' | 'leak_error' | 'symlink_video' | 'corrupt_video') => {
       const subRoot = join(root, mode);
       mkdirSync(subRoot, { recursive: true });
       const subRepo = join(subRoot, 'repo');
-      writeFakeLinkCli(subRepo, { mode, secret, maasSecret, logPath });
+      writeFakeLinkCli(subRepo, { mode, secret, maasSecret, logPath, sampleVideoPath });
       const store = new ConfigStore({
         workbenchHome: join(subRoot, 'wb'),
         repoRoot: subRepo,
@@ -262,7 +276,7 @@ describe('PR-C3 optional POPOST_API_KEY / popost auth link parse bridge', () => 
           POPOST_BASE_URL: 'https://popost.ai/api/open/v1',
           MAAS_API_KEY: maasSecret,
           POPOST_LLM_KEY: maasSecret,
-          POPOST_FFMPEG: 'no-ffmpeg-test',
+          POPOST_FFMPEG: 'ffmpeg',
         },
       });
       const db = new WorkbenchDb(':memory:');
@@ -358,6 +372,34 @@ describe('PR-C3 optional POPOST_API_KEY / popost auth link parse bridge', () => 
       expect(symH.db.getAssetByRole(created.job.id, 'ref_video')).toBeNull();
     } finally {
       await symH.close();
+    }
+
+    const badH = await runConnected('corrupt_video');
+    try {
+      const created = (await (await fetch(`${badH.base}/api/jobs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).json()) as { job: JobRecord };
+      const existingRefAbs = join(created.job.workDir, 'inputs/ref_video.mp4');
+      mkdirSync(join(created.job.workDir, 'inputs'), { recursive: true });
+      writeFileSync(existingRefAbs, 'original-valid-ref');
+      badH.db.updateJob(created.job.id, {
+        plan: {
+          referenceDurationSec: 5,
+          shotCount: 1,
+          hasSplitScreen: false,
+          beats: [],
+          anchorPrompt: 'keep-me',
+          shots: [{ id: 's1', kind: 'host_talk', seconds: 5, aspect: '9:16', prompt: 'p' }],
+        },
+      });
+      const res = await fetch(`${badH.base}/api/jobs/${created.job.id}/import-link`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url: 'https://www.douyin.com/video/corrupt', confirm: true, maxCredits: 5 }),
+      });
+      expect(res.status).toBe(400);
+      expect(readFileSync(existingRefAbs, 'utf8')).toBe('original-valid-ref');
+      expect(badH.db.getJob(created.job.id)?.plan?.anchorPrompt).toBe('keep-me');
+    } finally {
+      await badH.close();
     }
 
     const errH = await runConnected('leak_error');

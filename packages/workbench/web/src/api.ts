@@ -48,6 +48,19 @@ export type PlanWithMeta = Omit<JobPlan, 'beats'> & {
 
 export type MaaSConnectionState = 'unconfigured' | 'checking' | 'connected' | 'error';
 
+export interface OrphanedBudgetItem {
+  id: string;
+  jobId: string;
+  unitId: string;
+  quoteId: string | null;
+  amount: number | null;
+  currency: string | null;
+  billableUnits: number;
+  createdAt: string;
+  updatedAt: string;
+  jobExists: boolean;
+}
+
 interface ConfirmedPlan {
   planVersion?: string;
   confirmClips: true;
@@ -476,12 +489,35 @@ export const api = {
       body: JSON.stringify({ reapplyPostProcessing: options?.reapplyPostProcessing !== false }),
     }),
 
+  listOrphanedBudget: () =>
+    requestJson<{
+      ok: boolean;
+      items: OrphanedBudgetItem[];
+      budgetSummary: BudgetSummary;
+    }>('/api/budget/orphaned'),
+
+  resolveGlobalOrphanedBudget: (body: {
+    resolution: 'released' | 'committed';
+    reservationId?: string;
+    jobId?: string;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      resolvedCount: number;
+      budgetSummary: BudgetSummary;
+    }>('/api/budget/resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+
   resolveOrphanedBudget: (jobId: string, resolution: 'released' | 'committed') =>
     requestJson<{
       ok: boolean;
       resolvedCount: number;
       job: JobRecord;
       budgetSummary: BudgetSummary;
+      globalBudgetSummary?: BudgetSummary;
     }>(`/api/jobs/${encodeURIComponent(jobId)}/budget/resolve`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

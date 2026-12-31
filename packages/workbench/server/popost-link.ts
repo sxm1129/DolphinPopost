@@ -213,12 +213,20 @@ export function buildPopostLinkEnv(env: NodeJS.ProcessEnv, ffmpegBin?: string): 
 
 export function scrubLinkSecrets(text: string, secrets: readonly string[]): string {
   let out = text;
+  const variants = new Set<string>();
   for (const secret of secrets) {
-    if (secret && secret.length >= 4) {
-      out = out.split(secret).join('[REDACTED]');
-    }
+    if (!secret || secret.length < 4) continue;
+    variants.add(secret);
+    const jsonEscaped = JSON.stringify(secret).slice(1, -1);
+    if (jsonEscaped && jsonEscaped.length >= 4) variants.add(jsonEscaped);
+    const urlEncoded = encodeURIComponent(secret);
+    if (urlEncoded && urlEncoded.length >= 4) variants.add(urlEncoded);
+  }
+  for (const variant of [...variants].sort((a, b) => b.length - a.length)) {
+    out = out.split(variant).join('[REDACTED]');
   }
   out = out
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, '[REDACTED]')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, 'Bearer [REDACTED]')
     .replace(/\b(?:sk|pp|pat)_[A-Za-z0-9._-]{8,}\b/gi, '[REDACTED]')
     .replace(/\bsk-[A-Za-z0-9._-]{8,}\b/g, '[REDACTED]');

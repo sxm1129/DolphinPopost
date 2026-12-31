@@ -77,6 +77,7 @@ export function clearFinalDeliverables(
     delete nextResult.studioExportAvailable;
     delete nextResult.studioModifiedAt;
     delete nextResult.renderedVoiceMode;
+    delete nextResult.ctaTailSec;
   }
 
   return {
@@ -232,6 +233,27 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim'
         patch.errorMessage = null;
       }
       if (latest.result || hadFinalArtifacts || patch.status !== undefined) {
+        patch.result = Object.keys(nextResult).length > 0 ? nextResult : null;
+        db.updateJob(job.id, patch);
+      }
+    }
+    return;
+  }
+
+  if (role === 'cta_image' || role === 'broll_video' || role === 'bgm_audio') {
+    const latest = db.getJob(job.id);
+    if (latest) {
+      const nextResult: JobResult = latest.result ? { ...latest.result } : {};
+      const patch: UpdateJobPatch = {};
+      const { hadFinalArtifacts, statusReset } = clearFinalDeliverables(latest, db, nextResult, {
+        resetStatusStage: 'plan',
+      });
+      if (statusReset) {
+        patch.status = latest.plan ? 'awaiting_confirm' : 'draft';
+        patch.stage = latest.plan ? 'plan' : 'upload';
+        patch.errorMessage = null;
+      }
+      if (hadFinalArtifacts || patch.status !== undefined) {
         patch.result = Object.keys(nextResult).length > 0 ? nextResult : null;
         db.updateJob(job.id, patch);
       }

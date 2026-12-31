@@ -325,8 +325,8 @@ export function detectScriptLanguage(
   return cjk / chars.length >= 0.3 ? 'zh' : 'unknown';
 }
 
-function findOverCapacityBeats(beats: readonly ScriptBeat[]): Array<{ index: number; detail: string }> {
-  const violations: Array<{ index: number; detail: string }> = [];
+function findOverCapacityBeats(beats: readonly ScriptBeat[]): Array<{ index: number; detail: string; excessChars: number }> {
+  const violations: Array<{ index: number; detail: string; excessChars: number }> = [];
   for (const beat of beats) {
     const rawText = beat.newText.trim();
     if (!rawText) continue;
@@ -345,6 +345,7 @@ function findOverCapacityBeats(beats: readonly ScriptBeat[]): Array<{ index: num
         violations.push({
           index: beat.index,
           detail: `beat ${beat.index} 占用容量 ${Math.round(usage * 100)}%（当前 ${charLen} 字符，上限 中文${Math.floor(beat.maxCjk!)}/拉丁${Math.floor(beat.maxLatin!)}）`,
+          excessChars: Math.max(0, charLen - charLen / usage),
         });
       }
       continue;
@@ -355,6 +356,7 @@ function findOverCapacityBeats(beats: readonly ScriptBeat[]): Array<{ index: num
         violations.push({
           index: beat.index,
           detail: `beat ${beat.index} 当前 ${charLen} 字符，超过上限 ${limit}`,
+          excessChars: charLen - limit,
         });
       }
     }
@@ -586,7 +588,7 @@ export async function rewriteScriptWithLlm(
         brollPrompt: string;
         missing: number[];
         duplicates: number[];
-        overCap: Array<{ index: number; detail: string }>;
+        overCap: Array<{ index: number; detail: string; excessChars: number }>;
       }
     | { ok: false; reason: string } => {
     if (chatRes.finishReason === 'length') {
@@ -686,7 +688,16 @@ export async function rewriteScriptWithLlm(
         if (input.signal?.aborted) throw createCancelledError();
         if (repairRes.ok) {
           const repaired = parseRewriteResponse(repairRes);
-          if (repaired.ok && repaired.missing.length === 0 && repaired.overCap.length <= parsedResult.overCap.length) {
+          const totalExcess = (items: ReadonlyArray<{ excessChars: number }>) =>
+            items.reduce((sum, item) => sum + item.excessChars, 0);
+          if (
+            repaired.ok &&
+            repaired.missing.length === 0 &&
+            repaired.duplicates.length <= parsedResult.duplicates.length &&
+            repaired.overCap.length <= parsedResult.overCap.length &&
+            (repaired.overCap.length < parsedResult.overCap.length ||
+              totalExcess(repaired.overCap) < totalExcess(parsedResult.overCap) - 1e-9)
+          ) {
             parsedResult = repaired;
           }
         }

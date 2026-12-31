@@ -161,7 +161,8 @@ export function Step3Progress({ job, onJobUpdated, onBudgetSummaryUpdated, onErr
     try {
       const res = await api.resolveOrphanedBudget(targetJobId, resolution);
       if (!mountedRef.current || jobIdRef.current !== targetJobId) return;
-      if (res.budgetSummary) onBudgetSummaryUpdatedRef.current?.(res.budgetSummary);
+      const nextSummary = res.globalBudgetSummary ?? res.budgetSummary;
+      if (nextSummary) onBudgetSummaryUpdatedRef.current?.(nextSummary);
       if (res.job) onJobUpdatedRef.current(res.job);
     } catch (e) {
       if (mountedRef.current && jobIdRef.current === targetJobId) {
@@ -586,7 +587,7 @@ export function Step3Progress({ job, onJobUpdated, onBudgetSummaryUpdated, onErr
       {orphanedBudgetCount > 0 && (
         <div className="wb-alert-warn" role="status" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <span>
-            检测到 <strong>{orphanedBudgetCount}</strong> 条中断待核对的计费预留（<code>orphaned_unknown</code>）。重试前请先核对平台账单，或手动解锁预算额度：
+            检测到 <strong>{orphanedBudgetCount}</strong> 条中断待核对的计费预留（状态：待核销未决预留）。重试前请先核对平台账单，或手动解锁预算额度：
           </span>
           <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
             <button

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { useCallback, useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import {
   productionQuoteKey,
   selectionContext,
@@ -101,7 +101,6 @@ export interface UseStep2ActionsOptions {
 
 export function useStep2Actions(opts: UseStep2ActionsOptions) {
   const {
-    job,
     config,
     sourceEdit,
     editQuote,
@@ -871,59 +870,85 @@ export function useStep2Actions(opts: UseStep2ActionsOptions) {
     })();
   };
 
+  const captionSaveCountRef = useRef(0);
+
   const handleCaptionEraseChange = (next: ReplicationRecipe) => {
-    const current = job;
-    const context = selectionContext(current);
-    const jobIdAtStart = current.id;
-    const run = inFlightRef.current.then(async () => {
-      if (!mountedRef.current || isLockedRef.current || producingRef.current) return false;
-      const structural = hasStructuralRecipeChange(current.recipe, next);
-      const hasArtifacts = Boolean(
-        current.plan || current.result?.outputMp4Url || current.result?.anchorImageUrl,
-      );
-      if (structural && hasArtifacts) {
-        const ok = await confirmDialog({
-          title: '确认修改字幕擦除设置？',
-          message: '修改硬字幕擦除开关会清空当前已有分析计划、定妆照或成片（并关闭已打开的 Studio），确定继续吗？',
-          confirmLabel: '确认继续',
-          cancelLabel: '取消',
-          danger: true,
-        });
-        if (!ok || !mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current) {
+    if (!mountedRef.current || isLockedRef.current || producingRef.current) return;
+    const jobIdAtStart = jobRef.current.id;
+    const context = selectionContext(jobRef.current);
+    captionSaveCountRef.current += 1;
+    pendingSaveCountRef.current += 1;
+    setSavingCaptions(true);
+    setSaving(true);
+    const run = inFlightRef.current
+      .catch(() => false)
+      .then(async () => {
+        try {
+          if (!mountedRef.current || jobIdRef.current !== jobIdAtStart || isLockedRef.current || producingRef.current) {
+            return false;
+          }
+          const current = jobRef.current;
+          const structural = hasStructuralRecipeChange(current.recipe, next);
+          const hasArtifacts = Boolean(
+            current.plan || current.result?.outputMp4Url || current.result?.anchorImageUrl,
+          );
+          if (structural && hasArtifacts) {
+            const ok = await confirmDialog({
+              title: '确认修改字幕擦除设置？',
+              message: '修改硬字幕擦除开关会清空当前已有分析计划、定妆照或成片（并关闭已打开的 Studio），确定继续吗？',
+              confirmLabel: '确认继续',
+              cancelLabel: '取消',
+              danger: true,
+            });
+            if (
+              !ok ||
+              !mountedRef.current ||
+              jobIdRef.current !== jobIdAtStart ||
+              isLockedRef.current ||
+              producingRef.current
+            ) {
+              return false;
+            }
+          }
+          const latest = jobRef.current;
+          if (
+            !mountedRef.current ||
+            latest.id !== jobIdAtStart ||
+            isLockedRef.current ||
+            producingRef.current
+          ) {
+            return false;
+          }
+          if (isDirtyRef.current || context !== selectionContext(latest)) {
+            onErrorRef.current('任务已更新，请核对字幕设置后重试。');
+            return false;
+          }
+          const { job: updated } = await api.updateJob(jobIdAtStart, {
+            recipe: next,
+            anchorStrategy: latest.anchorStrategy,
+            selectionContext: context,
+          });
+          if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
+            jobRef.current = updated;
+            onJobUpdatedRef.current(updated);
+          }
+          return true;
+        } catch (err) {
+          if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
+            onErrorRef.current(err instanceof Error ? err.message : String(err));
+          }
           return false;
+        } finally {
+          captionSaveCountRef.current = Math.max(0, captionSaveCountRef.current - 1);
+          pendingSaveCountRef.current = Math.max(0, pendingSaveCountRef.current - 1);
+          if (mountedRef.current) {
+            setSavingCaptions(captionSaveCountRef.current > 0);
+            if (pendingSaveCountRef.current === 0) {
+              setSaving(false);
+            }
+          }
         }
-      }
-      if (isDirtyRef.current || context !== selectionContext(jobRef.current)) {
-        onErrorRef.current('任务已更新，请核对字幕设置后重试。');
-        return false;
-      }
-      pendingSaveCountRef.current += 1;
-      setSavingCaptions(true);
-      setSaving(true);
-      try {
-        const { job: updated } = await api.updateJob(jobIdAtStart, {
-          recipe: next,
-          anchorStrategy: current.anchorStrategy,
-          selectionContext: context,
-        });
-        if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
-          jobRef.current = updated;
-          onJobUpdatedRef.current(updated);
-        }
-        return true;
-      } catch (err) {
-        if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
-          onErrorRef.current(err instanceof Error ? err.message : String(err));
-        }
-        return false;
-      } finally {
-        if (mountedRef.current) setSavingCaptions(false);
-        pendingSaveCountRef.current = Math.max(0, pendingSaveCountRef.current - 1);
-        if (mountedRef.current && pendingSaveCountRef.current === 0) {
-          setSaving(false);
-        }
-      }
-    });
+      });
     inFlightRef.current = run;
   };
 

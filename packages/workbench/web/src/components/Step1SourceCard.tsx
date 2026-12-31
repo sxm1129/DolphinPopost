@@ -204,19 +204,17 @@ export function Step1SourceCard({
         </div>
       )}
 
-      {!sourceEdit && (
-        <Step1LinkImportBox
-          jobId={job.id}
-          popostLink={config?.popostLink}
-          disabled={videoUploadDisabled}
-          onJobUpdated={onJobUpdated}
-          onBeforeVideoImport={onBeforeVideoImport}
-          onVideoImported={onVideoImported}
-          onBusyChange={onLinkBusyChange}
-          onApplyReferenceText={onApplyReferenceText}
-          onError={onError}
-        />
-      )}
+      <Step1LinkImportBox
+        jobId={job.id}
+        popostLink={config?.popostLink}
+        disabled={videoUploadDisabled}
+        onJobUpdated={onJobUpdated}
+        onBeforeVideoImport={onBeforeVideoImport}
+        onVideoImported={onVideoImported}
+        onBusyChange={onLinkBusyChange}
+        onApplyReferenceText={onApplyReferenceText}
+        onError={onError}
+      />
 
       {refVideo && (
         <>

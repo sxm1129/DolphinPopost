@@ -261,10 +261,10 @@ function deriveSingleCachedHybridVariant(params: {
 
   const id = `job-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`;
   const workDir = join(jobsDir, id);
-  mkdirSync(join(workDir, 'inputs'), { recursive: true });
-  mkdirSync(join(workDir, 'project/assets/hybrid'), { recursive: true });
   let createdJobId: string | null = null;
   try {
+    mkdirSync(join(workDir, 'inputs'), { recursive: true });
+    mkdirSync(join(workDir, 'project/assets/hybrid'), { recursive: true });
     const label = variant.label || `钩子 ${String.fromCharCode(65 + (variantIndex % 26))}`;
     const title = `${parentJob.title} · ${label}`.slice(0, maxTitleLen);
     const childRecipe: ReplicationRecipe = structuredClone(parentRecipe);

@@ -124,12 +124,14 @@ export function Step2ReviewPlan({
       .filter((a) => a.role === 'person_image' || a.role === 'layer_ref_image')
       .map((a) => a.id),
   );
-  const hasEditTargetImage =
-    hasPersonImage ||
-    (sourceEdit &&
-      (job.recipe && job.recipe.layers.length > 0
-        ? job.recipe.layers.every((l) => l.refAssetIds.some((id) => liveRefIds.has(id)))
-        : Boolean(job.assets?.some((a) => a.role === 'layer_ref_image'))));
+  const hasEditTargetImage = sourceEdit
+    ? job.recipe && job.recipe.layers.length > 0
+      ? job.recipe.layers.every((l) => l.refAssetIds.some((id) => liveRefIds.has(id))) ||
+        (job.recipe.layers.length === 1 &&
+          job.recipe.layers[0]!.refAssetIds.length === 0 &&
+          hasPersonImage)
+      : hasPersonImage || Boolean(job.assets?.some((a) => a.role === 'layer_ref_image'))
+    : hasPersonImage;
   const hasRefAudio = Boolean(job.assets?.some((a) => a.role === 'ref_audio'));
   const anchorAsset = job.assets?.find((a) => a.role === 'anchor_image');
   const anchorPreviewSrc = withCacheBuster(

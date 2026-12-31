@@ -258,7 +258,7 @@ export function Step1LinkImportBox({
         </span>
       </div>
       <span className="wb-muted" style={{ fontSize: 12 }}>
-        将通过本机 Popost CLI 调用 <strong>{popostLink?.baseOrigin || 'https://popost.ai'}</strong> 公开 OpenAPI 解析链接并下载参考素材（密钥不会暴露在界面、日志或任务文件中）。
+        将通过本机 Popost CLI 调用 <strong>{popostLink?.baseOrigin || 'https://popost.ai'}</strong> 公开 OpenAPI 解析链接并下载参考素材（密钥不会暴露在界面、日志或任务文件中）；仅在解析返回视频时才会替换现有原视频。
       </span>
       {!cliBuilt && (
         <div className="wb-alert-warn" role="status">
@@ -344,7 +344,7 @@ export function Step1LinkImportBox({
       )}
       {parseResult && !parseResult.hasVideo && (
         <div className="wb-alert-warn" role="status" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <span>{parseResult.warning || '该链接未返回视频文件，请拖入本地视频继续。'}</span>
+          <span>未改动当前已有视频与产物。{parseResult.warning || '该链接未返回视频文件，请拖入本地视频继续。'}</span>
           {parseResult.suggestedTopic && onApplyReferenceText && (
             <button
               type="button"

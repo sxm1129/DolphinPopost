@@ -32,6 +32,7 @@ export interface UseStep1UploadsOptions {
   uploadingRef: React.RefObject<string | null>;
   uploadingLayerIdRef: React.RefObject<string | null>;
   uploadingBgmRef: React.RefObject<boolean>;
+  uploadingCtaImageRef: React.RefObject<boolean>;
   savingRecipeRef: React.RefObject<boolean>;
   cloningRef: React.RefObject<boolean>;
   startingRef: React.RefObject<boolean>;
@@ -56,6 +57,7 @@ export function useStep1Uploads({
   uploadingRef,
   uploadingLayerIdRef,
   uploadingBgmRef,
+  uploadingCtaImageRef,
   savingRecipeRef,
   cloningRef,
   startingRef,
@@ -87,6 +89,7 @@ export function useStep1Uploads({
       isLockedRef.current ||
       uploadingLayerIdRef.current ||
       uploadingBgmRef.current ||
+      uploadingCtaImageRef.current ||
       cloningRef.current ||
       startingRef.current ||
       switchingModeRef.current
@@ -131,6 +134,7 @@ export function useStep1Uploads({
         isLockedRef.current ||
         uploadingLayerIdRef.current ||
         uploadingBgmRef.current ||
+        uploadingCtaImageRef.current ||
         cloningRef.current ||
         startingRef.current ||
         switchingModeRef.current
@@ -262,7 +266,8 @@ export function useStep1Uploads({
       switchingModeRef.current ||
       savingRecipeRef.current ||
       uploadingLayerIdRef.current ||
-      uploadingBgmRef.current
+      uploadingBgmRef.current ||
+      uploadingCtaImageRef.current
     ) {
       return;
     }
@@ -281,6 +286,7 @@ export function useStep1Uploads({
     savingRecipeRef,
     uploadingLayerIdRef,
     uploadingBgmRef,
+    uploadingCtaImageRef,
     jobIdRef,
   ]);
 

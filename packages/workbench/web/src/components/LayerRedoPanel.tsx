@@ -94,13 +94,13 @@ export function LayerRedoPanel({
       return targetLayer?.kind === 'person_head';
     }
     const group = hybridPlan?.windowGroups.find((g) => g.id === activeHybridUnit.id);
-    const activeIds = group
-      ? new Set(
-          group.shotIndices.flatMap((idx) => recipe.shotPolicies?.find((p) => p.shotIndex === idx)?.activeLayerIds ?? []),
-        )
-      : new Set<string>();
-    const effectiveLayers =
-      activeIds.size > 0 ? recipe.layers.filter((l) => activeIds.has(l.id)) : recipe.layers;
+    const effectiveLayerIds =
+      group && hybridPlan
+        ? new Set(resolveHybridWindowLayerIds(group, hybridPlan.entries, recipe.layers, job.plan?.layerTracks))
+        : null;
+    const effectiveLayers = effectiveLayerIds
+      ? recipe.layers.filter((l) => effectiveLayerIds.has(l.id))
+      : recipe.layers;
     return effectiveLayers.length > 0 && effectiveLayers.every((l) => l.kind === 'person_head');
   })();
   const modalLayerKey = isLayered && activeLayer ? `layer:${activeLayer.id}` : activeHybridUnit ? `hybrid:${activeHybridUnit.id}` : null;

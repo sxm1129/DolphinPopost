@@ -1,5 +1,5 @@
 import { execFile, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -530,6 +530,119 @@ describe('PR-C3 hook-variants: 1 master × N 0-3s hook A/B derivation', () => {
       hub.close();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('cleans up workDir when second mkdirSync fails inside deriveSingleCachedHybridVariant', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'wb-hook-mkdir-fail-'));
+    dirs.push(root);
+    const jobsDir = join(root, 'jobs');
+    const parentWorkDir = join(root, 'parent');
+    mkdirSync(jobsDir, { recursive: true });
+    mkdirSync(join(parentWorkDir, 'inputs'), { recursive: true });
+
+    const db = new WorkbenchDb(':memory:');
+    dbs.push(db);
+    const configStore = new ConfigStore({ workbenchHome: join(root, 'wb'), env: { HOME: root, POPOST_FFMPEG: 'no-ffmpeg-test' } });
+    const config = configStore.getResolved();
+
+    const recipe = createRecipeForPreset('product_swap');
+    recipe.shotPolicies = [
+      { shotIndex: 0, policy: 'local_edit' },
+      { shotIndex: 1, policy: 'keep_original' },
+      { shotIndex: 2, policy: 'local_edit' },
+    ];
+    const parent = db.createJob({
+      id: 'parent-mkdir-fail',
+      title: '母版',
+      topic: 'topic',
+      voiceMode: 'native_host',
+      autoRun: false,
+      trimStartSec: 0,
+      trimEndSec: 14,
+      anchorStrategy: 'source_edit',
+      editTarget: 'object',
+      recipe,
+      refAudioText: '',
+      models: { llm: 'm-llm', image: 'm-img', video: 'm-vid', videoResolution: '720P', tts: 'm-tts' },
+      workDir: parentWorkDir,
+    });
+    const clipAbs = join(parentWorkDir, 'inputs/ref-clip.mp4');
+    const imgAbs = join(parentWorkDir, 'inputs/person_image.png');
+    writeFileSync(clipAbs, 'fake-clip');
+    writeFileSync(imgAbs, 'fake-img');
+    db.upsertAsset({
+      id: 'pm-ref-clip',
+      jobId: parent.id,
+      role: 'ref_clip',
+      filename: 'ref-clip.mp4',
+      relPath: 'inputs/ref-clip.mp4',
+      mime: 'video/mp4',
+      sizeBytes: 9,
+    });
+    const imgAsset = db.upsertAsset({
+      id: 'pm-img',
+      jobId: parent.id,
+      role: 'person_image',
+      filename: 'product.png',
+      relPath: 'inputs/person_image.png',
+      mime: 'image/png',
+      sizeBytes: 8,
+    });
+    recipe.layers[0]!.refAssetIds = [imgAsset.id];
+    db.updateJob(parent.id, { refVideoDurationSec: 14, recipe });
+    const parentHydrated = db.getJob(parent.id)!;
+    const plan: JobPlan = {
+      planVersion: 'v-mkdir-1',
+      referenceDurationSec: 14,
+      shotCount: 3,
+      hasSplitScreen: false,
+      anchorPrompt: '',
+      aspect: '16:9',
+      canvasWidth: 320,
+      canvasHeight: 180,
+      editInputKey: editInputKey(parentHydrated),
+      editShotSpans: [
+        { shotIndex: 0, fromSec: 0, toSec: 3 },
+        { shotIndex: 1, fromSec: 3, toSec: 9 },
+        { shotIndex: 2, fromSec: 9, toSec: 14 },
+      ],
+      beats: [],
+      shots: [{ id: 'source-edit', kind: 'host_talk', seconds: 14, aspect: '16:9', prompt: 'edit' }],
+    };
+    db.updateJob(parent.id, { plan, status: 'completed', stage: 'done' });
+    const beforeCount = db.listJobs(50, 0).length;
+
+    vi.resetModules();
+    vi.doMock('node:fs', async () => {
+      const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
+      return {
+        ...actual,
+        mkdirSync: ((target: Parameters<typeof actual.mkdirSync>[0], options?: Parameters<typeof actual.mkdirSync>[1]) => {
+          if (String(target).endsWith(join('project', 'assets', 'hybrid'))) {
+            throw Object.assign(new Error('simulated mkdir EACCES'), { code: 'EACCES' });
+          }
+          return actual.mkdirSync(target, options);
+        }) as typeof actual.mkdirSync,
+      };
+    });
+    try {
+      const { deriveHookVariants: deriveWithMock } = await import('../hook-variants.ts');
+      expect(() =>
+        deriveWithMock({
+          parentJob: db.getJob(parent.id)!,
+          db,
+          jobsDir,
+          config,
+          lockTailMode: 'cached_hybrid',
+          variants: [{ label: 'A', hookPrompt: '开场 A' }],
+        }),
+      ).toThrow(/simulated mkdir EACCES/);
+      expect(readdirSync(jobsDir)).toEqual([]);
+      expect(db.listJobs(50, 0)).toHaveLength(beforeCount);
+    } finally {
+      vi.doUnmock('node:fs');
+      vi.resetModules();
     }
   });
 });
