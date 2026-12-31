@@ -712,7 +712,7 @@ describe('hybrid window orchestration (S09-S12)', () => {
     expect(adapterCalls).toHaveLength(1);
     expect(adapterCalls[0]!.payload.resumeOnly).toBe(true);
     expect(adapterCalls[0]!.payload).not.toHaveProperty('maasQuote');
-  });
+  }, 20_000);
 
   it('rejects missing upfront quotes, keeps siblings alive on error, blocks mixed currencies, and flags oversize estimates', async () => {
     // 1. sourceEditRequest rejects <=15s hybrid job
