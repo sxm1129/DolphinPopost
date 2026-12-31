@@ -29,7 +29,7 @@ const SAFE_CSS_DATA_URL =
   /^data:(?:image\/(?:png|jpeg|jpg|gif|webp)|font\/(?:woff2?|ttf|otf|eot)|application\/(?:font-woff2?|x-font-(?:ttf|otf|woff)|vnd\.ms-fontobject));/i;
 const EXTERNAL_URL = /^(https?:)?\/\//i;
 const ACTIVE_ATTRS = new Set(['srcdoc', 'formaction', 'action']);
-const URL_ATTRS = new Set(['src', 'href', 'xlink:href', 'poster']);
+const URL_ATTRS = new Set(['src', 'href', 'xlink:href', 'poster', 'background']);
 
 const normalizeUrl = (raw: string): string => raw.replace(/[\u0000-\u0020\u007f]+/g, '');
 const isUnsafeUrl = (raw: string): boolean => {
@@ -88,7 +88,7 @@ const stripCssComments = (css: string): string => {
       continue;
     }
     if (quote) {
-      if (ch === quote) quote = '';
+      if (ch === quote || ch === '\n' || ch === '\r' || ch === '\f') quote = '';
       out += ch;
       continue;
     }
@@ -117,6 +117,7 @@ const readCssString = (css: string, start: number): { raw: string; end: number }
       i += css[i + 1] === '\r' && css[i + 2] === '\n' ? 3 : 2;
       continue;
     }
+    if (ch === '\n' || ch === '\r' || ch === '\f') return { raw: css.slice(start + 1, i), end: i };
     if (ch === quote) return { raw: css.slice(start + 1, i), end: i + 1 };
     i++;
   }
@@ -243,8 +244,18 @@ const splitTopLevelCommas = (input: string): string[] => {
   return parts;
 };
 
-const cleanImageSet = (fn: string, rawFn: string, css: string, start: number, openParen: number): { text: string; end: number } => {
+const MAX_CSS_FUNC_DEPTH = 32;
+
+const cleanImageSet = (
+  fn: string,
+  rawFn: string,
+  css: string,
+  start: number,
+  openParen: number,
+  nestDepth = 0,
+): { text: string; end: number } => {
   const end = findMatchingParen(css, openParen);
+  if (nestDepth >= MAX_CSS_FUNC_DEPTH) return { text: '', end };
   const closeIdx = end > openParen + 1 && css[end - 1] === ')' ? end - 1 : end;
   const inner = css.slice(openParen + 1, closeIdx);
   const kept: string[] = [];
@@ -261,7 +272,7 @@ const cleanImageSet = (fn: string, rawFn: string, css: string, start: number, op
       const ch = trimmed[i]!;
       if (ch === '"' || ch === "'") {
         const str = readCssString(trimmed, i);
-        if (depth === 0 && isUnsafeCssUrl(decodeCssEscapes(str.raw))) {
+        if (isUnsafeCssUrl(decodeCssEscapes(str.raw))) {
           dropOption = true;
           break;
         }
@@ -293,7 +304,7 @@ const cleanImageSet = (fn: string, rawFn: string, css: string, start: number, op
             continue;
           }
           if (lower === 'image-set' || lower === '-webkit-image-set') {
-            const nested = cleanImageSet(lower, ident.value, trimmed, i, ident.end);
+            const nested = cleanImageSet(lower, ident.value, trimmed, i, ident.end, nestDepth + 1);
             if (!nested.text && depth === 0) {
               dropOption = true;
               break;
@@ -453,9 +464,14 @@ const attributes = (attribs: Record<string, string>): string => {
   for (const [name, raw] of Object.entries(attribs)) {
     const lower = name.toLowerCase();
     if (lower.startsWith('on') || ACTIVE_ATTRS.has(lower)) continue;
-    if (lower === 'srcset') {
+    if (lower === 'srcset' || lower === 'imagesrcset') {
       const cleaned = cleanSrcset(raw);
       if (cleaned) out += ` ${name}="${escapeAttr(cleaned)}"`;
+      continue;
+    }
+    if (lower === 'ping') {
+      const kept = raw.split(/[\t\n\f\r ]+/).filter((part) => part && !isUnsafeUrl(part));
+      if (kept.length) out += ` ${name}="${escapeAttr(kept.join(' '))}"`;
       continue;
     }
     const isUrl = URL_ATTRS.has(lower);
@@ -479,13 +495,29 @@ interface SanitizeOptions {
   readonly nonce?: string | null;
 }
 
+const SVG_HTML_INTEGRATION = new Set(['foreignobject', 'desc', 'title']);
+const MATH_TEXT_INTEGRATION = new Set(['mi', 'mo', 'mn', 'ms', 'mtext']);
+
+const isMathHtmlIntegration = (lower: string, attribs: Record<string, string>): boolean => {
+  if (MATH_TEXT_INTEGRATION.has(lower)) return true;
+  if (lower !== 'annotation-xml') return false;
+  const encoding = Object.entries(attribs).find(([k]) => k.toLowerCase() === 'encoding')?.[1]?.toLowerCase();
+  return encoding === 'text/html' || encoding === 'application/xhtml+xml';
+};
+
 const sanitizeWithBase = (html: string, options: SanitizeOptions, injectBase: string | null): string => {
   const nonce = options.nonce ?? null;
   const out: string[] = [];
+  const foreignStack: Array<{ tag: string; kind: 'svg' | 'math' | 'html' }> = [];
   let skipping = 0;
   let trustedScript = false;
   let style: string[] | null = null;
   let baseInserted = false;
+
+  const inForeign = (): boolean => {
+    const top = foreignStack[foreignStack.length - 1];
+    return top !== undefined && top.kind !== 'html';
+  };
 
   const open = (name: string, attribs: Record<string, string>) => {
     if (name === 'script' && nonce && !skipping && attribs.nonce === nonce && !('src' in attribs)) {
@@ -504,6 +536,13 @@ const sanitizeWithBase = (html: string, options: SanitizeOptions, injectBase: st
       out.push(`<style${styleAttributes(attribs)}>`);
       return;
     }
+    if (!style) {
+      const lower = name.toLowerCase();
+      const top = foreignStack[foreignStack.length - 1];
+      if (lower === 'svg' || lower === 'math') foreignStack.push({ tag: lower, kind: lower });
+      else if (top?.kind === 'svg' && SVG_HTML_INTEGRATION.has(lower)) foreignStack.push({ tag: lower, kind: 'html' });
+      else if (top?.kind === 'math' && isMathHtmlIntegration(lower, attribs)) foreignStack.push({ tag: lower, kind: 'html' });
+    }
     out.push(`<${name}${attributes(attribs)}${VOID.has(name) ? '/>' : '>'}`);
     if (injectBase && !baseInserted && name === 'head') {
       baseInserted = true;
@@ -518,9 +557,16 @@ const sanitizeWithBase = (html: string, options: SanitizeOptions, injectBase: st
     } else if (BLOCKED.has(name)) skipping = Math.max(0, skipping - 1);
     else if (skipping || VOID.has(name)) return;
     else if (name === 'style') {
-      out.push(cleanCss((style ?? []).join('')), '</style>');
+      const cleaned = cleanCss((style ?? []).join(''));
+      out.push(inForeign() ? escapeText(cleaned) : cleaned.replace(/<\/(?=style(?=[\s/>]|$))/gi, '<\\/'), '</style>');
       style = null;
-    } else out.push(`</${name}>`);
+    } else {
+      if (!style) {
+        const lower = name.toLowerCase();
+        if (foreignStack.length > 0 && foreignStack[foreignStack.length - 1]!.tag === lower) foreignStack.pop();
+      }
+      out.push(`</${name}>`);
+    }
   };
 
   const text = (data: string) => {

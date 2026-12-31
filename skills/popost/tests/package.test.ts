@@ -197,6 +197,36 @@ describe('unpack', () => {
     await refuses({ 'a.txt': encode('x') }, 'invalid project archive');
   });
 
+  it('rejects non-UTF-8 symbolic link names matching fflate ISO-8859-1 byte decoding', async () => {
+    const rawName = new Uint8Array([0x80, 0x61]);
+    const zip = zipSync({ 'social-studio-project.json': encode('{}'), ab: encode('target') }).slice();
+    const view = new DataView(zip.buffer);
+    let localPatched = 0;
+    let cdPatched = 0;
+    for (let o = 0; o + 30 < zip.length; o++) {
+      if (view.getUint32(o, true) === 0x04034b50) {
+        const len = view.getUint16(o + 26, true);
+        if (len === 2 && zip[o + 30] === 0x61 && zip[o + 31] === 0x62) {
+          view.setUint16(o + 6, view.getUint16(o + 6, true) & ~0x800, true);
+          zip.set(rawName, o + 30);
+          localPatched += 1;
+        }
+      } else if (o + 46 < zip.length && view.getUint32(o, true) === 0x02014b50) {
+        const len = view.getUint16(o + 28, true);
+        if (len === 2 && zip[o + 46] === 0x61 && zip[o + 47] === 0x62) {
+          view.setUint16(o + 8, view.getUint16(o + 8, true) & ~0x800, true);
+          zip.set(rawName, o + 46);
+          view.setUint32(o + 38, 0o120777 << 16, true);
+          cdPatched += 1;
+        }
+      }
+    }
+    expect([localPatched, cdPatched]).toEqual([1, 1]);
+    expect(symlinkNames(zip)).toEqual(new Set(['\u0080a']));
+    expect(() => assertSafeArchive(zip, 'social-studio-project.json')).toThrow('unsafe archive path');
+    await refuses(zip, 'unsafe archive path');
+  });
+
   it('removes what it unpacked when the project inside is not valid', async () => {
     const rt = await newRuntime();
     const project = await newProject(rt);

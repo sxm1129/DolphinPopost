@@ -654,4 +654,96 @@ describe('account scoping and project switch races', () => {
     expect(await service.push({})).toMatchObject({ ok: true, mode: 'keyed', state: 'saved', dirty: false });
     service.dispose();
   });
+
+  it('drops queued force push when credentials switch before it runs, while preserving single-account queued pushes', async () => {
+    const keyA = 'pat_queue_a_' + '1'.repeat(32);
+    const keyB = 'pat_queue_b_' + '2'.repeat(32);
+    const makeHarness = async () => {
+      let active = { key: keyA, scope: 'cred-a' };
+      const syncAuths: string[] = [];
+      let syncStarted!: () => void;
+      let releaseSync!: () => void;
+      let pauseFirst = true;
+      const firstStarted = new Promise<void>((resolve) => (syncStarted = resolve));
+      const firstGate = new Promise<void>((resolve) => (releaseSync = resolve));
+      const scene = await cloudScene({
+        env: { POPOST_API_KEY: keyA },
+        fetchHandler: (stub) => async (request) => {
+          if (!new URL(request.url).pathname.endsWith('/projects/sync')) return stub.fetch(request);
+          syncAuths.push(request.headers.get('authorization') ?? '');
+          if (pauseFirst) {
+            pauseFirst = false;
+            syncStarted();
+            await firstGate;
+          }
+          return stub.fetch(request);
+        },
+      });
+      scene.stub.me = { user: { id: 'user-a' }, cloudSync: { enabled: true } };
+      const rt = {
+        ...scene.rt,
+        refreshAccount: () => ({ env: { ...scene.rt.env, POPOST_API_KEY: active.key }, credentialScope: active.scope }),
+      };
+      const service = new CloudService(rt, () => scene.project.root, { session: scene.session });
+      return {
+        scene,
+        service,
+        syncAuths,
+        firstStarted,
+        releaseSync,
+        setActive: (next: { key: string; scope: string }, userId: string) => {
+          active = next;
+          scene.stub.me = { user: { id: userId }, cloudSync: { enabled: true } };
+        },
+      };
+    };
+
+    // Case 1: switch A -> B while #2 is queued (without calling status() first).
+    const h1 = await makeHarness();
+    const p1 = h1.service.push({});
+    await h1.firstStarted;
+    const p2 = h1.service.push({ force: true });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    h1.setActive({ key: keyB, scope: 'cred-b' }, 'user-b');
+    h1.releaseSync();
+    await p1;
+    const res2 = await p2;
+    expect(h1.syncAuths).toEqual([`Bearer ${keyA}`]);
+    expect(res2).toMatchObject({ ok: true, mode: 'keyed', state: 'idle', dirty: true });
+    expect(res2).not.toHaveProperty('deckId');
+    expect(res2).not.toHaveProperty('error');
+    h1.service.dispose();
+
+    // Case 2: switch A -> B -> A with status() during B while #2 is queued (credEpoch guard).
+    const h2 = await makeHarness();
+    const q1 = h2.service.push({});
+    await h2.firstStarted;
+    const q2 = h2.service.push({ force: true });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    h2.setActive({ key: keyB, scope: 'cred-b' }, 'user-b');
+    expect(await h2.service.status()).toMatchObject({ ok: true, mode: 'keyed', state: 'idle', dirty: true });
+    h2.setActive({ key: keyA, scope: 'cred-a' }, 'user-a');
+    expect(await h2.service.status()).toMatchObject({ ok: true, mode: 'keyed', state: 'idle', dirty: true });
+    h2.releaseSync();
+    await q1;
+    const resQ2 = await q2;
+    // q1 persisted Account A's synced cloud record before returning; only one sync proves q2 was dropped.
+    expect(h2.syncAuths).toEqual([`Bearer ${keyA}`]);
+    expect(resQ2).toMatchObject({ ok: true, mode: 'keyed', state: 'saved', dirty: false });
+    expect(resQ2).not.toHaveProperty('error');
+    h2.service.dispose();
+
+    // Case 3: normal single-account queued force push still succeeds.
+    const h3 = await makeHarness();
+    const s1 = h3.service.push({});
+    await h3.firstStarted;
+    const s2 = h3.service.push({ force: true });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    h3.releaseSync();
+    await s1;
+    const resS2 = await s2;
+    expect(h3.syncAuths).toEqual([`Bearer ${keyA}`, `Bearer ${keyA}`]);
+    expect(resS2).toMatchObject({ ok: true, mode: 'keyed', state: 'saved', dirty: false, deckId: 'deck-1' });
+    h3.service.dispose();
+  });
 });

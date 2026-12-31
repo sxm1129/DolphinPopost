@@ -245,6 +245,12 @@ describe('the words that started the task', () => {
     expect(extractRequest(ag, 'antigravity-jsonl')).toBe('middle request');
   });
 
+  it('drops user_query blocks inside unclosed or partially closed summary tags while keeping closed summary replies', () => {
+    expect(extractRequest(jsonl(wbUser('<cb_summary>Earlier: <user_query>old secret ask</user_query> ...truncated')), 'workbuddy-jsonl')).toBeUndefined();
+    expect(extractRequest(jsonl(wbUser('<cb_summary>outer <cb_summary>quoted</cb_summary> <user_query>leaked</user_query>')), 'workbuddy-jsonl')).toBeUndefined();
+    expect(extractRequest(jsonl(wbUser('<cb_summary>Earlier summary</cb_summary><user_query>new ask</user_query>')), 'workbuddy-jsonl')).toBe('new ask');
+  });
+
   it('are read from plain chat messages of a named file', () => {
     expect(extractRequest(chat, 'jsonl')).toBe('cut this clip');
   });

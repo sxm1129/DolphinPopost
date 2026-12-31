@@ -94,7 +94,7 @@ const decodeCssEscapes = (input: string): string =>
 const escapeCssDoubleQuoted = (value: string): string =>
   value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '\\d ').replace(/\n/g, '\\a ').replace(/\f/g, '\\c ');
 
-const stripCommentsMapped = (css: string): { text: string; map: number[] } => {
+const stripCommentsMapped = (css: string, replaceCommentWithSpace: boolean): { text: string; map: number[] } => {
   let text = '';
   const map: number[] = [];
   let quote = '';
@@ -113,7 +113,7 @@ const stripCommentsMapped = (css: string): { text: string; map: number[] } => {
       continue;
     }
     if (quote) {
-      if (ch === quote) quote = '';
+      if (ch === quote || ch === '\n' || ch === '\r' || ch === '\f') quote = '';
       text += ch;
       map.push(i);
       continue;
@@ -127,6 +127,10 @@ const stripCommentsMapped = (css: string): { text: string; map: number[] } => {
     if (ch === '/' && css[i + 1] === '*') {
       const end = css.indexOf('*/', i + 2);
       if (end === -1) break;
+      if (replaceCommentWithSpace) {
+        text += ' ';
+        map.push(i);
+      }
       i = end + 1;
       continue;
     }
@@ -146,6 +150,7 @@ const readCssString = (css: string, start: number): { raw: string; end: number }
       continue;
     }
     if (ch === quote) return { raw: css.slice(start + 1, i), end: i + 1 };
+    if (ch === '\n' || ch === '\r' || ch === '\f') return { raw: css.slice(start + 1, i), end: i };
     i++;
   }
   return { raw: css.slice(start + 1), end: css.length };
@@ -222,7 +227,25 @@ const parseUrlCall = (css: string, openParen: number): { rawInner: string; end: 
   return { rawInner: css.slice(i), end: css.length };
 };
 
-const rewriteCssImageSet = (fn: string, css: string, openParen: number, base: string, origin: string): { text: string; end: number } => {
+const MAX_CSS_FUNC_DEPTH = 32;
+const URL_SCHEME_OR_PROTOCOL_RELATIVE = /^(?:[a-z][a-z0-9+.-]*:|[/\\]{2})/i;
+
+const inspectImageSetQuotedFallback = (raw: string, base: string, origin: string): void => {
+  const normalized = decodeCssEscapes(raw).replace(/[\u0000-\u0020\u007f]+/g, '');
+  if (URL_SCHEME_OR_PROTOCOL_RELATIVE.test(normalized)) {
+    relative(normalized, base, origin);
+  }
+};
+
+const rewriteCssImageSet = (
+  fn: string,
+  css: string,
+  openParen: number,
+  base: string,
+  origin: string,
+  nestingDepth = 0,
+): { text: string; end: number } => {
+  if (nestingDepth >= MAX_CSS_FUNC_DEPTH) throw new Error('CSS 嵌套层级过深。');
   const end = findMatchingParen(css, openParen);
   const closeIdx = end > openParen + 1 && css[end - 1] === ')' ? end - 1 : end;
   const inner = css.slice(openParen + 1, closeIdx);
@@ -237,6 +260,7 @@ const rewriteCssImageSet = (fn: string, css: string, openParen: number, base: st
         const rewritten = relative(decodeCssEscapes(str.raw).trim(), base, origin);
         out += `"${escapeCssDoubleQuoted(rewritten)}"`;
       } else {
+        inspectImageSetQuotedFallback(str.raw, base, origin);
         out += inner.slice(i, str.end);
       }
       i = str.end;
@@ -259,7 +283,7 @@ const rewriteCssImageSet = (fn: string, css: string, openParen: number, base: st
           continue;
         }
         if (lower === 'image-set' || lower === '-webkit-image-set') {
-          const nested = rewriteCssImageSet(lower, inner, ident.end, base, origin);
+          const nested = rewriteCssImageSet(lower, inner, ident.end, base, origin, nestingDepth + 1);
           out += nested.text;
           i = nested.end;
           continue;
@@ -281,14 +305,14 @@ const rewriteCssImageSet = (fn: string, css: string, openParen: number, base: st
   return { text: `${fn}(${out}${closeIdx < end ? ')' : ''}`, end };
 };
 
-/** Rewrite every `url(...)`, `image-set(...)`, `-webkit-image-set(...)` and `@import "..."` of a CSS text with `relative()`. */
-export function cssURLs(css: string, base: string, origin: string): string {
-  const { text, map } = stripCommentsMapped(css);
+const scanCssURLs = (css: string, base: string, origin: string, replaceCommentWithSpace: boolean): string => {
+  const { text, map } = stripCommentsMapped(css, replaceCommentWithSpace);
   if (!text.length) return css;
   let out = '';
   let origCursor = 0;
   let i = 0;
   const emitReplacement = (start: number, end: number, replacement: string) => {
+    if (!replaceCommentWithSpace) return;
     const origStart = map[start]!;
     const origEnd = map[end - 1]! + 1;
     out += css.slice(origCursor, origStart) + replacement;
@@ -343,7 +367,15 @@ export function cssURLs(css: string, base: string, origin: string): string {
     }
     i++;
   }
-  return out + css.slice(origCursor);
+  return replaceCommentWithSpace ? out + css.slice(origCursor) : css;
+};
+
+/** Rewrite every `url(...)`, `image-set(...)`, `-webkit-image-set(...)` and `@import "..."` of a CSS text with `relative()`. */
+export function cssURLs(css: string, base: string, origin: string): string {
+  const rewritten = scanCssURLs(css, base, origin, true);
+  // Defense in depth: also reject external URLs hidden inside comment-split keywords (e.g. u/**/rl, @im/**/port, image-/**/set).
+  if (css.includes('/*')) scanCssURLs(css, base, origin, false);
+  return rewritten;
 }
 
 /* ------------------------------------------------------------------------------------------ */

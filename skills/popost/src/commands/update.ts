@@ -15,7 +15,7 @@ import { REFRESH_COMMAND, installKind, type InstallKind } from '../update/instal
 import { MANUAL_COMMAND, performUpdate, restartHint, skillFailedMessage, updatePlan, type GlobalInstall } from '../update/perform';
 import { safeText } from '../update/report';
 import { offer } from '../update/semver';
-import { lockHolder, othersRunning, ownsLock, readState, releaseLock, takeLock, updatePaths, writeState, type AttemptState, type CheckState, type LockState, type RunningState, type SettingsState, type UpdatePaths } from '../update/state';
+import { lockHolder, othersRunning, ownsLock, readState, releaseLock, takeLock, updatePaths, writeState, type AttemptState, type CheckState, type RunningState, type SettingsState, type UpdatePaths } from '../update/state';
 import { VERSION } from '../version';
 
 const OUTPUT = `output: {"ok": true, "previous", "version", "updated": true|false, "checked": "integrity+signature|integrity" (how the package was checked against the registry before it was installed), "install": what popost install --existing reported ({"installed": [{"agent", "skillDir", "status"}], "note" when no Skill copy was found}), "next"}
@@ -157,7 +157,7 @@ const background = async (rt: Runtime, paths: UpdatePaths | undefined, version: 
     // Another update is at work: a background one for the same version writes attempt.json itself, while popost update
     // typed by hand tells its user directly. Close this attempt without news only when no active background updater
     // for this version owns it, so it does not stay "started" and is not reported as unfinished.
-    const holder = await readState<LockState>(rt, paths.lock);
+    const holder = await lockHolder(rt, paths);
     if (!(holder?.mode === 'background' && holder.version === version)) {
       const started = await readState<AttemptState>(rt, paths.attempt);
       if (started?.version === version && started.status === 'started')

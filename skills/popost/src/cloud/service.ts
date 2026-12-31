@@ -166,9 +166,14 @@ export class CloudService {
   }
 
   /** The mode by the credential alone: the account's switch is not looked at. */
+  private credentialModeOf(runtime: Runtime): CloudMode {
+    if (this.options.enabled === false) return 'off';
+    return resolveCloudMode(runtime, true, this.options.loginOnly && !this.connectedHere);
+  }
+
   private credentialMode(): CloudMode {
     if (this.options.enabled === false) return 'off';
-    return resolveCloudMode(this.runtime, true, this.options.loginOnly && !this.connectedHere);
+    return this.credentialModeOf(this.runtime);
   }
 
   /** Synchronous: `paused` comes from the switch as last read (`refreshSwitch` reads it). */
@@ -455,22 +460,39 @@ export class CloudService {
     return mode === 'keyed' ? new PopostClient(runtime) : null;
   }
 
-  private async runPush(force: boolean, expected?: { readonly epoch: number; readonly root: string }): Promise<void> {
+  private async runPush(
+    force: boolean,
+    expected?: { readonly epoch: number; readonly root: string; readonly scope?: string; readonly credEpoch?: number },
+  ): Promise<void> {
     this.sync();
     const runEpoch = this.epoch;
     const runRoot = this.root;
     const isCurrentProject = (): boolean => this.epoch === runEpoch && this.rootOf() === runRoot;
+    const isExpectedCredential = (rt = this.runtime): boolean => {
+      if (!expected) return true;
+      if (expected.credEpoch !== undefined && this.credentialEpoch !== expected.credEpoch) return false;
+      if (expected.scope !== undefined) {
+        if (this.switchScope !== expected.scope) return false;
+        if (this.credentialModeOf(rt) !== 'keyed') return false;
+        const client = this.clientFor('keyed', rt);
+        if (!client || this.switchScopeOf(rt, client) !== expected.scope) return false;
+      }
+      return true;
+    };
     if (expected && (runEpoch !== expected.epoch || runRoot !== expected.root)) return;
-    if (this.credentialMode() === 'keyed') {
-      const checkRt = this.runtime;
+    const checkRt = this.runtime;
+    if (!isExpectedCredential(checkRt)) return;
+    if (this.credentialModeOf(checkRt) === 'keyed') {
       const checkClient = this.clientFor('keyed', checkRt);
       if (checkClient && (this.switchScopeOf(checkRt, checkClient) !== this.switchScope || this.switchAt === undefined)) {
         await this.refreshSwitch();
-        if (!isCurrentProject()) return;
+        if (!isCurrentProject() || !isExpectedCredential()) return;
       }
     }
-    const mode = this.mode();
-    const runtime = mode === 'off' ? this.rt : this.runtime;
+    const runtime = this.runtime;
+    if (!isExpectedCredential(runtime)) return;
+    const credMode = this.credentialModeOf(runtime);
+    const mode: CloudMode = credMode === 'keyed' && !this.switchOn ? 'paused' : credMode;
     if (mode === 'paused') {
       if (isCurrentProject()) {
         this.phase = 'idle';
@@ -478,7 +500,7 @@ export class CloudService {
       }
       return;
     }
-    const client = this.clientFor(mode, runtime);
+    const client = this.clientFor(mode, mode === 'off' ? this.rt : runtime);
     if (!client) {
       if (isCurrentProject()) {
         this.phase = 'failed';
@@ -488,6 +510,8 @@ export class CloudService {
     }
     const activeScope = this.syncCredential(runtime, client);
     const activeCredEpoch = this.credentialEpoch;
+    if (expected?.credEpoch !== undefined && activeCredEpoch !== expected.credEpoch) return;
+    if (expected?.scope !== undefined && activeScope !== expected.scope) return;
     const accountScope = this.accountScopeFor(runtime);
     const isCurrent = (): boolean => isCurrentProject() && this.switchScope === activeScope && this.credentialEpoch === activeCredEpoch;
     if (!isCurrent()) return;
@@ -534,13 +558,22 @@ export class CloudService {
     const pushEpoch = this.epoch;
     const pushRoot = this.root;
     if (options.lang) this.lang = options.lang;
-    await this.refreshSwitch();
+    const switchPromise = this.refreshSwitch();
+    const pushScope = this.switchScope;
+    const pushCredEpoch = this.credentialEpoch;
+    await switchPromise;
     if (this.epoch !== pushEpoch || this.rootOf() !== pushRoot) return this.status();
-    if (this.mode() === 'paused') return { ...(await this.status()), ok: false, error: this.pausedError() };
-    if (this.mode() === 'anonymous') return { ...(await this.status()), ok: false, error: loginRequired() };
+    if (this.credentialEpoch !== pushCredEpoch || this.switchScope !== pushScope) return this.status();
+    const pushRt = this.runtime;
+    const pushCredMode = this.credentialModeOf(pushRt);
+    const pushMode: CloudMode = pushCredMode === 'keyed' && !this.switchOn ? 'paused' : pushCredMode;
+    if (pushMode === 'paused') return { ...(await this.status()), ok: false, error: this.pausedError() };
+    if (pushMode === 'anonymous') return { ...(await this.status()), ok: false, error: loginRequired() };
+    const pushClient = this.clientFor(pushMode, pushRt);
+    if (pushClient && this.switchScopeOf(pushRt, pushClient) !== pushScope) return this.status();
     clearTimeout(this.timer);
     this.phase = 'uploading';
-    await this.enqueue(() => this.runPush(options.force === true, { epoch: pushEpoch, root: pushRoot }));
+    await this.enqueue(() => this.runPush(options.force === true, { epoch: pushEpoch, root: pushRoot, scope: pushScope, credEpoch: pushCredEpoch }));
     const status = await this.status();
     return status.mode === 'paused' ? { ...status, ok: false, error: this.pausedError() } : status;
   }

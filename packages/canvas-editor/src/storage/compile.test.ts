@@ -65,6 +65,55 @@ describe('url rewriting', () => {
     expect(cssURLs('a{b:url(../img/my\\ photo.png)}', base, ORIGIN)).toBe('a{b:url("../img/my%20photo.png")}');
     expect(() => cssURLs('a{b:url(https://evil.test/a\\)b.png)}', base, ORIGIN)).toThrow(extErr);
   });
+
+  it('[Batch 10a] handles comment token separation, bad-string newlines, deep image-set nesting, and nested var() fallbacks', () => {
+    const extErr = '本地工程不能依赖站外资源，请先导入图片和字体。';
+
+    // P1-4: comment separates adjacent tokens instead of merging them into an unrecognized identifier.
+    expect(() => cssURLs('a{b:red/**/url("https://evil.test/x.png")}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('a{b:#fff/**/url("https://evil.test/x.png")}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('a{b:0/**/url("https://evil.test/x.png")}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('a{b:10px/**/url("https://evil.test/x.png")}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('a{b:red/**/image-set("https://evil.test/x.png" 1x)}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('@import/**/url("https://evil.test/a.css");', base, ORIGIN)).toThrow(extErr);
+    expect(cssURLs('a{b:red/**/url("img/a.png")}', base, ORIGIN)).toBe('a{b:red/**/url("../pages/img/a.png")}');
+    // Zero-gap defense in depth still catches comment-split keywords.
+    expect(() => cssURLs('a{b:u/**/rl("https://evil.test/x.png")}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('@im/**/port "https://evil.test/a.css";', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('a{b:image-/**/set("https://evil.test/x.png" 1x)}', base, ORIGIN)).toThrow(extErr);
+
+    // P1-3: unescaped newlines terminate bad strings while escaped continuations keep strings open.
+    for (const nl of ['\n', '\r', '\f']) {
+      expect(() => cssURLs(`a{content:"unclosed${nl}background:url("https://evil.test/x.png")}`, base, ORIGIN)).toThrow(extErr);
+      expect(() => cssURLs(`a{content:"unclosed\\\\${nl}background:url("https://evil.test/x.png")}`, base, ORIGIN)).toThrow(extErr);
+      expect(() => cssURLs(`a{content:"unclosed${nl}/*c*/background:url("https://evil.test/x.png")}`, base, ORIGIN)).toThrow(extErr);
+      const continued = `a{content:"open\\${nl}url(https://evil.test/x.png)"}`;
+      expect(cssURLs(continued, base, ORIGIN)).toBe(continued);
+    }
+
+    // P2-1: deeply nested image-set() rejects cleanly without throwing RangeError.
+    const deep = 'image-set('.repeat(5000) + '"img/a.png" 1x' + ')'.repeat(5000);
+    expect(() => cssURLs(`a{b:${deep}}`, base, ORIGIN)).toThrow('CSS 嵌套层级过深。');
+    try {
+      cssURLs(`a{b:${deep}}`, base, ORIGIN);
+    } catch (error) {
+      expect(error).not.toBeInstanceOf(RangeError);
+    }
+
+    // P2-2: quoted fallback strings inside var() inside image-set() are checked while type() and non-URL strings stay untouched.
+    expect(() => cssURLs('a{b:image-set(var(--x, "https://evil.test/x.png") 1x)}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('a{b:image-set(var(--x, "javascript:alert(1)") 1x)}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('a{b:image-set(var(--x, "  \\68 ttps://evil.test/x.png") 1x)}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('a{b:image-set(var(--x, "java\\09 script:alert(1)") 1x)}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('a{b:image-set(var(--x, "//evil.test/x.png") 1x)}', base, ORIGIN)).toThrow(extErr);
+    expect(() => cssURLs('a{b:image-set(var(--x, "\\\\\\\\evil.test/x.png") 1x)}', base, ORIGIN)).toThrow(extErr);
+    expect(cssURLs('a{b:image-set("img/c.png" type("image/png") 3x, var(--y, "fallback") 1x)}', base, ORIGIN)).toBe(
+      'a{b:image-set("../pages/img/c.png" type("image/png") 3x, var(--y, "fallback") 1x)}',
+    );
+    expect(cssURLs('a{b:image-set(var(--x, "\\\\68 ttps://evil.test/x") 1x)}', base, ORIGIN)).toBe(
+      'a{b:image-set(var(--x, "\\\\68 ttps://evil.test/x") 1x)}',
+    );
+  });
 });
 
 describe('selectorList', () => {

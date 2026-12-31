@@ -360,6 +360,26 @@ describe('the background update', () => {
     expect(await m.state('attempt.json')).toEqual(before);
   });
 
+  it('closes attempt.json when takeLock fails and the background lock is dead or stale', async () => {
+    const m = await knowing(NEWER_PATCH);
+    await m.cli(...ANY);
+    expect(await m.state('attempt.json')).toMatchObject({ version: NEWER_PATCH, status: 'started' });
+    await m.putState('update.lock', { pid: 99999, at: new Date(m.clock.now - HOUR).toISOString(), mode: 'background', version: NEWER_PATCH });
+    const origCreate = m.rt.install!.createExclusive.bind(m.rt.install);
+    m.rt.install!.createExclusive = async () => {
+      throw new Error('EACCES');
+    };
+    try {
+      const r = await m.cli(...m.spawned[0]!.argv.slice(2));
+      expect(r.code).toBe(0);
+      expect(JSON.parse(r.stdout)).toMatchObject({ ok: false, from: VERSION, to: NEWER_PATCH, status: 'skipped' });
+      expect(m.programs.calls).toEqual([]);
+      expect(await m.state('attempt.json')).toMatchObject({ version: NEWER_PATCH, status: 'failed', reported: true, reason: 'another popost update was running' });
+    } finally {
+      m.rt.install!.createExclusive = origCreate;
+    }
+  });
+
   it('needs --to with --background', async () => {
     const m = machine();
     expect((await m.cli('update', '--background')).code).toBe(2);

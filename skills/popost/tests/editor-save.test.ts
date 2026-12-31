@@ -104,6 +104,86 @@ describe('sanitizeHtml', () => {
     const unclosed = sanitizeHtml('<div><form><input name="a"><p>inside</p></div><p>after</p>');
     expect(unclosed).toBe('<div></div><p>after</p>');
   });
+
+  it('[Batch 10a] blocks style-tag breakout, foreign SVG/MathML style CDATA XSS, bad-string newlines, deep image-set DoS, nested var() quoted URLs, and missing URL attrs', () => {
+    // P1-1: comment removal must not create a live </style> breakout while comment obfuscation stays stripped.
+    const breakout = sanitizeHtml('<style>x{}</s/**/tyle><script>alert(1)</script></style>');
+    expect(breakout).toBe('<style>x{}<\\/style><script>alert(1)</script></style>');
+    const breakoutVariants = sanitizeHtml('<style>x{}</s/**/TYLE/><script>1</script></s/**/tyle\t><script>2</script></style>');
+    expect(breakoutVariants.slice('<style>'.length, -'</style>'.length)).not.toMatch(/<\/style(?=[/>\s]|$)/i);
+    expect(breakoutVariants).toBe('<style>x{}<\\/sTYLE/><script>1</script><\\/style\t><script>2</script></style>');
+    expect(cleanCss('.a{background:u/**/rl("https://evil.test/x");b:vb/**/script:alert(1)} @im/**/port "x.css"; .ok{color:red}')).toBe(
+      '.a{background:;b:}  .ok{color:red}',
+    );
+
+    // P1-2: escape <, >, & inside foreign <svg>/<math> <style>, preserving HTML5/XML semantics and integration points.
+    const svgCdata = sanitizeHtml('<svg><style><![CDATA[<img src=x onerror=alert(1)>]]></style></svg>');
+    expect(svgCdata).toBe('<svg><style>&lt;img src=x onerror=alert(1)&gt;</style></svg>');
+    expect(svgCdata).not.toMatch(/<(?:img|script)\b/i);
+    const svgScriptCdata = sanitizeHtml('<svg><style><![CDATA[</style><script>alert(1)</script>]]></style></svg>');
+    expect(svgScriptCdata).toBe('<svg><style>&lt;/style&gt;&lt;script&gt;alert(1)&lt;/script&gt;</style></svg>');
+    const mathCdata = sanitizeHtml('<math><style><![CDATA[<img src=x onerror=alert(1)>]]></style></math>');
+    expect(mathCdata).toBe('<math><style>&lt;img src=x onerror=alert(1)&gt;</style></math>');
+    const svgMedia = sanitizeHtml('<svg><style><![CDATA[@media (width < 600px){.a{content:"a & b > c"}}]]></style></svg>');
+    expect(svgMedia).toBe('<svg><style>@media (width &lt; 600px){.a{content:"a &amp; b &gt; c"}}</style></svg>');
+    // Self-closing <svg/> pops immediately so following HTML <style> is not escaped as foreign XML.
+    expect(sanitizeHtml('<svg/><style>@media (width < 600px){.a{color:red}}</style>')).toBe(
+      '<svg></svg><style>@media (width < 600px){.a{color:red}}</style>',
+    );
+    // HTML integration point (<foreignObject>) switches back to rawtext HTML <style>, while nested <svg> re-enters foreign mode.
+    expect(sanitizeHtml('<svg><foreignObject><style>@media (width < 600px){}</s/**/tyle><script>1</script></style></foreignObject></svg>')).toBe(
+      '<svg><foreignObject><style>@media (width < 600px){}<\\/style><script>1</script></style></foreignObject></svg>',
+    );
+    expect(sanitizeHtml('<svg><foreignObject><svg><style><![CDATA[<img src=x onerror=alert(1)>]]></style></svg></foreignObject><style><![CDATA[<script>1</script>]]></style></svg>')).toBe(
+      '<svg><foreignObject><svg><style>&lt;img src=x onerror=alert(1)&gt;</style></svg></foreignObject><style>&lt;script&gt;1&lt;/script&gt;</style></svg>',
+    );
+    // <annotation-xml> without HTML/XHTML encoding stays foreign; with text/html it is an HTML integration point.
+    expect(sanitizeHtml('<math><annotation-xml><style>@media (width < 600px){}</style></annotation-xml></math>')).toBe(
+      '<math><annotation-xml><style>@media (width &lt; 600px){}</style></annotation-xml></math>',
+    );
+    expect(sanitizeHtml('<math><annotation-xml encoding="text/html"><style>@media (width < 600px){}</style></annotation-xml></math>')).toBe(
+      '<math><annotation-xml encoding="text/html"><style>@media (width < 600px){}</style></annotation-xml></math>',
+    );
+
+    // P1-3: unescaped \n, \r, \f terminate CSS strings (while backslash-newline continuations stay inside strings).
+    expect(cleanCss('.a{content:"x\n;background:u/**/rl("https://evil.test/x");}')).toBe('.a{content:"x\n;background:;}');
+    expect(cleanCss('.a{content:"x\r;background:u/**/rl(https://evil.test/x);}')).toBe('.a{content:"x\r;background:;}');
+    expect(cleanCss('.a{content:"x\f;background:u/**/rl(https://evil.test/x);}')).toBe('.a{content:"x\f;background:;}');
+    expect(cleanCss('.a{content:"line1\\\nline2/*kept*/";color:red}')).toBe('.a{content:"line1\\\nline2/*kept*/";color:red}');
+
+    // P2-1: deeply nested image-set() drops cleanly without throwing RangeError.
+    const deep = `.a{background:${'image-set('.repeat(5000)}"../a.png"${')'.repeat(5000)}}`;
+    expect(() => cleanCss(deep)).not.toThrow();
+    expect(cleanCss(deep)).toBe('.a{background:}');
+    expect(cleanCss(`.a{background:image-set(${'image-set('.repeat(33)}"../a.png"${')'.repeat(33)}, "../ok.png" 1x)}`)).toBe(
+      '.a{background:image-set("../ok.png" 1x)}',
+    );
+
+    // P2-2: quoted unsafe URLs inside nested var() within image-set() are dropped without breaking type("image/png").
+    expect(cleanCss('.a{background:image-set(var(--x, "javascript:alert(1)") 1x)}')).toBe('.a{background:}');
+    expect(cleanCss('.a{background:image-set(var(--x, "https://evil.test/x.png") 1x, "../ok.png" 2x type("image/png"))}')).toBe(
+      '.a{background:image-set("../ok.png" 2x type("image/png"))}',
+    );
+
+    // P2-3: imagesrcset, background, and ping URL filtering.
+    const urlAttrs = sanitizeHtml(
+      '<link rel="preload" as="image" imageSrcSet="data:image/png;base64,AA 1x, https://evil.test/2x.png 2x, ../assets/ok.png 3x">' +
+        '<link rel="preload" as="image" imagesrcset="javascript:alert(1) 1x, //evil.test/a.png 2x">' +
+        '<body background="https://evil.test/bg.png"></body>' +
+        '<table background="javascript:alert(1)"><tr><td BACKGROUND="../assets/bg.png">ok</td></tr></table>' +
+        '<a href="/go" ping="https://evil.test/t /local/p\t../assets/p\njavascript:alert(1)\rdata:text/html,hi">go</a>' +
+        '<a href="/go2" PING="https://evil.test/t //evil.test/t2">go2</a>',
+    );
+    expect(urlAttrs).toBe(
+      '<link rel="preload" as="image" imagesrcset="data:image/png;base64,AA 1x, ../assets/ok.png 3x"/>' +
+        '<link rel="preload" as="image"/>' +
+        '<body></body>' +
+        '<table><tr><td background="../assets/bg.png">ok</td></tr></table>' +
+        '<a href="/go" ping="/local/p ../assets/p">go</a>' +
+        '<a href="/go2">go2</a>',
+    );
+    expect(urlAttrs).not.toMatch(/evil\.test|javascript:|data:text\/html/i);
+  });
 });
 
 describe('previewHtml', () => {

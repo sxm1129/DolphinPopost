@@ -117,7 +117,7 @@ const stripCssComments = (css: string): string => {
       continue;
     }
     if (quote) {
-      if (ch === quote) quote = '';
+      if (ch === quote || ch === '\n' || ch === '\r' || ch === '\f') quote = '';
       out += ch;
       continue;
     }
@@ -147,6 +147,7 @@ const readCssString = (css: string, start: number): { raw: string; end: number }
       continue;
     }
     if (ch === quote) return { raw: css.slice(start + 1, i), end: i + 1 };
+    if (ch === '\n' || ch === '\r' || ch === '\f') return { raw: css.slice(start + 1, i), end: i };
     i++;
   }
   return { raw: css.slice(start + 1), end: css.length };
@@ -272,8 +273,20 @@ const splitTopLevelCommas = (input: string): string[] => {
   return parts;
 };
 
-const cleanImageSet = (fn: string, rawFn: string, css: string, start: number, openParen: number): { text: string; end: number } => {
+const MAX_CSS_FUNC_DEPTH = 32;
+
+const neutralizeStyleClose = (css: string): string => css.replace(/<\/(?=style(?=[\s/>]|$))/gi, '<\\/');
+
+const cleanImageSet = (
+  fn: string,
+  rawFn: string,
+  css: string,
+  start: number,
+  openParen: number,
+  nestingDepth = 0,
+): { text: string; end: number } => {
   const end = findMatchingParen(css, openParen);
+  if (nestingDepth >= MAX_CSS_FUNC_DEPTH) return { text: '', end };
   const closeIdx = end > openParen + 1 && css[end - 1] === ')' ? end - 1 : end;
   const inner = css.slice(openParen + 1, closeIdx);
   const kept: string[] = [];
@@ -290,7 +303,7 @@ const cleanImageSet = (fn: string, rawFn: string, css: string, start: number, op
       const ch = trimmed[i];
       if (ch === '"' || ch === "'") {
         const str = readCssString(trimmed, i);
-        if (depth === 0 && isUnsafeCssUrl(decodeCssEscapes(str.raw))) {
+        if (isUnsafeCssUrl(decodeCssEscapes(str.raw))) {
           dropOption = true;
           break;
         }
@@ -322,7 +335,7 @@ const cleanImageSet = (fn: string, rawFn: string, css: string, start: number, op
             continue;
           }
           if (lower === 'image-set' || lower === '-webkit-image-set') {
-            const nested = cleanImageSet(lower, ident.value, trimmed, i, ident.end);
+            const nested = cleanImageSet(lower, ident.value, trimmed, i, ident.end, nestingDepth + 1);
             if (!nested.text && depth === 0) {
               dropOption = true;
               break;
@@ -485,7 +498,7 @@ const sanitizeRoot = (root: ParentNode): void => {
         }
       }
       const raw = element.textContent ?? '';
-      const cleaned = cleanCss(raw);
+      const cleaned = neutralizeStyleClose(cleanCss(raw));
       if (cleaned !== raw) element.textContent = cleaned;
     } else {
       for (const name of element.getAttributeNames()) {

@@ -96,7 +96,7 @@ export const symlinkNames = (data: Uint8Array): Set<string> => {
     if ((mode & S_IFMT) === S_IFLNK) {
       const utf8 = (view.getUint16(offset + 8, true) & 0x800) !== 0;
       const raw = data.subarray(offset + 46, offset + 46 + nameLength);
-      found.add(new TextDecoder(utf8 ? 'utf-8' : 'latin1').decode(raw));
+      found.add(utf8 ? new TextDecoder('utf-8').decode(raw) : Array.from(raw, (b) => String.fromCharCode(b)).join(''));
     }
     offset = nextOffset;
   }

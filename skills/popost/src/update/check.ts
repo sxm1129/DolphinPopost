@@ -41,17 +41,22 @@ const sanitizeRegistryLabel = (raw: string): string => {
   const text = stripQuotes(raw).trim();
   try {
     const parsed = new URL(text);
-    parsed.username = '';
-    parsed.password = '';
-    parsed.search = '';
-    parsed.hash = '';
-    return parsed.href.replace(/\/+$/, '').slice(0, 200);
-  } catch {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text)) {
+      parsed.username = '';
+      parsed.password = '';
+      parsed.search = '';
+      parsed.hash = '';
+      return parsed.href.replace(/\/+$/, '').slice(0, 200);
+    }
     return text
-      .replace(/\/\/[^/]*@/, '//[REDACTED]@')
-      .replace(/^[^/\\?#]*@/, '[REDACTED]@')
+      .replace(/^[^?#]*@/, '[REDACTED]@')
       .replace(/[?#].*$/, '')
       .slice(0, 200);
+  } catch {
+    const redacted = /:\/\/[^?#]*@/.test(text)
+      ? text.replace(/:\/\/[^?#]*@/, '://[REDACTED]@')
+      : text.replace(/^[^?#]*@/, '[REDACTED]@');
+    return redacted.replace(/[?#].*$/, '').slice(0, 200);
   }
 };
 

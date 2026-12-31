@@ -103,6 +103,9 @@ describe('the check', () => {
     for (const [raw, kept, secrets] of [
       ['https://user:p@ss@169.254.169.254/npm?token=qsec#frag', 'https://169.254.169.254/npm', ['user:', 'p@ss', 'ss@', 'qsec', 'token=', 'frag']],
       ['http://user:p@ss@mirror.example:badport/npm?token=qsec#frag', 'http://[REDACTED]@mirror.example:badport/npm', ['user:', 'p@ss', 'ss@', 'qsec', 'token=', 'frag']],
+      ['https://user:s/ecret@evil.com/pkg', 'https://[REDACTED]@evil.com/pkg', ['user:', 's/ecret', 'ecret@']],
+      ['htps:user:secret@host', '[REDACTED]@host', ['user:', 'secret']],
+      ['user:pass\\foo@host', '[REDACTED]@host', ['user:', 'pass', 'foo']],
       ['not-a-url?token=qsec#frag', 'not-a-url', ['qsec', 'token=', 'frag']],
     ] as const) {
       try {

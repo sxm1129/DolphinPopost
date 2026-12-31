@@ -62,10 +62,11 @@ export const workbuddyWords = (line: Line): string | undefined => {
   if (line.type !== 'message' || line.role !== 'user' || typeof line.sessionId !== 'string') return undefined;
   const raw = textOf(line.content);
   const own = SUMMARY_TAGS.reduce(without, raw);
+  if (SUMMARY_OPEN.some((re) => re.test(own))) return undefined;
   const words = inside(own, 'user_query');
   if (words) return words;
   const plain = ['system-reminder', 'image_local_path'].reduce(without, own).trim();
-  return own !== raw || SUMMARY_OPEN.some((re) => re.test(own)) || AFTER_SUMMARY.test(plain) ? undefined : plain || undefined;
+  return own !== raw || AFTER_SUMMARY.test(plain) ? undefined : plain || undefined;
 };
 
 export const antigravityWords = (line: Line): string | undefined => {
