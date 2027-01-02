@@ -334,7 +334,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         const res = await fetchSafe(resolvedUrl, { method: 'GET' }, { deadline: effectiveDeadline, isDownload: true });
         if (!res.ok) {
           const errText = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
-          const snippet = safeSnippet(errText, 200, apiKey);
+          const snippet = safeSnippet(errText, 1000, apiKey);
           const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), nowImpl());
           throw createHttpError(
             res.status,
@@ -568,7 +568,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
           if (isAmbiguousSubmitStatus(res.status)) {
             return errorResult(
               'OUTCOME_UNKNOWN',
-              `Image generation failed with HTTP ${res.status} (outcome unknown — check upstream history before retrying): ${safeSnippet(errText, 300, apiKey)}`,
+              `Image generation failed with HTTP ${res.status} (outcome unknown — check upstream history before retrying): ${safeSnippet(errText, 1000, apiKey)}`,
               false,
               apiKey,
             );
@@ -576,7 +576,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
           removeIfExists(imageJobFile);
           return errorResult(
             `HTTP_${res.status}`,
-            `Image generation failed (${res.status}): ${safeSnippet(errText, 300, apiKey)}`,
+            `Image generation failed (${res.status}): ${safeSnippet(errText, 1000, apiKey)}`,
             res.status === 429,
             apiKey,
           );
@@ -610,7 +610,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
           removeIfExists(imageJobFile);
           const errPayload = JSON.stringify(data?.error || data);
           const code = isContentRejected(rawSubmitStatus, errPayload) ? 'CONTENT_REJECTED' : 'IMAGE_FAILED';
-          return errorResult(code, `Image generation failed: ${safeSnippet(errPayload, 300, apiKey)}`, false, apiKey);
+          return errorResult(code, `Image generation failed: ${safeSnippet(errPayload, 1000, apiKey)}`, false, apiKey);
         }
         if (!ASYNC_PENDING_STATES.has(rawSubmitStatus)) {
           const { imageUrl, b64Json } = extractImageMedia(data);
@@ -711,7 +711,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
                 return {
                   fatal: errorResult(
                     'OUTCOME_UNKNOWN',
-                    `Image download fallback poll returned HTTP 410 (receipt preserved at ${imageJobFile}; check upstream history before retrying): ${safeSnippet(text, 200, apiKey)}`,
+                    `Image download fallback poll returned HTTP 410 (receipt preserved at ${imageJobFile}; check upstream history before retrying): ${safeSnippet(text, 1000, apiKey)}`,
                     false,
                     apiKey,
                   ),
@@ -721,7 +721,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
               return {
                 fatal: errorResult(
                   'JOB_NOT_FOUND',
-                  `Image job ${imageJobId} is no longer available (HTTP 410): ${safeSnippet(text, 200, apiKey)}`,
+                  `Image job ${imageJobId} is no longer available (HTTP 410): ${safeSnippet(text, 1000, apiKey)}`,
                   false,
                   apiKey,
                 ),
@@ -741,7 +741,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
                   return {
                     fatal: errorResult(
                       'OUTCOME_UNKNOWN',
-                      `Image download fallback poll returned HTTP 404 (receipt preserved at ${imageJobFile}; check upstream history before retrying): ${safeSnippet(text, 200, apiKey)}`,
+                      `Image download fallback poll returned HTTP 404 (receipt preserved at ${imageJobFile}; check upstream history before retrying): ${safeSnippet(text, 1000, apiKey)}`,
                       false,
                       apiKey,
                     ),
@@ -751,14 +751,14 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
                 return {
                   fatal: errorResult(
                     'JOB_NOT_FOUND',
-                    `Image job ${imageJobId} is no longer available (HTTP 404): ${safeSnippet(text, 200, apiKey)}`,
+                    `Image job ${imageJobId} is no longer available (HTTP 404): ${safeSnippet(text, 1000, apiKey)}`,
                     false,
                     apiKey,
                   ),
                 };
               }
               if (!imageJobState.fallbackFromReady) persistImageJobState(false);
-              const snippet = safeSnippet(text, 200, apiKey);
+              const snippet = safeSnippet(text, 1000, apiKey);
               const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), nowImpl());
               const err = createHttpError(
                 404,
@@ -771,7 +771,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
             }
             if (!res.ok) {
               const text = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
-              const snippet = safeSnippet(text, 200, apiKey);
+              const snippet = safeSnippet(text, 1000, apiKey);
               if (!isTransientHttpStatus(res.status)) {
                 return {
                   fatal: errorResult(`HTTP_${res.status}`, `Image poll failed (${res.status}): ${snippet}`, false, apiKey),
@@ -823,7 +823,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
           const code = isContentRejected(rawStatus, errPayload) ? 'CONTENT_REJECTED' : 'IMAGE_FAILED';
           return {
             done: true,
-            result: errorResult(code, `Image job ${imageJobId} failed: ${safeSnippet(errPayload, 300, apiKey)}`, false, apiKey),
+            result: errorResult(code, `Image job ${imageJobId} failed: ${safeSnippet(errPayload, 1000, apiKey)}`, false, apiKey),
           };
         }
         const { imageUrl, b64Json } = extractImageMedia(state);
@@ -1175,7 +1175,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         if (isAmbiguousSubmitStatus(res.status)) {
           return errorResult(
             'OUTCOME_UNKNOWN',
-            `Video submit failed with HTTP ${res.status} (outcome unknown — check upstream history before retrying): ${safeSnippet(errText, 300, apiKey)}`,
+            `Video submit failed with HTTP ${res.status} (outcome unknown — check upstream history before retrying): ${safeSnippet(errText, 1000, apiKey)}`,
             false,
             apiKey,
           );
@@ -1183,7 +1183,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         removeIfExists(jobFile);
         return errorResult(
           `HTTP_${res.status}`,
-          `Video submit failed (${res.status}): ${safeSnippet(errText, 300, apiKey)}`,
+          `Video submit failed (${res.status}): ${safeSnippet(errText, 1000, apiKey)}`,
           !quote && res.status === 429,
           apiKey,
         );
@@ -1216,7 +1216,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         removeIfExists(jobFile);
         const errPayload = JSON.stringify(created?.error || created);
         const code = isContentRejected(rawSubmitStatus, errPayload) ? 'CONTENT_REJECTED' : 'VIDEO_FAILED';
-        return errorResult(code, `Video submit failed: ${safeSnippet(errPayload, 300, apiKey)}`, false, apiKey);
+        return errorResult(code, `Video submit failed: ${safeSnippet(errPayload, 1000, apiKey)}`, false, apiKey);
       }
       jobId = extractJobId(created);
       if (!jobId) {
@@ -1261,7 +1261,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
             return {
               fatal: errorResult(
                 'JOB_NOT_FOUND',
-                `Video job ${jobId} is no longer available (HTTP 410): ${safeSnippet(text, 200, apiKey)}`,
+                `Video job ${jobId} is no longer available (HTTP 410): ${safeSnippet(text, 1000, apiKey)}`,
                 false,
                 apiKey,
               ),
@@ -1282,14 +1282,14 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
               return {
                 fatal: errorResult(
                   'JOB_NOT_FOUND',
-                  `Video job ${jobId} is no longer available (HTTP 404): ${safeSnippet(text, 200, apiKey)}`,
+                  `Video job ${jobId} is no longer available (HTTP 404): ${safeSnippet(text, 1000, apiKey)}`,
                   false,
                   apiKey,
                 ),
               };
             }
             persistJobState(false);
-            const snippet = safeSnippet(text, 200, apiKey);
+            const snippet = safeSnippet(text, 1000, apiKey);
             const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), nowImpl());
             const err = createHttpError(
               404,
@@ -1302,7 +1302,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
           }
           if (!res.ok) {
             const text = await readResponseTextLimited(res, jsonMaxBytes).catch(() => '');
-            const snippet = safeSnippet(text, 200, apiKey);
+            const snippet = safeSnippet(text, 1000, apiKey);
             if (!isTransientHttpStatus(res.status)) {
               return {
                 fatal: errorResult(`HTTP_${res.status}`, `Video poll failed (${res.status}): ${snippet}`, false, apiKey),
@@ -1352,7 +1352,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         const code = isContentRejected(rawStatus, errPayload) ? 'CONTENT_REJECTED' : 'VIDEO_FAILED';
         return {
           done: true,
-          result: errorResult(code, `Video job ${jobId} failed: ${safeSnippet(errPayload, 300, apiKey)}`, false, apiKey),
+          result: errorResult(code, `Video job ${jobId} failed: ${safeSnippet(errPayload, 1000, apiKey)}`, false, apiKey),
         };
       }
       const videoUrl = extractMediaUrl(state, 'video_url') ||

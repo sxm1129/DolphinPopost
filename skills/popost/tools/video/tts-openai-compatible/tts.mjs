@@ -230,7 +230,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
         const dlRes = await fetchSafe(resolvedUrl, { method: 'GET' }, { deadline: effectiveDeadline, isDownload: true });
         if (!dlRes.ok) {
           const errText = await readResponseTextLimited(dlRes, jsonMaxBytes).catch(() => '');
-          const errSnippet = safeSnippet(errText, 200, apiKey);
+          const errSnippet = safeSnippet(errText, 1000, apiKey);
           const retryAfterMs = parseRetryAfterMs(dlRes.headers?.get?.('retry-after'), nowImpl());
           throw createHttpError(
             dlRes.status,
@@ -442,11 +442,11 @@ export async function runTts(argv, env = process.env, deps = {}) {
         if (isAmbiguousSubmitStatus(res.status)) {
           return {
             exitCode: 1,
-            stderr: `TTS failed HTTP ${res.status} (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${safeSnippet(errRaw, 300, apiKey)}`,
+            stderr: `TTS failed HTTP ${res.status} (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${safeSnippet(errRaw, 1000, apiKey)}`,
           };
         }
         removeIfExists(jobFile);
-        return { exitCode: 1, stderr: `TTS failed HTTP ${res.status}: ${safeSnippet(errRaw, 300, apiKey)}` };
+        return { exitCode: 1, stderr: `TTS failed HTTP ${res.status}: ${safeSnippet(errRaw, 1000, apiKey)}` };
       }
 
       const contentType = String(res.headers.get('content-type') || '').toLowerCase();
@@ -496,7 +496,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
       const createdStatus = typeof created?.status === 'string' ? created.status.trim().toLowerCase() : '';
       if (TERMINAL_FAIL_STATES.has(createdStatus)) {
         removeIfExists(jobFile);
-        return { exitCode: 1, stderr: `TTS request failed: ${safeSnippet(JSON.stringify(created?.error || created), 200, apiKey)}` };
+        return { exitCode: 1, stderr: `TTS request failed: ${safeSnippet(JSON.stringify(created?.error || created), 1000, apiKey)}` };
       }
 
       const inlineB64 = extractBase64(created);
@@ -589,7 +589,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
               return {
                 fatal: {
                   exitCode: 1,
-                  stderr: `TTS download fallback poll returned HTTP 410 (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; receipt preserved at ${jobFile}): ${safeSnippet(pollText, 200, apiKey)}`,
+                  stderr: `TTS download fallback poll returned HTTP 410 (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; receipt preserved at ${jobFile}): ${safeSnippet(pollText, 1000, apiKey)}`,
                 },
               };
             }
@@ -597,7 +597,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
             return {
               fatal: {
                 exitCode: 1,
-                stderr: `TTS job ${jobId} is no longer available (HTTP 410): ${safeSnippet(pollText, 200, apiKey)}`,
+                stderr: `TTS job ${jobId} is no longer available (HTTP 410): ${safeSnippet(pollText, 1000, apiKey)}`,
               },
             };
           }
@@ -616,7 +616,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
                 return {
                   fatal: {
                     exitCode: 1,
-                    stderr: `TTS download fallback poll returned HTTP 404 (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; receipt preserved at ${jobFile}): ${safeSnippet(pollText, 200, apiKey)}`,
+                    stderr: `TTS download fallback poll returned HTTP 404 (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; receipt preserved at ${jobFile}): ${safeSnippet(pollText, 1000, apiKey)}`,
                   },
                 };
               }
@@ -624,12 +624,12 @@ export async function runTts(argv, env = process.env, deps = {}) {
               return {
                 fatal: {
                   exitCode: 1,
-                  stderr: `TTS job ${jobId} is no longer available (HTTP 404): ${safeSnippet(pollText, 200, apiKey)}`,
+                  stderr: `TTS job ${jobId} is no longer available (HTTP 404): ${safeSnippet(pollText, 1000, apiKey)}`,
                 },
               };
             }
             if (!jobState.fallbackFromReady) persistJobState(false);
-            const snippet = safeSnippet(pollText, 200, apiKey);
+            const snippet = safeSnippet(pollText, 1000, apiKey);
             const retryAfterMs = parseRetryAfterMs(pollRes.headers?.get?.('retry-after'), nowImpl());
             const err = createHttpError(
               404,
@@ -642,7 +642,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
           }
           if (!pollRes.ok) {
             const pollText = await readResponseTextLimited(pollRes, jsonMaxBytes).catch(() => '');
-            const snippet = safeSnippet(pollText, 200, apiKey);
+            const snippet = safeSnippet(pollText, 1000, apiKey);
             if (!isTransientHttpStatus(pollRes.status)) {
               return { fatal: { exitCode: 1, stderr: `TTS poll failed HTTP ${pollRes.status}: ${snippet}` } };
             }
@@ -747,7 +747,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
       const rawStatus = typeof state?.status === 'string' ? state.status.trim().toLowerCase() : '';
       if (TERMINAL_FAIL_STATES.has(rawStatus)) {
         removeIfExists(jobFile);
-        return { exitCode: 1, stderr: `TTS job ${jobId} failed: ${safeSnippet(JSON.stringify(state?.error || state), 200, apiKey)}` };
+        return { exitCode: 1, stderr: `TTS job ${jobId} failed: ${safeSnippet(JSON.stringify(state?.error || state), 1000, apiKey)}` };
       }
       const pollAudioUrl = extractMediaUrl(state, 'audio_url');
       const pollB64 = extractBase64(state);
