@@ -44,9 +44,29 @@ export function createLibraryFonts(options: LibraryOptions = {}): Pick<DocStore,
   return { fontPalette, fontCSS };
 }
 
+const previewTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+/** Cancel the TTL timer and revoke a preview blob URL immediately. */
+export function revokeBlobPreview(url: string): void {
+  const timer = previewTimers.get(url);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    previewTimers.delete(url);
+    URL.revokeObjectURL(url);
+    return;
+  }
+  if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+}
+
 /** Preview through a short-lived blob URL (browser and host mode have no preview endpoint). */
 export async function blobPreview(html: string): Promise<string> {
   const url = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
-  setTimeout(() => URL.revokeObjectURL(url), PREVIEW_TTL_MS);
+  const prev = previewTimers.get(url);
+  if (prev !== undefined) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    previewTimers.delete(url);
+    URL.revokeObjectURL(url);
+  }, PREVIEW_TTL_MS);
+  previewTimers.set(url, timer);
   return url;
 }

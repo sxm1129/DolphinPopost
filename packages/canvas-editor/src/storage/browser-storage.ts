@@ -12,7 +12,7 @@ const memory = new Map<string, unknown>();
 let database: IDBDatabase | undefined;
 let initialization: Promise<void> | undefined;
 let pending: Promise<void> = Promise.resolve();
-let failure: unknown;
+const failures = new Map<string, unknown>();
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -125,8 +125,8 @@ function notifyWriteFailure(error: unknown): void {
   window.dispatchEvent(new CustomEvent('popost-storage-error', { detail }));
 }
 
-function reportWriteFailure(error: unknown): never {
-  failure = error;
+function reportWriteFailure(key: string, error: unknown): never {
+  failures.set(key, error);
   notifyWriteFailure(error);
   throw error;
 }
@@ -140,9 +140,9 @@ export function writeStored(key: string, value: unknown): void {
     .then(async () => {
       await initStorage();
       await transactionWrite(key, snapshot);
-      failure = undefined;
+      failures.delete(key);
     })
-    .catch(reportWriteFailure);
+    .catch((error: unknown) => reportWriteFailure(key, error));
   // Avoid unhandled rejections for synchronous UI changes; flushStorage is the durability gate.
   pending.catch(() => {});
 }
@@ -150,7 +150,8 @@ export function writeStored(key: string, value: unknown): void {
 export async function flushStorage(): Promise<void> {
   await initStorage();
   await pending;
-  if (failure) throw failure;
+  const firstFailure = failures.values().next();
+  if (!firstFailure.done) throw firstFailure.value;
 }
 
 function readRecord(key: string): Promise<unknown> {

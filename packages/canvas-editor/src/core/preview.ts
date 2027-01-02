@@ -6,7 +6,10 @@ import type { DocIndex, ElementInfo, NodeId, Splice } from '../contracts';
 import { selectableKind } from './pages';
 import { sanitizeImageOrigins } from './image-origins';
 import { applySplices } from './splices';
-import { attrDeleteRange, attrValueRange, escapeAttrValue, findAttr } from './source';
+import { attrDeleteRange, attrValueRange, escapeAttrValue, findAttr, scanStartTagAttrs } from './source';
+import { cleanSrcset, isSrcsetAttr, isUnsafeUrl, isUrlAttr } from './url-sanitize';
+
+export { isUrlAttr };
 
 export const PP_ID_ATTR = 'data-pp-id';
 export const PP_SEL_ATTR = 'data-pp-sel';
@@ -22,11 +25,7 @@ export interface PreviewOptions {
   imageOrigins?: readonly string[];
 }
 
-const REMOVED_TAGS = new Set(['script', 'iframe', 'object', 'embed', 'base']);
-const URL_ATTRS = new Set(['href', 'src', 'xlink:href', 'action', 'formaction']);
-
-/** Attributes whose `javascript:` values are stripped from previews. */
-export const isUrlAttr = (name: string): boolean => URL_ATTRS.has(name.toLowerCase());
+const REMOVED_TAGS = new Set(['script', 'noscript', 'iframe', 'object', 'embed', 'base', 'form']);
 /**
  * CSP of the edit frame (current-contracts section 3 `safePreview`, but no scripts at all: the editor reads the
  * same-origin frame DOM directly). Relaxed to 'self' when a base URL is used.
@@ -103,24 +102,34 @@ function planElement(
   const kind = selectableKind(index, el.id);
   if (kind !== null) insertion += ` ${PP_SEL_ATTR}="${kind}"`;
   const isCurrent = el.id === currentPageId;
-  let classHandled = !isCurrent;
+  const primaryClassAttr = isCurrent ? findAttr(el, 'class') : undefined;
 
-  for (const attr of el.attrs) {
+  // Scan the raw start tag so duplicate dangerous attributes dropped by parse5 cannot survive.
+  for (const attr of scanStartTagAttrs(source, el)) {
     const name = attr.name.toLowerCase();
     const drop =
       name.startsWith('on') ||
+      name === 'srcdoc' ||
       name === PP_ID_ATTR ||
       name === PP_SEL_ATTR ||
-      (isUrlAttr(name) && isJavascriptUrl(attr.value));
+      (isUrlAttr(name) && isUnsafeUrl(attr.value));
     if (drop) {
       const [from, to] = attrDeleteRange(source, el, attr);
       ops.replace(from, to, '');
-    } else if (isCurrent && name === 'class') {
-      classHandled = true;
-      markClass(index, attr, ops);
+    } else if (isSrcsetAttr(name)) {
+      const cleaned = cleanSrcset(attr.value);
+      if (cleaned.changed) {
+        if (cleaned.value) {
+          ops.replace(attr.start, attr.end, `${attr.name}="${cleaned.value.replace(/"/g, '&quot;')}"`);
+        } else {
+          const [from, to] = attrDeleteRange(source, el, attr);
+          ops.replace(from, to, '');
+        }
+      }
     }
   }
-  if (!classHandled) insertion += ` class="${CURRENT_PAGE_CLASS}"`;
+  if (primaryClassAttr) markClass(index, primaryClassAttr, ops);
+  else if (isCurrent) insertion += ` class="${CURRENT_PAGE_CLASS}"`;
   ops.insert(tagEnd, insertion, 5);
   return [];
 }

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { copyFile, mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
-import { dirname, join, relative, resolve as pathResolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve as pathResolve, sep } from 'node:path';
 import { createNodeRuntime } from '../../skills/popost/src/node-runtime';
 import { loadWords } from '../../skills/popost/src/video/compile/words';
 import { probeFootage } from '../../skills/popost/src/video/compile/footage';
@@ -68,8 +68,12 @@ export const prepare = async (output: string, cases: ShowcaseCase[]) => {
     const audioFiles: Record<string, string> = {};
     const assets = [...new Set([...files.present, ...(item.sceneAssets ?? [])])].sort();
     for (const file of assets) {
+      if (!/^[a-zA-Z0-9_./-]+$/.test(file) || file.split('/').some((part) => !part || part === '..' || part === '.')) {
+        throw new Error('Asset path must stay inside the project: ' + file);
+      }
       const source = await realpath(pathResolve(root, file));
-      if (!/^[a-zA-Z0-9_./-]+$/.test(file) || file.split('/').some((part) => !part || part === '..' || part === '.') || relative(root, source).startsWith('..')) {
+      const rel = relative(root, source);
+      if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
         throw new Error('Asset path must stay inside the project: ' + file);
       }
       const copy = join(target, 'project', file);
@@ -96,7 +100,14 @@ export const prepare = async (output: string, cases: ShowcaseCase[]) => {
     const thumbs = join(target, 'thumbs');
     await mkdir(thumbs, { recursive: true });
     // Sample the already-published MP4 for the timeline's navigation thumbnails.
-    ffmpeg(['-i', item.video, '-vf',
+    if (!item.video || item.video.startsWith('-') || basename(item.video).startsWith('-')) {
+      throw new Error(item.id + ': invalid video path');
+    }
+    const videoSource = await realpath(item.video);
+    if (videoSource.startsWith('-') || basename(videoSource).startsWith('-')) {
+      throw new Error(item.id + ': invalid video path');
+    }
+    ffmpeg(['-i', videoSource, '-vf',
       'fps=1/2:start_time=0,scale=144:96:force_original_aspect_ratio=decrease', '-c:v', 'libwebp',
       '-start_number', '0', join(thumbs, '%03d.webp')]);
     const thumbnailCount = (await readdir(thumbs)).length;

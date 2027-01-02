@@ -1,12 +1,12 @@
 /** Single-file static HTML copy of a document (the code panel's "Download html" rules, current-contracts §5.4). */
 import { defaultTreeAdapter, html, parse, serializeOuter } from 'parse5';
 import type { DefaultTreeAdapterMap } from 'parse5';
+import { cleanSrcset, isSrcsetAttr, isUnsafeUrl, isUrlAttr } from '../core/url-sanitize';
 
 type Node = DefaultTreeAdapterMap['node'];
 type Element = DefaultTreeAdapterMap['element'];
 
 const REMOVED_TAGS = new Set(['script', 'noscript', 'object', 'embed', 'iframe', 'frame', 'base', 'form']);
-const URL_ATTRS = new Set(['href', 'src', 'action', 'formaction', 'poster', 'xlink:href']);
 const FORBIDDEN_HTTP_EQUIV = new Set(['content-security-policy', 'refresh']);
 
 export const STATIC_CSP =
@@ -14,11 +14,6 @@ export const STATIC_CSP =
 
 function attrName(a: { name: string; prefix?: string }): string {
   return a.prefix ? `${a.prefix}:${a.name}` : a.name;
-}
-
-function isUnsafeUrl(value: string): boolean {
-  const normalized = value.replace(/[\t\n\r]/g, '').replace(/^[\u0000- ]+/, '');
-  return /^(?:javascript|vbscript):/i.test(normalized) || /^data:\s*text\/html\b/i.test(normalized);
 }
 
 function isForbiddenMeta(el: Element): boolean {
@@ -29,11 +24,20 @@ function isForbiddenMeta(el: Element): boolean {
 }
 
 function cleanAttrs(el: Element): void {
-  el.attrs = el.attrs.filter((a) => {
+  const kept: typeof el.attrs = [];
+  for (const a of el.attrs) {
     const name = attrName(a).toLowerCase();
-    if (name.startsWith('on') || name === 'srcdoc') return false;
-    return !(URL_ATTRS.has(name) && isUnsafeUrl(a.value));
-  });
+    if (name.startsWith('on') || name === 'srcdoc') continue;
+    if (isSrcsetAttr(name)) {
+      const cleaned = cleanSrcset(a.value);
+      if (!cleaned.changed) kept.push(a);
+      else if (cleaned.value) kept.push({ ...a, value: cleaned.value });
+      continue;
+    }
+    if (isUrlAttr(name) && isUnsafeUrl(a.value)) continue;
+    kept.push(a);
+  }
+  el.attrs = kept;
 }
 
 function clean(node: Node): void {

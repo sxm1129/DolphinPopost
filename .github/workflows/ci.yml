@@ -18,6 +18,35 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Tracked binaries stay within the AGENTS.md allowlist
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const allowed = new Set([
+              "skills/popost/assets/fonts/editorial-serif/fraunces-latin-wght-normal.woff2",
+              "skills/popost/assets/fonts/screenshots/sample.png",
+              "skills/popost/assets/mock/mock_result.png",
+              "skills/popost/tests/fixtures/sample-asset.png",
+            ]);
+            const extRe = /\.(png|jpe?g|webp|gif|avif|bmp|ico|tiff?|woff2?|ttf|otf|mp4|webm|mov|mkv|mp3|wav|m4a|zip|gz|tgz|pdf)$/i;
+            const tracked = execFileSync("git", ["ls-files", "-z"], { encoding: "utf8" }).split("\0").filter(Boolean);
+            const emptyTree = execFileSync("git", ["hash-object", "-t", "tree", "/dev/null"], { encoding: "utf8" }).trim();
+            const numstat = execFileSync("git", ["diff", "--numstat", "-z", emptyTree, "HEAD"], { encoding: "utf8" });
+            const bad = new Set();
+            for (const file of tracked) {
+              if (extRe.test(file) && !allowed.has(file)) bad.add(file);
+            }
+            for (const entry of numstat.split("\0")) {
+              if (!entry.startsWith("-\t-\t")) continue;
+              const file = entry.slice(4);
+              if (!allowed.has(file)) bad.add(file);
+            }
+            if (bad.size) {
+              console.error("Disallowed tracked binary files (see AGENTS.md):");
+              for (const file of [...bad].sort()) console.error(`  - ${file}`);
+              process.exit(1);
+            }
+          '
       - name: Dependencies come from the official npm registry
         run: |
           test ! -e .npmrc || { echo "Do not commit .npmrc; configure a mirror in your own ~/.npmrc"; exit 1; }
@@ -66,6 +95,7 @@ jobs:
       # and start from dist/.
       - run: npm run build:skill
       - run: node skills/popost/dist/cli.js --help
+      - run: npm run release:check -- --no-build
 
   skill-node20:
     runs-on: ubuntu-latest
@@ -107,6 +137,9 @@ jobs:
             tests/video/hosted-voice.test.ts \
             tests/video/make-bundle.test.ts \
             tests/video/openai-compatible-tools.test.ts \
+            tests/video/r2-skill-cloud.test.ts \
+            tests/video/r2-skill-ssrf.test.ts \
+            tests/video/r2-skill-tools.test.ts \
             tests/video/read-commands.test.ts \
             tests/video/studio.test.ts \
             tests/video/voice-own-cache.test.ts)

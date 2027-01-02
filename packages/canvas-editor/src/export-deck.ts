@@ -29,7 +29,7 @@ const downloadBlob = (blob: Blob, filename: string): void => {
   link.href = url;
   link.download = filename;
   link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 3000);
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 };
 
 const LOCAL_EXPORT_CSP =
@@ -315,6 +315,21 @@ export const exportDeck = async (options: ExportOptions, progress: ExportProgres
         if (exportCsp) {
           exportCsp.removeAttribute('data-pp-export-csp');
           exportCsp.setAttribute('content', STATIC_CSP);
+        } else {
+          for (const meta of clone.querySelectorAll('meta[http-equiv]')) {
+            if (meta.getAttribute('http-equiv')?.trim().toLowerCase() === 'content-security-policy') {
+              meta.remove();
+            }
+          }
+          let head = clone.querySelector('head');
+          if (!head) {
+            head = clone.ownerDocument.createElement('head');
+            clone.prepend(head);
+          }
+          const cspMeta = clone.ownerDocument.createElement('meta');
+          cspMeta.setAttribute('http-equiv', 'Content-Security-Policy');
+          cspMeta.setAttribute('content', STATIC_CSP);
+          head.prepend(cspMeta);
         }
         topLevelSlides(clone).forEach((page, at) => {
           if (index !== at) page.remove();
@@ -334,7 +349,14 @@ export const exportDeck = async (options: ExportOptions, progress: ExportProgres
         };
         if (options.format === 'svg') {
           const svg = await toSvg(slide, render);
-          const markup = decodeURIComponent(svg.slice(svg.indexOf(',') + 1));
+          const comma = svg.indexOf(',');
+          const payload = comma >= 0 ? svg.slice(comma + 1) : svg;
+          let markup: string;
+          try {
+            markup = decodeURIComponent(payload);
+          } catch {
+            markup = payload;
+          }
           const svgDocument = new DOMParser().parseFromString(markup, 'image/svg+xml');
           const root = svgDocument.documentElement;
           if (root.localName !== 'svg') throw new Error('Invalid SVG export');

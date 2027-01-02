@@ -154,7 +154,8 @@ function Shell({ controller, baseHref }: { controller: EditorHandle; baseHref: s
       toast(t(error === null ? 'history.draftRestored' : 'history.draftFailed'), error === null ? 'info' : 'error');
     };
     const onDraft = (event: MessageEvent) => {
-      if (!isFromHost(event, 'popost-workspace') || event.data.id !== hostProject() || event.data.type !== 'restore-draft' || typeof event.data.html !== 'string') return;
+      const projectId = hostProject();
+      if (!isFromHost(event, 'popost-workspace') || !projectId || event.data.id !== projectId || event.data.type !== 'restore-draft' || typeof event.data.html !== 'string') return;
       queued = event.data.html;
       applyDraft();
     };

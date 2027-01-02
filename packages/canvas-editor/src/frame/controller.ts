@@ -2,6 +2,7 @@
 import type { DocIndex, DocStore, FrameController, FrameToShell, NodeId } from '../contracts';
 import { buildPreview } from '../core/preview';
 import { pageRoots } from '../core/pages';
+import { revokeBlobPreview } from '../storage/library';
 import { FRAME_CSS } from './frame-css';
 import { createSession } from './session';
 import type { Session } from './session';
@@ -80,6 +81,7 @@ export function createFrameController(opts: FrameControllerOptions): FrameContro
   let generation = 0;
   let cancelPending: (() => void) | null = null;
   let session: Session | null = null;
+  let activePreviewUrl: string | null = null;
 
   const emit = (msg: FrameToShell): void => {
     for (const l of Array.from(listeners)) {
@@ -96,6 +98,11 @@ export function createFrameController(opts: FrameControllerOptions): FrameContro
     cancelPending = null;
     session?.dispose();
     session = null;
+    if (activePreviewUrl !== null) {
+      const url = activePreviewUrl;
+      activePreviewUrl = null;
+      revokeBlobPreview(url);
+    }
   };
 
   async function mount(
@@ -113,13 +120,30 @@ export function createFrameController(opts: FrameControllerOptions): FrameContro
       currentPageId: mountOpts.currentPageId ?? undefined,
     });
     const url = await opts.store.preview(html, (opts.nonce ?? randomNonce)());
-    if (mine !== generation) return;
-    const loaded = await loadFrame(iframe, url, (cancel) => {
-      cancelPending = cancel;
-    });
+    if (mine !== generation) {
+      revokeBlobPreview(url);
+      return;
+    }
+    activePreviewUrl = url;
+    let loaded: Document | null | typeof SUPERSEDED;
+    try {
+      loaded = await loadFrame(iframe, url, (cancel) => {
+        cancelPending = cancel;
+      });
+    } catch (error) {
+      if (mine === generation && activePreviewUrl === url) {
+        activePreviewUrl = null;
+        revokeBlobPreview(url);
+      }
+      throw error;
+    }
     if (loaded === SUPERSEDED || mine !== generation) return;
     cancelPending = null;
     if (!loaded) {
+      if (activePreviewUrl === url) {
+        activePreviewUrl = null;
+        revokeBlobPreview(url);
+      }
       throw new Error('Edit frame document is not accessible (it must be same-origin with the editor)');
     }
     session = createSession(loaded, pages, mountOpts.currentPageId, emit);

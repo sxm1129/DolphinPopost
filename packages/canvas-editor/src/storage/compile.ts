@@ -4,6 +4,8 @@
  * from the server is passed in. Native scoped CSS keeps independently authored pages from restyling each other.
  */
 
+import { splitSrcset } from '../core/url-sanitize';
+
 export interface ManifestPage {
   id: string;
   name?: string;
@@ -443,11 +445,51 @@ function scopeSelector(selector: string, style: CSSStyleDeclaration, rootNode: E
 
 const neutralizeStyleClose = (css: string): string => css.replace(/<\/(?=style(?=[\s/>]|$))/gi, '<\\/');
 
+const scanForCssImport = (css: string, replaceCommentWithSpace: boolean): boolean => {
+  const { text } = stripCommentsMapped(css, replaceCommentWithSpace);
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      i = readCssString(text, i).end;
+      continue;
+    }
+    if (ch === '@') {
+      const ident = readCssIdent(text, i + 1);
+      if (ident.value.toLowerCase() === 'import') return true;
+      i = Math.max(ident.end, i + 1);
+      continue;
+    }
+    if (ch === '\\' && (i + 1 >= text.length || text[i + 1] === '\n' || text[i + 1] === '\r' || text[i + 1] === '\f')) {
+      i++;
+      continue;
+    }
+    if (ch === '\\' || isCssIdentChar(ch)) {
+      const ident = readCssIdent(text, i);
+      if (ident.value.toLowerCase() === 'url' && text[ident.end] === '(') {
+        i = parseUrlCall(text, ident.end).end;
+        continue;
+      }
+      i = Math.max(ident.end, i + 1);
+      continue;
+    }
+    i++;
+  }
+  return false;
+};
+
+const hasCssImportRule = (css: string): boolean =>
+  scanForCssImport(css, true) || (css.includes('/*') && scanForCssImport(css, false));
+
 /**
  * Transform page CSS: `@font-face` rules are hoisted (document-wide) and emitted first, everything else is
  * wrapped in one native `@scope { ... }` block whose scope root is the page root. Needs `CSSStyleSheet`.
  */
 export function scopedCSS(css: string, rootNode: Element): string {
+  // CSSStyleSheet.replaceSync() silently discards @import rules; reject them explicitly instead.
+  if (hasCssImportRule(css)) {
+    throw new Error('暂不支持 CSS @import 规则，请使用 <link rel="stylesheet"> 或内联样式。');
+  }
   const sheet = new CSSStyleSheet();
   sheet.replaceSync(css);
   const fontFaces: string[] = [];
@@ -515,63 +557,39 @@ function newStyle(doc: Document, dataFlag: 'popostStyle' | 'popostHeadStyle', cs
 }
 
 async function scopeUnconverted(doc: Document, root: Element, base: string, cache: StylesheetCache, env: CompileEnv): Promise<void> {
-  const css = await collectCSS(doc.querySelectorAll('style,link[rel="stylesheet"]'), base, '请先将字体和样式保存到工程内', cache, env);
+  const css = await collectCSS(doc.querySelectorAll('style,link[rel~="stylesheet" i]'), base, '请先将字体和样式保存到工程内', cache, env);
   // Styles live inside their own root; duplicating a page duplicates its style scope too.
-  root.querySelectorAll('style,link[rel="stylesheet"]').forEach((n) => n.remove());
+  root.querySelectorAll('style,link[rel~="stylesheet" i]').forEach((n) => n.remove());
   root.prepend(newStyle(doc, 'popostStyle', scopedCSS(css, root)));
 }
 
 async function scopeConverted(doc: Document, root: Element, base: string, cache: StylesheetCache, env: CompileEnv): Promise<void> {
-  const css = await collectCSS(doc.head.querySelectorAll('style,link[rel="stylesheet"]'), base, '本地样式文件不可指向站外', cache, env);
+  const css = await collectCSS(doc.head.querySelectorAll('style,link[rel~="stylesheet" i]'), base, '本地样式文件不可指向站外', cache, env);
   root.querySelectorAll('style[data-popost-head-style]').forEach((n) => n.remove());
   if (css.trim()) root.append(newStyle(doc, 'popostHeadStyle', scopedCSS(css, root)));
 }
 
-function splitSrcset(raw: string): string[] {
-  const out: string[] = [];
-  let i = 0;
-  while (i < raw.length) {
-    while (i < raw.length && /[\s,]/.test(raw[i]!)) i++;
-    if (i >= raw.length) break;
-    const start = i;
-    let seenDataComma = false;
-    let urlEnd = start;
-    while (urlEnd < raw.length && !/\s/.test(raw[urlEnd]!)) {
-      if (raw[urlEnd] === ',') {
-        if (/^data:/i.test(raw.slice(start, urlEnd)) && !seenDataComma) {
-          seenDataComma = true;
-          urlEnd++;
-          continue;
-        }
-        break;
-      }
-      urlEnd++;
-    }
-    if (seenDataComma && (urlEnd === raw.length || /\s/.test(raw[urlEnd]!)) && raw[urlEnd - 1] === ',') {
-      i = urlEnd;
-      continue;
-    }
-    let end = urlEnd;
-    while (end < raw.length && raw[end] !== ',') end++;
-    out.push(raw.slice(start, end).trim());
-    i = end + 1;
-  }
-  return out;
-}
+const SRCSET_DESCRIPTOR_RE = /^\s*(?:\d+(?:\.\d+)?(?:e[+-]?\d+)?x|\d+w)\s*$/i;
 
 function rewriteSrcset(raw: string, base: string, origin: string): string {
   const out: string[] = [];
   for (const part of splitSrcset(raw)) {
     const match = part.match(/^(\S+)([\s\S]*)$/);
     if (!match) continue;
-    out.push(relative(match[1]!, base, origin) + match[2]!);
+    const url = match[1]!;
+    const rest = match[2]!;
+    if (/^data:[^,\s]*,$/i.test(url) && rest.trim() && !SRCSET_DESCRIPTOR_RE.test(rest)) {
+      out.push(url + ' ' + rewriteSrcset(rest.trimStart(), base, origin));
+      continue;
+    }
+    out.push(relative(url, base, origin) + rest);
   }
   return out.join(', ');
 }
 
 function rewriteResourceUrls(root: Element, base: string, origin: string): void {
   for (const node of [root, ...root.querySelectorAll('*')]) {
-    for (const attr of ['src', 'href', 'poster']) {
+    for (const attr of ['src', 'href', 'poster', 'xlink:href']) {
       if (node.hasAttribute(attr)) node.setAttribute(attr, relative(node.getAttribute(attr) ?? '', base, origin));
     }
     for (const attr of ['srcset', 'imagesrcset']) {

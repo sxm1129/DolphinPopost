@@ -9,6 +9,7 @@ import { assignIds, isImplied, mapStart, matchElements } from './ids';
 import type { IdSource, PrevState, Relocation } from './ids';
 import { pageRoots, defaultRandomHex, newPageKey, selectableKind } from './pages';
 import { previewFragment } from './preview';
+import { hasUnsafeSrcset, isSrcsetAttr, isUnsafeUrl, isUrlAttr } from './url-sanitize';
 import {
   attrDeleteRange,
   attrInsertPos,
@@ -198,73 +199,9 @@ function nextSibling(index: DocIndex, id: NodeId): NodeId | null {
   return parent.children[parent.children.indexOf(id) + 1] ?? null;
 }
 
-const URL_ATTRS = new Set(['href', 'src', 'action', 'formaction', 'poster', 'xlink:href']);
-
-function decodeEntitiesForCheck(value: string): string {
-  return value
-    .replace(/&#x([0-9a-f]+);?/gi, (_, hex: string) => {
-      const code = Number.parseInt(hex, 16);
-      return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
-    })
-    .replace(/&#(\d+);?/g, (_, dec: string) => {
-      const code = Number.parseInt(dec, 10);
-      return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
-    })
-    .replace(/&colon;/gi, ':')
-    .replace(/&tab;/gi, '\t')
-    .replace(/&newline;/gi, '\n');
-}
-
-function isUnsafeUrl(value: string): boolean {
-  const normalized = decodeEntitiesForCheck(value).replace(/[\u0000-\u0020\u007f]+/g, '');
-  return /^(?:javascript|vbscript):/i.test(normalized) || /^data:text\/html\b/i.test(normalized);
-}
-
-function splitSrcset(raw: string): string[] {
-  const out: string[] = [];
-  let i = 0;
-  while (i < raw.length) {
-    while (i < raw.length && /[\s,]/.test(raw[i]!)) i++;
-    if (i >= raw.length) break;
-    const start = i;
-    let seenDataComma = false;
-    let urlEnd = start;
-    while (urlEnd < raw.length && !/\s/.test(raw[urlEnd]!)) {
-      if (raw[urlEnd] === ',') {
-        if (/^data:/i.test(raw.slice(start, urlEnd)) && !seenDataComma) {
-          seenDataComma = true;
-          urlEnd++;
-          continue;
-        }
-        break;
-      }
-      urlEnd++;
-    }
-    if (seenDataComma && (urlEnd === raw.length || /\s/.test(raw[urlEnd]!)) && raw[urlEnd - 1] === ',') {
-      i = urlEnd;
-      continue;
-    }
-    let end = urlEnd;
-    while (end < raw.length && raw[end] !== ',') end++;
-    out.push(raw.slice(start, end).trim());
-    i = end + 1;
-  }
-  return out;
-}
-
-function hasUnsafeSrcset(raw: string): boolean {
-  for (const part of splitSrcset(raw)) {
-    const match = part.match(/^(\S+)([\s\S]*)$/);
-    if (!match) continue;
-    const candidateUrl = match[1]!;
-    if (/[\u0000-\u001f\u007f]/.test(candidateUrl) || isUnsafeUrl(candidateUrl) || isUnsafeUrl(part)) return true;
-  }
-  return false;
-}
-
 function isUnsafeAttrValue(lowerName: string, value: string): boolean {
-  if (lowerName === 'srcset') return hasUnsafeSrcset(value);
-  return URL_ATTRS.has(lowerName) && isUnsafeUrl(value);
+  if (isSrcsetAttr(lowerName)) return hasUnsafeSrcset(value);
+  return isUrlAttr(lowerName) && isUnsafeUrl(value);
 }
 
 /** Preview-form description of an attribute change (matches what `buildPreview` would emit). */

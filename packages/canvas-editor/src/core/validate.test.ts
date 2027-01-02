@@ -103,6 +103,12 @@ describe('validateDeck: browser semantics', () => {
     expect(validateDeck(staticCopy)).toBe(1);
     expect(validateSource(staticCopy)).toEqual({ ok: true, slides: 1 });
   });
+  it('rejects noscript and unsafe markup inside template contents (intentional hardening over DOMParser oracle)', () => {
+    for (const name of ['noscriptPlain', 'noscriptScript', 'templateScript']) {
+      expect(() => validateDeck(CASES[name]), name).toThrow(UNSAFE_MESSAGE);
+      expect(validateSource(CASES[name]), name).toEqual({ ok: false, code: 'unsafe' });
+    }
+  });
   it('matches .slide case-insensitively in quirks mode only (no doctype)', () => {
     expect(validateDeck('<div class="Slide">x</div>')).toBe(1);
     expect(() => validateDeck(wrap('<div class="Slide">x</div>'))).toThrow(NO_SLIDE_MESSAGE);
@@ -112,8 +118,11 @@ describe('validateDeck: browser semantics', () => {
   });
 });
 
+const HARDENED_DIVERGENCES = new Set(['noscriptPlain', 'templateScript']);
+
 describe('validateDeck: parity with src/lib/popost.ts', () => {
   for (const [name, html] of Object.entries(CASES)) {
+    if (HARDENED_DIVERGENCES.has(name)) continue;
     it(name, () => {
       expect(outcome(() => validateDeck(html))).toBe(outcome(() => referenceValidateDeck(html)));
     });
@@ -134,8 +143,8 @@ describe('validateDeck', () => {
   it('reports a missing slide before unsafe content', () => {
     expect(() => validateDeck(wrap('<script></script>'))).toThrow(NO_SLIDE_MESSAGE);
   });
-  it('does not reject style, data URLs, external URLs or noscript without scripts', () => {
-    for (const name of ['httpUrls', 'dataUrls', 'noscriptPlain', 'jsOtherAttr']) expect(() => validateDeck(CASES[name])).not.toThrow();
+  it('does not reject style, data URLs, or external URLs', () => {
+    for (const name of ['httpUrls', 'dataUrls', 'jsOtherAttr']) expect(() => validateDeck(CASES[name])).not.toThrow();
   });
   it('treats an empty document as having no slide', () => {
     expect(() => validateDeck('')).toThrow(NO_SLIDE_MESSAGE);

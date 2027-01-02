@@ -1,6 +1,6 @@
 /** Applies `LiveUpdate`s to the frame DOM by `data-pp-id`. Frame-only marks are re-applied by the caller. */
 import type { LiveUpdate, NodeId } from '../contracts';
-import { isJavascriptUrl, isUrlAttr } from '../core/preview';
+import { cleanSrcset, isSrcsetAttr, isUnsafeUrl, isUrlAttr } from '../core/url-sanitize';
 import { findById } from './marks';
 
 const XLINK_NS = 'http://www.w3.org/1999/xlink';
@@ -28,15 +28,26 @@ function setStyle(el: Element, props: Readonly<Record<string, string | null>>): 
 
 function setAttr(el: Element, name: string, value: string | null): void {
   const lower = name.toLowerCase();
-  // Editor bookkeeping is never touched; event handlers and script URLs never reach the preview.
-  if (lower.startsWith('data-pp-') || lower.startsWith('on')) return;
-  if (value !== null && isUrlAttr(lower) && isJavascriptUrl(value)) return;
+  // Editor bookkeeping is never touched; event handlers, srcdoc, and unsafe URLs/srcsets never reach the preview.
+  if (lower.startsWith('data-pp-') || lower.startsWith('on') || lower === 'srcdoc') return;
+  let nextValue = value;
+  if (nextValue !== null) {
+    if (isSrcsetAttr(lower)) {
+      const cleaned = cleanSrcset(nextValue);
+      if (cleaned.changed) {
+        if (!cleaned.value) return;
+        nextValue = cleaned.value;
+      }
+    } else if (isUrlAttr(lower) && isUnsafeUrl(nextValue)) {
+      return;
+    }
+  }
   try {
     if (lower === 'xlink:href') {
-      if (value === null) el.removeAttributeNS(XLINK_NS, 'href');
-      else el.setAttributeNS(XLINK_NS, 'xlink:href', value);
-    } else if (value === null) el.removeAttribute(name);
-    else el.setAttribute(name, value);
+      if (nextValue === null) el.removeAttributeNS(XLINK_NS, 'href');
+      else el.setAttributeNS(XLINK_NS, 'xlink:href', nextValue);
+    } else if (nextValue === null) el.removeAttribute(name);
+    else el.setAttribute(name, nextValue);
   } catch {
     /* invalid attribute name: ignore, the source op validates names */
   }

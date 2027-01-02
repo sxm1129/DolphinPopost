@@ -265,6 +265,41 @@ export function escapeAttrValue(value: string, quote: '"' | "'" = '"'): string {
   return quote === '"' ? escaped.replace(/"/g, '&quot;') : escaped.replace(/'/g, '&#39;');
 }
 
+/** Scan all raw attributes in an element's start tag (including duplicates dropped by parse5). */
+export function scanStartTagAttrs(source: string, el: ElementInfo): AttrInfo[] {
+  if (el.startTagEnd <= el.start || source[el.start] !== '<') return [];
+  const attrs: AttrInfo[] = [];
+  let i = el.start + 1 + el.tag.length;
+  const limit = el.startTagEnd - 1;
+  while (i < limit) {
+    while (i < limit && /[\t\n\f\r /]/.test(source[i]!)) i++;
+    if (i >= limit) break;
+    const nameStart = i;
+    i++; // HTML5 accepts leading '=' as part of the attribute name.
+    while (i < limit && !/[\t\n\f\r />=]/.test(source[i]!)) i++;
+    const name = source.slice(nameStart, i);
+    while (i < limit && /[\t\n\f\r ]/.test(source[i]!)) i++;
+    let value = '';
+    if (i < limit && source[i] === '=') {
+      i++;
+      while (i < limit && /[\t\n\f\r ]/.test(source[i]!)) i++;
+      if (i < limit && (source[i] === '"' || source[i] === "'")) {
+        const quote = source[i++]!;
+        const valStart = i;
+        while (i < limit && source[i] !== quote) i++;
+        value = source.slice(valStart, i);
+        if (i < limit && source[i] === quote) i++;
+      } else {
+        const valStart = i;
+        while (i < limit && !/[\t\n\f\r >]/.test(source[i]!)) i++;
+        value = source.slice(valStart, i);
+      }
+    }
+    attrs.push({ name, value, start: nameStart, end: i });
+  }
+  return attrs;
+}
+
 /** Range to delete to drop an attribute together with the whitespace in front of it. */
 export function attrDeleteRange(source: string, el: ElementInfo, attr: AttrInfo): [number, number] {
   const floor = el.start + 1 + el.tag.length;

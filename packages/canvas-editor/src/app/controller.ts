@@ -766,20 +766,26 @@ class Controller implements EditorHandle {
   /* ---------------------------------------------------------------------------------------- */
 
   resetToInitial = async (): Promise<void> => {
-    if (!this.ready) return;
-    this.commitTextEdit();
-    let initial;
-    try {
-      initial = await this.store.initial();
-    } catch (error) {
-      this.notify('error', 'resetUnavailable', messageOf(error));
-      return;
-    }
-    if (!initial.available) {
-      this.notify('info', 'resetUnavailable');
-      return;
-    }
-    if (this.runOps([{ kind: 'replaceDocument', source: initial.content }], 'reset')) this.notify('info', 'resetDone');
+    if (!this.ready || this.disposed || this.snap.conflict) return;
+    await this.runSerialized(async () => {
+      if (this.disposed || !this.ready || this.snap.conflict) return;
+      this.commitTextEdit();
+      const loadGenBefore = this.loadGen;
+      let initial;
+      try {
+        initial = await this.store.initial();
+      } catch (error) {
+        if (this.disposed || !this.ready || this.snap.conflict || this.loadGen !== loadGenBefore) return;
+        this.notify('error', 'resetUnavailable', messageOf(error));
+        return;
+      }
+      if (this.disposed || !this.ready || this.snap.conflict || this.loadGen !== loadGenBefore) return;
+      if (!initial.available) {
+        this.notify('info', 'resetUnavailable');
+        return;
+      }
+      if (this.runOps([{ kind: 'replaceDocument', source: initial.content }], 'reset')) this.notify('info', 'resetDone');
+    });
   };
 
   replaceSource = (source: string): string | null => {

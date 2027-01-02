@@ -113,6 +113,7 @@ export function CloudButton({ cloud, saveState, saveLocal }: {
   const [showLink, setShowLink] = useState(false);
   const [copied, setCopied] = useState(false);
   const alive = useRef(true);
+  const busyRef = useRef(false);
   useEffect(() => {
     alive.current = true;
     return () => {
@@ -147,15 +148,18 @@ export function CloudButton({ cloud, saveState, saveLocal }: {
   }, [active, refresh]);
 
   const start = useCallback(async () => {
-    // The local service opens the approval page in the system browser when it can: the editor may be shown in an agent's
-    // side panel, where a new window would open inside the panel and the user would not be signed in. Otherwise a window is
-    // opened inside the click, so a popup blocker allows it, and pointed at the approval page once the address is known.
-    const viaService = status?.canOpenExternal === true;
-    const win = viaService ? null : window.open('about:blank', '_blank');
-    setFailure(undefined);
-    setCopied(false);
-    setBusy('start');
+    if (busyRef.current) return;
+    busyRef.current = true;
+    let win: Window | null = null;
     try {
+      // The local service opens the approval page in the system browser when it can: the editor may be shown in an agent's
+      // side panel, where a new window would open inside the panel and the user would not be signed in. Otherwise a window is
+      // opened inside the click, so a popup blocker allows it, and pointed at the approval page once the address is known.
+      const viaService = status?.canOpenExternal === true;
+      win = viaService ? null : window.open('about:blank', '_blank');
+      setFailure(undefined);
+      setCopied(false);
+      setBusy('start');
       if (!await saveLocal()) {
         win?.close();
         setFailure({ code: 'LOCAL_SAVE_FAILED', message: '' });
@@ -178,13 +182,17 @@ export function CloudButton({ cloud, saveState, saveLocal }: {
       win?.close();
       setFailure(failureOf(error));
     } finally {
+      busyRef.current = false;
       setBusy(null);
     }
   }, [cloud, lang, refresh, saveLocal, status?.canOpenExternal]);
 
   const push = useCallback(async (force: boolean) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setFailure(undefined);
     setBusy('push');
+    let handedOff = false;
     try {
       if (!await saveLocal()) {
         setFailure({ code: 'LOCAL_SAVE_FAILED', message: '' });
@@ -192,7 +200,9 @@ export function CloudButton({ cloud, saveState, saveLocal }: {
       }
       const next = await cloud.push({ force, lang });
       if (next.ok === false && next.error?.code === 'LOGIN_REQUIRED') {
+        busyRef.current = false;
         setBusy(null);
+        handedOff = true;
         await start();
         return;
       }
@@ -200,7 +210,10 @@ export function CloudButton({ cloud, saveState, saveLocal }: {
     } catch (error) {
       setFailure(failureOf(error));
     } finally {
-      setBusy(null);
+      if (!handedOff) {
+        busyRef.current = false;
+        setBusy(null);
+      }
     }
   }, [cloud, lang, saveLocal, start]);
 

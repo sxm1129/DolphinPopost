@@ -6,6 +6,7 @@
  */
 import { defaultTreeAdapter, parse } from 'parse5';
 import type { DefaultTreeAdapterMap } from 'parse5';
+import { hasUnsafeSrcset, isSrcsetAttr, isUnsafeUrl, isUrlAttr } from './url-sanitize';
 
 type P5Element = DefaultTreeAdapterMap['element'];
 type P5ParentNode = DefaultTreeAdapterMap['parentNode'];
@@ -19,18 +20,12 @@ export type ValidateResult = { ok: true; slides: number } | { ok: false; code: V
 export const NO_SLIDE_MESSAGE = '图文内容需要包含 .slide 结构';
 export const UNSAFE_MESSAGE = '仅允许静态图文 HTML，不允许脚本或嵌入内容';
 
-const FORBIDDEN_TAGS = new Set(['script', 'iframe', 'object', 'embed', 'base', 'form']);
-const URL_ATTRS = new Set(['href', 'src', 'action', 'formaction', 'poster', 'xlink:href']);
+const FORBIDDEN_TAGS = new Set(['script', 'noscript', 'iframe', 'object', 'embed', 'base', 'form']);
 const STATIC_CSP =
   "default-src 'none'; img-src data: blob: https: http:; style-src 'unsafe-inline'; font-src data: https: http:";
 
 function attrName(a: { name: string; prefix?: string }): string {
   return a.prefix ? `${a.prefix}:${a.name}` : a.name;
-}
-
-function isUnsafeUrl(value: string): boolean {
-  const normalized = value.replace(/[\t\n\r]/g, '').replace(/^[\u0000- ]+/, '');
-  return /^(?:javascript|vbscript):/i.test(normalized) || /^data:\s*text\/html\b/i.test(normalized);
 }
 
 function isUnsafeMeta(el: P5Element): boolean {
@@ -49,7 +44,12 @@ function isUnsafe(el: P5Element): boolean {
   if (isUnsafeMeta(el)) return true;
   return el.attrs.some((a) => {
     const name = attrName(a).toLowerCase();
-    return name.startsWith('on') || name === 'srcdoc' || (URL_ATTRS.has(name) && isUnsafeUrl(a.value));
+    return (
+      name.startsWith('on') ||
+      name === 'srcdoc' ||
+      (isSrcsetAttr(name) && hasUnsafeSrcset(a.value)) ||
+      (isUrlAttr(name) && isUnsafeUrl(a.value))
+    );
   });
 }
 
@@ -63,14 +63,20 @@ function scanDeck(html: string): { slides: number } | { code: 'no-slide' | 'unsa
   const doc = parse(html, { scriptingEnabled: false });
   const quirks = doc.mode === 'quirks';
   const scan: Scan = { slides: 0, unsafe: false };
-  const walk = (node: P5ParentNode): void => {
+  const walk = (node: P5ParentNode, inTemplate = false): void => {
     for (const child of node.childNodes) {
       if (!defaultTreeAdapter.isElementNode(child)) continue;
       if (isUnsafe(child)) scan.unsafe = true;
-      const classes = child.attrs.find((a) => a.name === 'class')?.value ?? '';
-      const tokens = classes.split(/[\t\n\f\r ]+/);
-      if (tokens.includes('slide') || (quirks && tokens.some((t) => t.toLowerCase() === 'slide'))) scan.slides++;
-      walk(child);
+      if (!inTemplate) {
+        const classes = child.attrs.find((a) => a.name === 'class')?.value ?? '';
+        const tokens = classes.split(/[\t\n\f\r ]+/);
+        if (tokens.includes('slide') || (quirks && tokens.some((t) => t.toLowerCase() === 'slide'))) scan.slides++;
+      }
+      if (child.tagName === 'template' && 'content' in child) {
+        walk(defaultTreeAdapter.getTemplateContent(child as DefaultTreeAdapterMap['template']), true);
+      } else {
+        walk(child, inTemplate);
+      }
     }
   };
   walk(doc);

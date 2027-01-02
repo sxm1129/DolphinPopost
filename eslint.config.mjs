@@ -88,4 +88,18 @@ export default tseslint.config(globalIgnores(['**/dist']), {
   rules: {
     'no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
   },
+}, {
+  files: ['scripts/**/*.mjs'],
+  extends: [js.configs.recommended],
+  languageOptions: { ecmaVersion: 2023, globals: globals.node },
+  rules: {
+    'no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
+  },
+}, {
+  files: ['scripts/**/*.ts'],
+  extends: [js.configs.recommended, ...tseslint.configs.recommended],
+  languageOptions: { ecmaVersion: 2023, globals: { ...globals.node, ...globals.browser } },
+  rules: {
+    '@typescript-eslint/no-unused-vars': ['warn', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
+  },
 });
