@@ -731,11 +731,14 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           }
           targetJobId = body.jobId.trim();
         }
-        if (body.scope !== undefined && body.scope !== null && body.scope !== 'all') {
+        if (body.scope !== undefined && body.scope !== 'all') {
           throw new HttpError(400, 'Invalid scope (all)');
         }
         if (body.scope === 'all' && (reservationId || targetJobId)) {
           throw new HttpError(400, "scope 'all' cannot be combined with reservationId or jobId");
+        }
+        if (body.scope !== 'all' && !reservationId && !targetJobId) {
+          throw new HttpError(400, '请指定 reservationId、jobId 或显式传入 scope: "all"。');
         }
         const { resolvedCount, affectedJobIds } = deps.db.resolveOrphanedBudgetReservationsGlobal(resolution, {
           ...(reservationId ? { reservationId } : {}),
@@ -1888,6 +1891,18 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
           await withJobOp(jobId, async (op) => {
             const body = await readJsonBody<Record<string, unknown>>(req, undefined, op.signal);
             const currentJob = requireLiveEditableJob(jobId, op);
+            const bodyPlan =
+              body.plan && typeof body.plan === 'object' && !Array.isArray(body.plan)
+                ? (body.plan as Record<string, unknown>)
+                : null;
+            if (
+              currentJob.plan?.planVersion &&
+              typeof bodyPlan?.planVersion === 'string' &&
+              bodyPlan.planVersion.length <= 128 &&
+              bodyPlan.planVersion !== currentJob.plan.planVersion
+            ) {
+              throw new HttpError(409, '方案已被其他窗口更新，请先加载最新方案后再保存。');
+            }
             const sourceEdit = currentJob.anchorStrategy === 'source_edit';
             const validatedPlan = sourceEdit
               ? validateSourceEditPlan(body.plan, currentJob.plan, currentJob.recipe)

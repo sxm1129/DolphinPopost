@@ -106,9 +106,13 @@ export function Step2ReviewPlan({
   const [dubPrepBusy, setDubPrepBusy] = useState(false);
   const [dubPrepNotice, setDubPrepNotice] = useState('');
   const [dubPrepAudioUrl, setDubPrepAudioUrl] = useState('');
+  const [staleServerPlan, setStaleServerPlan] = useState<PlanWithMeta | null>(null);
   const activeJobIdRef = useRef(job.id);
   activeJobIdRef.current = job.id;
   const dubPrepSeqRef = useRef(0);
+  const dubPrepBusyRef = useRef(false);
+  const selfDubSyncRef = useRef<string | null>(null);
+  const prevDubSourceSigRef = useRef<string>('');
   const [gapsAccepted, setGapsAccepted] = useState(false);
   const [redoSelection, setRedoSelection] = useState<string[]>([]);
   const [secondaryTimeDrafts, setSecondaryTimeDrafts] = useState<Record<string, string>>({});
@@ -203,6 +207,7 @@ export function Step2ReviewPlan({
     regenConfirmSeqRef.current += 1;
     strategySelectSeqRef.current += 1;
     regenConfirmingRef.current = false;
+    setStaleServerPlan(null);
   }, [job.id]);
 
   useEffect(() => {
@@ -225,23 +230,37 @@ export function Step2ReviewPlan({
   const dubAssetId = job.assets?.find((a) => a.role === 'dub_target')?.id ?? '';
   const refAudioId = job.assets?.find((a) => a.role === 'ref_audio')?.id ?? '';
   const dubBeatsKey = (plan?.beats ?? []).map((b) => `${b.index}:${b.newText}`).join('|');
-  const dubInputSig = [
+  const dubSourceSig = [
     job.id,
-    dubAssetId,
-    job.result?.dubTargetUrl ?? '',
     refAudioId,
     job.refAudioText,
     job.models.tts,
     job.recipe?.audioMix.lipSyncMode ?? 'auto',
     dubBeatsKey,
   ].join('::');
+  const dubInputSig = [
+    dubSourceSig,
+    dubAssetId,
+    job.result?.dubTargetUrl ?? '',
+  ].join('::');
 
   useEffect(() => {
+    const sourceUnchanged = prevDubSourceSigRef.current === dubSourceSig;
+    prevDubSourceSigRef.current = dubSourceSig;
+    if (sourceUnchanged && selfDubSyncRef.current === job.id) {
+      selfDubSyncRef.current = null;
+      if (job.result?.dubTargetUrl || dubAssetId) {
+        setDubPrepAudioUrl('');
+      }
+      return;
+    }
+    selfDubSyncRef.current = null;
     dubPrepSeqRef.current += 1;
+    dubPrepBusyRef.current = false;
     setDubPrepNotice('');
     setDubPrepAudioUrl('');
     setDubPrepBusy(false);
-  }, [dubInputSig]);
+  }, [dubInputSig, dubSourceSig, job.id, job.result?.dubTargetUrl, dubAssetId]);
 
   // Reset dirty flags when job transitions into locked running status
   useEffect(() => {
@@ -259,6 +278,7 @@ export function Step2ReviewPlan({
       setMetaDirty(false);
       setVoiceModeDirty(false);
       setShowCostConfirm(false);
+      setStaleServerPlan(null);
       setRedoSelection([]);
       setSecondaryTimeDrafts({});
     }
@@ -269,19 +289,35 @@ export function Step2ReviewPlan({
   useEffect(() => {
     const nextFp = getPlanFingerprint(serverPlan);
     if (nextFp !== lastServerFpRef.current) {
-      if (serverPlan?.editInputKey && serverPlan.editInputKey === planRef.current?.editInputKey &&
-          isDirtyRef.current && serverPlan.shots[0]?.prompt !== planRef.current.shots[0]?.prompt) {
+      const sameEditInput =
+        Boolean(serverPlan?.editInputKey) &&
+        serverPlan?.editInputKey === planRef.current?.editInputKey;
+      const versionOrInputChanged =
+        (serverPlan?.editInputKey ?? '') !== (planRef.current?.editInputKey ?? '') ||
+        (serverPlan?.planVersion ?? '') !== (planRef.current?.planVersion ?? '');
+      if (isDirtyRef.current && pendingSaveCountRef.current === 0 && versionOrInputChanged) {
+        setShowCostConfirm(false);
+        setStaleServerPlan(serverPlan);
+        return;
+      }
+      if (
+        sameEditInput &&
+        isDirtyRef.current &&
+        serverPlan?.shots[0]?.prompt !== planRef.current?.shots[0]?.prompt
+      ) {
         setShowCostConfirm(false);
         onErrorRef.current('编辑指令已在其他窗口更新。请复制保留本地修改，刷新后重新核对。');
         return;
       }
       // The plan event can beat the PATCH response. Keep a matching prompt in review.
-      const ownSave = pendingSaveCountRef.current > 0 && serverPlan?.editInputKey &&
-        serverPlan.editInputKey === planRef.current?.editInputKey &&
-        serverPlan.shots[0]?.prompt === planRef.current.shots[0]?.prompt;
+      const ownSave =
+        pendingSaveCountRef.current > 0 &&
+        sameEditInput &&
+        serverPlan?.shots[0]?.prompt === planRef.current?.shots[0]?.prompt;
       lastServerFpRef.current = nextFp;
       planRef.current = serverPlan;
       setPlan(serverPlan);
+      setStaleServerPlan(null);
       isDirtyRef.current = false;
       setIsDirty(false);
       setRewriteWarningAcked(false);
@@ -309,6 +345,10 @@ export function Step2ReviewPlan({
     costPrevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const focusTimer = window.setTimeout(() => costDialogRef.current?.focus(), 0);
     const onKeyDown = (e: KeyboardEvent) => {
+      const otherOpenDialog = Array.from(document.querySelectorAll('dialog[open]')).some(
+        (el) => el !== costDialogRef.current,
+      );
+      if (otherOpenDialog) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         setShowCostConfirm(false);
@@ -675,10 +715,53 @@ export function Step2ReviewPlan({
     );
   };
 
+  const handleLoadLatestServerPlan = () => {
+    const latest = (jobRef.current.plan as PlanWithMeta | null) ?? staleServerPlan;
+    lastServerFpRef.current = getPlanFingerprint(latest);
+    planRef.current = latest;
+    setPlan(latest);
+    setStaleServerPlan(null);
+    isDirtyRef.current = false;
+    setIsDirty(false);
+    setRewriteWarningAcked(false);
+    setShowCostConfirm(false);
+    setRedoSelection([]);
+    setSecondaryTimeDrafts({});
+  };
+
+  const handleKeepLocalDraft = () => {
+    setStaleServerPlan(null);
+  };
+
   const editableShots = plan.shots;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {staleServerPlan && !isLocked && (
+        <div className="wb-alert-warn" role="alert" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <span>
+            检测到最新服务端方案
+            {staleServerPlan.planVersion ? `（版本 ${staleServerPlan.planVersion}）` : ''}
+            已更新，当前未保存的本地草稿已为你保留。请选择加载最新方案或保留当前草稿继续编辑。
+          </span>
+          <div className="wb-row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="wb-btn wb-btn-sm wb-btn-primary"
+              onClick={handleLoadLatestServerPlan}
+            >
+              加载最新方案（放弃未保存修改）
+            </button>
+            <button
+              type="button"
+              className="wb-btn wb-btn-sm"
+              onClick={handleKeepLocalDraft}
+            >
+              保留当前草稿
+            </button>
+          </div>
+        </div>
+      )}
       {plan.rewriteWarning && (
         <div className="wb-alert-warn" role="alert">
           <div style={{ marginBottom: 8 }}>
@@ -1022,16 +1105,46 @@ export function Step2ReviewPlan({
             const dubUrl = dubPrepAudioUrl || withCacheBuster(job.result?.dubTargetUrl ?? dubAsset?.url, dubAsset?.createdAt);
             const hasUnsavedDubChanges = isDirty || voiceModeDirty || metaDirty;
             const canPrepDub = sourceEdit && voiceMode === 'clone_narration' && job.recipe.audioMix.lipSyncMode === 'auto' && hasRefAudio && plan.beats.some((b) => b.newText.trim().length > 0);
+            const ttsModelLabel = job.models.tts || config?.defaults.tts || '默认声音克隆模型';
             const handlePrepareDub = async () => {
+              if (dubPrepBusyRef.current) return;
               if (hasUnsavedDubChanges) {
                 onError('请先保存当前台词、配音模式或模型修改，再合成目标配音。');
                 return;
               }
               const targetJobId = job.id;
               const seq = ++dubPrepSeqRef.current;
-              setDubPrepBusy(true);
-              setDubPrepNotice('');
+              dubPrepBusyRef.current = true;
               try {
+                const ok = await confirmDialog({
+                  title: '合成目标配音试听（可能计费）？',
+                  message: `将调用语音合成模型（${ttsModelLabel}）合成目标配音供试听确认，本次调用可能产生计费。确定继续吗？`,
+                  confirmLabel: '确认合成',
+                  cancelLabel: '取消',
+                });
+                if (
+                  !ok ||
+                  !mountedRef.current ||
+                  activeJobIdRef.current !== targetJobId ||
+                  dubPrepSeqRef.current !== seq ||
+                  isLockedRef.current ||
+                  producingRef.current
+                ) {
+                  return;
+                }
+                const unsavedNow =
+                  isDirtyRef.current ||
+                  voiceModeDirtyRef.current ||
+                  anchorStrategyDirtyRef.current ||
+                  imageModelDirtyRef.current ||
+                  videoModelDirtyRef.current ||
+                  videoResolutionDirtyRef.current;
+                if (unsavedNow) {
+                  onErrorRef.current('请先保存当前台词、配音模式或模型修改，再合成目标配音。');
+                  return;
+                }
+                setDubPrepBusy(true);
+                setDubPrepNotice('');
                 const res = await api.prepareDubAudio(targetJobId);
                 if (!mountedRef.current || activeJobIdRef.current !== targetJobId || dubPrepSeqRef.current !== seq) return;
                 if (res.skipped) {
@@ -1039,12 +1152,41 @@ export function Step2ReviewPlan({
                 } else if (res.url) {
                   setDubPrepAudioUrl(res.url);
                   setDubPrepNotice(res.cached ? '已复用目标配音缓存，请试听确认后再发起预检。' : '目标配音已合成，请试听确认后再发起预检。');
+                  const fallbackJob: JobRecord = {
+                    ...jobRef.current,
+                    result: { ...(jobRef.current.result ?? {}), dubTargetUrl: res.url },
+                  };
+                  let syncedJob: JobRecord = fallbackJob;
+                  try {
+                    const detail = await api.getJob(targetJobId);
+                    if (!mountedRef.current || activeJobIdRef.current !== targetJobId || dubPrepSeqRef.current !== seq) return;
+                    if (detail?.job) {
+                      syncedJob =
+                        detail.job.result?.dubTargetUrl || detail.job.assets?.some((a) => a.role === 'dub_target')
+                          ? detail.job
+                          : { ...detail.job, result: { ...(detail.job.result ?? {}), dubTargetUrl: res.url } };
+                    }
+                  } catch {
+                    if (!mountedRef.current || activeJobIdRef.current !== targetJobId || dubPrepSeqRef.current !== seq) return;
+                    syncedJob = fallbackJob;
+                  }
+                  const prevDubUrl = jobRef.current.result?.dubTargetUrl ?? '';
+                  const prevDubAssetId = jobRef.current.assets?.find((a) => a.role === 'dub_target')?.id ?? '';
+                  const nextDubUrl = syncedJob.result?.dubTargetUrl ?? '';
+                  const nextDubAssetId = syncedJob.assets?.find((a) => a.role === 'dub_target')?.id ?? '';
+                  jobRef.current = syncedJob;
+                  selfDubSyncRef.current =
+                    nextDubUrl !== prevDubUrl || nextDubAssetId !== prevDubAssetId ? targetJobId : null;
+                  onJobUpdatedRef.current(syncedJob);
                 }
               } catch (err) {
                 if (!mountedRef.current || activeJobIdRef.current !== targetJobId || dubPrepSeqRef.current !== seq) return;
                 onError(err instanceof Error ? err.message : String(err));
               } finally {
-                if (mountedRef.current && activeJobIdRef.current === targetJobId && dubPrepSeqRef.current === seq) setDubPrepBusy(false);
+                if (dubPrepSeqRef.current === seq) dubPrepBusyRef.current = false;
+                if (mountedRef.current && activeJobIdRef.current === targetJobId && dubPrepSeqRef.current === seq) {
+                  setDubPrepBusy(false);
+                }
               }
             };
             return (
@@ -1061,7 +1203,7 @@ export function Step2ReviewPlan({
                       title={hasUnsavedDubChanges ? '请先保存修改后再合成目标配音' : undefined}
                       onClick={() => void handlePrepareDub()}
                     >
-                      {dubPrepBusy ? '合成目标配音中…' : dubUrl ? '刷新目标配音试听' : '合成目标配音试听'}
+                      {dubPrepBusy ? '合成目标配音中…' : dubUrl ? '刷新目标配音试听（可能计费）' : '合成目标配音试听（可能计费）'}
                     </button>
                     {hasUnsavedDubChanges && (
                       <span className="wb-muted" style={{ fontSize: 12 }}>有未保存修改，请先保存后再合成试听。</span>

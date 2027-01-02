@@ -78,6 +78,10 @@ export function clearFinalDeliverables(
     delete nextResult.studioModifiedAt;
     delete nextResult.renderedVoiceMode;
     delete nextResult.ctaTailSec;
+    delete nextResult.audioMixReport;
+    delete nextResult.aigcBadgeApplied;
+    delete nextResult.renderedLayout;
+    delete nextResult.layerArtifacts;
   }
 
   return {

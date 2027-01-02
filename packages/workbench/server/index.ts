@@ -12,7 +12,7 @@ import { StudioProcessPool } from './studio-pool.ts';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 export const ORPHAN_TEMP_RE =
-  /(?:\.upload-[^/\\]+\.tmp$|^anchor-req-.*\.json$|^cloned-preview-.*\.txt$|\.tmp$|\.tmp\.mp4$|\.tmp-[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.[^./\\]+$)/i;
+  /(?:\.upload-[^/\\]+\.tmp$|^anchor-req-.*\.json$|^cloned-preview-.*\.txt$|\.tmp$|\.tmp\.mp4$|\.tmp-[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.[^./\\]+$|\.bak-[0-9a-f-]{36}$|\.[0-9a-f]{8}\.bak$)/i;
 export const PAID_ANCHOR_TMP_RE = /^host-anchor\.png\.gen-[0-9a-f]{16}\.tmp$/;
 
 export function sweepOrphanTempFiles(rootDir: string, maxDepth = 6): number {
@@ -31,6 +31,18 @@ export function sweepOrphanTempFiles(rootDir: string, maxDepth = 6): number {
       const fullPath = join(dir, entry.name);
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
+        if (entry.name.startsWith('.caption-')) {
+          try {
+            const st = lstatSync(fullPath);
+            if (!st.isSymbolicLink() && st.isDirectory()) {
+              rmSync(fullPath, { recursive: true, force: true });
+              removed += 1;
+            }
+          } catch {
+            // ignore locked/unremovable staging directory
+          }
+          continue;
+        }
         walk(fullPath, depth + 1);
       } else if (entry.isFile() && ORPHAN_TEMP_RE.test(entry.name) && !PAID_ANCHOR_TMP_RE.test(entry.name)) {
         try {

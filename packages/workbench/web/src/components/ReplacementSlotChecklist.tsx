@@ -28,7 +28,7 @@ interface Props {
   disabled?: boolean;
   saving?: boolean;
   uploadingLayerId?: string | null;
-  onChange: (next: ReplicationRecipe) => void;
+  onChange: (next: ReplicationRecipe | ((latest: ReplicationRecipe) => ReplicationRecipe)) => void;
   onUploadLayerImage: (layerId: string, file: File) => void;
   onDeleteAsset: (assetId: string) => void;
 }
@@ -139,15 +139,6 @@ export function ReplacementSlotChecklist({
     onChange(next);
   };
 
-  const updateLayer = (layerId: string, patch: Partial<ReplacementLayerSpec>) => {
-    const next = structuredClone(recipe);
-    const target = next.layers.find((l) => l.id === layerId);
-    if (!target) return;
-    Object.assign(target, patch);
-    next.preset = derivePresetFromLayers(next.layers);
-    onChange(next);
-  };
-
   const commitLayerText = (layerId: string, field: 'instruction' | 'protectNote') => {
     const draft = textDrafts[layerId];
     const layer = recipe.layers.find((l) => l.id === layerId);
@@ -155,7 +146,20 @@ export function ReplacementSlotChecklist({
     const trimmed = draft[field].trim();
     const saved = (field === 'instruction' ? layer.instruction : (layer.protectNote ?? '')).trim();
     if (trimmed === saved) return;
-    updateLayer(layerId, field === 'instruction' ? { instruction: trimmed } : { protectNote: trimmed || undefined });
+    onChange((latest) => {
+      const next = structuredClone(latest);
+      const target = next.layers.find((l) => l.id === layerId);
+      if (!target) return latest;
+      if (field === 'instruction') {
+        target.instruction = trimmed;
+      } else if (trimmed) {
+        target.protectNote = trimmed;
+      } else {
+        delete target.protectNote;
+      }
+      next.preset = derivePresetFromLayers(next.layers);
+      return next;
+    });
   };
 
   const removeLayer = (layerId: string) => {
@@ -459,7 +463,7 @@ export function ReplacementSlotChecklist({
                       name={`layerInstruction_${layer.id}`}
                       type="text"
                       className="wb-input"
-                      disabled={disabled}
+                      disabled={actionDisabled}
                       placeholder={
                         isPersonLayerKind(layer.kind)
                           ? '例如：将前景穿深色外套的男生换成目标头像'
@@ -502,7 +506,7 @@ export function ReplacementSlotChecklist({
                       name={`layerProtect_${layer.id}`}
                       type="text"
                       className="wb-input"
-                      disabled={disabled}
+                      disabled={actionDisabled}
                       placeholder="例如：保留原片广告牌人物、白西装女生与背景不变"
                       value={draft.protectNote}
                       onFocus={() => {

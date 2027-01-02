@@ -1043,7 +1043,11 @@ export class WorkbenchDb {
         affectedJobIds: affectedRows.map((r) => r.job_id).filter((id): id is string => typeof id === 'string' && id.length > 0),
       };
     } catch (err) {
-      this.db.exec('ROLLBACK;');
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback failure so the original error is never masked.
+      }
       throw err;
     }
   }

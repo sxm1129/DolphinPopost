@@ -11,62 +11,145 @@ const MAX_BUNDLE_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_SOCIAL_URL_LEN = 2048;
 const SAFE_PROFILE_RE = /^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/;
 
-function unwrapIpv4MappedIpv6(host: string): string {
-  const tryHexPair = (hiStr: string, loStr: string): string | null => {
-    const hi = Number.parseInt(hiStr, 16);
-    const lo = Number.parseInt(loStr, 16);
-    if (!Number.isFinite(hi) || !Number.isFinite(lo)) return null;
-    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-  };
-  const dottedMapped = /^(?:::ffff:(?:0:)?|::|64:ff9b::)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(host);
-  if (dottedMapped && isIP(dottedMapped[1]!) === 4) return dottedMapped[1]!;
-  const hexMapped = /^(?:::ffff:(?:0:)?|::|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
-  if (hexMapped) {
-    const ipv4 = tryHexPair(hexMapped[1]!, hexMapped[2]!);
-    if (ipv4) return ipv4;
-  }
-  return host;
+function parseStrictIpv4Octets(host: string): [number, number, number, number] | null {
+  if (isIP(host) !== 4) return null;
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const octets = parts.map((p) => (/^(?:0|[1-9][0-9]*)$/.test(p) ? Number(p) : -1));
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return octets as [number, number, number, number];
 }
 
 function normalizeHostForFilter(hostname: string): string {
-  return hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+  const stripped = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return (stripped.split('%')[0] ?? '').replace(/\.+$/, '');
+}
+
+function isPrivateIpv4Octets(a: number, b: number): boolean {
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+function parseNonStandardIpv4Octets(host: string): [number, number] | null {
+  const parts = host.split('.');
+  if (parts.length < 1 || parts.length > 4) return null;
+  const values: bigint[] = [];
+  for (const part of parts) {
+    let val: bigint | null = null;
+    if (/^0x[0-9a-f]+$/.test(part)) val = BigInt(part);
+    else if (/^0[0-7]+$/.test(part)) val = BigInt(`0o${part.slice(1)}`);
+    else if (/^(?:0|[1-9][0-9]*)$/.test(part)) val = BigInt(part);
+    if (val === null) return null;
+    values.push(val);
+  }
+  const lastIdx = values.length - 1;
+  for (let i = 0; i < lastIdx; i += 1) {
+    if (values[i]! > 255n) return null;
+  }
+  const maxLast = 1n << BigInt(8 * (5 - values.length));
+  if (values[lastIdx]! >= maxLast) return null;
+  let addr = values[lastIdx]!;
+  for (let i = 0; i < lastIdx; i += 1) {
+    addr += values[i]! * 256n ** BigInt(3 - i);
+  }
+  return [Number((addr >> 24n) & 0xffn), Number((addr >> 16n) & 0xffn)];
+}
+
+function expandIpv6Groups(host: string): number[] | null {
+  let normalized = host;
+  let ipv4Tail: number[] | null = null;
+  const lastColon = normalized.lastIndexOf(':');
+  if (lastColon !== -1 && normalized.slice(lastColon + 1).includes('.')) {
+    const tailParts = normalized
+      .slice(lastColon + 1)
+      .split('.')
+      .map(Number);
+    if (tailParts.length !== 4 || tailParts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    ipv4Tail = [(tailParts[0]! << 8) | tailParts[1]!, (tailParts[2]! << 8) | tailParts[3]!];
+    normalized =
+      lastColon > 0 && normalized[lastColon - 1] === ':'
+        ? normalized.slice(0, lastColon + 1)
+        : normalized.slice(0, lastColon);
+  }
+  const halves = normalized.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
+  const fill = 8 - left.length - right.length - (ipv4Tail ? 2 : 0);
+  if (halves.length === 2 ? fill < 0 : fill !== 0) return null;
+  const groups = [
+    ...left.map((seg) => parseInt(seg, 16)),
+    ...(halves.length === 2 ? new Array<number>(fill).fill(0) : []),
+    ...right.map((seg) => parseInt(seg, 16)),
+    ...(ipv4Tail ?? []),
+  ];
+  return groups.length === 8 && groups.every((g) => Number.isInteger(g) && g >= 0 && g <= 0xffff) ? groups : null;
 }
 
 function isLoopbackHost(hostname: string): boolean {
   const raw = normalizeHostForFilter(hostname);
-  if (raw === 'localhost' || raw.endsWith('.localhost') || raw === '::1') return true;
-  const host = unwrapIpv4MappedIpv6(raw);
-  return host.startsWith('127.');
+  if (!raw) return false;
+  if (raw === 'localhost' || (raw.endsWith('.localhost') && !raw.startsWith('.') && !raw.includes('..'))) {
+    return true;
+  }
+  const v4 = parseStrictIpv4Octets(raw);
+  if (v4) return v4[0] === 127;
+  if (isIP(raw) === 6) {
+    const g = expandIpv6Groups(raw);
+    if (!g) return false;
+    const allZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+    if (allZeroPrefix && g[5] === 0 && g[6] === 0 && g[7] === 1) return true;
+    if (allZeroPrefix && g[5] === 0xffff) return ((g[6]! >> 8) & 0xff) === 127;
+  }
+  return false;
 }
 
 function isDisallowedPrivateHost(hostname: string): boolean {
   const raw = normalizeHostForFilter(hostname);
   if (!raw) return true;
-  if (raw === 'localhost' || raw.endsWith('.localhost') || raw.endsWith('.local') || raw.endsWith('.internal')) return true;
-  const host = unwrapIpv4MappedIpv6(raw);
-  const ipVer = isIP(host);
+  if (
+    raw === 'localhost' ||
+    raw.endsWith('.localhost') ||
+    raw.endsWith('.local') ||
+    raw.endsWith('.internal') ||
+    raw === 'metadata.google.internal' ||
+    raw === 'metadata.goog'
+  ) {
+    return true;
+  }
+  const ipVer = isIP(raw);
   if (ipVer === 4) {
-    const parts = host.split('.').map(Number);
+    const parts = raw.split('.').map(Number);
     if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
     const [a, b] = parts as [number, number, number, number];
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    return false;
+    return isPrivateIpv4Octets(a, b);
   }
   if (ipVer === 6) {
-    if (host === '::' || host === '::1') return true;
-    if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe8') || host.startsWith('fe9') || host.startsWith('fea') || host.startsWith('feb')) {
-      return true;
+    const g = expandIpv6Groups(raw);
+    if (!g) return true;
+    const allZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+    if (allZeroPrefix && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
+    if (allZeroPrefix && (g[5] === 0xffff || g[5] === 0)) {
+      return isPrivateIpv4Octets((g[6]! >> 8) & 0xff, g[6]! & 0xff);
     }
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) return true;
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return true;
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) return true;
+    if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+    if (g[0] === 0x2001 && g[1] === 0x0000) return true;
+    if (g[0] === 0x2002) return true;
+    if ((g[0]! & 0xfe00) === 0xfc00 || (g[0]! & 0xffc0) === 0xfe80 || (g[0]! & 0xff00) === 0xff00) return true;
     return false;
   }
-  return false;
+  const altIpv4 = parseNonStandardIpv4Octets(raw);
+  return altIpv4 ? isPrivateIpv4Octets(altIpv4[0], altIpv4[1]) : false;
 }
 
-function safeOrigin(raw: string | undefined): string {
+export function safeOrigin(raw: string | undefined): string {
   const trimmed = raw?.trim();
   if (!trimmed) return DEFAULT_ORIGIN;
   try {

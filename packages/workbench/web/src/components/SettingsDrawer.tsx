@@ -11,6 +11,7 @@ import {
   type MaaSConnectionState,
   type OrphanedBudgetItem,
 } from '../api.ts';
+import { useConfirmDialog } from './ConfirmDialog.tsx';
 
 export interface ModelPickerProps {
   id: string;
@@ -337,9 +338,12 @@ export function SettingsDrawer({ config, models, configLoadFailed, onBudgetSumma
   const [loadingOrphaned, setLoadingOrphaned] = useState(false);
   const [resolvingOrphanKey, setResolvingOrphanKey] = useState<string | null>(null);
   const [orphanErr, setOrphanErr] = useState('');
+  const confirmDialog = useConfirmDialog();
   const mountedRef = useRef(true);
   const orphanSeqRef = useRef(0);
   const resolvingOrphanRef = useRef(false);
+  const confirmingOrphanRef = useRef(false);
+  const busyRef = useRef(false);
   const onBudgetSummaryUpdatedRef = useRef(onBudgetSummaryUpdated);
   onBudgetSummaryUpdatedRef.current = onBudgetSummaryUpdated;
   const [catalog, setCatalog] = useState<GroupedModels>(models);
@@ -369,6 +373,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onBudgetSumma
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const busy = saving || clearingKey || refreshing;
+  busyRef.current = busy;
   const closeLocked = saving || clearingKey;
   const baseUrlChanged = configLoadFailed
     ? baseUrlDirtyRef.current && baseUrl.trim() !== baselineBaseUrlRef.current.trim()
@@ -432,7 +437,65 @@ export function SettingsDrawer({ config, models, configLoadFailed, onBudgetSumma
     resolution: 'released' | 'committed',
     reservationId?: string,
   ) => {
-    if (busy || resolvingOrphanRef.current) return;
+    if (busyRef.current || resolvingOrphanRef.current || confirmingOrphanRef.current) return;
+    const isRelease = resolution === 'released';
+    let title: string;
+    let message: string;
+    let confirmLabel: string;
+    if (reservationId) {
+      const item = orphanedItems.find((entry) => entry.id === reservationId);
+      const amountLabel = item
+        ? item.amount !== null && item.currency
+          ? `${item.currency} ${item.amount.toFixed(2)}`
+          : `${item.billableUnits} 单元`
+        : '未知金额';
+      const context = item
+        ? `预留 ${item.unitId}（任务 ${item.jobId}${item.jobExists ? '' : '，任务已删除'}，${amountLabel}）`
+        : `预留 ${reservationId}`;
+      title = isRelease ? '确认释放该条中断预留？' : '确认将该条中断预留记为已消耗？';
+      message = isRelease
+        ? `${context}。仅当您已在平台账单确认该请求未实际扣费时才应释放，释放后将解锁对应本机预算额度。确定继续吗？`
+        : `${context}。核对平台账单后将其记为已消耗，该额度将继续计入已消耗预算且不可再释放。确定继续吗？`;
+      confirmLabel = isRelease ? '确认未扣费并释放' : '确认记已消耗';
+    } else {
+      const activeSummary = budgetSummary ?? config.budgetSummary;
+      const totalCount = Math.max(activeSummary?.orphanedCount ?? 0, orphanedItems.length);
+      const deletedCount = orphanedItems.filter((item) => !item.jobExists).length;
+      const amountTotals = new Map<string, number>();
+      let totalUnits = 0;
+      for (const item of orphanedItems) {
+        totalUnits += item.billableUnits;
+        if (item.amount !== null && item.currency) {
+          amountTotals.set(item.currency, (amountTotals.get(item.currency) ?? 0) + item.amount);
+        }
+      }
+      const amountSummary = amountTotals.size > 0
+        ? `，金额合计 ${Array.from(amountTotals.entries()).map(([cur, sum]) => `${cur} ${sum.toFixed(2)}`).join(' / ')}`
+        : '';
+      const unitSummary = orphanedItems.length > 0 ? `，计费单元合计 ${totalUnits}` : '';
+      const deletedSummary = deletedCount > 0 ? `（含 ${deletedCount} 条已删除任务记录）` : '';
+      title = isRelease ? '确认释放全部中断预留？' : '确认将全部中断预留记为已消耗？';
+      message = isRelease
+        ? `即将释放全局共 ${totalCount} 条中断待核对预留${deletedSummary}${amountSummary}${unitSummary}。仅当您已在平台账单确认这些请求均未实际扣费时才应全部释放。确定继续吗？`
+        : `即将把全局共 ${totalCount} 条中断待核对预留${deletedSummary}${amountSummary}${unitSummary}记为已消耗，对应额度将继续计入已消耗预算且不可再释放。确定继续吗？`;
+      confirmLabel = isRelease ? '确认释放全部' : '确认全部记已消耗';
+    }
+
+    confirmingOrphanRef.current = true;
+    let confirmed = false;
+    try {
+      confirmed = await confirmDialog({
+        title,
+        message,
+        confirmLabel,
+        cancelLabel: '取消',
+        danger: isRelease,
+      });
+    } finally {
+      confirmingOrphanRef.current = false;
+    }
+    if (!confirmed || !mountedRef.current || busyRef.current || resolvingOrphanRef.current) return;
+
     const key = reservationId ? `${reservationId}:${resolution}` : `all:${resolution}`;
     resolvingOrphanRef.current = true;
     setResolvingOrphanKey(key);
@@ -440,7 +503,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onBudgetSumma
     try {
       const res = await api.resolveGlobalOrphanedBudget({
         resolution,
-        ...(reservationId ? { reservationId } : {}),
+        ...(reservationId ? { reservationId } : { scope: 'all' }),
       });
       if (!mountedRef.current) return;
       if (res?.budgetSummary && Array.isArray(res.budgetSummary.dailyByCurrency)) {
@@ -475,6 +538,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onBudgetSumma
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('dialog[open]')) return;
       if (e.key === 'Escape' && !closeLocked) {
         if (confirmClearKey) {
           setConfirmClearKey(false);
@@ -516,6 +580,7 @@ export function SettingsDrawer({ config, models, configLoadFailed, onBudgetSumma
 
   const handleDrawerKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (e.key !== 'Tab' || !drawerRef.current) return;
+    if (document.querySelector('dialog[open]')) return;
     const focusables = Array.from(
       drawerRef.current.querySelectorAll<HTMLElement>(
         'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], summary, [tabindex]:not([tabindex="-1"])',

@@ -100,25 +100,67 @@ export function SafeAreaFrame({ preset, canvas, children, className }: FrameProp
     const container = frameRef.current;
     if (!container) return;
     const media = container.querySelector<HTMLVideoElement | HTMLImageElement>('video, img');
+    let lastMediaW = -1;
+    let lastMediaH = -1;
+    let lastOverlay: ContainedRect | null | undefined;
     const measure = () => {
       const target = media ?? container;
       const boxW = target.clientWidth || container.clientWidth;
       const boxH = target.clientHeight || container.clientHeight;
       let mediaW = canvas.width;
       let mediaH = canvas.height;
+      let nextMeasured: { width: number; height: number } | null = null;
       if (media instanceof HTMLVideoElement && media.videoWidth > 0 && media.videoHeight > 0) {
         mediaW = media.videoWidth;
         mediaH = media.videoHeight;
-        setMeasuredMedia({ width: mediaW, height: mediaH });
+        nextMeasured = { width: mediaW, height: mediaH };
       } else if (media instanceof HTMLImageElement && media.naturalWidth > 0 && media.naturalHeight > 0) {
         mediaW = media.naturalWidth;
         mediaH = media.naturalHeight;
-        setMeasuredMedia({ width: mediaW, height: mediaH });
-      } else {
-        setMeasuredMedia(null);
+        nextMeasured = { width: mediaW, height: mediaH };
+      }
+      const nextW = nextMeasured?.width ?? 0;
+      const nextH = nextMeasured?.height ?? 0;
+      if (nextW !== lastMediaW || nextH !== lastMediaH) {
+        lastMediaW = nextW;
+        lastMediaH = nextH;
+        setMeasuredMedia((prev) => {
+          if (nextMeasured === null) return prev === null ? prev : null;
+          return prev && prev.width === nextMeasured.width && prev.height === nextMeasured.height
+            ? prev
+            : nextMeasured;
+        });
       }
       const next = computeContainedMediaRect(boxW, boxH, mediaW, mediaH);
-      setOverlayRect(next);
+      const overlayUnchanged =
+        lastOverlay !== undefined &&
+        (lastOverlay === null && next === null
+          ? true
+          : Boolean(
+              lastOverlay &&
+                next &&
+                lastOverlay.left === next.left &&
+                lastOverlay.top === next.top &&
+                lastOverlay.width === next.width &&
+                lastOverlay.height === next.height,
+            ));
+      if (!overlayUnchanged) {
+        lastOverlay = next;
+        setOverlayRect((prev) => {
+          if (!prev && !next) return prev;
+          if (
+            prev &&
+            next &&
+            prev.left === next.left &&
+            prev.top === next.top &&
+            prev.width === next.width &&
+            prev.height === next.height
+          ) {
+            return prev;
+          }
+          return next;
+        });
+      }
     };
     measure();
     if (media) {

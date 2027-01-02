@@ -72,6 +72,7 @@ export async function refreshCaptionInput(job: JobRecord, recipe: ReplicationRec
       delete nextResult.reviewSheetUrl;
       delete nextResult.layerArtifacts;
       delete nextResult.audioMixReport;
+      delete nextResult.aigcBadgeApplied;
       delete nextResult.quality;
       delete nextResult.durationSec;
       delete nextResult.speechShare;

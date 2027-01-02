@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { defaultVideoModel, pickSupportedVideoResolution } from '../../shared/portrait-model.ts';
 import type { BudgetSummary, GroupedModels, JobEvent, JobRecord, StudioExportReadyEvent, WorkbenchPublicConfig } from '../../shared/types.ts';
-import { api, DEFAULT_JOB_TITLE, EMPTY_MODELS, FALLBACK_CONFIG, type MaaSConnectionState } from './api.ts';
+import { api, ApiError, DEFAULT_JOB_TITLE, EMPTY_MODELS, FALLBACK_CONFIG, type MaaSConnectionState } from './api.ts';
 import { ConfirmDialogProvider, useConfirmDialog } from './components/ConfirmDialog.tsx';
+import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { RightPreviewPanel } from './components/RightPreviewPanel.tsx';
 import { SettingsDrawer } from './components/SettingsDrawer.tsx';
 import { createRecipeForPreset } from '../../shared/recipe.ts';
@@ -174,11 +175,20 @@ function AppContent() {
   const prevStatusRef = useRef<JobRecord['status'] | null>(null);
   const activeJobRef = useRef<JobRecord | null>(null);
   const activeJobIdRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const studioHeartbeatFailuresRef = useRef<Map<string, number>>(new Map());
   const mainRef = useRef<HTMLElement | null>(null);
   const jobsRef = useRef<JobRecord[]>([]);
   const beforeLeaveStepRef = useRef<(() => Promise<boolean | 'busy'>) | null>(null);
   const beforeLeaveDiscardRef = useRef<(() => void) | null>(null);
   const leavingPromiseRef = useRef<{ jobId: string | null; promise: Promise<boolean> } | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   activeJobRef.current = activeJob;
   activeJobIdRef.current = activeJob?.id ?? null;
@@ -226,19 +236,38 @@ function AppContent() {
       setJobs((prev) => mergeJobsById(prev, filtered));
       setJobsTotal(Math.max(0, page.total - removedCount));
     } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : String(e));
+      if (seq === refreshSeqRef.current && mountedRef.current) {
+        setErrorMsg(e instanceof Error ? e.message : String(e));
+      }
     } finally {
       setLoadingMoreJobs(false);
     }
   }, [loadingMoreJobs, jobs.length]);
 
   const handleStudioSessionChange = useCallback((jobId: string, active: boolean) => {
+    studioHeartbeatFailuresRef.current.delete(jobId);
     setActiveStudioJobIds((prev) => {
       if (active) {
         return prev.includes(jobId) ? prev : [...prev, jobId];
       }
       return prev.includes(jobId) ? prev.filter((id) => id !== jobId) : prev;
     });
+  }, []);
+
+  const handleResetHome = useCallback(() => {
+    selectSeqRef.current += 1;
+    leavingPromiseRef.current = null;
+    beforeLeaveStepRef.current = null;
+    beforeLeaveDiscardRef.current = null;
+    prevStatusRef.current = null;
+    activeJobRef.current = null;
+    activeJobIdRef.current = null;
+    setActiveJob(null);
+    setEvents([]);
+    setStep(1);
+    setErrorMsg('');
+    setSseReconnecting(false);
+    setSseDisconnected(false);
   }, []);
 
   const clearStudioExportReady = useCallback((jobId: string, maxMtimeMs?: number) => {
@@ -405,6 +434,24 @@ function AppContent() {
         setSseDisconnected(true);
         es.close();
         void refreshJobList().catch(() => undefined);
+        void api
+          .getJob(jobId)
+          .then((detail) => {
+            if (
+              closed ||
+              !mountedRef.current ||
+              activeJobIdRef.current !== jobId ||
+              deletedJobIdsRef.current.has(jobId)
+            ) {
+              return;
+            }
+            if (!detail?.job || detail.job.id !== jobId) return;
+            applyServerJob(detail.job);
+            if (Array.isArray(detail.events)) {
+              setEvents((prev) => mergeEvents(prev, detail.events));
+            }
+          })
+          .catch(() => undefined);
         return;
       }
       setSseReconnecting(true);
@@ -502,7 +549,8 @@ function AppContent() {
         void api
           .touchStudioSession(targetJobId)
           .then((res) => {
-            if (disposed) return;
+            if (disposed || !mountedRef.current) return;
+            studioHeartbeatFailuresRef.current.delete(targetJobId);
             if (!res.active) {
               handleStudioSessionChange(targetJobId, false);
               if (activeJobIdRef.current === targetJobId) {
@@ -510,7 +558,24 @@ function AppContent() {
               }
             }
           })
-          .catch(() => undefined)
+          .catch((e) => {
+            if (disposed || !mountedRef.current) return;
+            const status = e instanceof ApiError ? e.status : undefined;
+            const label = knownJob?.title ? `任务「${knownJob.title}」` : `任务 ${targetJobId}`;
+            if (status === 404 || status === 410) {
+              handleStudioSessionChange(targetJobId, false);
+              setErrorMsg(`${label}的 Studio 会话已失效（HTTP ${status}），已停止保活轮询，如需继续编辑请重新打开。`);
+              return;
+            }
+            const failures = (studioHeartbeatFailuresRef.current.get(targetJobId) ?? 0) + 1;
+            if (failures >= 3) {
+              handleStudioSessionChange(targetJobId, false);
+              const detail = e instanceof Error ? e.message : String(e);
+              setErrorMsg(`${label}的 Studio 心跳连续失败 ${failures} 次（${detail}），已停止轮询，请检查服务状态后重新打开 Studio。`);
+              return;
+            }
+            studioHeartbeatFailuresRef.current.set(targetJobId, failures);
+          })
           .finally(() => {
             inFlightIds.delete(targetJobId);
           });
@@ -1089,6 +1154,11 @@ function AppContent() {
             </div>
           )}
 
+          <ErrorBoundary
+            title="当前步骤页面渲染异常"
+            resetKey={activeJob?.id ?? null}
+            onResetHome={handleResetHome}
+          >
           {!activeJob ? (
             <div className="wb-card wb-empty-hero">
               <div className="wb-empty-hero-head">
@@ -1227,6 +1297,7 @@ function AppContent() {
               )}
             </>
           )}
+          </ErrorBoundary>
         </main>
 
         <RightPreviewPanel

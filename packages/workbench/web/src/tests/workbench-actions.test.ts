@@ -486,7 +486,7 @@ it('routes a failed edit through confirmation and only offers whole-video revisi
 
 function withOutput() {
   job.status = 'completed';
-  job.result = { outputMp4Url: '/final.mp4', refClipMp4Url: '/ref.mp4' };
+  job.result = { outputMp4Url: '/api/jobs/j/files/final.mp4', refClipMp4Url: '/api/jobs/j/files/ref.mp4' };
   job.plan!.planVersion = 'plan-a';
   job.plan!.referenceShots = [{ shot: 1, fromSec: 0, toSec: 10, cue: '轻微推近', clipIds: ['host'] }];
 }
@@ -912,7 +912,7 @@ it('invalidates the playback and inspection URLs after an in-place recheck witho
     const quality = { status: 'accepted' as const, artifactHash: version, checkedAt: version, reasons: [], issues: [] };
     const current = { ...job, result: { ...job.result, quality } };
     act(() => root.render(createElement(Step4Deliver, { ...props, job: current })));
-    return [container.querySelector('video[src^="/final"]')?.getAttribute('src'),
+    return [container.querySelector('video[src^="/api/jobs/j/files/final"]')?.getAttribute('src'),
       container.querySelector('img[alt="成片抽帧质检"]')?.getAttribute('src')];
   };
   const first = media('2026-12-22T01:01:01Z');

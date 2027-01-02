@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { directorChoices, directorFallbackChoices, nearestAspectRatio, visionModels } from '../../../shared/director-models.ts';
 import type { GroupedModels, JobModels, JobRecord, VisionConsent } from '../../../shared/types.ts';
 import { withCacheBuster } from '../api.ts';
@@ -33,6 +33,9 @@ export function DirectorStart({ job, models, blocked, errors, uploading, progres
   const [vision, setVision] = useState('');
   const [enabled, setEnabled] = useState(false);
   const [dragOverRole, setDragOverRole] = useState<Role | null>(null);
+  useEffect(() => {
+    setEnabled(false);
+  }, [job.trimStartSec, job.trimEndSec]);
   const clip = job.assets?.find(a => a.role === 'ref_video');
   const image = job.assets?.find(a => a.role === 'person_image');
   const duration = Number(Math.max(0, job.trimEndSec - job.trimStartSec).toFixed(6));

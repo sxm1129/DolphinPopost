@@ -42,6 +42,7 @@ export function JobRelayBar({ jobId, disabled = false, onDerivedJob, onDerivedVa
   const [busy, setBusy] = useState(false);
   const [hookPanelOpen, setHookPanelOpen] = useState(false);
   const [hookEndSec, setHookEndSec] = useState(3);
+  const [hookEndSecDraft, setHookEndSecDraft] = useState<string | undefined>(undefined);
   const [hookPolicy, setHookPolicy] = useState<'ai_reshoot' | 'local_edit'>('ai_reshoot');
   const [hookRows, setHookRows] = useState<DraftHookRow[]>(makeInitialHookRows);
   const [hookBusy, setHookBusy] = useState(false);
@@ -66,6 +67,7 @@ export function JobRelayBar({ jobId, disabled = false, onDerivedJob, onDerivedVa
     setHookBusy(false);
     setHookPanelOpen(false);
     setHookEndSec(3);
+    setHookEndSecDraft(undefined);
     setHookPolicy('ai_reshoot');
     setPreset('product_swap');
     setHookRows(makeInitialHookRows());
@@ -93,6 +95,14 @@ export function JobRelayBar({ jobId, disabled = false, onDerivedJob, onDerivedVa
     }
   };
 
+  const clampHookEndSec = (value: number) => Number(Math.max(1, Math.min(6, value)).toFixed(1));
+
+  const parseHookEndSecDraft = (raw: string | undefined, fallback: number): number => {
+    if (raw === undefined || raw.trim() === '') return fallback;
+    const v = Number(raw);
+    return Number.isFinite(v) ? clampHookEndSec(v) : fallback;
+  };
+
   const validHookRows = hookRows.filter((r) => r.hookPrompt.trim() || r.hookText.trim());
 
   const handleDeriveHooks = async () => {
@@ -106,7 +116,9 @@ export function JobRelayBar({ jobId, disabled = false, onDerivedJob, onDerivedVa
     setHookBusy(true);
     onError('');
     try {
-      const clampedEnd = Number(Math.max(1, Math.min(6, hookEndSec)).toFixed(1));
+      const clampedEnd = parseHookEndSecDraft(hookEndSecDraft, hookEndSec);
+      setHookEndSec(clampedEnd);
+      setHookEndSecDraft(undefined);
       const res = await api.deriveHookVariants(startJobId, {
         hookEndSec: clampedEnd,
         hookPolicy,
@@ -232,11 +244,25 @@ export function JobRelayBar({ jobId, disabled = false, onDerivedJob, onDerivedVa
                 min={1}
                 max={6}
                 step={0.5}
-                value={hookEndSec}
+                value={hookEndSecDraft ?? String(hookEndSec)}
                 disabled={disabled || hookBusy}
                 onChange={(e) => {
-                  const v = Number(e.target.value);
-                  if (Number.isFinite(v)) setHookEndSec(Math.max(1, Math.min(6, v)));
+                  setHookEndSecDraft(e.target.value);
+                }}
+                onBlur={(e) => {
+                  const hadDraft = hookEndSecDraft !== undefined;
+                  const raw = e.target.value;
+                  setHookEndSecDraft(undefined);
+                  if (hadDraft && raw.trim() !== '') {
+                    const next = parseHookEndSecDraft(raw, hookEndSec);
+                    setHookEndSec(next);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    e.currentTarget.blur();
+                  }
                 }}
               />
             </label>

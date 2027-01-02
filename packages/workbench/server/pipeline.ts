@@ -822,6 +822,20 @@ export class ReplicationPipeline {
           assertNotAborted(opts.signal);
           throw new Error(`定妆照生成失败: ${res.stderr.trim() || res.stdout.trim()}`);
         }
+        let rawSizeBytes = 0;
+        try {
+          rawSizeBytes = statSync(tmpAnchor).size;
+        } catch {
+          rawSizeBytes = 0;
+        }
+        if (rawSizeBytes <= 0) {
+          rmSync(tmpAnchor, { force: true });
+          if (anchorReservation && !anchorSettled) {
+            this.db.settleBudgetReservation(anchorReservation.id, 'orphaned_unknown');
+            anchorSettled = true;
+          }
+          throw new Error('定妆照输出文件为空');
+        }
         if (anchorReservation && !anchorSettled) {
           this.db.settleBudgetReservation(anchorReservation.id, 'committed');
           anchorSettled = true;
@@ -1418,6 +1432,7 @@ export class ReplicationPipeline {
         const estimate = await estimateProductionCost(resolved.baseUrl, resolved.apiKey, effectiveModels,
           plan.shots, job.voiceMode, totalChars, this.fetchImpl, signal, estimateOptions);
         assertNotAborted(signal);
+        const latestBeforeSave = this.db.getJob(jobId) ?? current;
         this.db.updateJob(jobId, {
           models: effectiveModels,
           plan,
@@ -1426,6 +1441,7 @@ export class ReplicationPipeline {
           ...(portraitEdit && current.editBox && { editBox: current.editBox }),
           result: {
             refClipMp4Url: clipAsset.url,
+            ...(latestBeforeSave.result?.previewWavUrl ? { previewWavUrl: latestBeforeSave.result.previewWavUrl } : {}),
             ...(wave2Prep.captionEraseApplied ? { captionEraseApplied: wave2Prep.captionEraseApplied } : {}),
           },
         });

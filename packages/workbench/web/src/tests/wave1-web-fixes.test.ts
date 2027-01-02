@@ -744,13 +744,17 @@ describe('Wave 1 web fixes (P1-4, P1-5, P2-18..24)', () => {
 
     await act(async () => {
       root.render(
-        createElement(SettingsDrawer, {
-          config: makeBaseConfig(),
-          models: makeModels(),
-          onBudgetSummaryUpdated,
-          onClose: vi.fn(),
-          onSaved: vi.fn(),
-        }),
+        createElement(
+          ConfirmDialogProvider,
+          null,
+          createElement(SettingsDrawer, {
+            config: makeBaseConfig(),
+            models: makeModels(),
+            onBudgetSummaryUpdated,
+            onClose: vi.fn(),
+            onSaved: vi.fn(),
+          }),
+        ),
       );
     });
 
@@ -764,6 +768,12 @@ describe('Wave 1 web fixes (P1-4, P1-5, P2-18..24)', () => {
         (b) => b.textContent?.trim() === '释放',
       )!;
       perItemRelease.click();
+    });
+    const settingsConfirmBtn = document.querySelector<HTMLButtonElement>('dialog[open] button.wb-btn-danger')!;
+    expect(settingsConfirmBtn).not.toBeNull();
+    expect(resolveGlobalSpy).not.toHaveBeenCalled();
+    await act(async () => {
+      settingsConfirmBtn.click();
     });
     // Wait for listOrphanedBudget refresh after resolve.
     await act(async () => {
@@ -805,6 +815,16 @@ describe('Wave 1 web fixes (P1-4, P1-5, P2-18..24)', () => {
     });
     await act(async () => {
       findBtn('确认未扣费并释放额度')!.click();
+    });
+    const step4ConfirmBtn = document.querySelector<HTMLButtonElement>('dialog[open] button.wb-btn-danger')!;
+    expect(step4ConfirmBtn).not.toBeNull();
+    expect(step4BudgetSpy).not.toHaveBeenCalled();
+    await act(async () => {
+      step4ConfirmBtn.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
     });
     expect(step4BudgetSpy).toHaveBeenCalledWith(globalClean);
     expect(step4BudgetSpy.mock.calls[0]![0]).not.toHaveProperty('jobBillableUnitsUsed');

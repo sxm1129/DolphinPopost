@@ -82,9 +82,12 @@ function formatElapsed(sec: number): string {
   return `${mm}:${ss}`;
 }
 
+const CANCEL_RETRY_AFTER_MS = 15_000;
+
 export function Step3Progress({ job, onJobUpdated, onBudgetSummaryUpdated, onError, onGoStep }: Props) {
   const [cancelling, setCancelling] = useState(false);
   const [cancelPending, setCancelPending] = useState(false);
+  const [cancelSentAtMs, setCancelSentAtMs] = useState<number | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [reanalyzing, setReanalyzing] = useState(false);
   const [resolvingBudget, setResolvingBudget] = useState(false);
@@ -105,6 +108,7 @@ export function Step3Progress({ job, onJobUpdated, onBudgetSummaryUpdated, onErr
   const statusRef = useRef(job.status);
   const cancellingRef = useRef(false);
   const cancelPendingRef = useRef(false);
+  const cancelSentAtMsRef = useRef<number | null>(null);
   const retryingRef = useRef(false);
   const reanalyzingRef = useRef(false);
   const resolvingBudgetRef = useRef(false);
@@ -153,8 +157,42 @@ export function Step3Progress({ job, onJobUpdated, onBudgetSummaryUpdated, onErr
   const orphanedBudgetCount = job.result?.orphanedBudgetCount ?? 0;
 
   const handleResolveOrphanedBudget = async (resolution: 'released' | 'committed') => {
-    if (isBusyRef() || isRunning) return;
+    if (isBusyRef() || isRunning || orphanedBudgetCount <= 0) return;
     const targetJobId = jobIdRef.current;
+    const countAtStart = orphanedBudgetCount;
+    const jobLabel = jobRef.current.title?.trim()
+      ? `「${jobRef.current.title.trim()}」（${targetJobId}）`
+      : targetJobId;
+    const isRelease = resolution === 'released';
+    const confirmSeq = ++confirmSeqRef.current;
+    confirmingActionRef.current = true;
+    let ok = false;
+    try {
+      ok = await confirmDialog({
+        title: isRelease ? '确认释放中断预留额度？' : '确认记为已结算？',
+        message: isRelease
+          ? `任务${jobLabel}共有 ${countAtStart} 条中断待核对的计费预留。仅当您已在平台账单确认这些请求未实际扣费时才应释放额度，释放后将解锁本机预算占用。确定继续吗？`
+          : `任务${jobLabel}共有 ${countAtStart} 条中断待核对的计费预留。核对平台账单后将其记为已结算，这些额度将继续计入已消耗预算且不可再释放。确定继续吗？`,
+        confirmLabel: isRelease ? '确认未扣费并释放' : '确认记为已结算',
+        cancelLabel: '取消',
+        danger: isRelease,
+      });
+    } finally {
+      if (confirmSeqRef.current === confirmSeq) {
+        confirmingActionRef.current = false;
+      }
+    }
+    if (
+      !ok ||
+      confirmSeqRef.current !== confirmSeq ||
+      !mountedRef.current ||
+      jobIdRef.current !== targetJobId ||
+      isBusyRef() ||
+      ['queued', 'analyzing', 'generating', 'rendering'].includes(statusRef.current) ||
+      (jobRef.current.result?.orphanedBudgetCount ?? 0) <= 0
+    ) {
+      return;
+    }
     resolvingBudgetRef.current = true;
     setResolvingBudget(true);
     onErrorRef.current('');
@@ -169,10 +207,10 @@ export function Step3Progress({ job, onJobUpdated, onBudgetSummaryUpdated, onErr
         onErrorRef.current(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (jobIdRef.current === targetJobId) {
+      if (jobIdRef.current === targetJobId && confirmSeqRef.current === confirmSeq) {
         resolvingBudgetRef.current = false;
       }
-      if (mountedRef.current && jobIdRef.current === targetJobId) {
+      if (mountedRef.current && jobIdRef.current === targetJobId && confirmSeqRef.current === confirmSeq) {
         setResolvingBudget(false);
       }
     }
@@ -187,11 +225,13 @@ export function Step3Progress({ job, onJobUpdated, onBudgetSummaryUpdated, onErr
     confirmSeqRef.current += 1;
     cancellingRef.current = false;
     cancelPendingRef.current = false;
+    cancelSentAtMsRef.current = null;
     retryingRef.current = false;
     reanalyzingRef.current = false;
     resolvingBudgetRef.current = false;
     confirmingActionRef.current = false;
     setCancelPending(false);
+    setCancelSentAtMs(null);
     setCancelling(false);
     setRetrying(false);
     setReanalyzing(false);
@@ -201,7 +241,9 @@ export function Step3Progress({ job, onJobUpdated, onBudgetSummaryUpdated, onErr
   useEffect(() => {
     if (!isRunning) {
       cancelPendingRef.current = false;
+      cancelSentAtMsRef.current = null;
       setCancelPending(false);
+      setCancelSentAtMs(null);
       setRunStart(null);
       return;
     }
@@ -231,11 +273,21 @@ export function Step3Progress({ job, onJobUpdated, onBudgetSummaryUpdated, onErr
         : 0;
   const progressPct = Math.round((completedCount / Math.max(1, stages.length)) * 100);
 
+  const cancelTimedOut =
+    isRunning &&
+    cancelPending &&
+    cancelSentAtMs !== null &&
+    nowMs - cancelSentAtMs >= CANCEL_RETRY_AFTER_MS;
+
   const handleCancel = async () => {
-    if (isBusyRef() || cancelPendingRef.current) return;
+    const isCancelRetry =
+      cancelPendingRef.current &&
+      cancelSentAtMsRef.current !== null &&
+      Date.now() - cancelSentAtMsRef.current >= CANCEL_RETRY_AFTER_MS;
+    if (isBusyRef() || (cancelPendingRef.current && !isCancelRetry)) return;
     const jobIdAtStart = jobRef.current.id;
     const confirmSeq = ++confirmSeqRef.current;
-    if (jobRef.current.status === 'generating' || jobRef.current.status === 'rendering') {
+    if (!isCancelRetry && (jobRef.current.status === 'generating' || jobRef.current.status === 'rendering')) {
       confirmingActionRef.current = true;
       let ok = false;
       try {
@@ -267,8 +319,10 @@ export function Step3Progress({ job, onJobUpdated, onBudgetSummaryUpdated, onErr
     }
     cancellingRef.current = true;
     cancelPendingRef.current = true;
+    cancelSentAtMsRef.current = null;
     setCancelling(true);
     setCancelPending(true);
+    setCancelSentAtMs(null);
     onError('');
     try {
       await api.cancelJob(jobIdAtStart);
@@ -278,14 +332,23 @@ export function Step3Progress({ job, onJobUpdated, onBudgetSummaryUpdated, onErr
       onJobUpdatedRef.current(res.job);
       if (!['queued', 'analyzing', 'generating', 'rendering'].includes(res.job.status)) {
         cancelPendingRef.current = false;
+        cancelSentAtMsRef.current = null;
         setCancelPending(false);
+        setCancelSentAtMs(null);
+      } else {
+        const sentAt = Date.now();
+        cancelSentAtMsRef.current = sentAt;
+        setCancelSentAtMs(sentAt);
+        setNowMs(sentAt);
       }
     } catch (e) {
       if (jobIdRef.current === jobIdAtStart) {
         cancelPendingRef.current = false;
+        cancelSentAtMsRef.current = null;
       }
       if (mountedRef.current && jobIdRef.current === jobIdAtStart) {
         setCancelPending(false);
+        setCancelSentAtMs(null);
         onErrorRef.current(e instanceof Error ? e.message : String(e));
       }
     } finally {
@@ -489,10 +552,14 @@ export function Step3Progress({ job, onJobUpdated, onBudgetSummaryUpdated, onErr
             <button
               type="button"
               className="wb-btn wb-btn-danger wb-btn-sm"
-              disabled={actionBusy || cancelPending}
+              disabled={actionBusy || (cancelPending && !cancelTimedOut)}
               onClick={() => void handleCancel()}
             >
-              {cancelPending ? '正在中止子进程...' : '取消当前任务'}
+              {cancelTimedOut
+                ? '重新发送取消请求'
+                : cancelPending
+                  ? '正在中止子进程...'
+                  : '取消当前任务'}
             </button>
           )}
           {canRetry && (
@@ -561,7 +628,9 @@ export function Step3Progress({ job, onJobUpdated, onBudgetSummaryUpdated, onErr
 
       {cancelPending && isRunning && (
         <div className="wb-alert-warn" role="status">
-          正在中止子进程... 已发送取消请求，等待当前步骤安全退出并更新状态。
+          {cancelTimedOut
+            ? '取消请求已发送超过 15 秒，任务仍在运行中。可能正在等待当前子进程或远端请求返回；可点击「重新发送取消请求」，若长时间无响应请刷新页面或检查本机服务日志。'
+            : '正在中止子进程... 已发送取消请求，等待当前步骤安全退出并更新状态。'}
         </div>
       )}
 

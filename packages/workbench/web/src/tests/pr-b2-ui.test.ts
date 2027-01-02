@@ -183,6 +183,12 @@ describe('PR-B2 UI: Studio export notification banner & dual-track budget fuse',
     await act(async () => {
       releaseBtn.click();
     });
+    const confirmBtn = document.querySelector<HTMLButtonElement>('dialog[open] button.wb-btn-danger');
+    expect(confirmBtn).not.toBeNull();
+    expect(resolvedPayloads).toEqual([]);
+    await act(async () => {
+      confirmBtn!.click();
+    });
     expect(resolvedPayloads).toEqual([{ resolution: 'released' }]);
     expect(onUpdated).toHaveBeenCalled();
   });

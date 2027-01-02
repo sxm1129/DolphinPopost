@@ -36,12 +36,16 @@ function needsDestructiveConfirm(job: JobRecord): boolean {
   return Boolean(job.plan || hasJobDeliverables(job) || hasJobAnchorAsset(job));
 }
 
-function structuralSelectionKey(job: JobRecord, includeRecipe = true): string {
+function structuralSelectionKey(
+  job: JobRecord,
+  includeRecipe = true,
+  includeLayerRefAssets = true,
+): string {
   const refIds = (job.assets ?? [])
     .filter((a) =>
       a.role === 'ref_video' ||
       a.role === 'person_image' ||
-      a.role === 'layer_ref_image' ||
+      (includeLayerRefAssets && a.role === 'layer_ref_image') ||
       a.role === 'bgm_audio',
     )
     .map((a) => `${a.role}:${a.id}`)
@@ -102,12 +106,13 @@ export function useRecipeActions({
   const enqueue = useCallback(async <T,>(
     actionLabel: string,
     fn: (current: JobRecord, context: string) => Promise<T>,
-    options?: { includeRecipe?: boolean; skipDestructiveConfirm?: boolean },
+    options?: { includeRecipe?: boolean; includeLayerRefAssets?: boolean; skipDestructiveConfirm?: boolean },
   ): Promise<T | null> => {
     const includeRecipe = options?.includeRecipe ?? true;
+    const includeLayerRefAssets = options?.includeLayerRefAssets ?? true;
     const current = jobRef.current;
     const contextBeforeConfirm = selectionContext(current);
-    const expectedStructural = structuralSelectionKey(current, includeRecipe);
+    const expectedStructural = structuralSelectionKey(current, includeRecipe, includeLayerRefAssets);
     if (!options?.skipDestructiveConfirm && needsDestructiveConfirm(current) && confirmSwitch) {
       const ok = await confirmSwitch(
         `${actionLabel}会清空当前已有分析计划、成片或定妆照（并关闭已打开的 Studio），确定继续吗？`,
@@ -123,7 +128,7 @@ export function useRecipeActions({
     const run = inFlightRef.current.then(() => {
       const latest = jobRef.current;
       if (!mountedRef.current || current.id !== latest.id) return null;
-      if (expectedStructural !== structuralSelectionKey(latest, includeRecipe)) {
+      if (expectedStructural !== structuralSelectionKey(latest, includeRecipe, includeLayerRefAssets)) {
         onErrorRef.current('任务已更新，请核对替换方案后重试。');
         return null;
       }
@@ -186,7 +191,7 @@ export function useRecipeActions({
         } finally {
           if (mountedRef.current) setSavingRecipe(false);
         }
-      }, { includeRecipe: !isUpdater });
+      }, { includeRecipe: !isUpdater, includeLayerRefAssets: !isUpdater });
     },
     [disabled, enqueue],
   );
@@ -223,6 +228,10 @@ export function useRecipeActions({
       }
       await enqueue('上传图层参考图', async (current) => {
         const jobIdAtStart = current.id;
+        if (!deriveRecipeFromLegacyJob(current).layers.some((l) => l.id === layerId)) {
+          onErrorRef.current('任务已更新，请核对替换方案后重试。');
+          return;
+        }
         const ac = new AbortController();
         layerUploadAbortRef.current?.abort();
         layerUploadAbortRef.current = ac;
@@ -245,7 +254,7 @@ export function useRecipeActions({
           if (layerUploadAbortRef.current === ac) layerUploadAbortRef.current = null;
           if (mountedRef.current) setUploadingLayerId(null);
         }
-      });
+      }, { includeRecipe: false, includeLayerRefAssets: false });
     },
     [disabled, enqueue],
   );

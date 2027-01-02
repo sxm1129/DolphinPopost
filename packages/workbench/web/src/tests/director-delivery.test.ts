@@ -32,7 +32,7 @@ function render(quality?: QualityReport, director = true, limitations?: string[]
       director: director ? { mode: 'local', summary: '', scenes: [
         { startSec: 0, endSec: 2, sampleSec: 1, action: '', preserve: '', risk: '可能遮挡' },
       ] } : undefined },
-    estimate: null, result: { outputMp4Url: '/final.mp4?v=2', refClipMp4Url: '/ref.mp4', quality, limitations },
+    estimate: null, result: { outputMp4Url: '/api/jobs/job/files/final.mp4?v=2', refClipMp4Url: '/api/jobs/job/files/ref.mp4', quality, limitations },
     errorMessage: null, workDir: '', createdAt: checkedAt, updatedAt: checkedAt,
   };
   act(() => root.render(createElement(Step4Deliver, { job, onGoStep, onError: vi.fn() })));
@@ -48,7 +48,7 @@ it('shows both players and a review download before the technical report, with p
   act(() => seek.click());
   expect(Array.from(container.querySelectorAll('video[controls]'), v => (v as HTMLVideoElement).currentTime)).toEqual([3.25, 2.75]);
   const download = container.querySelector('a[download="remake-review.mp4"]')!;
-  expect(download.getAttribute('href')).toBe('/final.mp4?download=1');
+  expect(download.getAttribute('href')).toBe('/api/jobs/job/files/final.mp4?download=1');
   expect(download.closest('details')).toBeNull();
   const details = container.querySelector('[aria-label="成片质检"]')!.closest('details')!;
   expect(details.open).toBe(false);

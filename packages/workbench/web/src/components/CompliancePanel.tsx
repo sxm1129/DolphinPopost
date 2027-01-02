@@ -15,6 +15,7 @@ import {
 import type { ReplicationRecipe } from '../../../shared/recipe.ts';
 import type { JobRecord, JobResult } from '../../../shared/types.ts';
 import { api } from '../api.ts';
+import { useConfirmDialog } from './ConfirmDialog.tsx';
 
 interface BadgeProps {
   recipe: ReplicationRecipe;
@@ -144,17 +145,27 @@ export function ConsentManifestCard({ job, disabled = false, onError }: Manifest
   const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([]);
   const mountedRef = useRef(true);
   const jobIdRef = useRef(job.id);
+  const disabledRef = useRef(disabled);
+  const manifestRef = useRef<ConsentManifest | null>(manifest);
   const savingRef = useRef(false);
+  const confirmingRemoveRef = useRef(false);
+  const confirmSeqRef = useRef(0);
+  const confirmDialog = useConfirmDialog();
   jobIdRef.current = job.id;
+  disabledRef.current = disabled;
+  manifestRef.current = manifest;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      confirmSeqRef.current += 1;
     };
   }, []);
 
   useEffect(() => {
+    confirmSeqRef.current += 1;
+    confirmingRemoveRef.current = false;
     savingRef.current = false;
     setManifest(null);
     setLoading(false);
@@ -247,8 +258,39 @@ export function ConsentManifestCard({ job, disabled = false, onError }: Manifest
   };
 
   const handleRemoveEntry = async (entryId: string) => {
-    if (disabled || saving || savingRef.current || !manifest) return;
+    if (disabled || saving || savingRef.current || confirmingRemoveRef.current || !manifest) return;
+    const entry = manifest.entries.find((e) => e.id === entryId);
+    if (!entry) return;
     const startJobId = job.id;
+    const confirmSeq = ++confirmSeqRef.current;
+    const kindLabel = entry.subjectKind === 'portrait' ? '肖像授权' : '声音授权';
+    confirmingRemoveRef.current = true;
+    let ok = false;
+    try {
+      ok = await confirmDialog({
+        title: `确认移除${kindLabel}记录？`,
+        message: `确定移除「${entry.subjectLabel}」的${kindLabel}声明记录（确认人：${entry.confirmedBy}）吗？移除后将从本地 consent-manifest.json 中删除该条记录。`,
+        confirmLabel: '确认移除',
+        cancelLabel: '取消',
+        danger: true,
+      });
+    } finally {
+      if (confirmSeqRef.current === confirmSeq) {
+        confirmingRemoveRef.current = false;
+      }
+    }
+    if (
+      !ok ||
+      confirmSeqRef.current !== confirmSeq ||
+      !mountedRef.current ||
+      jobIdRef.current !== startJobId ||
+      disabledRef.current ||
+      savingRef.current
+    ) {
+      return;
+    }
+    const latestManifest = manifestRef.current;
+    if (!latestManifest || !latestManifest.entries.some((e) => e.id === entryId)) return;
     savingRef.current = true;
     setSaving(true);
     setNotice('');
@@ -256,7 +298,7 @@ export function ConsentManifestCard({ job, disabled = false, onError }: Manifest
     try {
       const res = await api.saveConsentManifest(
         startJobId,
-        manifest.entries.filter((e) => e.id !== entryId),
+        latestManifest.entries.filter((e) => e.id !== entryId),
       );
       if (!mountedRef.current || jobIdRef.current !== startJobId) return;
       setManifest(res.manifest);
@@ -266,10 +308,10 @@ export function ConsentManifestCard({ job, disabled = false, onError }: Manifest
         onError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (jobIdRef.current === startJobId) {
+      if (jobIdRef.current === startJobId && confirmSeqRef.current === confirmSeq) {
         savingRef.current = false;
       }
-      if (mountedRef.current && jobIdRef.current === startJobId) {
+      if (mountedRef.current && jobIdRef.current === startJobId && confirmSeqRef.current === confirmSeq) {
         setSaving(false);
       }
     }

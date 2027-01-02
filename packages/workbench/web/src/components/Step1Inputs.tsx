@@ -781,7 +781,7 @@ export function Step1Inputs({
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         {entryCards}
-        <DirectorStart key={JSON.stringify([models.directorScope, refVideo?.id, job.trimStartSec, job.trimEndSec])}
+        <DirectorStart key={JSON.stringify([models.directorScope, refVideo?.id])}
           job={job} models={models} blocked={controlsDisabled || savingDraft} errors={errors}
           uploading={uploading} progress={uploadProgress} starting={starting} trimControls={directorTrimControls}
           trimPending={trimDirty}
@@ -1298,8 +1298,26 @@ export function Step1Inputs({
                 type="button"
                 className="wb-btn wb-btn-primary"
                 onClick={() => void handleClonePreview()}
-                disabled={cloning || isLocked || uploadBusy || starting || deletingRefAudio || !previewText.trim()}
-                title={!previewText.trim() ? '请先输入试听文本' : undefined}
+                disabled={
+                  cloning ||
+                  isLocked ||
+                  uploadBusy ||
+                  starting ||
+                  deletingRefAudio ||
+                  switchingMode ||
+                  savingRecipe ||
+                  recipeUploadBusy ||
+                  !previewText.trim()
+                }
+                title={
+                  !previewText.trim()
+                    ? '请先输入试听文本'
+                    : switchingMode
+                      ? '正在切换模式，请稍候'
+                      : savingRecipe || recipeUploadBusy
+                        ? '正在保存配方或上传素材，请稍候'
+                        : undefined
+                }
               >
                 {cloning ? '克隆中...' : '试听克隆效果（可能计费）'}
               </button>

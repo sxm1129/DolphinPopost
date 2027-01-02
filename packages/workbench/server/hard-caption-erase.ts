@@ -459,7 +459,10 @@ export async function appendEndCardCtaTail(params: {
     }
 
     // Re-encode concat filter with explicit 48kHz stereo audio guarantees exact A/V sync across main + CTA.
-    // Synthesize silent stereo audio for video-only main.mp4 so concat never fails on missing [0:a].
+    // Synthesize silent stereo audio for video-only main.mp4 only when mainDuration is valid; never fabricate a 1s tail.
+    if (!mainHasAudio && mainDuration <= 0) {
+      return { ok: false, ctaTailSec: 0 };
+    }
     const concatArgs = mainHasAudio
       ? [
           '-y', '-loglevel', 'error',
@@ -472,7 +475,7 @@ export async function appendEndCardCtaTail(params: {
           '-y', '-loglevel', 'error',
           '-i', mainMp4Abs,
           '-i', tailMp4,
-          '-f', 'lavfi', '-t', String(mainDuration > 0 ? mainDuration : 1),
+          '-f', 'lavfi', '-t', String(mainDuration),
           '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
           '-filter_complex',
           `[0:v]scale=${safeW}:${safeH},fps=${safeFps},format=yuv420p,setsar=1[v0];[1:v]scale=${safeW}:${safeH},fps=${safeFps},format=yuv420p,setsar=1[v1];[2:a]aformat=sample_rates=48000:channel_layouts=stereo[a0];[1:a]aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo[a1];[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]`,

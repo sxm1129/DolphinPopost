@@ -341,64 +341,74 @@ it('prevents Enter in ModelPicker search from submitting SettingsDrawer form and
 });
 
 it('wraps SettingsDrawer in a form with password toggle, inline key-clear confirm, and searchable ModelPicker', async () => {
-  const confirmSpy = vi.spyOn(window, 'confirm');
-  const many = Array.from({ length: 15 }, (_, i) => `model-${String(i).padStart(2, '0')}`);
-  const catalog: GroupedModels = { ...EMPTY_MODELS, video: many, all: many };
-  const cfg: WorkbenchPublicConfig = {
-    ...FALLBACK_CONFIG,
-    baseUrl: 'https://example.invalid',
-    hasApiKey: true,
-    maskedApiKey: 'sk-***123',
-  };
+  const prevConfirm = Object.getOwnPropertyDescriptor(window, 'confirm');
+  const confirmSpy = vi.fn(() => false);
+  Object.defineProperty(window, 'confirm', { configurable: true, writable: true, value: confirmSpy });
+  try {
+    const many = Array.from({ length: 15 }, (_, i) => `model-${String(i).padStart(2, '0')}`);
+    const catalog: GroupedModels = { ...EMPTY_MODELS, video: many, all: many };
+    const cfg: WorkbenchPublicConfig = {
+      ...FALLBACK_CONFIG,
+      baseUrl: 'https://example.invalid',
+      hasApiKey: true,
+      maskedApiKey: 'sk-***123',
+    };
 
-  act(() => root.render(createElement(SettingsDrawer, {
-    config: cfg,
-    models: catalog,
-    onClose: vi.fn(),
-    onSaved: vi.fn(),
-  })));
+    act(() => root.render(createElement(SettingsDrawer, {
+      config: cfg,
+      models: catalog,
+      onClose: vi.fn(),
+      onSaved: vi.fn(),
+    })));
 
-  expect(container.querySelector('form.wb-drawer-form')).not.toBeNull();
-  const keyInput = container.querySelector<HTMLInputElement>('#settings-api-key')!;
-  expect(keyInput.type).toBe('password');
-  const toggleBtn = container.querySelector<HTMLButtonElement>('button[aria-label="显示 API Key"]')!;
-  act(() => toggleBtn.click());
-  expect(keyInput.type).toBe('text');
+    expect(container.querySelector('form.wb-drawer-form')).not.toBeNull();
+    const keyInput = container.querySelector<HTMLInputElement>('#settings-api-key')!;
+    expect(keyInput.type).toBe('password');
+    const toggleBtn = container.querySelector<HTMLButtonElement>('button[aria-label="显示 API Key"]')!;
+    act(() => toggleBtn.click());
+    expect(keyInput.type).toBe('text');
 
-  const clearBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === '清除已存 API Key')!;
-  act(() => clearBtn.click());
-  expect(confirmSpy).not.toHaveBeenCalled();
-  expect(container.textContent).toContain('确认清除');
+    const clearBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === '清除已存 API Key')!;
+    act(() => clearBtn.click());
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('确认清除');
 
-  const saveBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === '保存配置')!;
-  expect(saveBtn.className).not.toContain('wb-btn-primary');
+    const saveBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === '保存配置')!;
+    expect(saveBtn.className).not.toContain('wb-btn-primary');
 
-  const search = container.querySelector<HTMLInputElement>('input[aria-label="settings-model-video 搜索模型"]')!;
-  act(() => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, 'model-14');
-    search.dispatchEvent(new Event('input', { bubbles: true }));
-    search.dispatchEvent(new Event('change', { bubbles: true }));
-  });
-  expect(container.querySelector('.wb-model-search-count')?.textContent).toContain('1/15');
-  const opts = Array.from(container.querySelectorAll('#settings-model-video option'), (o) => (o as HTMLOptionElement).value);
-  expect(opts).toContain('model-14');
-  expect(opts).not.toContain('model-01');
+    const search = container.querySelector<HTMLInputElement>('input[aria-label="settings-model-video 搜索模型"]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, 'model-14');
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+      search.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(container.querySelector('.wb-model-search-count')?.textContent).toContain('1/15');
+    const opts = Array.from(container.querySelectorAll('#settings-model-video option'), (o) => (o as HTMLOptionElement).value);
+    expect(opts).toContain('model-14');
+    expect(opts).not.toContain('model-01');
 
-  // Verify standalone ModelPicker preserves currently selected value during filtering
-  act(() => root.render(createElement(ModelPicker, {
-    id: 'pick-keep',
-    value: 'model-01',
-    primaryOptions: many,
-    allOptions: many,
-    onChange: vi.fn(),
-  })));
-  const pSearch = container.querySelector<HTMLInputElement>('input[aria-label="pick-keep 搜索模型"]')!;
-  act(() => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(pSearch, 'model-14');
-    pSearch.dispatchEvent(new Event('input', { bubbles: true }));
-    pSearch.dispatchEvent(new Event('change', { bubbles: true }));
-  });
-  const pOpts = Array.from(container.querySelectorAll('#pick-keep option'), (o) => (o as HTMLOptionElement).value);
-  expect(pOpts).toContain('model-01');
-  expect(pOpts).toContain('model-14');
+    // Verify standalone ModelPicker preserves currently selected value during filtering
+    act(() => root.render(createElement(ModelPicker, {
+      id: 'pick-keep',
+      value: 'model-01',
+      primaryOptions: many,
+      allOptions: many,
+      onChange: vi.fn(),
+    })));
+    const pSearch = container.querySelector<HTMLInputElement>('input[aria-label="pick-keep 搜索模型"]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(pSearch, 'model-14');
+      pSearch.dispatchEvent(new Event('input', { bubbles: true }));
+      pSearch.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const pOpts = Array.from(container.querySelectorAll('#pick-keep option'), (o) => (o as HTMLOptionElement).value);
+    expect(pOpts).toContain('model-01');
+    expect(pOpts).toContain('model-14');
+  } finally {
+    if (prevConfirm) {
+      Object.defineProperty(window, 'confirm', prevConfirm);
+    } else {
+      Reflect.deleteProperty(window, 'confirm');
+    }
+  }
 });

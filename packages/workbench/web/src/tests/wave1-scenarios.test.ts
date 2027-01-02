@@ -271,7 +271,7 @@ describe('S02 ScenarioLauncher & ReplacementSlotChecklist UI', () => {
             assets: [],
             durationSec: 10,
             onChange: (next) => {
-              currentRecipe = next;
+              currentRecipe = typeof next === 'function' ? next(currentRecipe) : next;
             },
             onUploadLayerImage: vi.fn(),
             onDeleteAsset: vi.fn(),
