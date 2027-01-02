@@ -132,21 +132,74 @@ const lower = (pid: number | undefined): void => {
   }
 };
 
-const runProgram = (argv: readonly string[], options: ProgramOptions = {}): Promise<ProgramResult> =>
+export type NodeProgramOptions = ProgramOptions & { readonly signal?: AbortSignal };
+
+const abortError = (signal: AbortSignal): unknown =>
+  signal.reason !== undefined
+    ? signal.reason
+    : Object.assign(new Error('This operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' });
+
+/** Stops the child and, on POSIX where we spawn it detached as a group leader, its entire process group. */
+const killTree = (child: ReturnType<typeof spawn>, signal: NodeJS.Signals = 'SIGKILL'): void => {
+  const pid = child.pid;
+  if (platform() !== 'win32' && pid !== undefined && pid > 0) {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      // Fall back to signalling the child directly if the group lookup fails (e.g. ESRCH/EPERM).
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Already exited.
+  }
+};
+
+export const runProgram = (argv: readonly string[], options: NodeProgramOptions = {}): Promise<ProgramResult> =>
   new Promise((resolve, reject) => {
     const [exe, ...rest] = argv;
     if (!exe) {
       reject(new Error('no program to run'));
       return;
     }
+    const signal = options.signal;
+    if (signal?.aborted) {
+      reject(abortError(signal));
+      return;
+    }
     const [program, args, lowerAfter] = commandLine(exe, rest, options);
     const env = options.env ? { ...process.env, ...options.env } : process.env;
-    const child = spawn(program, args, { cwd: options.cwd, stdio: ['pipe', 'pipe', 'pipe'], env });
+    const child = spawn(program, args, {
+      cwd: options.cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env,
+      detached: platform() !== 'win32',
+    });
     if (lowerAfter) lower(child.pid);
     const out: Buffer[] = [];
     let err = '';
     let inputError: unknown;
     let closed = false;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      closed = true;
+      cleanup();
+      killTree(child, 'SIGKILL');
+      reject(abortError(signal!));
+    };
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout.on('data', (chunk: Buffer) => {
       if (options.onStdout) options.onStdout(chunk);
       else out.push(chunk);
@@ -155,18 +208,27 @@ const runProgram = (argv: readonly string[], options: ProgramOptions = {}): Prom
       err += chunk.toString('utf8');
       if (err.length > STDERR_KEPT * 2) err = err.slice(-STDERR_KEPT);
     });
-    // The program is killed and the caller told at once: something it started may still hold its output open.
-    const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => {
-      child.kill('SIGKILL');
+    // The program (and its process group on POSIX) is killed and the caller told at once: something it started may still hold its output open.
+    timer = options.timeoutMs === undefined ? undefined : setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      closed = true;
+      cleanup();
+      killTree(child, 'SIGKILL');
       reject(Object.assign(new Error(`${exe} did not end within ${Math.round((options.timeoutMs ?? 0) / 1000)} s and was stopped`), { code: 'ETIMEDOUT' }));
     }, options.timeoutMs);
     child.on('error', (error) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      closed = true;
+      cleanup();
       reject(error);
     });
     child.on('close', (code) => {
       closed = true;
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
       if (inputError !== undefined) reject(inputError);
       else resolve({ code: code ?? -1, stdout: new Uint8Array(Buffer.concat(out)), stderr: err.slice(-STDERR_KEPT) });
     });
@@ -194,7 +256,7 @@ const runProgram = (argv: readonly string[], options: ProgramOptions = {}): Prom
           }
         } catch (error) {
           inputError = error;
-          child.kill();
+          if (!settled) killTree(child, 'SIGTERM');
         } finally {
           child.stdin.end();
         }

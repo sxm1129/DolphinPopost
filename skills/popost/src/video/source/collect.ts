@@ -9,6 +9,7 @@
 import { describePicture } from '../../core/image-info';
 import { networkReason } from '../../core/error-text';
 import { readCapped, userAgent } from '../../providers/api';
+import { isLoopbackHost, isPrivateOrMetadataHost } from '../../providers/base';
 import { timeoutSignal } from '../../providers/time';
 import type { Runtime } from '../../runtime';
 import { mapLimit } from '../host';
@@ -61,28 +62,72 @@ export interface SourceEntry {
 export interface Inventory { sources: SourceEntry[] }
 
 const isHttp = (s: string): boolean => /^https?:\/\//i.test(s);
+const MAX_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 /** A host on this machine or a private network: a page may not make the CLI fetch from there. */
-const isPrivateHost = (host: string): boolean =>
-  /^(localhost|.*\.(local|internal|localhost))$/i.test(host) || host.includes(':') || /^(0|10|127)\./.test(host) || /^169\.254\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host);
+const isBlockedHost = (host: string): boolean => {
+  const bare = host.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0]!.replace(/\.+$/, '');
+  return isPrivateOrMetadataHost(host) || /\.(local|internal)$/i.test(bare);
+};
+
+const isOutsidePath = (rt: Runtime, root: string, target: string): boolean => {
+  const rel = rt.path.relative(root, target);
+  return !rel || rel === '..' || rel.startsWith('..' + rt.path.sep) || rel.startsWith('../') || rel.startsWith('..\\') || rt.path.isAbsolute(rel);
+};
 
 const slugOf = (s: string, fallback: string): string => s.toLowerCase().replace(/\.[a-z0-9]{1,5}$/i, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || fallback;
 
-const fetchBytes = async (rt: Runtime, url: string, limit: number, ms: number): Promise<{ bytes: Uint8Array; url: string; type: string }> => {
-  let response: Response;
+const validateFetchTarget = (rawUrl: string, allowedLoopbackOrigin?: string): URL => {
+  let parsed: URL;
   try {
-    response = await rt.fetch(url, { headers: { 'User-Agent': userAgent(), Accept: '*/*' }, signal: timeoutSignal(rt, ms) });
-  } catch (error) {
-    throw new SourceError(networkReason(error, url));
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new SourceError('not a valid http address');
   }
-  if (!response.ok) {
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new SourceError('not an http address');
+  const loopback = isLoopbackHost(parsed.hostname);
+  const allowedLoopback = loopback && allowedLoopbackOrigin !== undefined && parsed.origin === allowedLoopbackOrigin;
+  if (loopback && !allowedLoopback) throw new SourceError('a private address');
+  if (parsed.protocol === 'http:' && !allowedLoopback) throw new SourceError('not an https address');
+  if (!loopback && isBlockedHost(parsed.hostname)) throw new SourceError('a private address');
+  return parsed;
+};
+
+const fetchBytes = async (rt: Runtime, url: string, limit: number, ms: number, allowedLoopbackOrigin?: string): Promise<{ bytes: Uint8Array; url: string; type: string }> => {
+  let current = validateFetchTarget(url, allowedLoopbackOrigin);
+  const signal = timeoutSignal(rt, ms);
+  let response: Response | undefined;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    try {
+      response = await rt.fetch(current.href, { headers: { 'User-Agent': userAgent(), Accept: '*/*' }, redirect: 'manual', signal });
+    } catch (error) {
+      throw new SourceError(networkReason(error, current.href));
+    }
+    if (!REDIRECT_STATUSES.has(response.status)) break;
     await response.body?.cancel().catch(() => undefined);
-    throw new SourceError('HTTP ' + response.status);
+    const location = response.headers.get('location');
+    if (!location || hop === MAX_REDIRECTS) throw new SourceError('too many or invalid redirects');
+    let nextHref: string;
+    try {
+      nextHref = new URL(location, current.href).href;
+    } catch {
+      throw new SourceError('invalid redirect address');
+    }
+    const next = validateFetchTarget(nextHref, allowedLoopbackOrigin);
+    if (current.protocol === 'https:' && next.protocol === 'http:') {
+      throw new SourceError('redirect from https to http refused');
+    }
+    current = next;
+  }
+  if (!response || !response.ok) {
+    await response?.body?.cancel().catch(() => undefined);
+    throw new SourceError('HTTP ' + (response?.status ?? 0));
   }
   const bytes = await readCapped(response, limit).catch(() => {
     throw new SourceError('larger than ' + Math.round(limit / 1048576) + ' MB');
   });
-  return { bytes, url: response.url || url, type: (response.headers.get('content-type') ?? '').toLowerCase() };
+  return { bytes, url: response.url || current.href, type: (response.headers.get('content-type') ?? '').toLowerCase() };
 };
 
 interface Loaded { name: string; content: string; markdown: boolean; base?: URL; dir?: string }
@@ -96,9 +141,18 @@ const load = async (rt: Runtime, source: string): Promise<Loaded> => {
     });
     return { name: rt.path.basename(file), content, markdown: !/\.html?$/i.test(file), dir: rt.path.dirname(file) };
   }
-  const asked = new URL(source);
-  if (asked.protocol !== 'https:' && !isPrivateHost(asked.hostname)) throw new SourceError('A source is fetched over https; "' + source + '" is not.');
-  const got = await fetchBytes(rt, source, MAX_PAGE_BYTES, PAGE_TIMEOUT_MS).catch((e: unknown) => {
+  let asked: URL;
+  try {
+    asked = new URL(source);
+  } catch {
+    throw new SourceError('The source "' + source + '" is not a valid address.');
+  }
+  if (asked.protocol !== 'http:' && asked.protocol !== 'https:') throw new SourceError('A source is fetched over https; "' + source + '" is not.');
+  const loopback = isLoopbackHost(asked.hostname);
+  if (asked.protocol !== 'https:' && !loopback) throw new SourceError('A source is fetched over https; "' + source + '" is not.');
+  if (!loopback && isBlockedHost(asked.hostname)) throw new SourceError('A source cannot be fetched from a private or metadata address: "' + source + '".');
+  const allowedLoopbackOrigin = loopback ? asked.origin : undefined;
+  const got = await fetchBytes(rt, asked.href, MAX_PAGE_BYTES, PAGE_TIMEOUT_MS, allowedLoopbackOrigin).catch((e: unknown) => {
     throw new SourceError('The source ' + source + ' could not be fetched (' + (e instanceof Error ? e.message : String(e)) + '). Check the address, or save the page as a file and give the file.');
   });
   const base = new URL(got.url);
@@ -109,18 +163,56 @@ const load = async (rt: Runtime, source: string): Promise<Loaded> => {
 /** The bytes of one picture: downloaded, or copied from beside a local source (never from outside its directory). */
 const pictureBytes = async (rt: Runtime, src: string, l: Loaded): Promise<{ bytes: Uint8Array; from: string }> => {
   if (l.base || isHttp(src)) {
-    const url = new URL(src, l.base);
+    let url: URL;
+    try {
+      url = new URL(src, l.base);
+    } catch {
+      throw new SourceError('not an http address');
+    }
     if (!/^https?:$/.test(url.protocol)) throw new SourceError('not an http address');
-    if (isPrivateHost(url.hostname) && url.hostname !== l.base?.hostname) throw new SourceError('a private address');
-    return { bytes: (await fetchBytes(rt, url.href, MAX_PICTURE_BYTES, PICTURE_TIMEOUT_MS)).bytes, from: url.href };
+    const baseLoopback = Boolean(l.base && isLoopbackHost(l.base.hostname));
+    const targetLoopback = isLoopbackHost(url.hostname);
+    const sameOriginLoopback = baseLoopback && targetLoopback && l.base?.origin === url.origin;
+    if (url.protocol === 'http:' && !sameOriginLoopback) throw new SourceError('not an https address');
+    if (isBlockedHost(url.hostname) && !sameOriginLoopback) throw new SourceError('a private address');
+    return { bytes: (await fetchBytes(rt, url.href, MAX_PICTURE_BYTES, PICTURE_TIMEOUT_MS, sameOriginLoopback ? url.origin : undefined)).bytes, from: url.href };
   }
-  const file = rt.path.resolve(l.dir ?? rt.cwd, decodeURIComponent(src.split(/[?#]/)[0] ?? ''));
-  const inside = rt.path.relative(l.dir ?? rt.cwd, file);
-  if (inside.startsWith('..') || rt.path.isAbsolute(inside)) throw new SourceError('outside the directory of the source');
-  const stat = await rt.fs.stat(file);
-  if (!stat?.isFile) throw new SourceError('no such file');
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(src.split(/[?#]/)[0] ?? '');
+  } catch {
+    throw new SourceError('invalid picture path');
+  }
+  if (decoded.includes('\0')) throw new SourceError('invalid picture path');
+  const dir = l.dir ?? rt.cwd;
+  const file = rt.path.resolve(dir, decoded);
+  if (isOutsidePath(rt, dir, file)) throw new SourceError('outside the directory of the source');
+  const inside = rt.path.relative(dir, file);
+  let stat: Awaited<ReturnType<Runtime['fs']['stat']>>;
+  if (rt.fs.lstat) {
+    const lst = await rt.fs.lstat(file).catch(() => null);
+    if (!lst) throw new SourceError('no such file');
+    if (lst.isSymbolicLink) throw new SourceError('symbolic links are not allowed');
+    if (!lst.isFile) throw new SourceError('no such file');
+    stat = lst;
+  } else {
+    stat = await rt.fs.stat(file);
+    if (!stat?.isFile) throw new SourceError('no such file');
+  }
+  let target = file;
+  if (rt.fs.realpath) {
+    let realDir: string;
+    let realFile: string;
+    try {
+      [realDir, realFile] = await Promise.all([rt.fs.realpath(dir), rt.fs.realpath(file)]);
+    } catch {
+      throw new SourceError('outside the directory of the source');
+    }
+    if (isOutsidePath(rt, realDir, realFile)) throw new SourceError('outside the directory of the source');
+    target = realFile;
+  }
   if (stat.size > MAX_PICTURE_BYTES) throw new SourceError('larger than ' + Math.round(MAX_PICTURE_BYTES / 1048576) + ' MB');
-  return { bytes: await rt.fs.readFile(file), from: inside.split(rt.path.sep).join('/') };
+  return { bytes: await rt.fs.readFile(target), from: inside.split(rt.path.sep).join('/') };
 };
 
 /** The names a repository page gives its product: owner and repository of a GitHub address. */

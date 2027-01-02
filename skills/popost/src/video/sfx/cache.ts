@@ -6,6 +6,7 @@
  */
 import { sha256 } from '../../core/util';
 import { checkUrl, readCapped } from '../../providers/api';
+import { isLoopbackHost } from '../../providers/base';
 import { homeDir } from '../../providers/paths';
 import { timeoutSignal } from '../../providers/time';
 import type { Runtime } from '../../runtime';
@@ -14,6 +15,8 @@ import type { SfxSound } from './catalogue';
 const DOWNLOAD_MS = 60_000;
 /** No effect of the catalogue is near this size; a larger answer is not a sound of it. */
 const MAX_BYTES = 20 * 1024 * 1024;
+const MAX_DOWNLOAD_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export const sfxCacheDir = (rt: Runtime): string => rt.env.POPOST_SFX_DIR || rt.path.join(homeDir(rt), '.cache', 'popost', 'sfx');
 
@@ -26,13 +29,48 @@ export class SfxUnavailable extends Error {
 const cacheFile = (rt: Runtime, s: SfxSound): string => rt.path.join(sfxCacheDir(rt), new URL(s.url).pathname.split('/').pop() || s.id);
 
 const download = async (rt: Runtime, s: SfxSound): Promise<Uint8Array> => {
-  let response: Response;
+  const label = 'effect ' + s.id;
+  let current: URL;
   try {
-    response = await rt.fetch(checkUrl(s.url, 'effect ' + s.id), { signal: timeoutSignal(rt, DOWNLOAD_MS) });
+    current = new URL(checkUrl(s.url, label));
   } catch (e) {
     throw new SfxUnavailable('The effect "' + s.id + '" could not be downloaded (' + (e instanceof Error ? e.message : String(e)) + ') and is not in the cache yet.');
   }
-  if (!response.ok) throw new SfxUnavailable('The effect "' + s.id + '" could not be downloaded (HTTP ' + response.status + ') and is not in the cache yet.');
+  const allowedLoopbackOrigin = isLoopbackHost(current.hostname) ? current.origin : undefined;
+  const signal = timeoutSignal(rt, DOWNLOAD_MS);
+  let response: Response | undefined;
+  try {
+    for (let hop = 0; hop <= MAX_DOWNLOAD_REDIRECTS; hop += 1) {
+      response = await rt.fetch(current.href, { redirect: 'manual', signal });
+      if (!REDIRECT_STATUSES.has(response.status)) break;
+      await response.body?.cancel().catch(() => undefined);
+      const location = response.headers.get('location');
+      if (!location || hop === MAX_DOWNLOAD_REDIRECTS) {
+        throw new SfxUnavailable('The effect "' + s.id + '" could not be downloaded (too many or invalid redirects) and is not in the cache yet.');
+      }
+      let nextHref: string;
+      try {
+        nextHref = new URL(location, current.href).href;
+      } catch {
+        throw new SfxUnavailable('The effect "' + s.id + '" could not be downloaded (invalid redirect address) and is not in the cache yet.');
+      }
+      const next = new URL(checkUrl(nextHref, label));
+      if (current.protocol === 'https:' && next.protocol === 'http:') {
+        throw new SfxUnavailable('The effect "' + s.id + '" could not be downloaded (redirect from https to http refused) and is not in the cache yet.');
+      }
+      if (isLoopbackHost(next.hostname) && (allowedLoopbackOrigin === undefined || next.origin !== allowedLoopbackOrigin)) {
+        throw new SfxUnavailable('The effect "' + s.id + '" could not be downloaded (redirect to loopback refused) and is not in the cache yet.');
+      }
+      current = next;
+    }
+  } catch (e) {
+    if (e instanceof SfxUnavailable) throw e;
+    throw new SfxUnavailable('The effect "' + s.id + '" could not be downloaded (' + (e instanceof Error ? e.message : String(e)) + ') and is not in the cache yet.');
+  }
+  if (!response || !response.ok) {
+    await response?.body?.cancel().catch(() => undefined);
+    throw new SfxUnavailable('The effect "' + s.id + '" could not be downloaded (HTTP ' + (response?.status ?? 0) + ') and is not in the cache yet.');
+  }
   const bytes = await readCapped(response, MAX_BYTES).catch(() => { throw new SfxUnavailable('The download of the effect "' + s.id + '" is larger than any effect of the catalogue: refused.'); });
   if (sha256(bytes) !== s.sha256) throw new SfxUnavailable('The download of the effect "' + s.id + '" is not the file the catalogue names (its sha256 differs): refused, nothing kept.');
   return bytes;

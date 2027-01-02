@@ -2887,23 +2887,26 @@ describe('openai-compatible adapter P1/P2 audit regressions', () => {
       MAAS_RETRY_MAX_ATTEMPTS: '1',
     };
 
-    // 1. Poll endpoint enforces MAAS_MAX_JSON_BYTES even when POPOST_MEDIA_MAX_DOWNLOAD_BYTES is larger
+    // 1. Poll endpoint enforces b64EnvelopeMaxBytes (allowing inline base64 audio larger than MAAS_MAX_JSON_BYTES)
     let pollHits = 0;
+    let pollNow = 1_000;
+    const expectedB64Cap = Math.ceil((1024 * 4) / 3) + 65_536;
     const oversizePoll = await runTts(
       [txtFile, join(dir, 'poll-cap.wav')],
-      { ...ttsEnv, MAAS_MAX_JSON_BYTES: '64', POPOST_MEDIA_MAX_DOWNLOAD_BYTES: '1048576' },
+      { ...ttsEnv, MAAS_MAX_JSON_BYTES: '64', POPOST_MEDIA_MAX_DOWNLOAD_BYTES: '1024', MAAS_POLL_TIMEOUT_MS: '5000' },
       {
         fetchImpl: async (input) => {
           if (String(input).includes('/audio/speech')) return jsonResponse({ id: 'tts-cap-1', status: 'processing' });
           pollHits += 1;
-          return jsonResponse({ id: 'tts-cap-1', status: 'processing', pad: 'x'.repeat(256) });
+          return jsonResponse({ id: 'tts-cap-1', status: 'processing', pad: 'x'.repeat(expectedB64Cap + 128) });
         },
-        sleepImpl: async () => undefined,
+        nowImpl: () => pollNow,
+        sleepImpl: async (ms) => { pollNow += ms; },
       },
     );
     expect(oversizePoll.exitCode).toBe(1);
     expect(pollHits).toBe(1);
-    expect(oversizePoll.stderr).toMatch(/exceeds maximum allowed size.*64 bytes|too large|MEDIA_TOO_LARGE/i);
+    expect(oversizePoll.stderr).toMatch(new RegExp(`exceeds maximum allowed size.*${expectedB64Cap} bytes|too large|MEDIA_TOO_LARGE`, 'i'));
 
     // 2. Corrupt, incomplete, or directory sidecars fail closed with OUTCOME_UNKNOWN and zero POSTs
     let postHits = 0;

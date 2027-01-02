@@ -120,11 +120,21 @@ export const isoNow = (rt: Runtime): string => {
   );
 };
 
+let atomicWriteSeq = 0;
+
 /** Write through a temporary file and rename, so a reader never sees half a file. */
 export const writeAtomic = async (rt: Runtime, path: string, data: Uint8Array | string): Promise<void> => {
-  const tmp = `${path}.tmp`;
-  await rt.fs.writeFile(tmp, data);
-  await rt.fs.rename(tmp, path);
+  const suffix = typeof rt.randomUUID === 'function'
+    ? rt.randomUUID()
+    : `${Date.now().toString(36)}-${(++atomicWriteSeq).toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const tmp = `${path}.${suffix}.tmp`;
+  try {
+    await rt.fs.writeFile(tmp, data);
+    await rt.fs.rename(tmp, path);
+  } catch (err) {
+    await rt.fs.rm(tmp).catch(() => undefined);
+    throw err;
+  }
 };
 
 export const readJson = async <T = unknown>(rt: Runtime, path: string): Promise<T> =>

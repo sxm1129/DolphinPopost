@@ -136,7 +136,13 @@ describe('video cloud serialization',()=>{
   const p:Project={version:1,canvas:{width:320,height:180,fps:30},materials:[],segments:[{id:'a',frames:30,base:{color:'#111111'}}],tracks:[]};
   const state:PreviewState={generation:0,project:{dir:'/work/P',name:'Video'},source:p,resolved:resolve(p),problems:[],measure:null,referenceMeasure:null,score:null,notes:null,reference:null,messages:[]};
   const cloud=createVideoCloud(failRenameRt,'/work/P',async()=>state);
-  await expect(cloud.push({lang:'zh'})).rejects.toThrow('rename blocked');
+  await expect(cloud.push({lang:'zh'})).resolves.toMatchObject({
+   ok:true,
+   mode:'keyed',
+   state:'failed',
+   dirty:true,
+   error:{code:'Error',message:'rename blocked'},
+  });
   const entries=await rt.fs.readdir('/work/P/.studio');
   expect(entries.filter(n=>n.endsWith('.tmp'))).toEqual([]);
   cloud.dispose();

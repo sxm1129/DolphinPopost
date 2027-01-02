@@ -85,7 +85,10 @@ export const isTooLarge = (error: unknown): boolean => error instanceof TooLarge
 /** Reads a body but stops (and cancels the stream) once it exceeds `limit` bytes. */
 export const readCapped = async (response: Response, limit: number): Promise<Uint8Array> => {
   const declared = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > limit) throw new TooLarge();
+  if (Number.isFinite(declared) && declared > limit) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new TooLarge();
+  }
   const reader = response.body?.getReader();
   if (!reader) return new Uint8Array(await response.arrayBuffer());
   const chunks: Uint8Array[] = [];

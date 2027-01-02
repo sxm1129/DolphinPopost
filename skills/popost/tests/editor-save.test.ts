@@ -395,7 +395,7 @@ describe('savePayload', () => {
     const before = await project.readPageHtml('p1');
     const write = rt.fs.writeFile.bind(rt.fs);
     const spy = vi.spyOn(rt.fs, 'writeFile').mockImplementation((path, data) => {
-      if (path.endsWith('p2.html.tmp')) return Promise.reject(new Error('disk full'));
+      if (/p2\.html\.[^/\\]+\.tmp$/.test(path)) return Promise.reject(new Error('disk full'));
       return write(path, data);
     });
     await expect(savePayload(project, { pages: [page('p1', '<div class="post">new</div>'), page('p2')] })).rejects.toThrow('disk full');

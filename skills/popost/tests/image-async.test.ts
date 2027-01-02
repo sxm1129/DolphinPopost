@@ -355,7 +355,7 @@ describe('provider cli generate polling failures', () => {
     expect(t.counts().polls).toBe(2);
     const rows = await t.readLedger();
     expect(states(rows)).toEqual(['reserved', 'ambiguous']);
-    expect(rows[1]!.meta).toMatchObject({ taskId: 'task-final-503', provider: 'custom', error: 'AmbiguousSubmitError', reason: expect.stringContaining('503') });
+    expect(rows[1]!.meta).toMatchObject({ taskId: 'task-final-503', provider: 'custom', error: 'ImageProviderError', reason: expect.stringContaining('503') });
     expect(rows[1]!.meta.charged).toBeUndefined();
   });
 

@@ -307,8 +307,8 @@ export class CustomHttpProvider extends BaseImageProvider {
   }
 
   // ---------- HTTP ----------
-  /** A 4xx is a refusal (no order made); a 5xx, a network error or a timeout leaves the order's state unknown. */
-  private async call(method: string, url: string, body?: unknown, headers?: Record<string, unknown>, timeoutSec = 120): Promise<JsonRecord> {
+  /** Submit: 4xx is a refusal; 5xx/network/timeout/bad JSON leaves the order unknown. Read-only poll: always ImageProviderError. */
+  private async call(method: string, url: string, body?: unknown, headers?: Record<string, unknown>, timeoutSec = 120, readOnly = false): Promise<JsonRecord> {
     this.validateUrl(url, true);
     const signal = timeoutSignal(this.rt, timeoutSec * 1000);
     let response: Response;
@@ -320,6 +320,8 @@ export class CustomHttpProvider extends BaseImageProvider {
       if (isHostBlocked(error))
         throw new ImageProviderError(msg(`this environment does not allow connections to ${hostOf(url)}; nothing was sent`, `当前运行环境不允许访问该地址，未发请求（${hostOf(url)}）`));
       const reason = this.redact(networkReason(error, url));
+      if (readOnly)
+        throw new ImageProviderError(msg(`status poll failed (${reason}); retry polling later`, `查询任务状态失败(${reason})，可稍后重试轮询`));
       throw new AmbiguousSubmitError(
         msg(
           `network error or timeout (${reason}): whether the order was accepted is unknown; do not retry automatically`,
@@ -329,6 +331,13 @@ export class CustomHttpProvider extends BaseImageProvider {
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
+      if (readOnly) {
+        throw new ImageProviderError(
+          response.status >= 400 && response.status < 500
+            ? msg(`status poll refused with HTTP ${response.status}`, `查询任务状态被拒绝（HTTP ${response.status}）`)
+            : msg(`status poll failed with HTTP ${response.status}; retry polling later`, `查询任务状态失败（HTTP ${response.status}），可稍后重试轮询`),
+        );
+      }
       if (response.status >= 400 && response.status < 500)
         throw new ImageProviderError(msg(`refused with HTTP ${response.status} (no order was created)`, `HTTP ${response.status} 被拒绝（未建单）`));
       throw new AmbiguousSubmitError(
@@ -340,6 +349,14 @@ export class CustomHttpProvider extends BaseImageProvider {
       raw = await readCappedWithSignal(response, MAX_CALL_RESPONSE_BYTES, signal);
     } catch (error) {
       if (error instanceof ResponseTooLargeError) {
+        if (readOnly) {
+          throw new ImageProviderError(
+            msg(
+              `status poll response exceeded the ${MAX_CALL_RESPONSE_BYTES / 1048576} MiB limit; retry polling later`,
+              `查询任务状态响应超过 ${MAX_CALL_RESPONSE_BYTES / 1048576} MiB 上限，可稍后重试轮询`,
+            ),
+          );
+        }
         throw new AmbiguousSubmitError(
           msg(
             `response exceeded the ${MAX_CALL_RESPONSE_BYTES / 1048576} MiB limit: whether the order was accepted is unknown; do not retry automatically`,
@@ -348,6 +365,8 @@ export class CustomHttpProvider extends BaseImageProvider {
         );
       }
       const reason = this.redact(networkReason(error, url));
+      if (readOnly)
+        throw new ImageProviderError(msg(`status poll failed (${reason}); retry polling later`, `查询任务状态失败(${reason})，可稍后重试轮询`));
       throw new AmbiguousSubmitError(
         msg(
           `network error or timeout (${reason}): whether the order was accepted is unknown; do not retry automatically`,
@@ -359,6 +378,8 @@ export class CustomHttpProvider extends BaseImageProvider {
       const text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
       return text.trim() ? (JSON.parse(text) as JsonRecord) : {};
     } catch {
+      if (readOnly)
+        throw new ImageProviderError(msg('status poll answer is not valid JSON; retry polling later', '查询任务状态响应不是合法 JSON，可稍后重试轮询'));
       throw new AmbiguousSubmitError(
         msg('the answer is not valid JSON: whether the order was accepted is unknown; do not retry automatically', '响应不是合法 JSON，受理状态不确定，禁止自动重试'),
       );
@@ -433,7 +454,11 @@ export class CustomHttpProvider extends BaseImageProvider {
     }
     const items = Array.isArray(data.data) ? data.data.filter(isRecord) : [];
     if (!items.length) throw new AmbiguousSubmitError(msg('the synchronous answer has no data items; the outcome is unknown', '同步响应无 data 项，结果不确定'));
-    const taskId = `sync-${createHash('sha256').update(values.prompt + model + aspect).digest('hex').slice(0, 12)}`;
+    const digestOf = (parts: readonly unknown[]): string => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+    let taskId = `sync-${digestOf([values.prompt, model, aspect, count, values.refs]).slice(0, 12)}`;
+    while (this.syncCache.has(taskId)) {
+      taskId = `sync-${digestOf([values.prompt, model, aspect, count, values.refs, this.rt.randomUUID()]).slice(0, 12)}`;
+    }
     const urls = items.filter((i) => i.url).map((i) => String(i.url));
     const b64 = items.filter((i) => !i.url && i.b64_json).map((i) => String(i.b64_json));
     this.syncCache.set(taskId, { status: 'completed', urls, b64 });
@@ -489,7 +514,7 @@ export class CustomHttpProvider extends BaseImageProvider {
     if (cached) return { ...cached };
     const cfg = this.section('http').poll;
     if (!isRecord(cfg)) throw new ImageProviderError(msg('custom has no poll config (required unless the mode is synchronous)', 'custom 未配置 poll（非同步模式必须配置）'));
-    const data = await this.call((cfg.method as string) || 'GET', String(fillTemplate(cfg.url, { taskId: encodeURIComponent(taskId), baseUrl: this.baseUrl })), undefined, cfg.headers as Record<string, unknown>, 60);
+    const data = await this.call((cfg.method as string) || 'GET', String(fillTemplate(cfg.url, { taskId: encodeURIComponent(taskId), baseUrl: this.baseUrl })), undefined, cfg.headers as Record<string, unknown>, 60, true);
     const value = String(getPath(data, (cfg.statusPath as string) || 'data.status') || '').toLowerCase();
     const listed = (key: string, fallback: string[]) => (Array.isArray(cfg[key]) ? (cfg[key] as unknown[]) : fallback).map((x) => String(x).toLowerCase());
     if (listed('doneValues', ['succeeded', 'completed']).includes(value)) return { taskId, status: 'completed', raw: data };
@@ -507,8 +532,7 @@ export class CustomHttpProvider extends BaseImageProvider {
     throw new ImageProviderError(msg(`polling timed out: task ${taskId} did not finish within ${timeoutSec}s`, `轮询超时：任务 ${taskId} 未在 ${timeoutSec}s 内完成`));
   };
 
-  override async result(taskId: string): Promise<string[]> {
-    const data = await this.status(taskId);
+  private extractResultUrls(taskId: string, data: JsonRecord): string[] {
     if (data.status !== 'completed')
       throw new ImageProviderError(msg(`task ${taskId} is not completed (status: ${String(data.status)})`, `任务 ${taskId} 未 completed（当前 ${String(data.status)}）`));
     const outputs = Array.isArray(data.outputs) ? (data.outputs as JsonRecord[]) : [];
@@ -521,6 +545,10 @@ export class CustomHttpProvider extends BaseImageProvider {
     if (!urls.length && !(Array.isArray(data.b64) && data.b64.length))
       throw new ImageProviderError(msg(`task ${taskId} is completed but has no result`, `任务 ${taskId} completed 但无结果`));
     return urls;
+  }
+
+  override async result(taskId: string): Promise<string[]> {
+    return this.extractResultUrls(taskId, await this.status(taskId));
   }
 
   private safeOutputPath(outDir: string, name: string): string {
@@ -536,28 +564,59 @@ export class CustomHttpProvider extends BaseImageProvider {
     return this.rt.path.join(outDir, name);
   }
 
+  private indexedName(base: string, index: number): string {
+    if (index === 0) return base;
+    const dot = base.lastIndexOf('.');
+    return dot > 0 ? `${base.slice(0, dot)}_${index}${base.slice(dot)}` : `${base}_${index}`;
+  }
+
+  private decodeBase64Image(payload: unknown): Uint8Array {
+    if (typeof payload !== 'string') {
+      throw new ImageProviderError(msg('invalid base64 image payload', '非法的 base64 图片数据'));
+    }
+    const clean = payload.replace(/\s+/g, '');
+    const pad = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
+    const estBytes = Math.floor((clean.length * 3) / 4) - pad;
+    if (estBytes > MAX_DOWNLOAD_BYTES) {
+      throw new ImageProviderError(msg(`decoded base64 image exceeds the ${MAX_DOWNLOAD_BYTES / 1048576} MiB limit`, `解码后的 base64 图片超过 ${MAX_DOWNLOAD_BYTES / 1048576} MiB 上限`));
+    }
+    const decoded = Buffer.from(clean, 'base64');
+    if (decoded.byteLength > MAX_DOWNLOAD_BYTES) {
+      throw new ImageProviderError(msg(`decoded base64 image exceeds the ${MAX_DOWNLOAD_BYTES / 1048576} MiB limit`, `解码后的 base64 图片超过 ${MAX_DOWNLOAD_BYTES / 1048576} MiB 上限`));
+    }
+    return new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+  }
+
   override async materialize(taskId: string, outDir: string, filename?: string): Promise<JsonRecord[]> {
-    const target = (i: number) => this.safeOutputPath(outDir, filename ?? `${taskId}_${i}.png`);
+    const target = (i: number) => this.safeOutputPath(outDir, filename ? this.indexedName(filename, i) : `${taskId}_${i}.png`);
     // Validate taskId / filename containment BEFORE making upstream poll calls or creating outDir.
     target(0);
     const data = await this.status(taskId);
+    const b64Items = Array.isArray(data.b64) ? data.b64 : [];
+    const urls = this.extractResultUrls(taskId, data);
+    const decodedItems = b64Items.map((payload) => this.decodeBase64Image(payload));
+    const total = decodedItems.length + urls.length;
+    for (let i = 0; i < total; i += 1) target(i);
     await this.rt.fs.mkdir(outDir);
     const out: JsonRecord[] = [];
-    for (const [i, payload] of (Array.isArray(data.b64) ? (data.b64 as string[]) : []).entries()) {
-      await this.rt.fs.writeFile(target(i), new Uint8Array(Buffer.from(payload, 'base64')));
-      out.push({ url: `b64://${taskId}`, localPath: target(i), sha256: await sha256File(this.rt, target(i)) });
+    let index = 0;
+    for (const bytes of decodedItems) {
+      const dest = target(index++);
+      await this.rt.fs.writeFile(dest, bytes);
+      out.push({ url: `b64://${taskId}`, localPath: dest, sha256: await sha256File(this.rt, dest) });
     }
-    for (const [i, url] of (await this.result(taskId)).entries()) {
+    for (const url of urls) {
+      const dest = target(index++);
       if (this.mock && this.mockDir && url.startsWith('mock://')) {
         const mockName = this.rt.path.basename(url.slice('mock://'.length));
         if (!mockName || mockName === '.' || mockName === '..') {
           throw new ImageProviderError(msg(`unsafe mock asset URL: ${url}`, `不安全的模拟素材地址: ${url}`));
         }
-        await this.rt.fs.writeFile(target(i), await this.rt.fs.readFile(this.rt.path.join(this.mockDir, mockName)));
+        await this.rt.fs.writeFile(dest, await this.rt.fs.readFile(this.rt.path.join(this.mockDir, mockName)));
       } else {
-        await downloadUrl(this.rt, url, target(i));
+        await downloadUrl(this.rt, url, dest);
       }
-      out.push({ url, localPath: target(i), sha256: await sha256File(this.rt, target(i)) });
+      out.push({ url, localPath: dest, sha256: await sha256File(this.rt, dest) });
     }
     return out;
   }

@@ -8,12 +8,14 @@
  * Without noWait the picture is waited for (POST /images/generations). With noWait (--no-wait, POPOST_GEN_NO_WAIT=1,
  * which materials sets) it is sent to the task endpoint (POST /images/tasks): a picture that is not done once it is sent
  * is reported as pending (StillMaking, exit code 4), and the same call later downloads it. What was sent for a request
- * is kept in a small record in the task directory (`pictures/<key>.json`): run again, the request finds its task, waits
- * for it or downloads it, and is not paid twice. A task that failed is reported once, by the call that finds it out; the
+ * is kept in a small record in the task directory (`pictures/<key>.<scope>.json`): run again, the request finds its task,
+ * waits for it or downloads it, and is not paid twice. Records are scoped by host and account hash (never a raw API key);
+ * unscoped legacy `pictures/<key>.json` records with a `taskId` are never reused across accounts. A task that failed is reported once, by the call that finds it out; the
  * call after that sends the request again under the same key, and the platform decides: a failure it refunded and may
  * retry starts a new generation, any other answers its refusal again (the request has to change first).
  */
-import { sha256File, writeAtomic } from '../../core/util';
+import { sha256, sha256File, writeAtomic } from '../../core/util';
+import { DEFAULT_BASE_URL, DEFAULT_KEY_ENV, type PopostClient } from '../../providers/api';
 import { isRecord, type JsonRecord } from '../../providers/base';
 import { AmbiguousSubmitError } from '../../providers/errors';
 import { defaultTaskDir } from '../../providers/paths';
@@ -60,6 +62,8 @@ const place = async (rt: Runtime, provider: PopostProvider, taskId: string, out:
 /** The record of a picture sent without waiting: its task, what it cost, and a failure already told. */
 interface Sent {
   readonly key: string;
+  /** Full sha256 of [baseUrl, credentialScope/key] (never a raw API key) isolating records across accounts and hosts. */
+  readonly scope?: string;
   /** The provider's local task id (its record holds the platform's task id). */
   readonly taskId?: string;
   /** The platform's task id, for the pending answer. */
@@ -69,21 +73,46 @@ interface Sent {
   readonly told?: string;
 }
 
-const recordFile = (rt: Runtime, key: string): string => rt.path.join(defaultTaskDir(rt), 'pictures', key + '.json');
+const ANONYMOUS_CREDENTIAL_SCOPE = sha256('anonymous');
 
-const readRecord = async (rt: Runtime, file: string, key: string): Promise<Sent> => {
+const accountScopeOf = (rt: Runtime, client: PopostClient): string => {
+  const baseUrl = (typeof client.baseUrl === 'string' && client.baseUrl ? client.baseUrl : rt.env.POPOST_BASE_URL?.trim() || DEFAULT_BASE_URL).replace(/\/+$/, '');
+  const keyEnv = typeof client.keyEnv === 'string' && client.keyEnv ? client.keyEnv : DEFAULT_KEY_ENV;
+  const envKey = (rt.env[keyEnv] ?? '').trim();
+  const scope = rt.credentialScope?.trim();
+  const activeScope = scope && scope !== ANONYMOUS_CREDENTIAL_SCOPE ? scope : '';
+  const cred = keyEnv !== DEFAULT_KEY_ENV
+    ? envKey || activeScope || 'browser-or-device'
+    : activeScope || envKey || 'browser-or-device';
+  return sha256(JSON.stringify([baseUrl, cred]));
+};
+
+const recordFile = (rt: Runtime, key: string, scope: string): string => rt.path.join(defaultTaskDir(rt), 'pictures', key + '.' + scope.slice(0, 16) + '.json');
+const legacyRecordFile = (rt: Runtime, key: string): string => rt.path.join(defaultTaskDir(rt), 'pictures', key + '.json');
+
+const readRecord = async (rt: Runtime, file: string, key: string, scope: string, allowUnscopedLegacy = false): Promise<Sent> => {
+  const fresh: Sent = { key, scope };
   const text = await rt.fs.readText(file).catch(() => undefined);
+  if (text === undefined) return fresh;
   try {
-    const data: unknown = text === undefined ? undefined : JSON.parse(text);
-    return isRecord(data) && data.key === key ? (data as unknown as Sent) : { key };
+    const data: unknown = JSON.parse(text);
+    if (!isRecord(data) || data.key !== key) return fresh;
+    if (data.scope !== undefined) {
+      if (data.scope !== scope) return fresh;
+    } else if (!allowUnscopedLegacy || data.taskId !== undefined) {
+      // Never adopt an unscoped legacy taskId across accounts; same-scope or metadata-only legacy records stay readable.
+      return fresh;
+    }
+    return { ...(data as unknown as Sent), scope };
   } catch {
-    return { key };
+    return fresh;
   }
 };
 
-const save = async (rt: Runtime, file: string, sent: Sent): Promise<Sent> => {
-  await writeAtomic(rt, file, JSON.stringify({ schema: 'popost-picture-generation.v1', ...sent }, null, 1) + '\n');
-  return sent;
+const save = async (rt: Runtime, file: string, sent: Sent, scope: string): Promise<Sent> => {
+  const next: Sent = { ...sent, scope };
+  await writeAtomic(rt, file, JSON.stringify({ schema: 'popost-picture-generation.v1', ...next }, null, 1) + '\n');
+  return next;
 };
 
 const stillMaking = (task: string | undefined, chargedCredits: number, unread?: string): StillMaking =>
@@ -120,7 +149,7 @@ const lookAt = async (rt: Runtime, s: CloudSettings, provider: PopostProvider, t
 export interface MadePicture { credits?: number; chargedCredits: number; key: string }
 
 /** The picture of a task sent before, or undefined when that task failed and was reported before (a new attempt is due). */
-const pickUp = async (rt: Runtime, s: CloudSettings, provider: PopostProvider, sent: Sent, file: string, out: string, wanted: string): Promise<MadePicture | undefined> => {
+const pickUp = async (rt: Runtime, s: CloudSettings, provider: PopostProvider, sent: Sent, file: string, scope: string, out: string, wanted: string): Promise<MadePicture | undefined> => {
   const taskId = sent.taskId as string;
   const look = await lookAt(rt, s, provider, taskId);
   if (look.status === 'completed') {
@@ -129,7 +158,7 @@ const pickUp = async (rt: Runtime, s: CloudSettings, provider: PopostProvider, s
   }
   if (look.status === 'failed') {
     if (sent.told === taskId) return undefined;
-    await save(rt, file, { ...sent, told: taskId });
+    await save(rt, file, { ...sent, told: taskId }, scope);
     throw failed(look.data);
   }
   if (s.noWait) throw stillMaking(sent.task, 0, look.unread);
@@ -152,13 +181,18 @@ export const makePicture = async (rt: Runtime, s: CloudSettings, config: JsonRec
   const wanted = PICTURE_TYPES[rt.path.extname(out).toLowerCase()];
   if (!wanted) throw new GenerateError('A picture is written as .png, .jpg or .webp; "' + rt.path.basename(out) + '" is none of them. Nothing was sent.', 2);
   const provider = new PopostProvider(rt, { config: s.imageModel ? withModel(config, s.imageModel) : config });
+  const scope = accountScopeOf(rt, provider.client);
   const aspect = request.aspect ?? '1:1';
   const refs = await Promise.all((request.images ?? []).map(async (value) => ({ kind: 'local', value, sha256: await sha256File(rt, value) })));
   const key = requestKey('image', { model: s.imageModel ?? null, prompt: request.prompt, aspect, images: refs.map((r) => r.sha256) });
-  const file = recordFile(rt, key);
-  const sent = await readRecord(rt, file, key);
+  const file = recordFile(rt, key, scope);
+  let sent = await readRecord(rt, file, key, scope);
+  if (!sent.taskId) {
+    const legacy = await readRecord(rt, legacyRecordFile(rt, key), key, scope, true);
+    if (legacy.taskId) sent = legacy;
+  }
   // A picture of this request sent before is picked up (waited for, or looked at once), never paid for again.
-  const before = sent.taskId ? await pickUp(rt, s, provider, sent, file, out, wanted) : undefined;
+  const before = sent.taskId ? await pickUp(rt, s, provider, sent, file, scope, out, wanted) : undefined;
   if (before) return before;
   const quote = (await provider.quote({ model: s.imageModel ?? null, aspect, count: 1, refs })) as PopostQuote;
   agreeToPrice(s, { credits: quote.totalCredits, model: quote.model, aspectRatio: aspect, balance: quote.balance });
@@ -172,7 +206,7 @@ export const makePicture = async (rt: Runtime, s: CloudSettings, config: JsonRec
   if (made.status === 'running' || made.status === 'failed') {
     const task = typeof made.serverTaskId === 'string' ? made.serverTaskId : undefined;
     const ended = made.status === 'failed' ? { told: String(made.taskId) } : {};
-    await save(rt, file, { key, taskId: String(made.taskId), ...(task ? { task } : {}), credits, ...ended });
+    await save(rt, file, { key, taskId: String(made.taskId), ...(task ? { task } : {}), credits, ...ended }, scope);
     if (made.status === 'failed') throw failed({ failure: made.failure, credits: made.costCredits });
     throw stillMaking(task, credits);
   }

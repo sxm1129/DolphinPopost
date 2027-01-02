@@ -28,7 +28,7 @@
  */
 import { isHostBlocked, networkReason } from '../../core/error-text';
 import { sha256, writeAtomic } from '../../core/util';
-import { checkUrl, downloadResult, sniffImageMime, type PopostClient } from '../../providers/api';
+import { checkUrl, DEFAULT_BASE_URL, DEFAULT_KEY_ENV, downloadResult, sniffImageMime, type PopostClient } from '../../providers/api';
 import { creditsHelpEn, describeError } from '../../providers/api-errors';
 import { isLoopbackHost, isRecord, type JsonRecord } from '../../providers/base';
 import { AmbiguousSubmitError, PopostApiError } from '../../providers/errors';
@@ -90,6 +90,7 @@ const POLL_MS = 10_000;
 const DEFAULT_WAIT_MIN = 30;
 const DEFAULT_SECONDS = 5;
 const CREATE_TRIES = 3;
+const NOT_FOUND_RETRIES = 3;
 const CREATE_TIMEOUT_SEC = 120;
 const UPLOAD_TIMEOUT_MS = 10 * MINUTE_MS;
 const DOWNLOAD_TIMEOUT_SEC = 900;
@@ -288,6 +289,8 @@ interface PaidGate {
 /** The record of one request: its uploads by content, its quote, its task. */
 interface Sent {
   readonly key: string;
+  /** Full sha256 of [baseUrl, credentialScope/key] (never a raw API key) isolating records across accounts and hosts. */
+  readonly scope?: string;
   /** The model settings and submission key of this attempt, even if the model list subsequently changes. */
   readonly plan?: { readonly limits: PictureLimits; readonly silent: boolean; readonly key: string };
   /** A model that always produces audio shares the ordinary clip's task record. */
@@ -297,6 +300,9 @@ interface Sent {
   readonly uploads: Readonly<Record<string, Upload>>;
   readonly quote?: Quote;
   readonly taskId?: string;
+  /** Consecutive NOT_FOUND observations for notFoundTask before treating it as terminal and starting a new attempt. */
+  readonly notFoundTask?: string;
+  readonly notFoundCount?: number;
   /** What the task was charged when it was made: what comes back when it fails (the platform refunds a failed task). */
   readonly paid?: number;
   /** Set when a task was created with an invalid credit count so payment is recorded once a retry observes a valid count. */
@@ -319,19 +325,44 @@ const parsePaidGate = (v: unknown): PaidGate | undefined => {
   };
 };
 
-const recordFile = (rt: Runtime, key: string): string => rt.path.join(defaultTaskDir(rt), 'videos', key + '.json');
+const ANONYMOUS_CREDENTIAL_SCOPE = sha256('anonymous');
 
-const readRecord = async (rt: Runtime, file: string, key: string): Promise<Sent> => {
-  const fresh: Sent = { key, attempt: 1, uploads: {} };
+const accountScopeOf = (rt: Runtime, client: PopostClient): string => {
+  const baseUrl = (typeof client.baseUrl === 'string' && client.baseUrl ? client.baseUrl : rt.env.POPOST_BASE_URL?.trim() || DEFAULT_BASE_URL).replace(/\/+$/, '');
+  const keyEnv = typeof client.keyEnv === 'string' && client.keyEnv ? client.keyEnv : DEFAULT_KEY_ENV;
+  const envKey = (rt.env[keyEnv] ?? '').trim();
+  const scope = rt.credentialScope?.trim();
+  const activeScope = scope && scope !== ANONYMOUS_CREDENTIAL_SCOPE ? scope : '';
+  const cred = keyEnv !== DEFAULT_KEY_ENV
+    ? envKey || activeScope || 'browser-or-device'
+    : activeScope || envKey || 'browser-or-device';
+  return sha256(JSON.stringify([baseUrl, cred]));
+};
+
+const recordFile = (rt: Runtime, key: string, scope: string): string => rt.path.join(defaultTaskDir(rt), 'videos', key + '.' + scope.slice(0, 16) + '.json');
+const legacyRecordFile = (rt: Runtime, key: string): string => rt.path.join(defaultTaskDir(rt), 'videos', key + '.json');
+
+const readRecord = async (rt: Runtime, file: string, key: string, scope: string, allowUnscopedLegacy = false): Promise<Sent> => {
+  const fresh: Sent = { key, scope, attempt: 1, uploads: {} };
   const text = await rt.fs.readText(file).catch(() => undefined);
   if (text === undefined) return fresh;
   try {
     const data: unknown = JSON.parse(text);
     if (!(isRecord(data) && data.key === key && isCount(data.attempt) && data.attempt >= 1 && isRecord(data.uploads))) return fresh;
-    const { paidUnrecorded, paidBy, paidGate, ...rest } = data;
+    if (data.scope !== undefined) {
+      if (data.scope !== scope) return fresh;
+    } else if (!allowUnscopedLegacy || data.taskId !== undefined) {
+      // Never adopt an unscoped legacy taskId across accounts; quote-only legacy migrations remain readable read-only.
+      return fresh;
+    }
+    const { paidUnrecorded, paidBy, paidGate, notFoundTask, notFoundCount, ...rest } = data;
     const parsedGate = parsePaidGate(paidGate);
+    const validNotFoundTask = typeof notFoundTask === 'string' && notFoundTask.length > 0 ? notFoundTask : undefined;
+    const validNotFoundCount = isCount(notFoundCount) && notFoundCount >= 1 ? notFoundCount : undefined;
     return {
       ...(rest as unknown as Sent),
+      scope,
+      ...(validNotFoundTask && validNotFoundCount ? { notFoundTask: validNotFoundTask, notFoundCount: validNotFoundCount } : {}),
       ...(paidUnrecorded === true ? { paidUnrecorded: true as const } : {}),
       ...(paidBy === 'plan' || paidBy === 'user' ? { paidBy } : {}),
       ...(parsedGate ? { paidGate: parsedGate } : {}),
@@ -341,9 +372,10 @@ const readRecord = async (rt: Runtime, file: string, key: string): Promise<Sent>
   }
 };
 
-const save = async <T extends Sent>(rt: Runtime, file: string, sent: T): Promise<T> => {
-  await writeAtomic(rt, file, JSON.stringify({ schema: 'popost-video-generation.v1', ...sent }, null, 1) + '\n');
-  return sent;
+const save = async <T extends Sent>(rt: Runtime, file: string, sent: T, scope: string): Promise<T> => {
+  const next = { ...sent, scope } as T;
+  await writeAtomic(rt, file, JSON.stringify({ schema: 'popost-video-generation.v1', ...next }, null, 1) + '\n');
+  return next;
 };
 
 const keyOf = (sent: Sent): string => (sent.plan?.key ?? sent.key) + (sent.attempt > 1 ? '.' + sent.attempt : '');
@@ -395,11 +427,11 @@ const upload = async (rt: Runtime, client: PopostClient, ref: Reference): Promis
 };
 
 /** Every reference uploaded; an upload of the same bytes that is kept for another hour is used again. */
-const ensureUploads = async (rt: Runtime, client: PopostClient, refs: readonly Reference[], start: Sent, file: string): Promise<Sent> => {
+const ensureUploads = async (rt: Runtime, client: PopostClient, refs: readonly Reference[], start: Sent, file: string, scope: string): Promise<Sent> => {
   let sent = start;
   for (const ref of refs) {
     if (stillValid(rt, sent.uploads[ref.sha256]?.expiresAt, 60 * MINUTE_MS)) continue;
-    sent = await save(rt, file, { ...sent, uploads: { ...sent.uploads, [ref.sha256]: await upload(rt, client, ref) } });
+    sent = await save(rt, file, { ...sent, uploads: { ...sent.uploads, [ref.sha256]: await upload(rt, client, ref) } }, scope);
   }
   return sent;
 };
@@ -425,7 +457,7 @@ const specOf = (s: CloudSettings, request: GenerateRequest, seconds: number, ref
 };
 
 /** The price of the body: the recorded quote while it is valid for another minute, else a new one. */
-const ensureQuote = async (rt: Runtime, client: PopostClient, body: JsonRecord, sent: Sent, file: string): Promise<Sent> => {
+const ensureQuote = async (rt: Runtime, client: PopostClient, body: JsonRecord, sent: Sent, file: string, scope: string): Promise<Sent> => {
   const json = JSON.stringify(body);
   if (sent.quote?.body === json && stillValid(rt, sent.quote.expiresAt, MINUTE_MS) && isCount(sent.quote.price.credits) && isValidBalance(sent.quote.price.balance)) return sent;
   const data = await client.request('POST', '/videos/quote', { body }).catch((error: unknown) => {
@@ -445,7 +477,7 @@ const ensureQuote = async (rt: Runtime, client: PopostClient, body: JsonRecord, 
     aspectRatio: text(data.aspectRatio),
     balance: typeof data.balance === 'number' && Number.isFinite(data.balance) ? data.balance : null,
   };
-  return save(rt, file, { ...sent, quote: { quoteId: data.quoteId, expiresAt: text(data.quoteExpiresAt) ?? null, body: json, price } });
+  return save(rt, file, { ...sent, quote: { quoteId: data.quoteId, expiresAt: text(data.quoteExpiresAt) ?? null, body: json, price } }, scope);
 };
 
 interface Task {
@@ -474,6 +506,7 @@ interface Job {
   /** The pictures the model takes: the planned fits are made with them before anything is uploaded. */
   readonly limits: PictureLimits;
   readonly file: string;
+  readonly scope: string;
   /** The clip is made without a sound track (the request says audio: false and the model can). */
   readonly silent: boolean;
   /** Set when the clip is not one the user agreed to: it is asked about, whatever the budget. */
@@ -491,20 +524,20 @@ const submit = async (rt: Runtime, client: PopostClient, s: CloudSettings, job: 
   // Only a request that is sent needs its fitted pictures: a call that finds its task makes none.
   const refs = await fitReferences(rt, job.refs, job.limits);
   for (let round = 1; ; round++) {
-    sent = await ensureUploads(rt, client, refs, sent, job.file);
+    sent = await ensureUploads(rt, client, refs, sent, job.file, job.scope);
     const body = specOf(s, job.request, job.seconds, refs, sent, job.silent);
-    sent = await ensureQuote(rt, client, body, sent, job.file);
+    sent = await ensureQuote(rt, client, body, sent, job.file, job.scope);
     const quote = sent.quote as Quote;
     agreeToPrice(s, quote.price, job.unplanned);
     try {
       const task = await createTask(rt, client, { ...body, prompt: job.request.prompt, quoteId: quote.quoteId, idempotencyKey: keyOf(sent) });
       if (!isOptionalCount(task.credits)) {
-        await save(rt, job.file, { ...sent, taskId: task.id, paidUnrecorded: true, ...(job.paidBy ? { paidBy: job.paidBy } : {}), ...(job.paidGate ? { paidGate: job.paidGate } : {}) });
+        await save(rt, job.file, { ...sent, taskId: task.id, paidUnrecorded: true, ...(job.paidBy ? { paidBy: job.paidBy } : {}), ...(job.paidGate ? { paidGate: job.paidGate } : {}) }, job.scope);
         throw new GenerateError('popost.ai answered task ' + task.id + ' with an invalid credit charge (' + String(task.credits) + '). Run the same command again to check task ' + task.id + ' without paying twice.');
       }
       const paid = task.credits ?? quote.price.credits;
-      const { paidUnrecorded: _cleared, paidBy: _clearedBy, paidGate: _clearedGate, ...recorded } = sent;
-      await save(rt, job.file, { ...recorded, taskId: task.id, paid });
+      const { paidUnrecorded: _cleared, paidBy: _clearedBy, paidGate: _clearedGate, notFoundTask: _nft, notFoundCount: _nfc, ...recorded } = sent;
+      await save(rt, job.file, { ...recorded, taskId: task.id, paid }, job.scope);
       await job.onPaid(paid);
       return task;
     } catch (error) {
@@ -680,35 +713,42 @@ const clipKey = (s: CloudSettings, request: GenerateRequest, refs: Reference[], 
 type Planned = Sent & { readonly plan: NonNullable<Sent['plan']> };
 
 /** Look up the user's request before consulting the model list. A retry must find even a submission whose reply was lost. */
-const clipRecord = async (rt: Runtime, client: PopostClient, s: CloudSettings, request: GenerateRequest, read: Reference[], prepared?: Prepared): Promise<Planned> => {
+const clipRecord = async (rt: Runtime, client: PopostClient, s: CloudSettings, request: GenerateRequest, read: Reference[], scope: string, prepared?: Prepared): Promise<Planned> => {
   const input = clipKey(s, request, read, request.audio === false);
-  const file = recordFile(rt, input);
-  const saved = await readRecord(rt, file, input);
+  const file = recordFile(rt, input, scope);
+  let saved = await readRecord(rt, file, input, scope);
+  if (!saved.plan && !saved.taskId && !saved.quote && !saved.sharedAudio) {
+    const legacyInput = await readRecord(rt, legacyRecordFile(rt, input), input, scope, true);
+    if (legacyInput.plan || legacyInput.taskId || legacyInput.quote || legacyInput.sharedAudio) saved = legacyInput;
+  }
   if (saved.plan && (saved.taskId || saved.quote)) return { ...saved, plan: saved.plan };
   // When the platform explicitly ruled out omitting audio, both calls used to share one key and one record.
   // Keep that record shared in either order, without inferring this from a failed model lookup.
   const ordinary = (known?: Prepared) => {
     const { audio: _audio, ...plain } = request;
-    return clipRecord(rt, client, s, plain, read, known);
+    return clipRecord(rt, client, s, plain, read, scope, known);
   };
   if (saved.sharedAudio && request.audio === false) return ordinary();
   const current = prepared ?? await prepare(client, s, request, read);
   const { limits, silent, refs, alwaysAudio } = current;
   if (!saved.taskId && request.audio === false && alwaysAudio) {
-    await save(rt, file, { ...saved, sharedAudio: true });
+    await save(rt, file, { ...saved, sharedAudio: true }, scope);
     return ordinary(current);
   }
   // The previous CLI could lose the response after a charge. Even a quote without a task ID needs the original key.
   const legacy = clipKey(s, request, refs, silent);
   if (!saved.taskId && legacy !== input) {
-    const prior = await readRecord(rt, recordFile(rt, legacy), legacy);
+    let prior = await readRecord(rt, recordFile(rt, legacy, scope), legacy, scope);
+    if (!prior.plan && !prior.taskId && !prior.quote) {
+      prior = await readRecord(rt, legacyRecordFile(rt, legacy), legacy, scope, true);
+    }
     if (!prior.plan && (prior.taskId || prior.quote)) {
-      const migrated = { ...prior, key: input, plan: { limits, silent, key: legacy } };
-      await save(rt, file, migrated);
+      const migrated = { ...prior, key: input, scope, plan: { limits, silent, key: legacy } };
+      await save(rt, file, migrated, scope);
       return migrated;
     }
   }
-  return { ...saved, plan: { limits, silent, key: input } };
+  return { ...saved, scope, plan: { limits, silent, key: input } };
 };
 
 /** Makes the clip a request asks for at out, on popost.ai; resolves with the credits it cost and was charged now. */
@@ -717,24 +757,35 @@ export const makeClip = async (rt: Runtime, client: PopostClient, s: CloudSettin
     const price = await priceClip(rt, client, s, request);
     throw new ConfirmNeeded(price, 'This costs ' + price.credits + ' credits. Only its price was asked for: nothing was made or charged.');
   }
+  const scope = accountScopeOf(rt, client);
   const read = await readReferences(rt, request);
-  let sent = await clipRecord(rt, client, s, request, read);
-  const file = recordFile(rt, sent.key);
+  let sent = await clipRecord(rt, client, s, request, read, scope);
+  const file = recordFile(rt, sent.key, scope);
   const { limits, silent, key } = sent.plan;
   const refs = planFits(read, limits);
   const seconds = request.seconds ?? DEFAULT_SECONDS;
   const fitted = fittedOf(refs, limits);
   const told = fitted.length ? { fitted } : {};
   let task = sent.taskId ? await findTask(client, sent.taskId) : undefined;
+  if (sent.taskId && !task) {
+    const count = (sent.notFoundTask === sent.taskId ? (sent.notFoundCount ?? 0) : 0) + 1;
+    if (count < NOT_FOUND_RETRIES) {
+      await save(rt, file, { ...sent, notFoundTask: sent.taskId, notFoundCount: count }, scope);
+      throw new GenerateError('popost.ai temporarily reported task ' + sent.taskId + ' as not found (' + count + '/' + NOT_FOUND_RETRIES + '); nothing new was charged. Run the same command again to check before starting a new attempt.');
+    }
+  } else if (task && (sent.notFoundCount !== undefined || sent.notFoundTask !== undefined)) {
+    const { notFoundCount: _nfc, notFoundTask: _nft, ...cleared } = sent;
+    sent = await save(rt, file, cleared, scope);
+  }
   // A clip sent without waiting (noWait) that failed meanwhile is reported once, by the call that finds it out, as a
   // waiting call reports it; only the call after that makes a new attempt.
   if (task && sent.taskId && sent.told !== sent.taskId && (task.status === 'failed' || task.status === 'expired')) {
-    await save(rt, file, { ...sent, told: sent.taskId });
+    await save(rt, file, { ...sent, told: sent.taskId }, scope);
     throw ended(task, sent, refs.some((r) => r.kind === 'audio'));
   }
   if (sent.taskId && (!task || task.status === 'failed' || task.status === 'expired')) {
     // That attempt is over and nothing more comes of it: the next one has a key of its own.
-    sent = { key: sent.key, plan: sent.plan, attempt: sent.attempt + 1, uploads: sent.uploads };
+    sent = { key: sent.key, scope, plan: sent.plan, attempt: sent.attempt + 1, uploads: sent.uploads };
     task = undefined;
   }
   let charged = 0;
@@ -769,14 +820,14 @@ export const makeClip = async (rt: Runtime, client: PopostClient, s: CloudSettin
     // A new task is paid for: within a project's agreement only when the clip is one of the agreed clips.
     const unplanned = standing === 'unplanned' ? { key, ...(gate?.file ? { file: gate.file } : {}), what, seconds, ...(request.aspect ? { aspect: request.aspect } : {}) } : undefined;
     const paidGate: PaidGate | undefined = paidBy && gate ? { project: gate.project, ...(gate.file ? { file: gate.file } : {}), ...(gate.planned ? { planned: gate.planned } : {}) } : undefined;
-    task = await submit(rt, client, s, { request, seconds, refs, limits, file, silent, onPaid, ...(paidBy ? { paidBy } : {}), ...(paidGate ? { paidGate } : {}), ...(unplanned ? { unplanned } : {}) }, sent);
+    task = await submit(rt, client, s, { request, seconds, refs, limits, file, scope, silent, onPaid, ...(paidBy ? { paidBy } : {}), ...(paidGate ? { paidGate } : {}), ...(unplanned ? { unplanned } : {}) }, sent);
   } else if (sent.paidUnrecorded === true && isCount(task.credits)) {
     await onPaid(task.credits);
     if (keepUnrecorded) {
-      sent = await save(rt, file, { ...sent, paid: task.credits });
+      sent = await save(rt, file, { ...sent, paid: task.credits }, scope);
     } else {
       const { paidUnrecorded: _cleared, paidBy: _clearedBy, paidGate: _clearedGate, ...recorded } = sent;
-      sent = await save(rt, file, { ...recorded, paid: task.credits });
+      sent = await save(rt, file, { ...recorded, paid: task.credits }, scope);
     }
   }
   // Sent and paid for, and not done yet: told as pending, and picked up by the same call later.
@@ -784,8 +835,8 @@ export const makeClip = async (rt: Runtime, client: PopostClient, s: CloudSettin
     throw new StillMaking({ task: task.id, state: task.status, chargedCredits: charged, ...told }, 'The clip is being made on popost.ai (task ' + task.id + ', ' + task.status + '); it takes a few minutes. Run the same command again later to pick it up: it is not paid twice.');
   const done = await waitFor(rt, client, task, s.waitMinutes);
   if (done.status !== 'succeeded') {
-    const record = await readRecord(rt, file, sent.key);
-    await save(rt, file, { ...record, told: done.id });
+    const record = await readRecord(rt, file, sent.key, scope);
+    await save(rt, file, { ...record, told: done.id }, scope);
     throw ended(done, record, refs.some((r) => r.kind === 'audio'));
   }
   if (!isOptionalCount(done.credits))
@@ -794,12 +845,12 @@ export const makeClip = async (rt: Runtime, client: PopostClient, s: CloudSettin
     const paid = isCount(done.credits) ? done.credits : isCount(sent.quote?.price.credits) ? sent.quote.price.credits : undefined;
     if (paid !== undefined) {
       await onPaid(paid);
-      const latest = await readRecord(rt, file, sent.key);
+      const latest = await readRecord(rt, file, sent.key, scope);
       if (keepUnrecorded) {
-        sent = await save(rt, file, { ...latest, plan: sent.plan, paid });
+        sent = await save(rt, file, { ...latest, plan: sent.plan, paid }, scope);
       } else {
         const { paidUnrecorded: _cleared, paidBy: _clearedBy, paidGate: _clearedGate, ...recorded } = latest;
-        sent = await save(rt, file, { ...recorded, plan: sent.plan, paid });
+        sent = await save(rt, file, { ...recorded, plan: sent.plan, paid }, scope);
       }
     }
   }
@@ -813,12 +864,13 @@ export const makeClip = async (rt: Runtime, client: PopostClient, s: CloudSettin
  */
 export const priceClip = async (rt: Runtime, client: PopostClient, s: CloudSettings, request: GenerateRequest): Promise<PriceToConfirm> => {
   const { refs: planned, limits, silent, seconds } = await prepare(client, s, request, await readReferences(rt, request));
+  const scope = accountScopeOf(rt, client);
   // A record of its own: pricing never touches the record of the clip that is made later.
   const key = 'price-' + sha256(JSON.stringify([s.videoModel ?? null, s.resolution ?? null, seconds, request.aspect ?? null, silent, planned.map((r) => [r.kind, r.frame ?? '', identity(r)])]));
-  const file = recordFile(rt, key);
+  const file = recordFile(rt, key, scope);
   const refs = await fitReferences(rt, planned, limits);
-  const uploaded = await ensureUploads(rt, client, refs, await readRecord(rt, file, key), file);
-  const sent = await ensureQuote(rt, client, specOf(s, request, seconds, refs, uploaded, silent), uploaded, file);
+  const uploaded = await ensureUploads(rt, client, refs, await readRecord(rt, file, key, scope), file, scope);
+  const sent = await ensureQuote(rt, client, specOf(s, request, seconds, refs, uploaded, silent), uploaded, file, scope);
   return (sent.quote as Quote).price;
 };
 

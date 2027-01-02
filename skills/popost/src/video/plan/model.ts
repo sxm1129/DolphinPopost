@@ -8,7 +8,11 @@
  * object merged into every request, for what only some endpoints know, for example {"thinking":{"type":"disabled"}}
  * (a plan needs no reasoning pass: with it one answer took 5,763 output tokens and 38 s on the first real template).
  */
+import { isTooLarge, readCapped } from '../../providers/api';
 import type { Runtime } from '../../runtime';
+
+const MAX_ERROR_BYTES = 64 * 1024;
+const MAX_REPLY_BYTES = 16 * 1024 * 1024;
 
 export interface ChatMessage { role: 'system' | 'user' | 'assistant'; content: string }
 /** A part of a message that carries pictures: text, or a picture as a data URL (data:image/jpeg;base64,...). */
@@ -56,17 +60,35 @@ export const httpModel = (rt: Runtime, o: HttpModelOptions): Model => ({
     let res: Response;
     try {
       res = await rt.fetch(o.url.replace(/\/+$/, '') + '/chat/completions', {
-        method: 'POST', signal: deadline(rt, o.timeoutMs ?? 240_000),
+        method: 'POST', signal: deadline(rt, o.timeoutMs ?? 240_000), redirect: 'manual',
         headers: { 'content-type': 'application/json', ...(o.key ? { authorization: 'Bearer ' + o.key } : {}) },
         body: JSON.stringify(body),
       });
     } catch (e) {
       throw new Error('The model could not be reached (' + masked(e instanceof Error ? e.message : String(e), o) + '). Check POPOST_LLM_URL.');
     }
-    const text = await res.text();
-    if (!res.ok) throw new Error('The model endpoint answered ' + res.status + ': ' + masked(text.slice(0, 300), o));
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error('The model endpoint redirected (HTTP ' + res.status + '); redirects are refused.');
+    }
+    let raw: Uint8Array;
+    try {
+      raw = await readCapped(res, res.ok ? MAX_REPLY_BYTES : MAX_ERROR_BYTES);
+    } catch (e) {
+      await res.body?.cancel().catch(() => undefined);
+      if (isTooLarge(e)) {
+        throw new Error(
+          res.ok
+            ? 'The model endpoint response exceeded the ' + (MAX_REPLY_BYTES / 1048576) + ' MiB limit.'
+            : 'The model endpoint answered ' + res.status + ' (error body exceeded limit).',
+        );
+      }
+      throw new Error('The model could not be reached (' + masked(e instanceof Error ? e.message : String(e), o) + '). Check POPOST_LLM_URL.');
+    }
+    const text = new TextDecoder('utf-8').decode(raw);
+    if (!res.ok) throw new Error('The model endpoint answered ' + res.status + ': ' + masked(text, o).slice(0, 300));
     let data: ChatResponse;
-    try { data = JSON.parse(text) as ChatResponse; } catch { throw new Error('The model endpoint did not answer with JSON: ' + masked(text.slice(0, 120), o)); }
+    try { data = JSON.parse(text) as ChatResponse; } catch { throw new Error('The model endpoint did not answer with JSON: ' + masked(text, o).slice(0, 120)); }
     const content = data.choices?.[0]?.message?.content;
     if (typeof content !== 'string') throw new Error('The model endpoint answered without a message.');
     const input = Number(data.usage?.prompt_tokens), output = Number(data.usage?.completion_tokens);

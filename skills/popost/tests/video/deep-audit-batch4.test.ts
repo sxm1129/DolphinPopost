@@ -201,7 +201,12 @@ describe('Deep audit Batch 4 security, cloud, and PaidGate regressions', () => {
       messages: [],
     };
     const cloud = createVideoCloud(rt, '/work/P', async () => state);
-    await expect(cloud.status()).rejects.toThrow('disk full');
+    // status() is read-only (SKL-OPT-05) and must not write cloud.json; push() hits the transient write failure and recovers.
+    const initial = await cloud.status();
+    expect(initial.mode).toBe('keyed');
+    const failedPush = await cloud.push({ lang: 'zh' });
+    expect(failedPush.state).toBe('failed');
+    expect(failedPush.error?.message).toContain('disk full');
     failWrites = false;
     const recovered = await cloud.status();
     expect(recovered.mode).toBe('keyed');

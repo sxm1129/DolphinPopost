@@ -87,7 +87,9 @@ export const projectFiles = async (rt: Runtime, dir: string, source: unknown): P
   files.push({path:relative,hash,bytes:stat.size,absolute});
   if(/\.(html?|css|js)$/i.test(path)){
    const text=await rt.fs.readText(absolute);
-   const refs=[...text.matchAll(/(?:src|href)\s*=\s*["']([^"']+)["']|url\(\s*["']?([^"')]+)|(?:import\s*.*?from\s*|import\s*|import\()?["'](\.[^"']+\.(?:js|css))["']/g)].map(m=>m[1]??m[2]??m[3]??'');
+   // Match relative .js/.css specifiers directly (covers import/from, dynamic import(), and minified import{a}from"./x.js")
+   // without `import\s*.*?from\s*`, which backtracks quadratically on long minified lines.
+   const refs=[...text.matchAll(/(?:src|href)\s*=\s*["']([^"']+)["']|url\(\s*["']?([^"')]+)|["'](\.[^"']+\.(?:js|css))["']/g)].map(m=>m[1]??m[2]??m[3]??'');
    for(const ref of refs){if(/^(?:[a-z][a-z0-9+.-]*:|#|\/\/)/i.test(ref))continue;const raw=ref.split(/[?#]/)[0]!;let clean=raw;try{clean=decodeURIComponent(raw);}catch{/* literal % in filename */}if(clean)pending.push(rt.path.relative(dir,rt.path.resolve(rt.path.dirname(absolute),clean)));}
   }
  }
@@ -101,7 +103,7 @@ export const createVideoCloud = (base: Runtime, dir: string, state: ()=>Promise<
  const scope=():string=>{const current=rt.refreshAccount?{...rt,...rt.refreshAccount()}:rt;return sha256(new PopostClient(current).baseUrl+'|'+(current.credentialScope??current.env.POPOST_API_KEY??'browser-or-device'));};
  const read=async():Promise<Saved>=>{try{return JSON.parse(await rt.fs.readText(path)) as Saved;}catch{return {projectId:rt.randomUUID()};}};
  const write=async(value:Saved):Promise<void>=>{const temp=path+'.'+rt.randomUUID()+'.tmp';try{await rt.fs.writeFile(temp,JSON.stringify(value,null,2));await rt.fs.rename(temp,path);}catch(err){await rt.fs.rm(temp).catch(()=>undefined);throw err;}};
- const saved=async():Promise<Saved>=>{let value:Saved|undefined;const run=queue.then(async()=>{value=await read();if(!await rt.fs.stat(path))await write(value);});queue=run.catch(()=>{});await run;return value!;};
+ const saved=async(persist=true):Promise<Saved>=>{let value:Saved|undefined;const run=queue.then(async()=>{value=await read();if(persist&&!await rt.fs.stat(path))await write(value);});queue=run.catch(()=>{});await run;return value!;};
  const snapshot=async()=>{const s=await state();if(!s.source||!s.resolved)throw new Error('Fix the project before saving it to the cloud.');const own=await projectFiles(rt,dir,s.source),film=await filmFile(rt,dir).catch(()=>undefined);const files=film&&!own.some(f=>f.path===FILM_PATH)?[...own,film]:own;return {state:s,files,fingerprint:sha256(JSON.stringify([s.source,files.map(f=>[f.path,f.hash])]))};};
  const push=async(client:PopostClient,force:boolean,lang:'zh'|'en'):Promise<void>=>{
   const local=await saved(),snap=await snapshot();const currentScope=scope();const sameScope=local.scope===currentScope;const uploads=sameScope?{...local.uploads}:{};
@@ -118,14 +120,19 @@ export const createVideoCloud = (base: Runtime, dir: string, state: ()=>Promise<
    let uploadId=uploads[file.hash];
    if(!uploadId){
     const ticket=object(await client.request('POST','/uploads',{body:{purpose:'video-project',projectId:local.projectId,fileName:rt.path.basename(file.path),mimeType:'application/octet-stream',bytes:file.bytes,sha256:file.hash},timeoutSec:limits.baseMs/1000}));
+    if(typeof ticket.uploadId!=='string'||!ticket.uploadId.trim())throw new CloudError('BAD_RESPONSE','POST /uploads answered without a valid uploadId.');
+    const method=typeof ticket.method==='string'&&ticket.method.trim()?ticket.method.trim().toUpperCase():'PUT';
+    if(method!=='PUT'&&method!=='POST')throw new CloudError('BAD_RESPONSE','POST /uploads answered with an unsupported upload method.');
+    const headers:Record<string,string>={};
+    for(const [k,v] of Object.entries(ticket.headers===undefined||ticket.headers===null?{}:object(ticket.headers))){if(typeof v==='string')headers[k]=v;}
     const url=checkUrl(String(ticket.uploadUrl??''),'uploadUrl');
     const parsed=new URL(url);
     let baseIsLoopback=false;
     try{baseIsLoopback=isLoopbackHost(new URL(client.baseUrl).hostname);}catch{baseIsLoopback=false;}
     if(!baseIsLoopback&&isLoopbackHost(parsed.hostname))throw new PopostApiError('uploadUrl points to a disallowed loopback host',{code:'BAD_URL'});
     const wait=cloudTimeoutMs(file.bytes,limits);
-    const body=Uint8Array.from(await rt.fs.readFile(file.absolute)).buffer;
-    const response=await rt.fetch(url,{method:'PUT',headers:object(ticket.headers) as Record<string,string>,redirect:'error',body,signal:timeoutSignal(rt,wait)}).catch((error:unknown)=>{
+    const body=(await rt.fs.readFile(file.absolute)) as Uint8Array<ArrayBuffer>;
+    const response=await rt.fetch(url,{method,headers,redirect:'error',body,signal:timeoutSignal(rt,wait)}).catch((error:unknown)=>{
      // A stalled upload ends here, as a failure of the sync that names the file; the output of the command stands.
      if(isTimeout(error)&&!rt.signal?.aborted)throw new CloudError('UPLOAD_TIMEOUT','Cloud upload timed out after '+Math.round(wait/1000)+' s: '+file.path);
      if(isHostBlocked(error))throw new CloudError('UPLOAD_FAILED','Cloud upload failed (this environment does not allow connections to '+parsed.host+'): '+file.path);
@@ -134,7 +141,7 @@ export const createVideoCloud = (base: Runtime, dir: string, state: ()=>Promise<
     await response.body?.cancel().catch(()=>undefined);
     if(response.status>=300&&response.status<400)throw new CloudError('UPLOAD_FAILED','Cloud upload failed (redirect refused, HTTP '+response.status+'): '+file.path);
     if(!response.ok)throw new Error('Cloud upload failed: '+response.status);
-    uploadId=String(ticket.uploadId);uploads[file.hash]=uploadId;await write({...baseSaved,uploads});
+    uploadId=ticket.uploadId;uploads[file.hash]=uploadId;await write({...baseSaved,uploads});
    }
    files.push({path:file.path,sha256:file.hash,bytes:file.bytes,uploadId});
   }
@@ -149,10 +156,13 @@ export const createVideoCloud = (base: Runtime, dir: string, state: ()=>Promise<
    return send();
   });
   if(typeof reply.deckId!=='string'||!reply.deckId||!Number.isSafeInteger(reply.version)||Number(reply.version)<0||typeof reply.webUrl!=='string')throw new Error('Cloud save returned an invalid project revision.');
-  const webUrl=String(reply.webUrl);if(new URL(webUrl).origin!==new URL(client.baseUrl).origin)throw new Error('Cloud save returned an invalid project URL.');
+  const webUrl=reply.webUrl;
+  let validWebUrl=false;
+  try{const parsedWeb=new URL(webUrl),parsedApi=new URL(client.baseUrl);validWebUrl=(parsedWeb.protocol==='http:'||parsedWeb.protocol==='https:')&&parsedWeb.protocol===parsedApi.protocol&&parsedWeb.origin===parsedApi.origin&&!parsedWeb.username&&!parsedWeb.password;}catch{validWebUrl=false;}
+  if(!validWebUrl)throw new Error('Cloud save returned an invalid project URL.');
   await write({scope:currentScope,projectId:local.projectId,uploads,record:{assets:uploads,projectId:local.projectId,deckId:String(reply.deckId),webUrl,assetsUrl:String(reply.assetsUrl),version:Number(reply.version),fingerprint:snap.fingerprint,syncedAt:rt.now().toISOString()}});
  };
- const adapter:CloudProjectAdapter={info:async()=>{const local=await saved();const s=await state();return {projectId:local.projectId,title:String(object(s.source).title??s.project.name),pages:0};},record:async()=>{const local=await saved();return local.scope===scope()?local.record??null:null;},revision:async()=>(await snapshot()).fingerprint,push};
+ const adapter:CloudProjectAdapter={info:async()=>{const local=await saved(false);const s=await state();return {projectId:local.projectId,title:String(object(s.source).title??s.project.name),pages:0};},record:async()=>{const local=await saved(false);return local.scope===scope()?local.record??null:null;},revision:async()=>(await snapshot()).fingerprint,push};
  return new CloudService(rt,()=>dir,{project:adapter,enabled});
 };
 /**

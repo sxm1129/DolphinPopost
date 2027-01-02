@@ -115,23 +115,53 @@ const MAX_DOWNLOAD_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const METADATA_HOSTS = new Set(['metadata.google.internal', 'metadata.goog']);
 
-const normalizeHost = (host: string): string => host.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+const normalizeHost = (host: string): string => host.trim().replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
 
 const parseIpv4Octets = (ip: string): [number, number, number, number] | null => {
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  const m = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/.exec(ip);
   if (!m) return null;
   const parts = m.slice(1).map(Number);
   if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
   return parts as [number, number, number, number];
 };
 
-const isPrivateOrMetadataIpv4 = (octets: [number, number, number, number]): boolean => {
-  const [a, b] = octets;
+const parseIpv4Part = (part: string): bigint | null => {
+  if (/^0x[0-9a-f]+$/.test(part)) return BigInt(part);
+  if (/^0[0-7]+$/.test(part)) return BigInt(`0o${part.slice(1)}`);
+  if (/^(?:0|[1-9][0-9]*)$/.test(part)) return BigInt(part);
+  return null;
+};
+
+const parseNonStandardIpv4Octets = (host: string): [number, number] | null => {
+  const parts = host.split('.');
+  if (parts.length < 1 || parts.length > 4) return null;
+  const values: bigint[] = [];
+  for (const part of parts) {
+    const val = parseIpv4Part(part);
+    if (val === null) return null;
+    values.push(val);
+  }
+  const lastIdx = values.length - 1;
+  for (let i = 0; i < lastIdx; i += 1) {
+    if (values[i]! > 255n) return null;
+  }
+  const maxLast = 1n << BigInt(8 * (5 - values.length));
+  const lastVal = values[lastIdx]!;
+  if (lastVal >= maxLast) return null;
+  let addr = lastVal;
+  for (let i = 0; i < lastIdx; i += 1) {
+    addr += values[i]! * 256n ** BigInt(3 - i);
+  }
+  return [Number((addr >> 24n) & 0xffn), Number((addr >> 16n) & 0xffn)];
+};
+
+const isPrivateOrMetadataIpv4 = (a: number, b: number): boolean => {
   if (a === 0 || a === 10 || a === 127) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
   if (a === 169 && b === 254) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
+  if (a >= 224) return true;
   return false;
 };
 
@@ -169,7 +199,7 @@ const expandIpv6Groups = (raw: string): number[] | null => {
 
 export const isLoopbackHost = (host: string): boolean => {
   const bare = normalizeHost(host);
-  if (bare === 'localhost' || bare === '::1') return true;
+  if (bare === 'localhost' || (bare.endsWith('.localhost') && !bare.startsWith('.') && !bare.includes('..')) || bare === '::1') return true;
   const v4 = parseIpv4Octets(bare);
   if (v4) return v4[0] === 127;
   if (bare.includes(':')) {
@@ -181,28 +211,41 @@ export const isLoopbackHost = (host: string): boolean => {
 };
 
 export const isPrivateOrMetadataHost = (host: string): boolean => {
-  const bare = normalizeHost(host);
+  const bare = normalizeHost(host).split('%')[0] ?? '';
   if (!bare) return true;
-  if (METADATA_HOSTS.has(bare)) return true;
+  if (bare === 'localhost' || bare.endsWith('.localhost') || METADATA_HOSTS.has(bare)) return true;
   const v4 = parseIpv4Octets(bare);
-  if (v4) return isPrivateOrMetadataIpv4(v4);
+  if (v4) return isPrivateOrMetadataIpv4(v4[0], v4[1]);
   if (bare.includes(':')) {
     const g = expandIpv6Groups(bare);
     if (!g) return true;
-    const isAllZero = g.every((v) => v === 0);
-    if (isAllZero) return true;
-    // ::1 loopback
-    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1) return true;
-    // fe80::/10 link-local, fc00::/7 ULA
-    if ((g[0]! & 0xffc0) === 0xfe80 || (g[0]! & 0xfe00) === 0xfc00) return true;
+    const allZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+    // :: unspecified and ::1 loopback
+    if (allZeroPrefix && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
     // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96)
-    const isV4Mapped = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff;
-    const isV4Compat = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
-    if (isV4Mapped || isV4Compat) {
-      const embedded: [number, number, number, number] = [(g[6]! >> 8) & 0xff, g[6]! & 0xff, (g[7]! >> 8) & 0xff, g[7]! & 0xff];
-      return isPrivateOrMetadataIpv4(embedded);
+    if (allZeroPrefix && (g[5] === 0xffff || g[5] === 0)) {
+      const a = (g[6]! >> 8) & 0xff;
+      const b = g[6]! & 0xff;
+      return isPrivateOrMetadataIpv4(a, b);
     }
+    // ::ffff:0:0:0/96 (IPv4-translated / SIIT)
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) return true;
+    // 64:ff9b::/96 (NAT64 well-known prefix)
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return true;
+    // 64:ff9b:1::/48 (NAT64 local-use prefix)
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) return true;
+    // 100::/64 (discard-only)
+    if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+    // 2001:0000::/32 (Teredo)
+    if (g[0] === 0x2001 && g[1] === 0x0000) return true;
+    // 2002::/16 (6to4)
+    if (g[0] === 0x2002) return true;
+    // fc00::/7 ULA, fe80::/10 link-local, ff00::/8 multicast
+    if ((g[0]! & 0xfe00) === 0xfc00 || (g[0]! & 0xffc0) === 0xfe80 || (g[0]! & 0xff00) === 0xff00) return true;
+    return false;
   }
+  const altV4 = parseNonStandardIpv4Octets(bare);
+  if (altV4) return isPrivateOrMetadataIpv4(altV4[0], altV4[1]);
   return false;
 };
 

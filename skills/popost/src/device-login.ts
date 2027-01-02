@@ -27,16 +27,26 @@ const profileName = (env: Runtime['env']): string => {
         : 'terminal')
   );
 };
+const distributionSegment = (raw: string | undefined): string => {
+  const site = (raw ?? '').trim() || 'default';
+  if (site === '.' || site === '..' || /^[.\s]+$/.test(site) || site.includes('\0')) {
+    throw new UsageError('Invalid POPOST_DISTRIBUTION_SITE');
+  }
+  const encoded = encodeURIComponent(site);
+  if (!encoded || encoded === '.' || encoded === '..' || /^[.\s]+$/.test(encoded) || /[\\/\0]/.test(encoded)) {
+    throw new UsageError('Invalid POPOST_DISTRIBUTION_SITE');
+  }
+  return encoded;
+};
 export const deviceLocation = (rt: CredentialsLocation) => {
   const root = credentialsDir(rt);
-  return root
-    ? rt.path.join(
-        root,
-        'connections',
-        encodeURIComponent(rt.env.POPOST_DISTRIBUTION_SITE || 'default'),
-        profileName(rt.env) + '.json',
-      )
-    : undefined;
+  if (!root) return undefined;
+  const connections = rt.path.join(root, 'connections');
+  const siteDir = rt.path.join(connections, distributionSegment(rt.env.POPOST_DISTRIBUTION_SITE));
+  if (rt.path.dirname(rt.path.resolve(siteDir)) !== rt.path.resolve(connections)) {
+    throw new UsageError('Invalid POPOST_DISTRIBUTION_SITE');
+  }
+  return rt.path.join(siteDir, profileName(rt.env) + '.json');
 };
 export const parseDeviceGrant = (value: string): DeviceGrant => {
   const data = JSON.parse(value) as DeviceGrant;

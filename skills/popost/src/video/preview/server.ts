@@ -294,7 +294,7 @@ const editContext = async (ctx: Context, hosts: ReadonlySet<string>): Promise<Ed
   exportAccess: () => entitlementOf(ctx).status('en', true),
   openPricing: (lang) => entitlementOf(ctx).openPricing(entitlementLang(lang)),
   studio: async (path, body) => {
-    if(path==='/api/studio/cloud/start' && ctx.cloud){if(ctx.cloud.mode()!=='anonymous')throw new Error('The account is already connected.');return ctx.cloud.start(body.lang==='en'?'en':'zh',body.open===true);}
+    if(path==='/api/studio/cloud/start' && ctx.cloud){const mode=ctx.cloud.mode();if(mode==='off')throw new Error('Cloud save is disabled.');if(mode==='paused')throw new Error('The account is connected; cloud sync is turned off on popost.ai (Connections & API Key).');if(mode!=='anonymous')throw new Error('The account is already connected.');return ctx.cloud.start(body.lang==='en'?'en':'zh',body.open===true);}
     if(path==='/api/studio/cloud/push' && ctx.cloud){if(ctx.cloud.mode()==='off')throw new Error('Cloud save is disabled.');return ctx.cloud.push({lang:body.lang==='en'?'en':'zh',force:body.force===true});}
     const { state } = await ctx.loader.load();
     if (!ctx.edit) throw new Error('Studio is read-only.');

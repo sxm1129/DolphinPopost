@@ -104,6 +104,84 @@ export {
 };
 
 const ASYNC_PENDING_STATES = new Set(['queued', 'pending', 'processing', 'running', 'submitted', 'in_progress']);
+const ASYNC_PENDING_STATUS_RE = /(?<!\\)"status"\s*:\s*"(?:queued|pending|processing|running|submitted|in_progress)"/i;
+const INLINE_B64_FIELD_RE = /(?<!\\)"b64_json"\s*:\s*"[^"]/;
+
+/**
+ * Cap plain JSON submit/status responses at `jsonMaxBytes`, widening to `b64EnvelopeMaxBytes` only when the
+ * response prefix explicitly carries a non-empty inline `b64_json` field for a non-pending image payload.
+ */
+async function readImageJsonTextLimited(res, jsonMaxBytes, b64EnvelopeMaxBytes) {
+  const jsonLimit = Math.min(positiveInt(jsonMaxBytes, DEFAULT_MAX_JSON_BYTES), MAX_SAFE_TEXT_BYTES);
+  const b64Limit = Math.min(positiveInt(b64EnvelopeMaxBytes, DEFAULT_MAX_JSON_BYTES), MAX_SAFE_TEXT_BYTES);
+  const maxPossible = Math.max(jsonLimit, b64Limit);
+  const rawLen = res?.headers?.get?.('content-length');
+  if (rawLen !== null && rawLen !== undefined && String(rawLen).trim() !== '') {
+    const declared = Number(String(rawLen).trim());
+    if (Number.isFinite(declared) && declared > maxPossible) {
+      try {
+        await res.body?.cancel?.();
+      } catch {
+        // best-effort stream cancel
+      }
+      throw makeMediaTooLargeError(declared, maxPossible, 'download');
+    }
+  }
+
+  let hasInlineB64 = false;
+  let hasPendingStatus = false;
+  let scanTail = '';
+  const scanPrefix = (chunk, prevTotal) => {
+    if (prevTotal >= jsonLimit) return;
+    const end = Math.min(chunk.byteLength, jsonLimit - prevTotal);
+    if (end <= 0) return;
+    const window = scanTail + Buffer.from(chunk.buffer, chunk.byteOffset, end).toString('latin1');
+    if (!hasInlineB64 && INLINE_B64_FIELD_RE.test(window)) hasInlineB64 = true;
+    if (!hasPendingStatus && ASYNC_PENDING_STATUS_RE.test(window)) hasPendingStatus = true;
+    scanTail = window.length > 128 ? window.slice(-128) : window;
+  };
+  const currentLimit = () => (hasInlineB64 && !hasPendingStatus ? b64Limit : jsonLimit);
+
+  if (res?.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = value instanceof Uint8Array ? value : Buffer.from(value);
+        scanPrefix(chunk, total);
+        total += chunk.byteLength;
+        const limit = currentLimit();
+        if (total > limit) {
+          try {
+            await reader.cancel();
+          } catch {
+            // best-effort stream cancel
+          }
+          throw makeMediaTooLargeError(total, limit, 'download');
+        }
+        chunks.push(chunk);
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore if already released
+      }
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  }
+
+  const buf = Buffer.from(await res.arrayBuffer());
+  scanPrefix(buf, 0);
+  const limit = currentLimit();
+  if (buf.length > limit) {
+    throw makeMediaTooLargeError(buf.length, limit, 'download');
+  }
+  return buf.toString('utf8');
+}
 
 function extractImageMedia(obj) {
   const dataFirst = Array.isArray(obj?.data) ? obj.data[0] : null;
@@ -507,6 +585,9 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       let freshImageSubmit = false;
       let initialImageState = null;
       if (!imageJobId) {
+        if (req.resumeOnly === true) {
+          return errorResult('JOB_NOT_FOUND', 'No matching image receipt to resume', false, apiKey);
+        }
         if (refImages.length > 0) {
           body.image = refImages.map(encodeRefWithTotalCap);
         }
@@ -583,7 +664,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
         }
         let text;
         try {
-          text = await readResponseTextLimited(res, b64EnvelopeMaxBytes);
+          text = await readImageJsonTextLimited(res, jsonMaxBytes, b64EnvelopeMaxBytes);
         } catch (err) {
           return errorResult(
             'OUTCOME_UNKNOWN',
@@ -780,7 +861,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
               const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), nowImpl());
               throw createHttpError(res.status, `Image poll HTTP ${res.status}: ${snippet}`, retryAfterMs);
             }
-            const text = await readResponseTextLimited(res, b64EnvelopeMaxBytes);
+            const text = await readImageJsonTextLimited(res, jsonMaxBytes, b64EnvelopeMaxBytes);
             let parsed;
             try {
               parsed = JSON.parse(text);
@@ -909,7 +990,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
       }
       const allowImageOutageRetry = retryMaxAttempts > 1;
       const imageRetryCounters = { outageStreak: 0, notFoundGraceStreak: 0 };
-      while (nowImpl() <= imageDeadline) {
+      while (nowImpl() < imageDeadline) {
         let polled;
         try {
           polled = await pollImageOnce(imageDeadline);
@@ -1425,7 +1506,7 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
     }
     const allowOuterOutageRetry = retryMaxAttempts > 1;
     const retryCounters = { outageStreak: 0, notFoundGraceStreak: 0 };
-    while (nowImpl() <= deadline) {
+    while (nowImpl() < deadline) {
       let polled;
       try {
         polled = await pollOnce(deadline);
@@ -1473,9 +1554,15 @@ export async function runGenerator(argv, env = process.env, deps = {}) {
 
 if (isMainModule(import.meta.url, process.argv[1])) {
   registerSignalCleanup();
-  runGenerator(process.argv.slice(2), process.env).then((res) => {
-    if (res.stderr) process.stderr.write(`${res.stderr}\n`);
-    if (res.stdout) process.stdout.write(`${res.stdout}\n`);
-    process.exit(res.exitCode);
-  });
+  runGenerator(process.argv.slice(2), process.env)
+    .then((res) => {
+      if (res.stderr) process.stderr.write(`${res.stderr}\n`);
+      if (res.stdout) process.stdout.write(`${res.stdout}\n`);
+      process.exitCode = res.exitCode;
+    })
+    .catch((err) => {
+      const apiKey = String(process.env.MAAS_API_KEY || '').trim();
+      process.stderr.write(`${redactSecret(err instanceof Error ? err.message : String(err), apiKey)}\n`);
+      process.exitCode = 1;
+    });
 }

@@ -10,6 +10,8 @@
  */
 import { isHostBlocked, networkReason } from '../core/error-text';
 import { checkUrl, isTooLarge, readCapped, userAgent } from '../providers/api';
+import { isLoopbackHost } from '../providers/base';
+import { PopostApiError } from '../providers/errors';
 import { sleep, timeoutSignal } from '../providers/time';
 import type { Runtime } from '../runtime';
 import { ToolError } from './tool';
@@ -20,6 +22,8 @@ export const DOWNLOAD_TRIES = 3;
 export const DOWNLOAD_PAUSES_MS: readonly number[] = [1_000, 3_000];
 /** How long one try may take, to the last byte. */
 export const DOWNLOAD_TRY_MS = 120_000;
+const MAX_DOWNLOAD_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export interface PaidDownload {
   /** What is downloaded, as a message names it: "the music". */
@@ -40,27 +44,56 @@ interface Failure {
 
 const capital = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1);
 
-const once = async (rt: Runtime, url: string, o: PaidDownload): Promise<Uint8Array | Failure> => {
-  let response: Response;
+const once = async (rt: Runtime, url: string, o: PaidDownload, allowedLoopbackOrigin?: string): Promise<Uint8Array | Failure> => {
+  const label = 'the link of ' + o.what;
+  let current = new URL(url);
+  let response: Response | undefined;
+  const signal = timeoutSignal(rt, o.tryMs ?? DOWNLOAD_TRY_MS);
   try {
-    response = await rt.fetch(url, { headers: { 'User-Agent': userAgent() }, signal: timeoutSignal(rt, o.tryMs ?? DOWNLOAD_TRY_MS) });
-    if (response.ok) return await readCapped(response, o.maxBytes);
+    for (let hop = 0; hop <= MAX_DOWNLOAD_REDIRECTS; hop += 1) {
+      response = await rt.fetch(current.href, { headers: { 'User-Agent': userAgent() }, redirect: 'manual', signal });
+      if (!REDIRECT_STATUSES.has(response.status)) break;
+      await response.body?.cancel().catch(() => undefined);
+      const location = response.headers.get('location');
+      if (!location || hop === MAX_DOWNLOAD_REDIRECTS) {
+        return { reason: 'too many or invalid redirects', retry: false };
+      }
+      let nextHref: string;
+      try {
+        nextHref = new URL(location, current.href).href;
+      } catch {
+        return { reason: 'invalid redirect address', retry: false };
+      }
+      const next = new URL(checkUrl(nextHref, label));
+      if (current.protocol === 'https:' && next.protocol === 'http:') {
+        return { reason: 'redirect from https to http refused', retry: false };
+      }
+      if (isLoopbackHost(next.hostname) && (allowedLoopbackOrigin === undefined || next.origin !== allowedLoopbackOrigin)) {
+        return { reason: 'redirect to loopback refused', retry: false };
+      }
+      current = next;
+    }
+    if (response?.ok) return await readCapped(response, o.maxBytes);
   } catch (error) {
+    if (error instanceof PopostApiError) return { reason: error.message, retry: false };
     if (isTooLarge(error)) return { reason: 'it is larger than ' + o.maxBytes / 1048576 + ' MiB, more than it can be', retry: false };
     // The host ends the turn: no other try.
     if (rt.signal?.aborted) throw error;
-    return { reason: networkReason(error, url), retry: !isHostBlocked(error) };
+    return { reason: networkReason(error, current.href), retry: !isHostBlocked(error) };
   }
-  await response.body?.cancel().catch(() => undefined);
-  if (response.status >= 500) return { reason: 'HTTP ' + response.status, retry: true };
-  return { reason: 'HTTP ' + response.status + ': the link was refused, most likely because it ran out, and the same command signs a new one', retry: false };
+  await response?.body?.cancel().catch(() => undefined);
+  const status = response?.status ?? 0;
+  if (status >= 500) return { reason: 'HTTP ' + status, retry: true };
+  return { reason: 'HTTP ' + status + ': the link was refused, most likely because it ran out, and the same command signs a new one', retry: false };
 };
 
 /** The bytes at the signed `url`, tried again after a failure on the way; see the file header. */
 export const downloadPaid = async (rt: Runtime, url: string, o: PaidDownload): Promise<Uint8Array> => {
   const href = checkUrl(url, 'the link of ' + o.what);
+  const initial = new URL(href);
+  const allowedLoopbackOrigin = isLoopbackHost(initial.hostname) ? initial.origin : undefined;
   for (let attempt = 1; ; attempt += 1) {
-    const got = await once(rt, href, o);
+    const got = await once(rt, href, o, allowedLoopbackOrigin);
     if (got instanceof Uint8Array) return got;
     if (!got.retry || attempt >= DOWNLOAD_TRIES)
       throw new ToolError(capital(o.what) + ' could not be downloaded (' + got.reason + (attempt > 1 ? '; tried ' + attempt + ' times' : '') + '). ' + o.again);

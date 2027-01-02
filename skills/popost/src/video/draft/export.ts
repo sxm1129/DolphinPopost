@@ -4,7 +4,7 @@ import { renderVideo } from '../render/index';
 import { runFfmpegOk } from '../media/ffmpeg';
 import { buildPage } from '../compile/index';
 import { duckFilter } from '../render/encode';
-import type { Project } from '../types';
+import type { Project, ResolvedAudio } from '../types';
 import { draftContentId, type DraftCaption, type DraftMedia } from './schema';
 
 export interface PreparedDraft {
@@ -48,7 +48,18 @@ export const draftSourceHash = async (rt: Runtime, dir: string, source: Project)
       if ((await rt.fs.stat(dependency))?.isFile) pending.push(rt.path.relative(dir, dependency));
     }
   }
-  return sha256(JSON.stringify({ source, assets: [...found].sort(([a], [b]) => a.localeCompare(b)), renderer: 'draft-visual-4' }));
+  return sha256(JSON.stringify({ source, assets: [...found].sort(([a], [b]) => a.localeCompare(b)), renderer: 'draft-visual-5' }));
+};
+const s6 = (v: number): string => String(Math.round(v * 1e6) / 1e6);
+export const draftAudioFilter = (
+  item: Pick<ResolvedAudio, 'speed' | 'duck' | 'start' | 'fadeOut'>,
+  fps: number,
+  lengthFrames: number,
+): string => {
+  const seconds = lengthFrames / fps;
+  const fade = Math.min(item.fadeOut ?? 0, seconds / 2);
+  const fadeOut = fade > 0 ? ',afade=t=out:st=' + s6(Math.max(0, seconds - fade)) + ':d=' + s6(fade) : '';
+  return tempo(item.speed ?? 1) + duckFilter(item.duck, fps, item.start) + fadeOut + ',apad';
 };
 export const tempo = (speed: number): string => {
   if (!Number.isFinite(speed) || speed <= 0) {
@@ -84,7 +95,7 @@ export const prepareDraft = async (rt: Runtime, dir: string, source: Project): P
   for (const [index, item] of r.audio.entries()) {
     const file = 'media/audio-' + String(index + 1).padStart(3, '0') + '.wav', length = (item.end ?? r.frames) - item.start;
     if (length <= 0) continue;
-    await cached(rt, rt.path.join(directory, file), out => runFfmpegOk(rt, ['-y', '-loglevel', 'error', '-ss', String(item.from ? item.from.frame / item.from.fps : 0), '-i', rt.path.resolve(dir, item.src), '-t', String(length / r.canvas.fps), '-vn', '-af', tempo(item.speed ?? 1) + duckFilter(item.duck, r.canvas.fps, item.start) + ',apad', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', out]));
+    await cached(rt, rt.path.join(directory, file), out => runFfmpegOk(rt, ['-y', '-loglevel', 'error', '-ss', String(item.from ? item.from.frame / item.from.fps : 0), '-i', rt.path.resolve(dir, item.src), '-t', String(length / r.canvas.fps), '-vn', '-af', draftAudioFilter(item, r.canvas.fps, length), '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', out]));
     audio.push({ id: draftContentId(rt), file, start: us(item.start), duration: us(length), gain: 10 ** (item.gain / 20) });
   }
   const cover = rt.path.join(directory, 'cover.jpg');

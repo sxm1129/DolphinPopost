@@ -265,6 +265,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
   };
 
   let releaseLock = null;
+  let receiptPersisted = false;
   try {
     const lockStaleAgeMs = Math.max(DEFAULT_LOCK_STALE_MS, pollTimeoutMs + timeoutMs + 60_000);
     releaseLock = acquireJobLock(`${jobFile}.lock`, { nowImpl, staleAgeMs: lockStaleAgeMs });
@@ -286,9 +287,11 @@ export async function runTts(argv, env = process.env, deps = {}) {
     }
     if (ttsSidecar.state === 'ready_to_download') {
       readyTtsDownload = ttsSidecar.saved;
+      receiptPersisted = true;
     } else if (ttsSidecar.state === 'resume') {
       const saved = ttsSidecar.saved;
       jobId = ttsSidecar.jobId;
+      receiptPersisted = true;
       const savedCreatedAtMs = Date.parse(saved.createdAt);
       const savedFirstMissAtMs = Date.parse(saved.firstMissAt);
       jobState = {
@@ -404,6 +407,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
           ),
         ),
       );
+      receiptPersisted = true;
       let res;
       try {
         res = await fetchSafe(`${baseUrl}/v1/audio/speech`, {
@@ -423,6 +427,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
         }
         if (isPreConnectError(err)) {
           removeIfExists(jobFile);
+          receiptPersisted = false;
           return {
             exitCode: 1,
             stderr: redactSecret(`TTS submit could not connect: ${formatErrorDetail(err)}`, apiKey),
@@ -431,7 +436,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
         return {
           exitCode: 1,
           stderr: redactSecret(
-            `TTS submit failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${formatErrorDetail(err)}`,
+            `TTS submit failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; submitting sentinel preserved at ${jobFile}): ${formatErrorDetail(err)}`,
             apiKey,
           ),
         };
@@ -442,10 +447,11 @@ export async function runTts(argv, env = process.env, deps = {}) {
         if (isAmbiguousSubmitStatus(res.status)) {
           return {
             exitCode: 1,
-            stderr: `TTS failed HTTP ${res.status} (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${safeSnippet(errRaw, 1000, apiKey)}`,
+            stderr: `TTS failed HTTP ${res.status} (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; submitting sentinel preserved at ${jobFile}): ${safeSnippet(errRaw, 1000, apiKey)}`,
           };
         }
         removeIfExists(jobFile);
+        receiptPersisted = false;
         return { exitCode: 1, stderr: `TTS failed HTTP ${res.status}: ${safeSnippet(errRaw, 1000, apiKey)}` };
       }
 
@@ -460,12 +466,13 @@ export async function runTts(argv, env = process.env, deps = {}) {
           return {
             exitCode: 1,
             stderr: redactSecret(
-              `TTS returned HTTP ${res.status} but reading or saving the audio failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${formatErrorDetail(err)}`,
+              `TTS returned HTTP ${res.status} but reading or saving the audio failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; submitting sentinel preserved at ${jobFile}): ${formatErrorDetail(err)}`,
               apiKey,
             ),
           };
         }
         removeIfExists(jobFile);
+        receiptPersisted = false;
         return { exitCode: 0, stderr: '' };
       }
 
@@ -478,7 +485,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
         return {
           exitCode: 1,
           stderr: redactSecret(
-            `TTS submit returned HTTP ${res.status} but reading the body failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${formatErrorDetail(err)}`,
+            `TTS submit returned HTTP ${res.status} but reading the body failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; submitting sentinel preserved at ${jobFile}): ${formatErrorDetail(err)}`,
             apiKey,
           ),
         };
@@ -489,13 +496,14 @@ export async function runTts(argv, env = process.env, deps = {}) {
       } catch {
         return {
           exitCode: 1,
-          stderr: `TTS JSON response is invalid (HTTP ${res.status}, OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${safeSnippet(text, 200, apiKey)}`,
+          stderr: `TTS JSON response is invalid (HTTP ${res.status}, OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; submitting sentinel preserved at ${jobFile}): ${safeSnippet(text, 200, apiKey)}`,
         };
       }
 
       const createdStatus = typeof created?.status === 'string' ? created.status.trim().toLowerCase() : '';
       if (TERMINAL_FAIL_STATES.has(createdStatus)) {
         removeIfExists(jobFile);
+        receiptPersisted = false;
         return { exitCode: 1, stderr: `TTS request failed: ${safeSnippet(JSON.stringify(created?.error || created), 1000, apiKey)}` };
       }
 
@@ -507,12 +515,13 @@ export async function runTts(argv, env = process.env, deps = {}) {
           return {
             exitCode: 1,
             stderr: redactSecret(
-              `TTS audio was generated but decoding or saving b64_json failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying): ${formatErrorDetail(err)}`,
+              `TTS audio was generated but decoding or saving b64_json failed (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; submitting sentinel preserved at ${jobFile}): ${formatErrorDetail(err)}`,
               apiKey,
             ),
           };
         }
         removeIfExists(jobFile);
+        receiptPersisted = false;
         return { exitCode: 0, stderr: '' };
       }
 
@@ -644,18 +653,28 @@ export async function runTts(argv, env = process.env, deps = {}) {
             const pollText = await readResponseTextLimited(pollRes, jsonMaxBytes).catch(() => '');
             const snippet = safeSnippet(pollText, 1000, apiKey);
             if (!isTransientHttpStatus(pollRes.status)) {
-              return { fatal: { exitCode: 1, stderr: `TTS poll failed HTTP ${pollRes.status}: ${snippet}` } };
+              return {
+                fatal: {
+                  exitCode: 1,
+                  stderr: `TTS poll failed HTTP ${pollRes.status} (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; receipt preserved at ${jobFile}): ${snippet}`,
+                },
+              };
             }
             const retryAfterMs = parseRetryAfterMs(pollRes.headers?.get?.('retry-after'), nowImpl());
             throw createHttpError(pollRes.status, `TTS poll failed HTTP ${pollRes.status}: ${snippet}`, retryAfterMs);
           }
 
-          const pollText = await readResponseTextLimited(pollRes, jsonMaxBytes);
+          const pollText = await readResponseTextLimited(pollRes, b64EnvelopeMaxBytes);
           let state;
           try {
             state = JSON.parse(pollText);
           } catch {
-            return { fatal: { exitCode: 1, stderr: `TTS poll response is not valid JSON: ${safeSnippet(pollText, 200, apiKey)}` } };
+            return {
+              fatal: {
+                exitCode: 1,
+                stderr: `TTS poll response is not valid JSON (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; receipt preserved at ${jobFile}): ${safeSnippet(pollText, 200, apiKey)}`,
+              },
+            };
           }
           if (!jobState.hasSeenJob || jobState.pollMisses !== 0 || jobState.firstMissAt || jobState.fallbackFromReady) {
             jobState.hasSeenJob = true;
@@ -686,7 +705,7 @@ export async function runTts(argv, env = process.env, deps = {}) {
     const allowOuterOutageRetry = retryMaxAttempts > 1;
     let outageStreak = 0;
     let notFoundGraceStreak = 0;
-    while (nowImpl() <= deadline) {
+    while (nowImpl() < deadline) {
       let polled;
       try {
         polled = await pollOnce();
@@ -777,9 +796,16 @@ export async function runTts(argv, env = process.env, deps = {}) {
       await sleepImpl(Math.min(pollIntervalMs, Math.max(0, deadline - nowImpl())));
     }
 
-    return { exitCode: 1, stderr: `TTS job ${jobId} timed out after ${Math.round(pollTimeoutMs / 1000)}s` };
+    return {
+      exitCode: 1,
+      stderr: `TTS job ${jobId} timed out after ${Math.round(pollTimeoutMs / 1000)}s (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; receipt preserved at ${jobFile})`,
+    };
   } catch (err) {
-    return { exitCode: 1, stderr: redactSecret(err instanceof Error ? err.message : String(err), apiKey) };
+    const detail = formatErrorDetail(err);
+    const message = receiptPersisted
+      ? `TTS failed after persisting job receipt (OUTCOME_UNKNOWN: outcome unknown — check upstream history before retrying; receipt preserved at ${jobFile}): ${detail}`
+      : detail;
+    return { exitCode: 1, stderr: redactSecret(message, apiKey) };
   } finally {
     if (releaseLock) releaseLock();
   }
@@ -787,8 +813,14 @@ export async function runTts(argv, env = process.env, deps = {}) {
 
 if (isMainModule(import.meta.url, process.argv[1])) {
   registerSignalCleanup();
-  runTts(process.argv.slice(2), process.env).then((res) => {
-    if (res.stderr) process.stderr.write(`${res.stderr}\n`);
-    process.exit(res.exitCode);
-  });
+  runTts(process.argv.slice(2), process.env)
+    .then((res) => {
+      if (res.stderr) process.stderr.write(`${res.stderr}\n`);
+      process.exitCode = res.exitCode;
+    })
+    .catch((err) => {
+      const apiKey = String(process.env.MAAS_API_KEY || '').trim();
+      process.stderr.write(`${redactSecret(err instanceof Error ? err.message : String(err), apiKey)}\n`);
+      process.exitCode = 1;
+    });
 }

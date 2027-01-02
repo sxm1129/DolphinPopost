@@ -1465,6 +1465,100 @@ export function acquireJobLock(lockPath, opts = {}) {
   const nowImpl = opts.nowImpl || (() => Date.now());
   mkdirSync(dirname(lockPath), { recursive: true });
   const token = randomBytes(8).toString('hex');
+  const reclaimPath = `${lockPath}.reclaim`;
+  const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  const tryReclaimStaleReclaim = () => {
+    try {
+      const rSt = statSync(reclaimPath);
+      if (nowImpl() - rSt.mtimeMs <= 10_000) return false;
+      let rHolder = null;
+      try {
+        rHolder = JSON.parse(readFileSync(reclaimPath, 'utf8'));
+      } catch {
+        rHolder = null;
+      }
+      const rStAfter = statSync(reclaimPath);
+      if (rStAfter.ino !== rSt.ino || rStAfter.dev !== rSt.dev || nowImpl() - rStAfter.mtimeMs <= 10_000) {
+        return false;
+      }
+      let curRHolder = null;
+      try {
+        curRHolder = JSON.parse(readFileSync(reclaimPath, 'utf8'));
+      } catch {
+        curRHolder = null;
+      }
+      const sameReclaimToken =
+        isObj(rHolder) &&
+        isObj(curRHolder) &&
+        typeof rHolder.token === 'string' &&
+        rHolder.token.length > 0 &&
+        curRHolder.token === rHolder.token;
+      const sameLegacyReclaim =
+        isObj(rHolder) &&
+        isObj(curRHolder) &&
+        rHolder.token === undefined &&
+        curRHolder.token === undefined &&
+        typeof rHolder.pid === 'number' &&
+        typeof rHolder.createdAt === 'number' &&
+        rHolder.pid === curRHolder.pid &&
+        rHolder.createdAt === curRHolder.createdAt;
+      const rPid =
+        isObj(rHolder) && typeof rHolder.pid === 'number' && Number.isInteger(rHolder.pid)
+          ? rHolder.pid
+          : null;
+      const rAliveOnPosix =
+        process.platform !== 'win32' && rPid !== null && rPid !== process.pid && isPidAlive(rPid);
+      if (rAliveOnPosix || (!sameReclaimToken && !sameLegacyReclaim && !(rHolder === null && curRHolder === null))) {
+        return false;
+      }
+      // Rename aside before unlinking so two racing reclaimers cannot unlink a newer live .reclaim file.
+      const staleTmp = `${reclaimPath}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
+      try {
+        renameSync(reclaimPath, staleTmp);
+        let movedHolder = null;
+        let movedSameInode = false;
+        try {
+          const movedSt = statSync(staleTmp);
+          movedSameInode = movedSt.ino === rSt.ino && movedSt.dev === rSt.dev;
+          movedHolder = JSON.parse(readFileSync(staleTmp, 'utf8'));
+        } catch {
+          movedHolder = null;
+        }
+        const sameMovedToken =
+          isObj(rHolder) &&
+          isObj(movedHolder) &&
+          typeof rHolder.token === 'string' &&
+          rHolder.token.length > 0 &&
+          movedHolder.token === rHolder.token;
+        const sameMovedLegacy =
+          isObj(rHolder) &&
+          isObj(movedHolder) &&
+          rHolder.token === undefined &&
+          movedHolder.token === undefined &&
+          typeof rHolder.pid === 'number' &&
+          typeof rHolder.createdAt === 'number' &&
+          movedHolder.pid === rHolder.pid &&
+          movedHolder.createdAt === rHolder.createdAt;
+        const sameMovedNull = rHolder === null && movedHolder === null && movedSameInode;
+        if (!sameMovedToken && !sameMovedLegacy && !sameMovedNull) {
+          try {
+            linkSync(staleTmp, reclaimPath);
+          } catch {
+            // a newer .reclaim already occupies reclaimPath
+          }
+          return false;
+        }
+        return true;
+      } catch {
+        // already moved/removed by another reclaimer
+        return false;
+      } finally {
+        removeIfExists(staleTmp);
+      }
+    } catch {
+      return false;
+    }
+  };
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
     let fd;
@@ -1476,7 +1570,6 @@ export function acquireJobLock(lockPath, opts = {}) {
       fd = undefined;
 
       let released = false;
-      const reclaimPath = `${lockPath}.reclaim`;
       const releaseReclaimIfToken = (expectedToken) => {
         try {
           if (existsSync(reclaimPath)) {
@@ -1566,15 +1659,68 @@ export function acquireJobLock(lockPath, opts = {}) {
           clearInterval(heartbeatTimer);
         }
         activeLockCleanups.delete(release);
-        try {
-          if (existsSync(lockPath)) {
-            const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
-            if (cur?.token === token) {
-              unlinkSync(lockPath);
+        const deadline = Date.now() + 1_000;
+        let delayMs = 5;
+        let staleReclaimCount = 0;
+        for (;;) {
+          const relReclaimToken = randomBytes(8).toString('hex');
+          let relReclaimFd;
+          let ownsRelReclaim = false;
+          let wroteRelToken = false;
+          try {
+            // Guard release token-check-and-unlink with .reclaim so a paused holder can never unlink another active owner's lock.
+            relReclaimFd = openSync(reclaimPath, 'wx');
+            ownsRelReclaim = true;
+            writeFileSync(
+              relReclaimFd,
+              JSON.stringify({ pid: process.pid, token: relReclaimToken, createdAt: nowImpl() }),
+              'utf8',
+            );
+            wroteRelToken = true;
+            closeSync(relReclaimFd);
+            relReclaimFd = undefined;
+
+            if (existsSync(lockPath)) {
+              const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
+              if (cur?.token === token) {
+                unlinkSync(lockPath);
+              }
+            }
+            return;
+          } catch (relErr) {
+            if (relReclaimFd !== undefined) {
+              try {
+                closeSync(relReclaimFd);
+              } catch {
+                // ignore
+              }
+              if (!wroteRelToken) {
+                try {
+                  unlinkSync(reclaimPath);
+                } catch {
+                  // best-effort cleanup on write failure
+                }
+              }
+            }
+            if (relErr?.code === 'EEXIST' && !ownsRelReclaim) {
+              if (deadline - Date.now() <= 0) return;
+              if (staleReclaimCount < 3 && tryReclaimStaleReclaim()) {
+                staleReclaimCount += 1;
+                continue;
+              }
+              const remainingMs = deadline - Date.now();
+              if (remainingMs <= 0) return;
+              sleepSyncMs(Math.min(delayMs, remainingMs));
+              delayMs = Math.min(100, delayMs * 2);
+              continue;
+            }
+            // best-effort cleanup
+            return;
+          } finally {
+            if (ownsRelReclaim) {
+              releaseReclaimIfToken(relReclaimToken);
             }
           }
-        } catch {
-          // best-effort cleanup
         }
       };
       activeLockCleanups.add(release);
@@ -1621,9 +1767,7 @@ export function acquireJobLock(lockPath, opts = {}) {
       const isStale = ageMs > staleAgeMs || deadOnPosix || (holder === null && fileAgeMs > 5_000);
 
       if (isStale && attempt < 2) {
-        const reclaimPath = `${lockPath}.reclaim`;
         const reclaimToken = randomBytes(8).toString('hex');
-        const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
         let reclaimFd;
         let ownsReclaim = false;
         try {
@@ -1692,92 +1836,7 @@ export function acquireJobLock(lockPath, opts = {}) {
             reclaimFd = undefined;
           }
           if (reclaimErr?.code === 'EEXIST') {
-            try {
-              const rSt = statSync(reclaimPath);
-              if (nowImpl() - rSt.mtimeMs > 10_000) {
-                let rHolder = null;
-                try {
-                  rHolder = JSON.parse(readFileSync(reclaimPath, 'utf8'));
-                } catch {
-                  rHolder = null;
-                }
-                const rStAfter = statSync(reclaimPath);
-                if (rStAfter.ino === rSt.ino && rStAfter.dev === rSt.dev && nowImpl() - rStAfter.mtimeMs > 10_000) {
-                  let curRHolder = null;
-                  try {
-                    curRHolder = JSON.parse(readFileSync(reclaimPath, 'utf8'));
-                  } catch {
-                    curRHolder = null;
-                  }
-                  const sameReclaimToken =
-                    isObj(rHolder) &&
-                    isObj(curRHolder) &&
-                    typeof rHolder.token === 'string' &&
-                    rHolder.token.length > 0 &&
-                    curRHolder.token === rHolder.token;
-                  const sameLegacyReclaim =
-                    isObj(rHolder) &&
-                    isObj(curRHolder) &&
-                    rHolder.token === undefined &&
-                    curRHolder.token === undefined &&
-                    typeof rHolder.pid === 'number' &&
-                    typeof rHolder.createdAt === 'number' &&
-                    rHolder.pid === curRHolder.pid &&
-                    rHolder.createdAt === curRHolder.createdAt;
-                  const rPid =
-                    isObj(rHolder) && typeof rHolder.pid === 'number' && Number.isInteger(rHolder.pid)
-                      ? rHolder.pid
-                      : null;
-                  const rAliveOnPosix =
-                    process.platform !== 'win32' && rPid !== null && rPid !== process.pid && isPidAlive(rPid);
-                  if (!rAliveOnPosix && (sameReclaimToken || sameLegacyReclaim || (rHolder === null && curRHolder === null))) {
-                    // Rename aside before unlinking so two racing reclaimers cannot unlink a newer live .reclaim file.
-                    const staleTmp = `${reclaimPath}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
-                    try {
-                      renameSync(reclaimPath, staleTmp);
-                      let movedHolder = null;
-                      let movedSameInode = false;
-                      try {
-                        const movedSt = statSync(staleTmp);
-                        movedSameInode = movedSt.ino === rSt.ino && movedSt.dev === rSt.dev;
-                        movedHolder = JSON.parse(readFileSync(staleTmp, 'utf8'));
-                      } catch {
-                        movedHolder = null;
-                      }
-                      const sameMovedToken =
-                        isObj(rHolder) &&
-                        isObj(movedHolder) &&
-                        typeof rHolder.token === 'string' &&
-                        rHolder.token.length > 0 &&
-                        movedHolder.token === rHolder.token;
-                      const sameMovedLegacy =
-                        isObj(rHolder) &&
-                        isObj(movedHolder) &&
-                        rHolder.token === undefined &&
-                        movedHolder.token === undefined &&
-                        typeof rHolder.pid === 'number' &&
-                        typeof rHolder.createdAt === 'number' &&
-                        movedHolder.pid === rHolder.pid &&
-                        movedHolder.createdAt === rHolder.createdAt;
-                      const sameMovedNull = rHolder === null && movedHolder === null && movedSameInode;
-                      if (!sameMovedToken && !sameMovedLegacy && !sameMovedNull) {
-                        try {
-                          linkSync(staleTmp, reclaimPath);
-                        } catch {
-                          // a newer .reclaim already occupies reclaimPath
-                        }
-                      }
-                    } catch {
-                      // already moved/removed by another reclaimer
-                    } finally {
-                      removeIfExists(staleTmp);
-                    }
-                  }
-                }
-              }
-            } catch {
-              // ignore
-            }
+            tryReclaimStaleReclaim();
           }
         } finally {
           if (ownsReclaim) {
