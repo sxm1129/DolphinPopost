@@ -14,7 +14,7 @@ import {
   type WorkbenchPublicConfig,
 } from '../../../shared/types.ts';
 import { defaultVideoModel, pickSupportedVideoResolution, resolveVideoModel } from '../../../shared/portrait-model.ts';
-import { type PlanWithMeta, withCacheBuster } from '../api.ts';
+import { api, type PlanWithMeta, withCacheBuster } from '../api.ts';
 import { useConfirmDialog } from './ConfirmDialog.tsx';
 import {
   getTrimInvalidationWarning,
@@ -88,6 +88,10 @@ export function Step1Inputs({
   const savingRecipeStateRef = useRef(false);
   const savingRecipeRef = useRef(false);
   const cloningRef = useRef(false);
+  const deletingRefAudioRef = useRef(false);
+  const deleteRefAudioSeqRef = useRef(0);
+  const draftRefAudioTextRef = useRef(job.refAudioText);
+  const [deletingRefAudio, setDeletingRefAudio] = useState(false);
   const startingRef = useRef(false);
   const switchingModeRef = useRef(false);
   const confirmingAnalyzeRef = useRef(false);
@@ -104,18 +108,21 @@ export function Step1Inputs({
         linkBusyRef.current ||
         savingRecipeRef.current ||
         cloningRef.current ||
+        deletingRefAudioRef.current ||
         startingRef.current ||
         switchingModeRef.current,
     );
   const getActionBusyMessage = () =>
-    getStep1ActionBusyMessage({
-      uploading: Boolean(
-        uploadingRef.current || uploadingLayerIdRef.current || uploadingBgmRef.current || uploadingCtaImageRef.current || linkBusyRef.current,
-      ),
-      cloning: cloningRef.current,
-      savingRecipe: savingRecipeRef.current,
-      switchingMode: switchingModeRef.current,
-    });
+    deletingRefAudioRef.current
+      ? '正在移除参考声音，请稍后再离开当前步骤'
+      : getStep1ActionBusyMessage({
+          uploading: Boolean(
+            uploadingRef.current || uploadingLayerIdRef.current || uploadingBgmRef.current || uploadingCtaImageRef.current || linkBusyRef.current,
+          ),
+          cloning: cloningRef.current,
+          savingRecipe: savingRecipeRef.current,
+          switchingMode: switchingModeRef.current,
+        });
   const confirmDialog = useConfirmDialog();
 
   const refVideo = job.assets?.find((a) => a.role === 'ref_video');
@@ -168,6 +175,7 @@ export function Step1Inputs({
     onError,
   });
   trimDirtyRef.current = trimDirty;
+  draftRefAudioTextRef.current = draft.refAudioText;
 
   const serverClonedAudioUrl = clonedPreviewAsset
     ? withCacheBuster(clonedPreviewAsset.url, clonedPreviewAsset.createdAt)
@@ -272,10 +280,18 @@ export function Step1Inputs({
   clearPreviewResultRef.current = () => setPreviewResultUrl(null);
 
   useEffect(() => {
+    deleteRefAudioSeqRef.current += 1;
+    deletingRefAudioRef.current = false;
+    setDeletingRefAudio(false);
+  }, [job.id]);
+
+  useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       previewSeqRef.current += 1;
+      deleteRefAudioSeqRef.current += 1;
+      deletingRefAudioRef.current = false;
       abortUpload();
     };
   }, [abortUpload]);
@@ -469,7 +485,7 @@ export function Step1Inputs({
         : null;
   editErrorRef.current = editError;
   const analyzeBlocked = preflightErrors.length > 0 || !refVideo || missingCloneAudio ||
-    exceedsMaxClip || controlsDisabled || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm || uploadingCtaImage || Boolean(editError);
+    exceedsMaxClip || controlsDisabled || deletingRefAudio || savingRecipe || Boolean(uploadingLayerId) || uploadingBgm || uploadingCtaImage || Boolean(editError);
   const recommendedVideo = defaultVideoModel(models);
   const effectiveVideo = resolveVideoModel(draft.models.video, config?.defaults.video, models);
   const canPortrait =
@@ -525,9 +541,100 @@ export function Step1Inputs({
     }
   }, [resolutionMismatch, portraitAttention]);
   const recipeUploadBusy = Boolean(uploadingLayerId) || uploadingBgm || uploadingCtaImage;
-  const videoUploadDisabled = controlsDisabled || linkBusy || recipeUploadBusy;
-  const personUploadDisabled = controlsDisabled || linkBusy || recipeUploadBusy;
-  const audioUploadDisabled = controlsDisabled || linkBusy || recipeUploadBusy;
+  const videoUploadDisabled = controlsDisabled || linkBusy || recipeUploadBusy || deletingRefAudio;
+  const personUploadDisabled = controlsDisabled || linkBusy || recipeUploadBusy || deletingRefAudio;
+  const audioUploadDisabled = controlsDisabled || linkBusy || recipeUploadBusy || deletingRefAudio;
+  const canRemoveRefAudio = Boolean(
+    refAudio &&
+      !isLocked &&
+      !uploadBusy &&
+      !cloning &&
+      !starting &&
+      !switchingMode &&
+      !linkBusy &&
+      !recipeUploadBusy &&
+      !savingRecipe &&
+      !savingDraft &&
+      !deletingRefAudio,
+  );
+  const handleRemoveRefAudio = async () => {
+    const current = jobRef.current;
+    const currentAudio = current.assets?.find((a) => a.role === 'ref_audio');
+    if (
+      !currentAudio ||
+      isLockedRef.current ||
+      isActionBusyRef() ||
+      deletingRefAudioRef.current
+    ) {
+      return;
+    }
+    const jobIdAtStart = current.id;
+    const assetIdAtStart = currentAudio.id;
+    const refAudioTextDirty = draftRefAudioTextRef.current !== current.refAudioText;
+    const hasVoiceTrack = Boolean(current.assets?.some((a) => a.role === 'voice_track'));
+    const hasDeliverables = hasJobDeliverables(current);
+    if (hasDeliverables || hasVoiceTrack || current.status === 'completed') {
+      const resetHint =
+        current.status === 'completed'
+          ? current.plan
+            ? '，任务状态将回退至步骤②待确认方案'
+            : '，任务状态将回退至草稿'
+          : '';
+      const ok = await confirmDialog({
+        title: '移除参考声音确认',
+        message: `移除参考干声将清除参考声音原话、旧的克隆试听音频与克隆音轨，并永久删除 final.mp4、project/.studio/exports 与 project/out.mp4（含 Studio 精修导出）${resetHint}。确定继续移除吗？`,
+        confirmLabel: '确认移除',
+        cancelLabel: '取消',
+        danger: true,
+      });
+      if (
+        !ok ||
+        !mountedRef.current ||
+        jobIdRef.current !== jobIdAtStart ||
+        refAudioIdRef.current !== assetIdAtStart ||
+        isLockedRef.current ||
+        isActionBusyRef() ||
+        deletingRefAudioRef.current
+      ) {
+        return;
+      }
+    }
+    const seq = ++deleteRefAudioSeqRef.current;
+    deletingRefAudioRef.current = true;
+    setDeletingRefAudio(true);
+    onErrorRef.current('');
+    try {
+      const res = await api.deleteAsset(jobIdAtStart, assetIdAtStart);
+      if (
+        !mountedRef.current ||
+        seq !== deleteRefAudioSeqRef.current ||
+        jobIdRef.current !== jobIdAtStart
+      ) {
+        return;
+      }
+      previewSeqRef.current += 1;
+      clearPreviewResultRef.current();
+      if (refAudioTextDirty && draftRefAudioTextRef.current !== '') {
+        setTextField('refAudioText', '');
+      }
+      handleJobUpdatedSync(res.job);
+    } catch (e) {
+      if (
+        mountedRef.current &&
+        seq === deleteRefAudioSeqRef.current &&
+        jobIdRef.current === jobIdAtStart
+      ) {
+        onErrorRef.current(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      if (seq === deleteRefAudioSeqRef.current) {
+        deletingRefAudioRef.current = false;
+      }
+      if (mountedRef.current && seq === deleteRefAudioSeqRef.current) {
+        setDeletingRefAudio(false);
+      }
+    }
+  };
   const personThumbSrc = personImage ? withCacheBuster(personImage.url, personImage.createdAt) : undefined;
   const refAudioSrc = refAudio ? withCacheBuster(refAudio.url, refAudio.createdAt) : undefined;
   const trimPendingConfirm = trimDirty && hasExistingPlanOrResult;
@@ -1050,7 +1157,21 @@ export function Step1Inputs({
       {showAudioCard && <div className="wb-card">
         <div className="wb-card-title">
           <span>3. 参考声音上传 &amp; 实时克隆试听</span>
-          {refAudio && <span className="wb-badge wb-badge-ok">已上传 · {refAudio.filename}</span>}
+          {refAudio && (
+            <span className="wb-row" style={{ gap: 8, alignItems: 'center' }}>
+              <span className="wb-badge wb-badge-ok">已上传 · {refAudio.filename}</span>
+              {canRemoveRefAudio && (
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-sm"
+                  aria-label="移除参考声音"
+                  onClick={() => void handleRemoveRefAudio()}
+                >
+                  移除参考声音
+                </button>
+              )}
+            </span>
+          )}
         </div>
 
         <div className="wb-grid-2">
@@ -1097,7 +1218,7 @@ export function Step1Inputs({
               name="voiceMode"
               className="wb-select"
               value={job.voiceMode}
-              disabled={controlsDisabled}
+              disabled={controlsDisabled || deletingRefAudio}
               onChange={(e) => void commitImmediate({ voiceMode: e.target.value as VoiceMode })}
             >
               <option value="native_host">真人口播模式（视频模型原生音画同步）</option>
@@ -1120,7 +1241,7 @@ export function Step1Inputs({
             <button
               type="button"
               className="wb-btn wb-btn-sm"
-              disabled={controlsDisabled}
+              disabled={controlsDisabled || deletingRefAudio}
               onClick={() => void commitImmediate({ voiceMode: 'clone_narration' })}
             >
               切换为克隆旁白模式
@@ -1154,7 +1275,7 @@ export function Step1Inputs({
                 className={`wb-input ${draft.refAudioText.length > MAX_REF_AUDIO_TEXT_LEN ? 'wb-input-err' : ''}`}
                 maxLength={MAX_REF_AUDIO_TEXT_LEN}
                 value={draft.refAudioText}
-                disabled={controlsDisabled}
+                disabled={controlsDisabled || deletingRefAudio}
                 onFocus={() => onFieldFocus('refAudioText')}
                 onBlur={() => onFieldBlur('refAudioText')}
                 onChange={(e) => setTextField('refAudioText', e.target.value)}
@@ -1169,7 +1290,7 @@ export function Step1Inputs({
                 aria-label="克隆试听文本"
                 style={{ flex: 1 }}
                 value={previewText}
-                disabled={controlsDisabled}
+                disabled={controlsDisabled || deletingRefAudio}
                 onChange={(e) => setPreviewText(e.target.value)}
                 placeholder="请输入自定义试听文本（留空无法发起试听）"
               />
@@ -1177,7 +1298,7 @@ export function Step1Inputs({
                 type="button"
                 className="wb-btn wb-btn-primary"
                 onClick={() => void handleClonePreview()}
-                disabled={cloning || isLocked || uploadBusy || starting || !previewText.trim()}
+                disabled={cloning || isLocked || uploadBusy || starting || deletingRefAudio || !previewText.trim()}
                 title={!previewText.trim() ? '请先输入试听文本' : undefined}
               >
                 {cloning ? '克隆中...' : '试听克隆效果（可能计费）'}

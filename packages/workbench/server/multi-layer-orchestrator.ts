@@ -36,6 +36,7 @@ import { sha256File } from './file-hash.ts';
 import { muxLayers } from './layer-edit.ts';
 import { supportsAudioDrivenFieldGuards } from './lip-sync-policy.ts';
 import type { ChildRunner, ChildRunOptions } from './pipeline.ts';
+import { isDefiniteNoChargeFailure } from './pipeline-env.ts';
 import { buildJointMultiLayerPrompt, buildLayerPrompt, prepareLayerReferenceImages } from './product-edit.ts';
 import { effectiveSourceClipRel } from './source-edit.ts';
 import { MAX_GEN_CONCURRENCY, runWithConcurrency } from './storyboard.ts';
@@ -637,7 +638,8 @@ function getOwnedLayerQuote(
         genAc.signal.throwIfAborted();
         if (!produced) {
           if (reservation && db && !settled) {
-            db.settleBudgetReservation(reservation.id, 'orphaned_unknown');
+            const definiteNoCharge = res.code !== 0 && isDefiniteNoChargeFailure(res);
+            db.settleBudgetReservation(reservation.id, definiteNoCharge ? 'released' : 'orphaned_unknown');
             settled = true;
           }
           const errMsg = `图层「${spec.layer.label}」生成失败: ${res.stderr || res.stdout.slice(-300)}`;

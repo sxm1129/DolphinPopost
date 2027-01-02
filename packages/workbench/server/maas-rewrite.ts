@@ -84,9 +84,9 @@ function buildFallbackRewrite(input: RewriteScriptInput): RewriteScriptOutput {
   }));
   const anchorPrompt =
     input.anchorStrategy === 'faithful_bg'
-      ? `严格保持参考图中人物的真实面部轮廓、五官、发型、配饰（如眼镜/墨镜）与服装完全一致，仅将背景替换为契合「${topic}」主题的真实自然场景，${orientation}中近景口播构图，柔和自然光，写实风格，无文字，无水印。`
-      : `以参考图中的人物为主角，自然融入契合「${topic}」主题的真实拍摄场景，面对镜头自然表达准备口播，${orientation}写实摄影质感，无文字，无水印。`;
-  const brollPrompt = `白天城市真实场景，高质量展示与「${topic}」相关的现代产品与使用画面，流畅自然运镜，高清写实，无文字，无水印。`;
+      ? `严格保持参考图中人物的真实面部轮廓、五官、发型、配饰（如眼镜/墨镜）与服装完全一致，仅将背景替换为与${topic}相关的真实自然环境、光线与道具场景，${orientation}中近景口播构图，柔和自然光，写实摄影风格，仅描绘纯视觉画面，严禁在画面中出现任何文字、标题、标语、招牌、字幕、水印或AI角标。`
+      : `以参考图中的人物为主角，自然融入与${topic}相关的真实拍摄环境、光线与道具场景，面对镜头自然表达准备口播，${orientation}写实摄影质感，仅描绘纯视觉画面，严禁在画面中出现任何文字、标题、标语、招牌、字幕、水印或AI角标。`;
+  const brollPrompt = `白天城市真实场景，高质量展示与${topic}相关的现代产品、环境细节与使用画面，流畅自然运镜，高清写实，无文字、无标题、无字幕、无水印、无AI角标。`;
   return { beats, anchorPrompt, brollPrompt };
 }
 
@@ -399,16 +399,16 @@ export async function rewriteScriptWithLlm(
 
   const systemPrompt =
     promptLang === 'zh'
-      ? '你是资深短视频爆款复刻编剧。请根据原视频逐句节拍与字数，将文案改写成用户指定的新主题。严格保持每一句的字数与原句接近（误差不超过±2字，且绝对不超过每句上限：若有 maxCjk/maxLatin 双上限，按 CJK/拉丁权重合计不超过 100%；否则不超过 maxChars；*高亮* 标记不计入字数），语气自然口语化适合中文短视频口播。同时输出定妆照中文提示词(anchorPrompt)和分屏/B-roll视频中文提示词(brollPrompt)。只返回 JSON：{"beats":[{"index":0,"newText":"..."}],"anchorPrompt":"...","brollPrompt":"..."}'
+      ? '你是资深短视频爆款复刻编剧。请根据原视频逐句节拍与字数，将文案改写成用户指定的新主题。严格保持每一句的字数与原句接近（误差不超过±2字，且绝对不超过每句上限：若有 maxCjk/maxLatin 双上限，按 CJK/拉丁权重合计不超过 100%；否则不超过 maxChars；*高亮* 标记不计入字数），语气自然口语化适合中文短视频口播。同时输出定妆照中文提示词(anchorPrompt)和分屏/B-roll视频中文提示词(brollPrompt)。anchorPrompt 和 brollPrompt 必须仅描述纯视觉场景、环境氛围、光线与道具细节，禁止用引号引用主题/标题/口号文案，并明确画面无文字、无标题、无标语、无招牌、无字幕、无水印、无AI角标。只返回 JSON：{"beats":[{"index":0,"newText":"..."}],"anchorPrompt":"...","brollPrompt":"..."}'
       : promptLang === 'unknown'
-        ? 'You are a senior short-video script rewriter. Rewrite every beat for the requested new topic while keeping the SAME language as each original beat. Match each beat\'s spoken duration and unmarked length closely without exceeding its cap (if maxCjk/maxLatin are provided, combined CJK/Latin width usage must stay <= 100%; otherwise stay <= maxChars; *highlight* markers do not count toward length). Also output concise descriptive anchorPrompt and brollPrompt. Return JSON only: {"beats":[{"index":0,"newText":"..."}],"anchorPrompt":"...","brollPrompt":"..."}'
-        : `You are a senior short-video script rewriter. Rewrite every beat in language "${promptLang}" for the requested new topic. Match each beat's spoken duration and unmarked length closely without exceeding its cap (if maxCjk/maxLatin are provided, combined CJK/Latin width usage must stay <= 100%; otherwise stay <= maxChars; *highlight* markers do not count toward length). Also output concise descriptive anchorPrompt and brollPrompt. Return JSON only: {"beats":[{"index":0,"newText":"..."}],"anchorPrompt":"...","brollPrompt":"..."}`;
+        ? 'You are a senior short-video script rewriter. Rewrite every beat for the requested new topic while keeping the SAME language as each original beat. Match each beat\'s spoken duration and unmarked length closely without exceeding its cap (if maxCjk/maxLatin are provided, combined CJK/Latin width usage must stay <= 100%; otherwise stay <= maxChars; *highlight* markers do not count toward length). Also output concise descriptive anchorPrompt and brollPrompt describing visual scene, environment, lighting, and props only — never quote topic/slogan text or ask to render any text, titles, headlines, signs, subtitles, watermarks, or AI badges. Return JSON only: {"beats":[{"index":0,"newText":"..."}],"anchorPrompt":"...","brollPrompt":"..."}'
+        : `You are a senior short-video script rewriter. Rewrite every beat in language "${promptLang}" for the requested new topic. Match each beat's spoken duration and unmarked length closely without exceeding its cap (if maxCjk/maxLatin are provided, combined CJK/Latin width usage must stay <= 100%; otherwise stay <= maxChars; *highlight* markers do not count toward length). Also output concise descriptive anchorPrompt and brollPrompt describing visual scene, environment, lighting, and props only — never quote topic/slogan text or ask to render any text, titles, headlines, signs, subtitles, watermarks, or AI badges. Return JSON only: {"beats":[{"index":0,"newText":"..."}],"anchorPrompt":"...","brollPrompt":"..."}`;
 
   const topicLabel = input.topic.trim() || '当前主题';
   const strategyHint =
     input.anchorStrategy === 'faithful_bg'
-      ? `定妆照必须严格保留参考图人物的真实五官、配饰（不要摘掉墨镜/眼镜）和服装，仅将背景替换为契合新主题「${topicLabel}」的真实自然拍摄场景。`
-      : `定妆照以参考图人物为基础，自然融入契合新主题「${topicLabel}」的真实拍摄场景。`;
+      ? `定妆照必须严格保留参考图人物的真实五官、配饰（不要摘掉墨镜/眼镜）和服装，仅将背景替换为与${topicLabel}相关的真实自然环境、光线与道具场景，不要在提示词中用引号引用主题词或要求生成文字。`
+      : `定妆照以参考图人物为基础，自然融入与${topicLabel}相关的真实拍摄环境、光线与道具场景，不要在提示词中用引号引用主题词或要求生成文字。`;
 
   const userPrompt = `新主题：${input.topic}\n目标画幅：${describeOrientation(input.aspect)}\n目标语言：${promptLang}\n${strategyHint}\n是否有分屏B-roll：${input.hasSplitScreen ? '是' : '否'}\n原视频逐句节拍：\n${beatLines}`;
 

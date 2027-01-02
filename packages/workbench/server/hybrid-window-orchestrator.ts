@@ -59,6 +59,7 @@ import { supportsAudioDrivenFieldGuards } from './lip-sync-policy.ts';
 import { normalizeMaasBaseUrl } from './maas-client.ts';
 import { resolveLayerImagePaths } from './multi-layer-orchestrator.ts';
 import type { ChildRunner } from './pipeline.ts';
+import { isDefiniteNoChargeFailure } from './pipeline-env.ts';
 import { safeFpsFromProbe } from './pipeline-media-probe.ts';
 import { prepareLayerReferenceImages } from './product-edit.ts';
 import {
@@ -1170,7 +1171,8 @@ export async function executeHybridWindows(params: {
         genAc.signal.throwIfAborted();
         if (!produced) {
           if (reservation && db && !settled) {
-            db.settleBudgetReservation(reservation.id, 'orphaned_unknown');
+            const definiteNoCharge = res.code !== 0 && isDefiniteNoChargeFailure(res);
+            db.settleBudgetReservation(reservation.id, definiteNoCharge ? 'released' : 'orphaned_unknown');
             settled = true;
           }
           artifacts[unit.id] = { label: unit.label, status: 'failed' };

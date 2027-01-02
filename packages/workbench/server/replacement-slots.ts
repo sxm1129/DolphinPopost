@@ -16,7 +16,7 @@ export class RecipeValidationError extends Error {
 
 export const MULTI_SLOT_UPLOAD_ROLES = new Set<string>(['layer_ref_image', 'broll_video', 'bgm_audio']);
 export const CTA_IMAGE_ROLES = new Set<string>(['cta_image', 'person_image', 'layer_ref_image', 'anchor_image']);
-export const DELETABLE_ASSET_ROLES = new Set<string>([...MULTI_SLOT_UPLOAD_ROLES, 'cta_image']);
+export const DELETABLE_ASSET_ROLES = new Set<string>([...MULTI_SLOT_UPLOAD_ROLES, 'cta_image', 'ref_audio']);
 
 export function resolveUploadRelPath(role: string, ext: string, layerIdRaw?: string | null): string {
   if (!MULTI_SLOT_UPLOAD_ROLES.has(role)) {

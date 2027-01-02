@@ -1592,8 +1592,29 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
               }
               return false;
             };
+            const hasRefAudioOutputs = (j: JobRecord): boolean => {
+              if (j.status === 'completed') return true;
+              if (
+                j.assets?.some(
+                  (a) =>
+                    a.role === 'final_mp4' ||
+                    a.role === 'voice_track' ||
+                    a.role === 'cloned_preview' ||
+                    a.role === 'dub_target',
+                )
+              ) {
+                return true;
+              }
+              return ['project/video.json', 'project/out/final.mp4', 'project/out.mp4', 'project/.studio/exports'].some(
+                (rel) => {
+                  const p = resolveInside(j.workDir, rel);
+                  return Boolean(p && existsSync(p));
+                },
+              );
+            };
             const shouldCloseStudio =
               (target.role === 'layer_ref_image' && currentJob.anchorStrategy === 'source_edit') ||
+              (target.role === 'ref_audio' && hasRefAudioOutputs(currentJob)) ||
               isReferencedMediaAsset(currentJob, assetId, target.role);
             if (shouldCloseStudio) {
               await deps.studioPool.closeJobAndWait(jobId);
@@ -1612,6 +1633,9 @@ export function createRequestHandler(deps: RouterDeps): WorkbenchRequestHandler 
             if (nextRecipe) deps.db.updateJob(jobId, { recipe: nextRecipe });
             if (removed.role === 'layer_ref_image' && currentJob.anchorStrategy === 'source_edit') {
               invalidateJobArtifacts(currentJob, 'layer_ref_image', deps.db);
+            } else if (removed.role === 'ref_audio') {
+              deps.db.updateJob(jobId, { refAudioText: '' });
+              invalidateJobArtifacts(currentJob, 'ref_audio', deps.db);
             } else if (
               wasReferencedMedia &&
               (removed.role === 'cta_image' || removed.role === 'broll_video' || removed.role === 'bgm_audio')

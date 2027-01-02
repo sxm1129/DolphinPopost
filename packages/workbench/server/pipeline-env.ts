@@ -19,6 +19,172 @@ export function sha256Json(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
 }
 
+const DEFINITE_PRE_SUBMIT_ERROR_CODES = new Set([
+  'BAD_CONFIG',
+  'VIDEO_REQUEST_REJECTED',
+  'VIDEO_QUOTE_INVALID',
+  'VIDEO_QUOTE_EXPIRED',
+  'VIDEO_QUOTE_CHANGED',
+]);
+
+const DEFINITE_NO_CHARGE_HTTP_STATUSES = new Set([400, 401, 403, 404, 413, 415, 422]);
+
+const AMBIGUOUS_FAILURE_RE =
+  /OUTCOME_UNKNOWN|outcome unknown|TIMEOUT|JOB_PERSIST_FAILED|submitting sentinel preserved|receipt preserved|job state preserved|poll failed|poll HTTP|image poll|video poll|download failed|fallback poll|downloading|is no longer available|was submitted|check upstream history/i;
+
+const SUBMIT_HEADER_STATUS_RE =
+  /\b(?:Video submit failed|Image (?:submit|generation) failed)\s*\((\d{3})\):|\bTTS failed HTTP\s+(\d{3}):/gi;
+
+const BILLING_IMPACT_ANY_RE = /"billing_impact"\s*:\s*"([^"]*)"/gi;
+
+const METADATA_BILLING_IMPACT_SCOPED_RE =
+  /"metadata"\s*:\s*\{(?:[^{}]|\{[^{}]*\})*?"billing_impact"\s*:\s*"([a-zA-Z0-9_-]+)"/gi;
+
+function isNoChargeBillingImpact(val: unknown): boolean {
+  if (typeof val !== 'string') return false;
+  const normalized = val.trim().toLowerCase();
+  return normalized === 'none' || normalized === 'released';
+}
+
+function extractBillingImpactFromParsedObject(obj: unknown): { found: boolean; safe: boolean } {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { found: false, safe: false };
+  }
+  const rec = obj as Record<string, unknown>;
+  const candidates: unknown[] = [];
+  const meta = rec.metadata;
+  if (meta && typeof meta === 'object' && !Array.isArray(meta) && 'billing_impact' in meta) {
+    candidates.push((meta as Record<string, unknown>).billing_impact);
+  }
+  for (const key of ['error', 'detail']) {
+    const nested = rec[key];
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      const nestedMeta = (nested as Record<string, unknown>).metadata;
+      if (nestedMeta && typeof nestedMeta === 'object' && !Array.isArray(nestedMeta) && 'billing_impact' in nestedMeta) {
+        candidates.push((nestedMeta as Record<string, unknown>).billing_impact);
+      }
+    }
+  }
+  if (candidates.length === 0) return { found: false, safe: false };
+  return { found: true, safe: candidates.every(isNoChargeBillingImpact) };
+}
+
+function extractJsonSnippetAfterHeader(text: string): unknown | undefined {
+  const headerRe =
+    /\b(?:Video submit failed|Image (?:submit|generation) failed)\s*\(\d{3}\):\s*|\bTTS failed HTTP\s+\d{3}:\s*/i;
+  const match = headerRe.exec(text);
+  if (!match) return undefined;
+  const rest = text.slice(match.index + match[0].length).trim();
+  if (!rest.startsWith('{')) return undefined;
+  try {
+    return JSON.parse(rest);
+  } catch {
+    return undefined;
+  }
+}
+
+function hasDefiniteNoChargeBillingImpact(
+  textSources: readonly string[],
+  parsedStdout: Record<string, unknown> | null,
+): boolean {
+  let foundSafe = false;
+
+  if (parsedStdout) {
+    const res = extractBillingImpactFromParsedObject(parsedStdout);
+    if (res.found) {
+      if (!res.safe) return false;
+      foundSafe = true;
+    }
+  }
+
+  for (const text of textSources) {
+    if (!text) continue;
+    const bodyObj = extractJsonSnippetAfterHeader(text);
+    if (bodyObj !== undefined) {
+      const res = extractBillingImpactFromParsedObject(bodyObj);
+      if (res.found) {
+        if (!res.safe) return false;
+        foundSafe = true;
+      }
+      continue;
+    }
+
+    BILLING_IMPACT_ANY_RE.lastIndex = 0;
+    let anyMatch: RegExpExecArray | null;
+    while ((anyMatch = BILLING_IMPACT_ANY_RE.exec(text)) !== null) {
+      if (!isNoChargeBillingImpact(anyMatch[1])) return false;
+    }
+
+    METADATA_BILLING_IMPACT_SCOPED_RE.lastIndex = 0;
+    let metaMatch: RegExpExecArray | null;
+    while ((metaMatch = METADATA_BILLING_IMPACT_SCOPED_RE.exec(text)) !== null) {
+      if (!isNoChargeBillingImpact(metaMatch[1])) return false;
+      foundSafe = true;
+    }
+  }
+
+  return foundSafe;
+}
+
+/**
+ * Strictly fail-closed check for whether a non-zero adapter exit proves no upstream charge occurred.
+ * Returns false on any ambiguity, timeout, abort/signal exit, post-submit failure, or missing/unsafe billing_impact.
+ */
+export function isDefiniteNoChargeFailure(result: {
+  code: number | null;
+  stderr?: string;
+  stdout?: string;
+}): boolean {
+  if (result.code === null || result.code === 0) return false;
+  const stdout = typeof result.stdout === 'string' ? result.stdout : '';
+  const stderr = typeof result.stderr === 'string' ? result.stderr : '';
+  const combined = `${stdout}\n${stderr}`.trim();
+  if (!combined) return false;
+  if (AMBIGUOUS_FAILURE_RE.test(combined)) return false;
+
+  const parsedStdout = stdout ? parseLastJsonObject<Record<string, unknown>>(stdout) : null;
+  const errorObj =
+    parsedStdout && parsedStdout.error && typeof parsedStdout.error === 'object' && !Array.isArray(parsedStdout.error)
+      ? (parsedStdout.error as Record<string, unknown>)
+      : null;
+  const errorCode = typeof errorObj?.code === 'string' ? errorObj.code.trim() : '';
+  const errorReason = typeof errorObj?.reason === 'string' ? errorObj.reason.trim() : '';
+
+  const headerStatuses: number[] = [];
+  for (const src of [errorReason, stderr]) {
+    if (!src) continue;
+    SUBMIT_HEADER_STATUS_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = SUBMIT_HEADER_STATUS_RE.exec(src)) !== null) {
+      headerStatuses.push(Number(match[1] ?? match[2]));
+    }
+  }
+  if (headerStatuses.some((status) => !DEFINITE_NO_CHARGE_HTTP_STATUSES.has(status))) {
+    return false;
+  }
+
+  if (errorCode) {
+    if (DEFINITE_PRE_SUBMIT_ERROR_CODES.has(errorCode)) {
+      return headerStatuses.length === 0;
+    }
+    if (errorCode === 'JOB_NOT_FOUND') {
+      return headerStatuses.length === 0 && /^no matching (?:video|image) receipt to resume\b/i.test(errorReason);
+    }
+    if (errorCode === 'CONNECT_FAILED') {
+      return headerStatuses.length === 0 && /^(?:video|image) submit could not connect\b/i.test(errorReason);
+    }
+    const httpMatch = /^HTTP_(\d{3})$/.exec(errorCode);
+    if (!httpMatch) return false;
+    const status = Number(httpMatch[1]);
+    if (!DEFINITE_NO_CHARGE_HTTP_STATUSES.has(status)) return false;
+    if (headerStatuses.some((s) => s !== status)) return false;
+    return hasDefiniteNoChargeBillingImpact([errorReason, stderr], parsedStdout);
+  }
+
+  if (headerStatuses.length === 0) return false;
+  return hasDefiniteNoChargeBillingImpact([stderr], parsedStdout);
+}
+
 export function resolveEffectiveModels(job: JobRecord, defaults: JobModels): JobModels {
   return {
     llm: job.models.llm || defaults.llm,

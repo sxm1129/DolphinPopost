@@ -127,6 +127,7 @@ import {
   cleanupVoiceArtifactsForNativeHost,
   findProducedNarrationFile,
   findReviewSheetRelPath,
+  isDefiniteNoChargeFailure,
   resolveEffectiveModels,
   sha256Json,
   validateTemplateForPlan,
@@ -377,7 +378,12 @@ export class ReplicationPipeline {
       });
       if (res.code !== 0 || !existsSync(outAbs)) {
         if (ttsReservation && !ttsSettled) {
-          this.db.settleBudgetReservation(ttsReservation.id, 'orphaned_unknown');
+          const definiteNoCharge =
+            res.code !== 0 && !input.signal?.aborted && isDefiniteNoChargeFailure(res);
+          this.db.settleBudgetReservation(
+            ttsReservation.id,
+            definiteNoCharge ? 'released' : 'orphaned_unknown',
+          );
           ttsSettled = true;
         }
         if (input.signal?.aborted) {
@@ -558,7 +564,12 @@ export class ReplicationPipeline {
         });
         if (res.code !== 0 || !existsSync(targetWav) || statSync(targetWav).size <= 0) {
           if (reservation && !settled) {
-            this.db.settleBudgetReservation(reservation.id, 'orphaned_unknown');
+            const definiteNoCharge =
+              res.code !== 0 && !input.signal?.aborted && isDefiniteNoChargeFailure(res);
+            this.db.settleBudgetReservation(
+              reservation.id,
+              definiteNoCharge ? 'released' : 'orphaned_unknown',
+            );
             settled = true;
           }
           if (input.signal?.aborted) throw createCancelledError();
@@ -772,7 +783,7 @@ export class ReplicationPipeline {
           JSON.stringify({
             prompt:
               effectivePrompt ||
-              `保持参考图人物五官与服装一致，背景自然契合「${job.topic.trim() || '当前视频主题'}」场景，${aspect} 写实风格，无文字。`,
+              `保持参考图人物五官、发型、配饰与服装一致，背景自然契合与${job.topic.trim() || '当前视频主题'}相关的真实环境氛围、光线与道具细节，${aspect} 写实摄影风格，仅描绘纯视觉画面，严禁在画面中生成任何文字、标题、标语、招牌、字幕、水印或AI角标。`,
             aspect,
             images: [personAbs],
           }),
@@ -800,7 +811,12 @@ export class ReplicationPipeline {
         });
         if (res.code !== 0 || !existsSync(tmpAnchor)) {
           if (anchorReservation && !anchorSettled) {
-            this.db.settleBudgetReservation(anchorReservation.id, 'orphaned_unknown');
+            const definiteNoCharge =
+              res.code !== 0 && !opts.signal?.aborted && isDefiniteNoChargeFailure(res);
+            this.db.settleBudgetReservation(
+              anchorReservation.id,
+              definiteNoCharge ? 'released' : 'orphaned_unknown',
+            );
             anchorSettled = true;
           }
           assertNotAborted(opts.signal);
@@ -1525,10 +1541,10 @@ export class ReplicationPipeline {
       let anchorPrompt = rewritten.anchorPrompt;
       if (noScript) {
         const subject = job.topic.trim() || '参考视频中的主体';
-        anchorPrompt = `保持参考图中人物的外貌、服装与配饰，融入「${subject}」主题场景，${orientationDesc}写实摄影，无文字无水印。`;
+        anchorPrompt = `保持参考图中人物的外貌、服装与配饰，融入与${subject}相关的真实环境场景、光线与道具布置，${orientationDesc}写实摄影，仅描绘纯视觉画面，严禁在画面中生成任何文字、标题、标语、招牌、字幕、水印或AI角标。`;
         for (const shot of legacyShots.filter(isHostShot)) {
           const segment = shot.segmentIndex === undefined ? '' : `第 ${shot.segmentIndex + 1} 段，`;
-          shot.prompt = `${orientationDesc}，${segment}围绕「${subject}」展示相关场景和自然动作，保持主体和画面风格连贯。`;
+          shot.prompt = `${orientationDesc}，${segment}围绕${subject}展示相关真实场景、道具与自然动作，保持主体和画面风格连贯，无文字、无标题、无字幕、无水印、无AI角标。`;
         }
       }
       const measuredSingleShot = addSingleShotCues(sourceTemplate, shots, measurement, job.topic);
@@ -2037,10 +2053,10 @@ export class ReplicationPipeline {
           ? normalizeLanguageTag(job.plan.detectedLanguage)
           : undefined) ??
         detectScriptLanguage(job.language, job.plan.beats, readTranscriptLanguage(job.workDir));
-      const cleanedLines = job.plan.beats.map((b) => unmarkCaptionText(b.newText)).filter(Boolean);
+      const cleanedLines = job.plan.beats.map((b) => unmarkCaptionText(b.newText).trim()).filter(Boolean);
       const hasSpokenBeats = cleanedLines.length > 0;
       const hostOut = join(assetsDir, editing ? 'source-edit.mp4' : 'host-talk.mp4');
-      const useVoiceRef = job.voiceMode === 'native_host' && Boolean(refAudioAbs);
+      const useVoiceRef = job.voiceMode === 'native_host' && Boolean(refAudioAbs) && hasSpokenBeats;
       const refAudioSha256 = useVoiceRef && refAudioAbs && existsSync(refAudioAbs) ? sha256File(refAudioAbs) : null;
       const hostOutPaths: Array<{ shot: PlannedShot; path: string }> = hostShots.map((shot, idx) => {
         if (hostShots.length === 1) {
@@ -2090,8 +2106,10 @@ export class ReplicationPipeline {
       for (let idx = 0; !dub && !multiLayered && !hybridMode && idx < hostOutPaths.length; idx++) {
         const { shot, path: outPath } = hostOutPaths[idx]!;
         const segBeats = resolveSegmentBeats(job.plan.beats, shot, hostOutPaths.length);
-        const segLines = segBeats.map((b) => unmarkCaptionText(b.newText)).filter(Boolean);
+        const segLines = segBeats.map((b) => unmarkCaptionText(b.newText).trim()).filter(Boolean);
         const segScript = effectiveLanguage === 'zh' ? segLines.join('，') : segLines.join(', ');
+        const shotUseVoiceRef = useVoiceRef && segLines.length > 0;
+        const shotRefAudioSha256 = shotUseVoiceRef ? refAudioSha256 : null;
         let promptText: string;
         if (edit) {
           promptText = edit.prompt;
@@ -2112,7 +2130,7 @@ export class ReplicationPipeline {
           prompt: promptText,
           seconds: shot.seconds,
           aspect: shot.aspect,
-          ...(useVoiceRef
+          ...(shotUseVoiceRef
             ? { ...(firstFramePath ? { images: [firstFramePath] } : {}), audios: [refAudioAbs] }
             : { ...(firstFramePath ? { firstFrame: firstFramePath } : {}) }),
           ...(job.voiceMode === 'clone_narration' ? { audio: false } : {}),
@@ -2127,7 +2145,7 @@ export class ReplicationPipeline {
           aspect: shot.aspect,
           audio: !editing && job.voiceMode !== 'clone_narration',
           firstFrameSha256,
-          refAudioSha256,
+          refAudioSha256: shotRefAudioSha256,
           refClipSha256,
         });
         const hostFpFile = `${outPath}.workbench-req.sha256`;
@@ -2319,7 +2337,11 @@ export class ReplicationPipeline {
             assertNotAborted(genAc.signal);
             if (!produced) {
               if (taskReservation && !taskSettled) {
-                this.db.settleBudgetReservation(taskReservation.id, 'orphaned_unknown');
+                const definiteNoCharge = r.code !== 0 && isDefiniteNoChargeFailure(r);
+                this.db.settleBudgetReservation(
+                  taskReservation.id,
+                  definiteNoCharge ? 'released' : 'orphaned_unknown',
+                );
                 taskSettled = true;
               }
               throw new Error(`${task.label}生成失败: ${r.stderr || r.stdout.slice(-300)}`);

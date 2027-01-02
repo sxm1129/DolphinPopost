@@ -177,6 +177,10 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim'
     if (previewAsset) {
       safeRmPath(resolveInside(job.workDir, previewAsset.relPath));
     }
+    const dubAsset = db.getAssetByRole(job.id, 'dub_target');
+    if (dubAsset) {
+      safeRmPath(resolveInside(job.workDir, dubAsset.relPath));
+    }
     for (const rel of [
       'inputs/cloned-preview.wav',
       'inputs/cloned-preview.key',
@@ -222,6 +226,7 @@ export function invalidateJobArtifacts(job: JobRecord, role: UploadRole | 'trim'
       delete nextResult.clonedWavUrl;
       delete nextResult.previewWavUrl;
       delete nextResult.dubTargetUrl;
+      delete nextResult.renderedVoiceMode;
       const patch: UpdateJobPatch = {};
       const { hadFinalArtifacts, statusReset } = clearFinalDeliverables(latest, db, nextResult, {
         removeVoiceTrack: true,
