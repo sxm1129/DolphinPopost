@@ -9,6 +9,7 @@
  * (a plan needs no reasoning pass: with it one answer took 5,763 output tokens and 38 s on the first real template).
  */
 import { isTooLarge, readCapped } from '../../providers/api';
+import { isMetadataHost } from '../../providers/base';
 import type { Runtime } from '../../runtime';
 
 const MAX_ERROR_BYTES = 64 * 1024;
@@ -56,10 +57,23 @@ const deadline = (rt: Runtime, ms: number): AbortSignal => (rt.signal ? AbortSig
 export const httpModel = (rt: Runtime, o: HttpModelOptions): Model => ({
   name: o.model,
   ask: async (messages) => {
+    const endpoint = o.url.replace(/\/+$/, '') + '/chat/completions';
+    let parsed: URL;
+    try {
+      parsed = new URL(endpoint);
+    } catch {
+      throw new Error('The model endpoint URL is invalid. Check POPOST_LLM_URL.');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('The model endpoint URL must use http or https. Check POPOST_LLM_URL.');
+    }
+    if (isMetadataHost(parsed.hostname)) {
+      throw new Error('The model endpoint cannot target a cloud metadata address. Check POPOST_LLM_URL.');
+    }
     const body = { model: o.model, messages, temperature: o.temperature ?? 0.3, ...(o.json === false ? {} : { response_format: { type: 'json_object' } }), ...o.body };
     let res: Response;
     try {
-      res = await rt.fetch(o.url.replace(/\/+$/, '') + '/chat/completions', {
+      res = await rt.fetch(endpoint, {
         method: 'POST', signal: deadline(rt, o.timeoutMs ?? 240_000), redirect: 'manual',
         headers: { 'content-type': 'application/json', ...(o.key ? { authorization: 'Bearer ' + o.key } : {}) },
         body: JSON.stringify(body),

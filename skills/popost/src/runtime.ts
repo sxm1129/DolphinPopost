@@ -181,6 +181,12 @@ export interface Runtime {
   readonly stderr: (text: string) => void;
   /** All network access. A host may restrict it to its own API. */
   readonly fetch: typeof globalThis.fetch;
+  /**
+   * Optional DNS-validated, IP-pinned fetch for untrusted external downloads (guards against DNS-rebinding SSRF).
+   * Hosts that run the CLI in-process may omit it; callers fall back to `rt.fetch` while keeping literal-IP and
+   * manual redirect checks.
+   */
+  readonly safeFetch?: typeof globalThis.fetch;
   /** A headless Chromium for rendering; the caller closes it. A host may ignore the profile or refuse one. */
   readonly launchBrowser: (profile?: BrowserProfile) => Promise<Browser>;
   readonly now: () => Date;

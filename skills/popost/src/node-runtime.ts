@@ -1,16 +1,21 @@
 /** The runtime of the npm CLI: the real disk, the network, a local Chrome, and detached processes for the editor. */
 import { execFile, spawn } from 'node:child_process';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, closeSync, constants as fsConstants, existsSync, openSync, readFileSync, realpathSync, renameSync } from 'node:fs';
 import * as fsp from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { isIP } from 'node:net';
 import { availableParallelism, constants as osConstants, homedir, hostname, platform, setPriority, tmpdir } from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { countCpuList, cpuBudget, type CpuBudget } from './cpu-budget';
 import { applyStoredCredentials, credentialsFile, parseCredentials } from './credentials';
 import { deviceLocation, deviceTokenProvider, parseDeviceGrant } from './device-login';
+import { isLoopbackHost, isPrivateOrMetadataHost } from './providers/base';
 import { launchChromium } from './render/browser';
 import { readTerminalSecret } from './node-secret';
 import type { FileSystem, LocalPrograms, ProgramOptions, ProgramResult, Runtime, SelfInstall } from './runtime';
@@ -429,6 +434,185 @@ const systemBrowserHost: BrowserHost = {
   available: async (command) => executable(command),
 };
 
+type LookupRecord = { address: string; family: number };
+export interface SafeFetchDeps {
+  readonly lookup?: (hostname: string) => Promise<LookupRecord[]>;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly fallbackFetch?: typeof globalThis.fetch;
+}
+
+const hasConfiguredProxy = (env: Readonly<Record<string, string | undefined>>): boolean =>
+  Boolean(
+    env.HTTP_PROXY?.trim() ||
+      env.http_proxy?.trim() ||
+      env.HTTPS_PROXY?.trim() ||
+      env.https_proxy?.trim() ||
+      env.ALL_PROXY?.trim() ||
+      env.all_proxy?.trim(),
+  );
+
+const bodyBytesForPinnedFetch = async (body: BodyInit | null | undefined): Promise<Buffer | undefined> => {
+  if (body === null || body === undefined) return undefined;
+  if (typeof body === 'string') return Buffer.from(body, 'utf8');
+  if (body instanceof Uint8Array) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  if (body instanceof ArrayBuffer) return Buffer.from(body);
+  throw new TypeError('Unsupported request body type for DNS-pinned fetch');
+};
+
+/**
+ * Node-only DNS-validated, IP-pinned fetch (guards against DNS-rebinding SSRF for untrusted external URLs).
+ * Keeps SNI/Host intact, skips pinning when an explicit proxy env var is configured, and passes loopback URLs
+ * straight to fallbackFetch (callers enforce `allowedLoopbackOrigin`).
+ */
+export const createSafeFetch = (deps: SafeFetchDeps = {}): typeof globalThis.fetch => {
+  const lookupImpl =
+    deps.lookup ??
+    ((host: string) => dnsLookup(host, { all: true, verbatim: true }) as Promise<LookupRecord[]>);
+  const env = deps.env ?? process.env;
+  const fallbackFetch = deps.fallbackFetch ?? globalThis.fetch;
+
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const rawUrl = input instanceof URL ? input.href : typeof input === 'string' ? input : input.url;
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`Unsupported protocol for safeFetch: ${parsed.protocol}`);
+    }
+    const bareHost = parsed.hostname.trim().replace(/^\[|\]$/g, '').split('%')[0]!.replace(/\.+$/, '');
+    if (isLoopbackHost(parsed.hostname) || hasConfiguredProxy(env)) {
+      return await fallbackFetch(input, init);
+    }
+    if (isPrivateOrMetadataHost(parsed.hostname)) {
+      throw new Error(`Blocked private or metadata host: ${bareHost}`);
+    }
+    const ipFamily = isIP(bareHost);
+    let validatedRecords: LookupRecord[];
+    if (ipFamily !== 0) {
+      validatedRecords = [{ address: bareHost, family: ipFamily }];
+    } else {
+      const records = await lookupImpl(bareHost);
+      if (!Array.isArray(records) || records.length === 0) {
+        throw new Error(`DNS lookup returned no addresses for ${bareHost}`);
+      }
+      for (const rec of records) {
+        if (!rec?.address || isPrivateOrMetadataHost(rec.address)) {
+          throw new Error(`Host ${bareHost} resolved to a blocked private or metadata IP`);
+        }
+      }
+      validatedRecords = records;
+    }
+
+    const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    const hdrs = new Headers(input instanceof Request ? input.headers : undefined);
+    if (init?.headers) new Headers(init.headers).forEach((v, k) => hdrs.set(k, v));
+    const headerObj: Record<string, string> = {};
+    hdrs.forEach((v, k) => { headerObj[k] = v; });
+    const rawBody = init?.body ?? (input instanceof Request ? undefined : undefined);
+    const bodyBytes = await bodyBytesForPinnedFetch(rawBody);
+    if (bodyBytes && !hdrs.has('content-length')) headerObj['content-length'] = String(bodyBytes.byteLength);
+
+    const isHttps = parsed.protocol === 'https:';
+    const requestFn = isHttps ? httpsRequest : httpRequest;
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+
+    return await new Promise<Response>((resolvePromise, rejectPromise) => {
+      let settled = false;
+      let req: ReturnType<typeof httpRequest> | undefined;
+      let activeIncoming: import('node:http').IncomingMessage | undefined;
+      const cleanup = () => signal?.removeEventListener('abort', onAbort);
+      const fail = (err: unknown) => {
+        cleanup();
+        if (activeIncoming && !activeIncoming.destroyed) activeIncoming.destroy(err instanceof Error ? err : undefined);
+        req?.destroy(err instanceof Error ? err : undefined);
+        if (settled) return;
+        settled = true;
+        rejectPromise(err);
+      };
+      const onAbort = () => {
+        const reason = signal?.reason;
+        fail(reason instanceof Error ? reason : Object.assign(new Error('Request aborted'), { name: 'AbortError' }));
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      const pinnedLookup = (
+        _hostname: string,
+        opts: { all?: boolean; family?: number },
+        callback: (...args: unknown[]) => void,
+      ) => {
+        const wantFamily = opts && (opts.family === 4 || opts.family === 6) ? opts.family : 0;
+        const matches = wantFamily ? validatedRecords.filter((r) => r.family === wantFamily) : validatedRecords;
+        if (matches.length === 0) {
+          callback(Object.assign(new Error(`No validated IP record for host ${bareHost}`), { code: 'ENOTFOUND' }));
+          return;
+        }
+        if (opts?.all) {
+          callback(null, matches.map((r) => ({ address: r.address, family: r.family })));
+        } else {
+          callback(null, matches[0]!.address, matches[0]!.family);
+        }
+      };
+
+      try {
+        req = requestFn(
+          parsed,
+          {
+            method,
+            headers: headerObj,
+            agent: false,
+            lookup: pinnedLookup as never,
+            ...(isHttps && ipFamily === 0 ? { servername: bareHost } : {}),
+          },
+          (incoming) => {
+            if (settled) {
+              incoming.once('error', () => undefined);
+              incoming.resume();
+              return;
+            }
+            activeIncoming = incoming;
+            incoming.once('close', cleanup);
+            const status = incoming.statusCode ?? 0;
+            if (!Number.isInteger(status) || status < 200 || status > 599) {
+              incoming.resume();
+              fail(new Error(`Invalid HTTP status code: ${status}`));
+              return;
+            }
+            const resHeaders = new Headers();
+            for (const [k, v] of Object.entries(incoming.headers)) {
+              if (v === undefined) continue;
+              if (Array.isArray(v)) for (const item of v) resHeaders.append(k, item);
+              else resHeaders.set(k, v);
+            }
+            const noBody = method === 'HEAD' || status === 204 || status === 205 || status === 304;
+            if (noBody) {
+              incoming.resume();
+              cleanup();
+              settled = true;
+              resolvePromise(new Response(null, { status, statusText: incoming.statusMessage ?? '', headers: resHeaders }));
+              return;
+            }
+            settled = true;
+            resolvePromise(
+              new Response(Readable.toWeb(incoming) as ReadableStream<Uint8Array>, {
+                status,
+                statusText: incoming.statusMessage ?? '',
+                headers: resHeaders,
+              }),
+            );
+          },
+        );
+        req.on('error', fail);
+        if (bodyBytes) req.end(bodyBytes);
+        else req.end();
+      } catch (err) {
+        fail(err);
+      }
+    });
+  };
+};
+
 export const createNodeRuntime = (profile?: string): Runtime => {
   const cliPath = fileURLToPath(import.meta.url);
   const cwd = process.cwd();
@@ -507,6 +691,7 @@ export const createNodeRuntime = (profile?: string): Runtime => {
     stdout: (text) => void process.stdout.write(text),
     stderr: (text) => void process.stderr.write(text),
     fetch: globalThis.fetch,
+    safeFetch: createSafeFetch({ env }),
     launchBrowser: (browserProfile) => launchChromium(process.env, browserProfile, { rasterThreads: nodeCpuBudget().cpus }),
     programs: nodePrograms,
     install: selfInstall(),

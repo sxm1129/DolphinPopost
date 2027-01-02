@@ -9,7 +9,7 @@
 import { describePicture } from '../../core/image-info';
 import { networkReason } from '../../core/error-text';
 import { readCapped, userAgent } from '../../providers/api';
-import { isLoopbackHost, isPrivateOrMetadataHost } from '../../providers/base';
+import { fetchWithRedirectGuard, isLoopbackHost, isPrivateOrMetadataHost, RedirectGuardError } from '../../providers/base';
 import { timeoutSignal } from '../../providers/time';
 import type { Runtime } from '../../runtime';
 import { mapLimit } from '../host';
@@ -63,7 +63,6 @@ export interface Inventory { sources: SourceEntry[] }
 
 const isHttp = (s: string): boolean => /^https?:\/\//i.test(s);
 const MAX_REDIRECTS = 5;
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 /** A host on this machine or a private network: a page may not make the CLI fetch from there. */
 const isBlockedHost = (host: string): boolean => {
@@ -95,39 +94,35 @@ const validateFetchTarget = (rawUrl: string, allowedLoopbackOrigin?: string): UR
 };
 
 const fetchBytes = async (rt: Runtime, url: string, limit: number, ms: number, allowedLoopbackOrigin?: string): Promise<{ bytes: Uint8Array; url: string; type: string }> => {
-  let current = validateFetchTarget(url, allowedLoopbackOrigin);
   const signal = timeoutSignal(rt, ms);
-  let response: Response | undefined;
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    try {
-      response = await rt.fetch(current.href, { headers: { 'User-Agent': userAgent(), Accept: '*/*' }, redirect: 'manual', signal });
-    } catch (error) {
-      throw new SourceError(networkReason(error, current.href));
+  let response: Response;
+  let finalUrl: string;
+  try {
+    const fetched = await fetchWithRedirectGuard(rt, url, {
+      headers: { 'User-Agent': userAgent(), Accept: '*/*' },
+      signal,
+      maxRedirects: MAX_REDIRECTS,
+      allowedLoopbackOrigin,
+      validateUrl: (href) => validateFetchTarget(href, allowedLoopbackOrigin),
+    });
+    response = fetched.response;
+    finalUrl = fetched.finalUrl;
+  } catch (error) {
+    if (error instanceof RedirectGuardError) {
+      if (error.kind === 'validation' && error.cause instanceof SourceError) throw error.cause;
+      if (error.kind === 'redirect') throw new SourceError(error.message);
+      throw new SourceError(networkReason(error.cause ?? error, error.url));
     }
-    if (!REDIRECT_STATUSES.has(response.status)) break;
-    await response.body?.cancel().catch(() => undefined);
-    const location = response.headers.get('location');
-    if (!location || hop === MAX_REDIRECTS) throw new SourceError('too many or invalid redirects');
-    let nextHref: string;
-    try {
-      nextHref = new URL(location, current.href).href;
-    } catch {
-      throw new SourceError('invalid redirect address');
-    }
-    const next = validateFetchTarget(nextHref, allowedLoopbackOrigin);
-    if (current.protocol === 'https:' && next.protocol === 'http:') {
-      throw new SourceError('redirect from https to http refused');
-    }
-    current = next;
+    throw error;
   }
-  if (!response || !response.ok) {
-    await response?.body?.cancel().catch(() => undefined);
-    throw new SourceError('HTTP ' + (response?.status ?? 0));
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new SourceError('HTTP ' + response.status);
   }
   const bytes = await readCapped(response, limit).catch(() => {
     throw new SourceError('larger than ' + Math.round(limit / 1048576) + ' MB');
   });
-  return { bytes, url: response.url || current.href, type: (response.headers.get('content-type') ?? '').toLowerCase() };
+  return { bytes, url: response.url || finalUrl, type: (response.headers.get('content-type') ?? '').toLowerCase() };
 };
 
 interface Loaded { name: string; content: string; markdown: boolean; base?: URL; dir?: string }

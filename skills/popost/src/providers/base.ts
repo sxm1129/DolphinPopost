@@ -210,6 +210,119 @@ export const isLoopbackHost = (host: string): boolean => {
   return false;
 };
 
+export const isMetadataHost = (host: string): boolean => {
+  const bare = normalizeHost(host).split('%')[0] ?? '';
+  if (!bare) return true;
+  if (METADATA_HOSTS.has(bare)) return true;
+  const v4 = parseIpv4Octets(bare);
+  if (v4) return v4[0] === 169 && v4[1] === 254;
+  if (bare.includes(':')) {
+    const g = expandIpv6Groups(bare);
+    if (!g) return false;
+    // AWS IPv6 IMDS fd00:ec2::254
+    if (g[0] === 0xfd00 && g[1] === 0x0ec2 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x0254) {
+      return true;
+    }
+    const allZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+    const isNat64 = g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+    if ((allZeroPrefix && (g[5] === 0xffff || g[5] === 0)) || isNat64) {
+      const a = (g[6]! >> 8) & 0xff;
+      const b = g[6]! & 0xff;
+      return a === 169 && b === 254;
+    }
+    return false;
+  }
+  const altV4 = parseNonStandardIpv4Octets(bare);
+  if (altV4) return altV4[0] === 169 && altV4[1] === 254;
+  return false;
+};
+
+export class RedirectGuardError extends Error {
+  override name = 'RedirectGuardError';
+  readonly kind: 'redirect' | 'validation' | 'network';
+  readonly url: string;
+  constructor(kind: 'redirect' | 'validation' | 'network', message: string, url: string, cause?: unknown) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.kind = kind;
+    this.url = url;
+  }
+}
+
+export interface RedirectGuardOptions {
+  readonly headers?: HeadersInit;
+  readonly signal?: AbortSignal;
+  readonly maxRedirects?: number;
+  readonly allowedLoopbackOrigin?: string;
+  /** Validates initial and redirected URLs; may return a normalized URL/href or throw any validation error. */
+  readonly validateUrl: (href: string) => URL | string;
+}
+
+/**
+ * Shared manual redirect loop enforcing per-hop URL validation, https->http downgrade blocking,
+ * loopback origin pinning, response-body cancellation on redirects, and optional `rt.safeFetch`.
+ */
+export const fetchWithRedirectGuard = async (
+  rt: Runtime,
+  initialUrl: string,
+  options: RedirectGuardOptions,
+): Promise<{ response: Response; finalUrl: string }> => {
+  const maxRedirects = options.maxRedirects ?? MAX_DOWNLOAD_REDIRECTS;
+  const doFetch = rt.safeFetch ?? rt.fetch;
+  const toUrl = (raw: string): URL => {
+    const out = options.validateUrl(raw);
+    return out instanceof URL ? out : new URL(out);
+  };
+  let current: URL;
+  try {
+    current = toUrl(initialUrl);
+  } catch (error) {
+    throw new RedirectGuardError('validation', error instanceof Error ? error.message : String(error), initialUrl, error);
+  }
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    let response: Response;
+    try {
+      response = await doFetch(current.href, {
+        ...(options.headers ? { headers: options.headers } : {}),
+        redirect: 'manual',
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    } catch (error) {
+      throw new RedirectGuardError('network', error instanceof Error ? error.message : String(error), current.href, error);
+    }
+    if (!REDIRECT_STATUSES.has(response.status)) {
+      return { response, finalUrl: current.href };
+    }
+    await response.body?.cancel().catch(() => undefined);
+    const location = response.headers.get('location');
+    if (!location || hop === maxRedirects) {
+      throw new RedirectGuardError('redirect', 'too many or invalid redirects', current.href);
+    }
+    let nextHref: string;
+    try {
+      nextHref = new URL(location, current.href).href;
+    } catch (error) {
+      throw new RedirectGuardError('redirect', 'invalid redirect address', current.href, error);
+    }
+    let next: URL;
+    try {
+      next = toUrl(nextHref);
+    } catch (error) {
+      throw new RedirectGuardError('validation', error instanceof Error ? error.message : String(error), nextHref, error);
+    }
+    if (current.protocol === 'https:' && next.protocol === 'http:') {
+      throw new RedirectGuardError('redirect', 'redirect from https to http refused', next.href);
+    }
+    if (
+      isLoopbackHost(next.hostname) &&
+      (options.allowedLoopbackOrigin === undefined || next.origin !== options.allowedLoopbackOrigin)
+    ) {
+      throw new RedirectGuardError('redirect', 'redirect to loopback refused', next.href);
+    }
+    current = next;
+  }
+  throw new RedirectGuardError('redirect', 'too many or invalid redirects', current.href);
+};
+
 export const isPrivateOrMetadataHost = (host: string): boolean => {
   const bare = normalizeHost(host).split('%')[0] ?? '';
   if (!bare) return true;
@@ -273,43 +386,43 @@ const validateDownloadTarget = (rawUrl: string): URL => {
 /** https download (loopback http allowed) with safe manual redirects, SSRF host guards, and response size cap. */
 export const downloadUrl = async (rt: Runtime, url: string, dest: string, timeoutSec = 120): Promise<void> => {
   const initial = validateDownloadTarget(url);
-  const initialLoopback = isLoopbackHost(initial.hostname);
+  const allowedLoopbackOrigin = isLoopbackHost(initial.hostname) ? initial.origin : undefined;
   const signal = timeoutSignal(rt, timeoutSec * 1000);
-  let current = initial;
-  let response: Response | undefined;
+  let currentUrl = initial.href;
+  let response: Response;
   try {
-    for (let hop = 0; hop <= MAX_DOWNLOAD_REDIRECTS; hop += 1) {
-      response = await rt.fetch(current.href, { headers: { 'User-Agent': 'social-post-studio/1.0' }, redirect: 'manual', signal });
-      if (!REDIRECT_STATUSES.has(response.status)) break;
-      await response.body?.cancel().catch(() => undefined);
-      const location = response.headers.get('location');
-      if (!location || hop === MAX_DOWNLOAD_REDIRECTS) {
-        throw new ImageProviderError(msg('download failed: too many or invalid redirects', '下载失败：重定向过多或无效'));
-      }
-      const next = validateDownloadTarget(new URL(location, current.href).href);
-      if (current.protocol === 'https:' && next.protocol === 'http:') {
-        throw new ImageProviderError(msg('download redirect from https to http is refused', '拒绝从 https 重定向到 http'));
-      }
-      if (!initialLoopback && isLoopbackHost(next.hostname)) {
-        throw new ImageProviderError(msg('download redirect to loopback host is refused', '拒绝重定向到本机回环地址'));
-      }
-      current = next;
-    }
+    const fetched = await fetchWithRedirectGuard(rt, initial.href, {
+      headers: { 'User-Agent': 'social-post-studio/1.0' },
+      signal,
+      maxRedirects: MAX_DOWNLOAD_REDIRECTS,
+      allowedLoopbackOrigin,
+      validateUrl: validateDownloadTarget,
+    });
+    response = fetched.response;
+    currentUrl = fetched.finalUrl;
   } catch (error) {
+    if (error instanceof RedirectGuardError) {
+      if (error.kind === 'validation' && error.cause instanceof ImageProviderError) throw error.cause;
+      if (error.kind === 'redirect') {
+        throw new ImageProviderError(msg(`download failed: ${error.message}`, `下载失败：${error.message}`));
+      }
+      const reason = networkReason(error.cause ?? error, error.url);
+      throw new ImageProviderError(msg(`download failed: ${reason}`, `下载失败：${reason}`));
+    }
     if (error instanceof ImageProviderError) throw error;
-    const reason = networkReason(error, current.href);
+    const reason = networkReason(error, currentUrl);
     throw new ImageProviderError(msg(`download failed: ${reason}`, `下载失败：${reason}`));
   }
-  if (!response || !response.ok) {
-    await response?.body?.cancel().catch(() => undefined);
-    throw new ImageProviderError(msg(`download failed: HTTP ${response?.status ?? 0}`, `下载失败 HTTP ${response?.status ?? 0}`));
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new ImageProviderError(msg(`download failed: HTTP ${response.status}`, `下载失败 HTTP ${response.status}`));
   }
   let bytes: Uint8Array;
   try {
     bytes = await readCappedBytes(response, MAX_DOWNLOAD_BYTES);
   } catch (error) {
     if (error instanceof ImageProviderError) throw error;
-    const reason = networkReason(error, current.href);
+    const reason = networkReason(error, currentUrl);
     throw new ImageProviderError(msg(`download failed: ${reason}`, `下载失败：${reason}`));
   }
   await rt.fs.writeFile(dest, bytes);

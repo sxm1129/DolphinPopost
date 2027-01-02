@@ -10,7 +10,7 @@
  */
 import { isHostBlocked, networkReason } from '../core/error-text';
 import { checkUrl, isTooLarge, readCapped, userAgent } from '../providers/api';
-import { isLoopbackHost } from '../providers/base';
+import { fetchWithRedirectGuard, isLoopbackHost, RedirectGuardError } from '../providers/base';
 import { PopostApiError } from '../providers/errors';
 import { sleep, timeoutSignal } from '../providers/time';
 import type { Runtime } from '../runtime';
@@ -23,7 +23,6 @@ export const DOWNLOAD_PAUSES_MS: readonly number[] = [1_000, 3_000];
 /** How long one try may take, to the last byte. */
 export const DOWNLOAD_TRY_MS = 120_000;
 const MAX_DOWNLOAD_REDIRECTS = 5;
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export interface PaidDownload {
   /** What is downloaded, as a message names it: "the music". */
@@ -46,43 +45,45 @@ const capital = (text: string): string => text.charAt(0).toUpperCase() + text.sl
 
 const once = async (rt: Runtime, url: string, o: PaidDownload, allowedLoopbackOrigin?: string): Promise<Uint8Array | Failure> => {
   const label = 'the link of ' + o.what;
-  let current = new URL(url);
-  let response: Response | undefined;
+  let currentUrl = url;
+  let response: Response;
   const signal = timeoutSignal(rt, o.tryMs ?? DOWNLOAD_TRY_MS);
   try {
-    for (let hop = 0; hop <= MAX_DOWNLOAD_REDIRECTS; hop += 1) {
-      response = await rt.fetch(current.href, { headers: { 'User-Agent': userAgent() }, redirect: 'manual', signal });
-      if (!REDIRECT_STATUSES.has(response.status)) break;
-      await response.body?.cancel().catch(() => undefined);
-      const location = response.headers.get('location');
-      if (!location || hop === MAX_DOWNLOAD_REDIRECTS) {
-        return { reason: 'too many or invalid redirects', retry: false };
+    const fetched = await fetchWithRedirectGuard(rt, url, {
+      headers: { 'User-Agent': userAgent() },
+      signal,
+      maxRedirects: MAX_DOWNLOAD_REDIRECTS,
+      allowedLoopbackOrigin,
+      validateUrl: (href) => checkUrl(href, label),
+    });
+    response = fetched.response;
+    currentUrl = fetched.finalUrl;
+  } catch (error) {
+    if (error instanceof RedirectGuardError) {
+      if (error.kind === 'validation') {
+        if (error.cause instanceof PopostApiError) return { reason: error.cause.message, retry: false };
+        return { reason: error.message, retry: false };
       }
-      let nextHref: string;
-      try {
-        nextHref = new URL(location, current.href).href;
-      } catch {
-        return { reason: 'invalid redirect address', retry: false };
-      }
-      const next = new URL(checkUrl(nextHref, label));
-      if (current.protocol === 'https:' && next.protocol === 'http:') {
-        return { reason: 'redirect from https to http refused', retry: false };
-      }
-      if (isLoopbackHost(next.hostname) && (allowedLoopbackOrigin === undefined || next.origin !== allowedLoopbackOrigin)) {
-        return { reason: 'redirect to loopback refused', retry: false };
-      }
-      current = next;
+      if (error.kind === 'redirect') return { reason: error.message, retry: false };
+      if (rt.signal?.aborted) throw error.cause ?? error;
+      const cause = error.cause ?? error;
+      return { reason: networkReason(cause, error.url), retry: !isHostBlocked(cause) };
     }
-    if (response?.ok) return await readCapped(response, o.maxBytes);
+    if (error instanceof PopostApiError) return { reason: error.message, retry: false };
+    if (rt.signal?.aborted) throw error;
+    return { reason: networkReason(error, currentUrl), retry: !isHostBlocked(error) };
+  }
+  try {
+    if (response.ok) return await readCapped(response, o.maxBytes);
   } catch (error) {
     if (error instanceof PopostApiError) return { reason: error.message, retry: false };
     if (isTooLarge(error)) return { reason: 'it is larger than ' + o.maxBytes / 1048576 + ' MiB, more than it can be', retry: false };
     // The host ends the turn: no other try.
     if (rt.signal?.aborted) throw error;
-    return { reason: networkReason(error, current.href), retry: !isHostBlocked(error) };
+    return { reason: networkReason(error, currentUrl), retry: !isHostBlocked(error) };
   }
-  await response?.body?.cancel().catch(() => undefined);
-  const status = response?.status ?? 0;
+  await response.body?.cancel().catch(() => undefined);
+  const status = response.status;
   if (status >= 500) return { reason: 'HTTP ' + status, retry: true };
   return { reason: 'HTTP ' + status + ': the link was refused, most likely because it ran out, and the same command signs a new one', retry: false };
 };
